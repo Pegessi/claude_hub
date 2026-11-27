@@ -89,6 +89,22 @@
 - Keep live `/stream/live` and `/stream/wait` subscriptions open when updating hot model or reasoning-effort environment keys (`switch-env`), apply optimistic model selection updates with atomic rollback instead of blocking on a full `/api/tabs` reload, pre-populate warm capability hints synchronously before incremental history catch-up resolves while syncing updated capabilities back into cached history snapshots, and suppress zero-delay `Updating conversation…` banner flashes during sub-250ms stream reconciliations while preserving immediate `Stop turn` availability.
 - Replace the hardcoded 1s `ttyd` startup sleep and 500ms `_configure_tmux` sleep with fast localhost port readiness probing and a single compound `tmux` option command, coalesce concurrent in-flight `/stream/capabilities` preparations, eliminate duplicate capability preparation on pending `/stream/live` streams, cache Codex discovered model/mode catalogs across sessions with one-shot foreground cold-start budgets and byte-verified `models_cache.json` parsing reuse, and refresh native Cursor/Antigravity model catalogs in the background before TTL expiry.
 - Batch `/api/tabs/status` polling with a single `tmux list-panes` snapshot for session liveness and active foreground commands, bounded `capture-pane` concurrency without redundant `has-session` checks, single-connection SQLite stream summary batch reads, per-poll binary availability memoization, and pre-indexed open workspace task lookups; reuse initialized SQLite connection state without re-acquiring the global schema lock, batch `list_tabs` unread turn checks, fast-path empty incremental conversation pages, and pre-filter hidden shell events with batched turn detail counts.
+### feat(usage): add token-usage visibility by Chat, Task, model, and child-agent work
+
+- Normalize and deduplicate provider token counters across MASO (`post_llm_response`
+  root and child sub-agent calls), Codex/TraeX (`thread/tokenUsage/updated` and
+  rollout `token_count` cumulative deltas across multi-step turns and sub-threads),
+  Claude Code (`input_tokens + cache_read_input_tokens + cache_creation_input_tokens`,
+  sub-agent assistant turns, and `modelUsage`), Antigravity, and Cursor on the
+  existing `turn_completed` stream event path.
+- Add `GET /api/token-usage` over the single SQLite `stream_events` and workspace
+  state source of truth, rolling up input, uncached input, cache hits, cache
+  writes, output, reasoning, and effective totals by Chat, Workspace Task, model,
+  and child-agent work, with explicit `complete` / `partial` / `unavailable`
+  coverage states for unmetered turns.
+- Add the compact Token Usage menu and modal in App Extensions, inline per-turn
+  usage pills in Chat timelines, and a Token Usage section in Workspace Task
+  detail views.
 
 ### fix(cursor): retain recovery progress and refresh failed runtimes
 

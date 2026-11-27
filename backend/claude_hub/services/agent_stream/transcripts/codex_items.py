@@ -256,6 +256,7 @@ class CodexItems(CodexOwnership):
         effort = _clean_thread_id(item.get("reasoningEffort") or item.get("reasoning_effort"))
         if model:
             args["model"] = model
+            self._child_thread_models.setdefault(ctx.session_id, {})[target_thread] = model
         if effort:
             args["reasoningEffort"] = effort
         self._remember_collab_threads(name, args, ctx)
@@ -378,12 +379,18 @@ class CodexItems(CodexOwnership):
                         item, method, ctx, payload.get("thread_id") or payload.get("threadId")
                     )
                 )
+        elif payload_type == "token_count":
+            sub_thread = self._resolve_sub_thread(
+                {"threadId": payload.get("thread_id") or payload.get("threadId")},
+                ctx,
+            )
+            self._record_codex_usage_update(payload, ctx, sub_thread=sub_thread)
         elif payload_type == "task_complete":
             completed: Dict[str, Any] = {"status": "completed"}
             summary = payload.get("last_agent_message")
             if isinstance(summary, str) and summary.strip():
                 completed["summary"] = summary
-            usage = normalize_provider_usage(payload, "codex")
+            usage = self._consume_codex_turn_usage(ctx, final_raw=payload)
             if usage is not None:
                 completed["usage"] = usage
             events.append(ctx.event(AgentStreamEventType.TURN_COMPLETED, completed))

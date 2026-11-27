@@ -9,11 +9,16 @@ from __future__ import annotations
 
 import ast
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ...models import AgentStreamEvent, AgentStreamEventType, AgentType, ManagedSession
+from ...models.agent_stream import (
+    accumulate_provider_usage,
+    combine_turn_usage_breakdown,
+    normalize_provider_usage,
+)
 from .base import AgentStreamAdapter, NormalizeContext
 
 # Fields a provider failure frame uses for its human-readable description, most
@@ -33,6 +38,17 @@ class _Message:
     index: int = 0
     content: str = ""
     reasoning: str = ""
+
+
+@dataclass
+class _MasoTurnUsage:
+    epoch: Optional[int] = None
+    turn_id: Optional[str] = None
+    seen_call_keys: Set[str] = field(default_factory=set)
+    main: Optional[Dict[str, Any]] = None
+    children: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    by_model: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    last_model: Optional[str] = None
 
 
 def _as_json(value: Any) -> Optional[str]:
@@ -101,9 +117,70 @@ class MasoEventAdapter(AgentStreamAdapter):
     def __init__(self) -> None:
         super().__init__()
         self._messages: Dict[Tuple[str, Optional[int], str], _Message] = {}
+        self._turn_usage: Dict[str, _MasoTurnUsage] = {}
 
     def discover_source(self, session: ManagedSession) -> Optional[Path]:
         return None
+
+    def clear_turn_state(self, ctx: NormalizeContext) -> None:
+        super().clear_turn_state(ctx)
+        self._turn_usage.pop(ctx.session_id, None)
+
+    def _get_turn_usage(self, ctx: NormalizeContext) -> _MasoTurnUsage:
+        state = self._turn_usage.get(ctx.session_id)
+        if state is None or state.epoch != ctx.run_epoch or state.turn_id != ctx.turn_id:
+            state = _MasoTurnUsage(epoch=ctx.run_epoch, turn_id=ctx.turn_id)
+            self._turn_usage[ctx.session_id] = state
+        return state
+
+    def _record_step_usage(
+        self,
+        data: Dict[str, Any],
+        ctx: NormalizeContext,
+        *,
+        agent: str,
+        child: Optional[str],
+        msg_index: int,
+    ) -> None:
+        usage = normalize_provider_usage(data, "maso")
+        if usage is None:
+            return
+        usage_state = self._get_turn_usage(ctx)
+        raw_id = data.get("id")
+        call_key = (
+            f"{agent}:{raw_id}"
+            if isinstance(raw_id, str) and raw_id
+            else f"{agent}:idx:{msg_index}"
+        )
+        if call_key in usage_state.seen_call_keys:
+            return
+        usage_state.seen_call_keys.add(call_key)
+        model = usage.get("model")
+        if isinstance(model, str) and model:
+            usage_state.last_model = model
+            usage_state.by_model[model] = (
+                accumulate_provider_usage(usage_state.by_model.get(model), usage, source="maso")
+                or usage
+            )
+        if child is not None:
+            usage_state.children[child] = (
+                accumulate_provider_usage(usage_state.children.get(child), usage, source="maso")
+                or usage
+            )
+        else:
+            usage_state.main = accumulate_provider_usage(usage_state.main, usage, source="maso")
+
+    def _consume_turn_usage(self, ctx: NormalizeContext) -> Optional[Dict[str, Any]]:
+        usage_state = self._turn_usage.pop(ctx.session_id, None)
+        if usage_state is None:
+            return None
+        return combine_turn_usage_breakdown(
+            usage_state.main,
+            usage_state.children,
+            by_model=usage_state.by_model,
+            source="maso",
+            model=usage_state.last_model,
+        )
 
     def normalize_line(self, raw: Dict[str, Any], ctx: NormalizeContext) -> List[AgentStreamEvent]:
         kind = raw.get("type")
@@ -186,6 +263,7 @@ class MasoEventAdapter(AgentStreamAdapter):
             # for older services; both snapshots share suffix deduplication.
             if data.get("dropped") is True:
                 return []
+            self._record_step_usage(data, ctx, agent=agent, child=child, msg_index=state.index)
             return text_delta("reasoning", data.get("reasoning_content")) + text_delta(
                 "content", data.get("content")
             )
@@ -309,6 +387,9 @@ class MasoEventAdapter(AgentStreamAdapter):
             completed_payload: Dict[str, Any] = {"status": "failed", "delivery_uncertain": True}
             if ctx.turn_id:
                 completed_payload["quarantined_turn_id"] = ctx.turn_id
+            usage = self._consume_turn_usage(ctx)
+            if usage is not None:
+                completed_payload["usage"] = usage
             return [
                 event(
                     AgentStreamEventType.ERROR, {"message": data.get("error", "MASO stream failed")}
@@ -350,9 +431,9 @@ class MasoEventAdapter(AgentStreamAdapter):
             for item in list(self._messages):
                 if item[:2] == key[:2]:
                     self._messages.pop(item, None)
-            return [
-                event(
-                    AgentStreamEventType.TURN_COMPLETED, {"status": status, "stop_reason": reason}
-                )
-            ]
+            settled_payload: Dict[str, Any] = {"status": status, "stop_reason": reason}
+            usage = self._consume_turn_usage(ctx) or normalize_provider_usage(data, "maso")
+            if usage is not None:
+                settled_payload["usage"] = usage
+            return [event(AgentStreamEventType.TURN_COMPLETED, settled_payload)]
         return []

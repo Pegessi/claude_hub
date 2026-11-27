@@ -78,6 +78,7 @@
   </button>
   <NetworkAccessMenu variant="menu" />
   <QuotaMenu @select="emit('select')" />
+  <TokenUsageMenu @select="emit('select')" />
   <button
     type="button"
     class="extension-action"
@@ -104,6 +105,7 @@
 <script setup lang="ts">
 import NetworkAccessMenu from '@/components/NetworkAccessMenu.vue'
 import QuotaMenu from '@/components/QuotaMenu.vue'
+import TokenUsageMenu from '@/components/TokenUsageMenu.vue'
 import { useAppStore } from '@/stores/appStore'
 
 const appStore = useAppStore()

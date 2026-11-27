@@ -676,6 +676,14 @@ class NativeConsumerMixin(SessionState):
                         )
                     event.payload.setdefault("assistant_text", self._visible_assistant_text)
                 if is_turn_completed:
+                    current_model_fn = getattr(transport, "current_model", None)
+                    effective_model = current_model_fn() if callable(current_model_fn) else None
+                    if isinstance(effective_model, str) and effective_model.strip():
+                        clean_model = effective_model.strip()
+                        event.payload.setdefault("model", clean_model)
+                        usage_dict = event.payload.get("usage")
+                        if isinstance(usage_dict, dict):
+                            usage_dict.setdefault("model", clean_model)
                     final = self._final_assistant_text.strip()
                     whole = event.payload.get("assistant_text")
                     # Only expose final_text when the post-tool answer is

@@ -145,6 +145,82 @@
     </div>
   </details>
 
+  <details
+    class="detail-section detail-section--collapsible task-usage-section"
+    open
+  >
+    <summary class="detail-section-title">
+      Token Usage
+    </summary>
+    <div
+      v-if="taskUsageLoading && !taskUsage"
+      class="empty-timeline"
+    >
+      Loading task token usage…
+    </div>
+    <div
+      v-else-if="!taskUsage || (taskUsage.turns === 0 && taskUsage.usage.total === 0)"
+      class="empty-timeline"
+    >
+      No metered turns recorded for this task yet.
+    </div>
+    <template v-else>
+      <div class="fact-grid">
+        <div>
+          <span>Effective total</span>
+          <strong :title="`Gross total: ${formatExactTokens(taskUsage.usage.gross_total)} tokens`">
+            {{ formatTokenCount(taskUsage.usage.total) }}
+          </strong>
+        </div>
+        <div>
+          <span>Coverage</span>
+          <strong :title="taskUsage.coverage_note">
+            {{ taskUsage.metered_turns }}/{{ taskUsage.turns }} turns ({{ coverageBadgeLabel(taskUsage.coverage) }})
+          </strong>
+        </div>
+        <div>
+          <span>Input / Cached</span>
+          <strong>
+            {{ formatTokenCount(taskUsage.usage.input) }} / {{ formatTokenCount(taskUsage.usage.cached) }}
+            <template v-if="taskUsage.usage.cache_write > 0">
+              (write {{ formatTokenCount(taskUsage.usage.cache_write) }})
+            </template>
+          </strong>
+        </div>
+        <div>
+          <span>Output / Reasoning</span>
+          <strong>
+            {{ formatTokenCount(taskUsage.usage.output) }}
+            <template v-if="taskUsage.usage.reasoning > 0">
+              ({{ formatTokenCount(taskUsage.usage.reasoning) }} reasoning)
+            </template>
+          </strong>
+        </div>
+        <div v-if="taskUsage.worker_usage.total > 0">
+          <span>Worker session</span>
+          <strong>{{ formatTokenCount(taskUsage.worker_usage.total) }}</strong>
+        </div>
+        <div v-if="taskUsage.child_count > 0 || taskUsage.reviewer_usage.total > 0">
+          <span>Child &amp; reviewer ({{ taskUsage.child_count }})</span>
+          <strong>{{ formatTokenCount(taskUsage.child_usage.total) }}</strong>
+        </div>
+      </div>
+      <div
+        v-if="taskUsage.by_model.length > 0"
+        class="task-usage-models"
+      >
+        <div
+          v-for="m in taskUsage.by_model"
+          :key="`${m.provider}:${m.model}`"
+          class="task-usage-model-chip"
+        >
+          <strong>{{ m.model }}</strong>
+          <span>{{ formatTokenCount(m.usage.total) }} (In {{ formatTokenCount(m.usage.input) }} · Cache {{ formatTokenCount(m.usage.cached) }} · Out {{ formatTokenCount(m.usage.output) }})</span>
+        </div>
+      </div>
+    </template>
+  </details>
+
   <!-- Execution control, progress reporting and debug facts live in the
        dialog's own Execution section; this component stays description-only. -->
 
@@ -231,6 +307,7 @@
 </template>
 
 <script setup lang="ts">
+import { ref, watch } from 'vue'
 import MarkdownContent from '@/components/MarkdownContent.vue'
 import { taskStatusLabel } from '@/features/workspace/presentation/board'
 import {
@@ -240,8 +317,9 @@ import {
   taskReviewProfiles,
   profileResultSummary,
 } from '@/features/workspace/presentation/reports'
-import type { WorkspaceTask } from '@/types'
-defineProps<{ selectedTask: WorkspaceTask }>()
+import type { TaskTokenUsageSummary, TokenUsageResponse, WorkspaceTask } from '@/types'
+import { coverageBadgeLabel, formatExactTokens, formatTokenCount } from '@/utils/tokenUsageDisplay'
+const props = defineProps<{ selectedTask: WorkspaceTask }>()
 import {
   useWorkspaceArtifactsContext,
   useWorkspaceRuntimeContext,
@@ -268,6 +346,40 @@ const {
   taskWorkingElapsedLabel,
   latestSelectedReportAgeLabel,
 } = useWorkspaceTaskPresentationContext()
+
+const taskUsage = ref<TaskTokenUsageSummary | null>(null)
+const taskUsageLoading = ref(false)
+let usageRequestSeq = 0
+
+async function loadSelectedTaskUsage(taskId: string) {
+  const reqId = ++usageRequestSeq
+  taskUsageLoading.value = true
+  try {
+    const resp = await fetch(`/api/token-usage?task_id=${encodeURIComponent(taskId)}`, {
+      credentials: 'same-origin',
+    })
+    if (!resp.ok || reqId !== usageRequestSeq) return
+    const payload = (await resp.json()) as TokenUsageResponse
+    if (reqId !== usageRequestSeq) return
+    taskUsage.value = payload.by_task.find(item => item.task_id === taskId) ?? payload.by_task[0] ?? null
+  } catch {
+    if (reqId === usageRequestSeq) taskUsage.value = null
+  } finally {
+    if (reqId === usageRequestSeq) taskUsageLoading.value = false
+  }
+}
+
+watch(
+  () => [props.selectedTask.id, props.selectedTask.status, props.selectedTask.completed_at] as const,
+  ([taskId]) => {
+    if (taskId) {
+      void loadSelectedTaskUsage(taskId)
+    } else {
+      taskUsage.value = null
+    }
+  },
+  { immediate: true },
+)
 </script>
 
 <style scoped src="../styles/shared-board-layout.css"></style>
@@ -306,6 +418,30 @@ const {
   color: var(--ch-color-text);
   font-size: 12px;
   overflow-wrap: anywhere;
+}
+
+.task-usage-models {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.task-usage-model-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-sm, 6px);
+  background: var(--ch-color-surface-soft);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-usage-model-chip span {
+  color: var(--ch-color-text-muted);
 }
 </style>
 

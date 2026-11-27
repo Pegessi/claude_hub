@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Optional, Set, Tuple
 
 from ....models import AgentStreamEvent, AgentStreamEventType, AgentType
+from ....models.agent_stream import (
+    accumulate_provider_usage,
+    combine_turn_usage_breakdown,
+    diff_provider_usage,
+    normalize_provider_usage,
+)
 from ..base import AgentStreamAdapter, NormalizeContext
 from .codex_values import (
     _CODE_MODE_NESTED_PREFIX,
@@ -26,6 +32,17 @@ class CodexOwnership(AgentStreamAdapter):
     def __init__(self) -> None:
         super().__init__()
         self._latest_usage: Dict[str, Dict[str, Any]] = {}
+        # Per-session cumulative token usage baselines and current-turn deltas
+        # keyed by session_id -> thread_key ("__main__" or child thread_id).
+        # Codex notifications and rollout ``token_count`` records emit both
+        # cumulative ``total`` and single-step ``last``. Tracking the cumulative
+        # baseline across steps and turns captures multi-step turns and native
+        # child-thread usage without losing early steps or double-counting.
+        self._thread_cumulative_baseline: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._turn_thread_usage: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._turn_usage_scope: Dict[str, Tuple[Optional[int], Optional[str]]] = {}
+        self._session_model: Dict[str, str] = {}
+        self._child_thread_models: Dict[str, Dict[str, str]] = {}
         # Per-session collab thread registry, learned from the main agent's
         # ``spawnAgent`` / ``sendInput`` calls. Used only as a fallback to
         # attribute ``code-mode-nested`` items when the provider omits a
@@ -104,6 +121,11 @@ class CodexOwnership(AgentStreamAdapter):
         ids = {t for t in raw if isinstance(t, str) and t.strip()}
         if not ids:
             return
+        model = args.get("model") if isinstance(args, dict) else None
+        if isinstance(model, str) and model.strip():
+            child_models = self._child_thread_models.setdefault(ctx.session_id, {})
+            for tid in ids:
+                child_models[tid] = model.strip()
         if tool_name in _COLLAB_SPAWN_TOOLS:
             target = self._spawned_threads
         elif tool_name in _COLLAB_MESSAGE_TOOLS:
@@ -249,4 +271,114 @@ class CodexOwnership(AgentStreamAdapter):
             },
             message_id=f"subagent-lifecycle:{sub_thread}",
             sub_thread_id=sub_thread,
+        )
+
+    def _ensure_turn_usage_scope(self, ctx: NormalizeContext) -> None:
+        scope = (ctx.run_epoch, ctx.turn_id)
+        if self._turn_usage_scope.get(ctx.session_id) != scope:
+            # A new turn began (or the previous turn was cancelled without a
+            # completion record). Advance cumulative baselines by any usage
+            # recorded in the abandoned turn so the next turn only charges its
+            # own delta, then clear the per-turn thread usage map.
+            prev_threads = self._turn_thread_usage.pop(ctx.session_id, {})
+            baselines = self._thread_cumulative_baseline.setdefault(ctx.session_id, {})
+            for thread_key, turn_usage in prev_threads.items():
+                baselines[thread_key] = (
+                    accumulate_provider_usage(baselines.get(thread_key), turn_usage, source="codex")
+                    or turn_usage
+                )
+            self._turn_usage_scope[ctx.session_id] = scope
+            self._latest_usage.pop(ctx.session_id, None)
+
+    def _record_codex_usage_update(
+        self,
+        raw: Dict[str, Any],
+        ctx: NormalizeContext,
+        sub_thread: Optional[str] = None,
+    ) -> None:
+        """Record a Codex ``thread/tokenUsage/updated`` or rollout ``token_count`` update."""
+        self._ensure_turn_usage_scope(ctx)
+        thread_key = sub_thread if isinstance(sub_thread, str) and sub_thread else "__main__"
+        cumulative = normalize_provider_usage(raw, "codex", prefer_cumulative=True)
+        last_step = normalize_provider_usage(raw, "codex", prefer_cumulative=False)
+        if cumulative is None and last_step is None:
+            return
+
+        baselines = self._thread_cumulative_baseline.setdefault(ctx.session_id, {})
+        turn_threads = self._turn_thread_usage.setdefault(ctx.session_id, {})
+        baseline = baselines.get(thread_key)
+
+        turn_usage: Optional[Dict[str, Any]] = None
+        if cumulative is not None:
+            delta = diff_provider_usage(cumulative, baseline)
+            if delta is not None:
+                turn_usage = delta
+            elif baseline is not None and any(
+                int(cumulative.get(k, 0)) < int(baseline.get(k, 0))
+                for k in ("input", "cached", "output", "reasoning", "total")
+            ):
+                # Thread counter reset (e.g., new thread after restart); treat
+                # current cumulative as the fresh turn usage and reset baseline.
+                baselines.pop(thread_key, None)
+                turn_usage = cumulative
+        if turn_usage is None and last_step is not None and cumulative is None:
+            turn_usage = accumulate_provider_usage(
+                turn_threads.get(thread_key), last_step, source="codex"
+            )
+
+        if turn_usage is not None:
+            model = (
+                self._child_thread_models.get(ctx.session_id, {}).get(thread_key)
+                if thread_key != "__main__"
+                else self._session_model.get(ctx.session_id)
+            )
+            if model and not turn_usage.get("model"):
+                turn_usage = {**turn_usage, "model": model}
+            turn_threads[thread_key] = turn_usage
+
+        main_usage = turn_threads.get("__main__")
+        children = {k: v for k, v in turn_threads.items() if k != "__main__"}
+        combined = combine_turn_usage_breakdown(
+            main_usage,
+            children,
+            source="codex",
+            model=self._session_model.get(ctx.session_id),
+        )
+        if combined is not None:
+            self._latest_usage[ctx.session_id] = combined
+
+    def _consume_codex_turn_usage(
+        self, ctx: NormalizeContext, final_raw: Optional[Dict[str, Any]] = None
+    ) -> Optional[Dict[str, Any]]:
+        """Commit the turn's usage into cumulative baselines and return the turn breakdown."""
+        self._ensure_turn_usage_scope(ctx)
+        if isinstance(final_raw, dict):
+            direct = normalize_provider_usage(final_raw, "codex")
+            if direct is not None and ctx.session_id not in self._turn_thread_usage:
+                self._record_codex_usage_update(final_raw, ctx, sub_thread=None)
+        turn_threads = self._turn_thread_usage.pop(ctx.session_id, {})
+        baselines = self._thread_cumulative_baseline.setdefault(ctx.session_id, {})
+        by_model: Dict[str, Dict[str, Any]] = {}
+        for thread_key, turn_usage in turn_threads.items():
+            baselines[thread_key] = (
+                accumulate_provider_usage(baselines.get(thread_key), turn_usage, source="codex")
+                or turn_usage
+            )
+            m = turn_usage.get("model") or self._session_model.get(ctx.session_id)
+            if isinstance(m, str) and m:
+                by_model[m] = (
+                    accumulate_provider_usage(by_model.get(m), turn_usage, source="codex")
+                    or turn_usage
+                )
+        cached = self._latest_usage.pop(ctx.session_id, None)
+        if not turn_threads:
+            return cached
+        main_usage = turn_threads.get("__main__")
+        children = {k: v for k, v in turn_threads.items() if k != "__main__"}
+        return combine_turn_usage_breakdown(
+            main_usage,
+            children,
+            by_model=by_model or None,
+            source="codex",
+            model=self._session_model.get(ctx.session_id),
         )
