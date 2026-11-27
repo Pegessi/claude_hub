@@ -48,6 +48,11 @@ class CodexTranscript(CodexItems):
         payload = raw.get("payload")
         if not isinstance(payload, dict):
             payload = raw
+        if top_type == "turn_context":
+            model = payload.get("model")
+            if isinstance(model, str) and model.strip():
+                self._session_model[ctx.session_id] = model.strip()
+            return events
         payload_type = payload.get("type")
         if not isinstance(payload_type, str):
             return events
@@ -88,11 +93,17 @@ class CodexTranscript(CodexItems):
                 payload["provider_turn_id"] = provider_turn_id
             events.append(ctx.event(AgentStreamEventType.TURN_STARTED, payload))
         elif method == "thread/tokenUsage/updated":
-            if sub_thread is not None:
-                return events
-            usage = normalize_provider_usage(params, "codex")
-            if usage is not None:
-                self._latest_usage[ctx.session_id] = usage
+            self._record_codex_usage_update(params, ctx, sub_thread=sub_thread)
+        elif method == "thread/settings/updated":
+            settings = params.get("settings")
+            model = settings.get("model") if isinstance(settings, dict) else params.get("model")
+            if isinstance(model, str) and model.strip():
+                if sub_thread is not None:
+                    self._child_thread_models.setdefault(ctx.session_id, {})[
+                        sub_thread
+                    ] = model.strip()
+                else:
+                    self._session_model[ctx.session_id] = model.strip()
         elif method.startswith("thread/goal/") or method.startswith("goal/"):
             if sub_thread is not None:
                 return events
@@ -127,8 +138,7 @@ class CodexTranscript(CodexItems):
                 events.append(self._child_lifecycle_event(ctx, sub_thread, child_status))
             if sub_thread is None:
                 completed: Dict[str, Any] = {"status": status}
-                cached_usage = self._latest_usage.pop(ctx.session_id, None)
-                usage = normalize_provider_usage(params, "codex") or cached_usage
+                usage = self._consume_codex_turn_usage(ctx, final_raw=params)
                 if usage is not None:
                     completed["usage"] = usage
                 events.append(ctx.event(AgentStreamEventType.TURN_COMPLETED, completed))

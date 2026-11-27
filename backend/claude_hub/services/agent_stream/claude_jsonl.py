@@ -14,13 +14,17 @@ Defensive: ``normalize_line`` skips any line it cannot parse (never raises);
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ...models import AgentStreamEvent, AgentStreamEventType, AgentType, ManagedSession
-from ...models.agent_stream import normalize_provider_usage
+from ...models.agent_stream import (
+    accumulate_provider_usage,
+    combine_turn_usage_breakdown,
+    normalize_provider_usage,
+)
 from ..ttyd_manager import (
     _claude_project_dir_for_cwd,
     _jsonl_start_epoch,
@@ -132,12 +136,131 @@ _SUBAGENT_EVENT_TYPES = frozenset(
 )
 
 
+@dataclass
+class _ClaudeTurnUsage:
+    epoch: Optional[int] = None
+    turn_id: Optional[str] = None
+    seen_message_ids: Set[str] = field(default_factory=set)
+    main: Optional[Dict[str, Any]] = None
+    children: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    by_model: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    last_model: Optional[str] = None
+
+
 class ClaudeJsonlAdapter(AgentStreamAdapter):
     """Adapter for Claude Code's ``~/.claude/projects/**/*.jsonl`` logs."""
 
     adapter_id = "claude-jsonl"
     schema_version = 1
     spec_agent_type = AgentType.CLAUDE
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._turn_usage: Dict[str, _ClaudeTurnUsage] = {}
+
+    def _clear_turn_state(self, ctx: NormalizeContext) -> None:
+        super()._clear_turn_state(ctx)
+        if not ctx.sub_thread_id:
+            self._turn_usage.pop(ctx.session_id, None)
+
+    def _get_claude_turn_usage(self, ctx: NormalizeContext) -> _ClaudeTurnUsage:
+        state = self._turn_usage.get(ctx.session_id)
+        if state is None or state.epoch != ctx.run_epoch or state.turn_id != ctx.turn_id:
+            state = _ClaudeTurnUsage(epoch=ctx.run_epoch, turn_id=ctx.turn_id)
+            self._turn_usage[ctx.session_id] = state
+        return state
+
+    def _record_assistant_message_usage(self, msg: Dict[str, Any], ctx: NormalizeContext) -> None:
+        raw_usage = msg.get("usage")
+        if not isinstance(raw_usage, dict):
+            return
+        model = msg.get("model")
+        usage_input: Dict[str, Any] = dict(raw_usage)
+        if isinstance(model, str) and model.strip():
+            usage_input.setdefault("model", model.strip())
+        usage = normalize_provider_usage(usage_input, "claude")
+        if usage is None:
+            return
+        state = self._get_claude_turn_usage(ctx)
+        raw_id = msg.get("id")
+        msg_key = (
+            f"{ctx.sub_thread_id or 'main'}:{raw_id}"
+            if isinstance(raw_id, str) and raw_id
+            else None
+        )
+        if msg_key is not None:
+            if msg_key in state.seen_message_ids:
+                return
+            state.seen_message_ids.add(msg_key)
+        resolved_model = usage.get("model")
+        if isinstance(resolved_model, str) and resolved_model:
+            if not ctx.sub_thread_id:
+                state.last_model = resolved_model
+            elif state.last_model is None:
+                state.last_model = resolved_model
+            state.by_model[resolved_model] = (
+                accumulate_provider_usage(
+                    state.by_model.get(resolved_model), usage, source="claude"
+                )
+                or usage
+            )
+        if ctx.sub_thread_id:
+            state.children[ctx.sub_thread_id] = (
+                accumulate_provider_usage(
+                    state.children.get(ctx.sub_thread_id), usage, source="claude"
+                )
+                or usage
+            )
+        else:
+            state.main = accumulate_provider_usage(state.main, usage, source="claude")
+
+    def _finalize_claude_turn_usage(
+        self, raw_result: Dict[str, Any], ctx: NormalizeContext
+    ) -> Optional[Dict[str, Any]]:
+        state = self._turn_usage.pop(ctx.session_id, None)
+        result_usage = normalize_provider_usage(raw_result, "claude")
+        model_usage_raw = raw_result.get("modelUsage")
+        result_by_model: Dict[str, Dict[str, Any]] = {}
+        primary_model: Optional[str] = state.last_model if state else None
+        if isinstance(model_usage_raw, dict):
+            for model_name, entry in model_usage_raw.items():
+                if not isinstance(model_name, str) or not model_name.strip():
+                    continue
+                if not isinstance(entry, dict):
+                    continue
+                norm_entry = normalize_provider_usage(
+                    {**entry, "model": model_name.strip()}, "claude"
+                )
+                if norm_entry is not None:
+                    result_by_model[model_name.strip()] = norm_entry
+                    if primary_model is None:
+                        primary_model = model_name.strip()
+        by_model = result_by_model or (state.by_model if state else {})
+        children = state.children if state else {}
+        main = state.main if state else None
+        if main is None and result_usage is not None and not children:
+            main = result_usage
+        combined = combine_turn_usage_breakdown(
+            main,
+            children,
+            by_model=by_model or None,
+            source="claude",
+            model=primary_model,
+        )
+        if combined is not None and result_usage is not None:
+            # If the top-level result usage is strictly larger than the
+            # message-level sum (e.g. final-only result without assistant
+            # message rows), preserve the authoritative result totals while
+            # keeping child/model attribution.
+            if int(result_usage.get("total", 0)) > int(combined.get("total", 0)) and not children:
+                combined = combine_turn_usage_breakdown(
+                    result_usage,
+                    None,
+                    by_model=by_model or None,
+                    source="claude",
+                    model=primary_model,
+                )
+        return combined or result_usage
 
     # ── source discovery ─────────────────────────────────────────────────────
 
@@ -225,10 +348,10 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
         # turn completed — a provider that errored or was cancelled must
         # surface that so the frontend can render the correct terminal state.
         if top_type == "result":
-            self._clear_turn_state(ctx)
             is_error = bool(raw.get("is_error", False))
             subtype = raw.get("subtype")
             if ctx.sub_thread_id:
+                self._clear_turn_state(ctx)
                 if is_error or subtype == "error":
                     err = raw.get("result") or raw.get("error") or "turn failed"
                     if isinstance(err, str) and err:
@@ -249,7 +372,8 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
             else:
                 status = "completed"
             completed: Dict[str, Any] = {"status": status}
-            usage = normalize_provider_usage(raw, "claude")
+            usage = self._finalize_claude_turn_usage(raw, ctx)
+            self._clear_turn_state(ctx)
             if usage is not None:
                 completed["usage"] = usage
             # On success the ``result`` record carries the authoritative final
@@ -489,6 +613,7 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
         raw_message_id = msg.get("id")
         message_id = raw_message_id if isinstance(raw_message_id, str) else None
         self._begin_provider_message(ctx, message_id)
+        self._record_assistant_message_usage(msg, ctx)
         content = msg.get("content")
         if not isinstance(content, list):
             return events

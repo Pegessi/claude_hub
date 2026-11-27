@@ -1,4 +1,5 @@
 import type { SubagentView } from '@/utils/subagentTool'
+import type { TimelineTurnUsage } from '@/types/tokenUsage'
 
 export interface TimelineTool {
   key: string
@@ -210,6 +211,9 @@ export interface TimelineTurn {
   approvals: TimelineApproval[]
   completed: boolean
   completionStatus: string | null
+  /** Normalized per-turn token usage from ``turn_completed`` (``null`` when
+   *  the provider omitted usage counters or the turn is still in flight). */
+  usage: TimelineTurnUsage | null
   /** Wall-clock of ``turn_started`` / ``turn_completed``, used to label the
    *  folded process with how long the turn took. ``null`` until the matching
    *  event arrives; a turn whose spans are not real elapsed time (history

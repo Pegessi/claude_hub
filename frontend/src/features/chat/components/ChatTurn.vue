@@ -135,6 +135,13 @@
       >
         {{ forkingOrdinal === ordinal ? 'Forking…' : 'Fork from here' }}
       </button>
+      <span
+        v-if="turn.usage"
+        class="turn-usage-pill"
+        :title="formatTurnUsageTooltip(turn.usage)"
+      >
+        {{ formatTurnUsageCompact(turn.usage) }}
+      </span>
       <time
         v-if="turnClockLabel(turn)"
         class="turn-time"
@@ -152,6 +159,7 @@ import ChatTurnParts from './ChatTurnParts.vue'
 import ChatTurnWorking from './ChatTurnWorking.vue'
 import GoalPlanCard from '../goal-plan/GoalPlanCard.vue'
 import { canOfferEdit } from '@/utils/chatEditResend'
+import { formatTurnUsageCompact, formatTurnUsageTooltip } from '@/utils/tokenUsageDisplay'
 import { GOAL_PLAN_APPROVAL_MESSAGE, GOAL_PLAN_REVISE_PREFIX, goalPlanApprovalDisabledReason, goalPlanCardMode, goalPlanHeadingId, goalPlanReviseDisabledReason, type GoalPlanCardMode } from '../goal-plan/planCard'
 import type { TimelineTurn } from '../timeline/types'
 const { isEditingTurn, startEdit, editReason, turnCopyText, copyFeedbackLabel, copyTurnButtonLabel, copyTurn, copyFeedbackState, completedPlanText, implementingPlanKey, implementPlan, forkingOrdinal, forkFromTurn } = requireChatOwner(chatActionsKey)
@@ -291,6 +299,18 @@ defineProps<{
   font-variant-numeric: tabular-nums;
   color: var(--ch-color-text-muted, var(--ch-color-text-subtle, currentColor));
   white-space: nowrap;
+}
+
+.turn-usage-pill {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, currentColor 18%, transparent);
+  background: var(--ch-color-bg-elevated, canvas);
+  color: var(--ch-color-text-muted, var(--ch-color-text-subtle, currentColor));
+  white-space: nowrap;
+  cursor: help;
 }
 
 .turn-fork-button {

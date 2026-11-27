@@ -3,6 +3,7 @@ import { agentImagePathFromTool } from '@/utils/agentImage'
 import { parseStructuredQuestions } from '@/utils/chatQuestionResponse'
 import { masoTaskMatchesThreadId, parseMasoSpawnedThreadIds, parseSubagent, subagentResultText } from '@/utils/subagentTool'
 import type { TimelineTurn, TimelineTool, TimelineApproval, TimelineAttachment, TimelinePart } from './types'
+import { parseTimelineTurnUsage } from '@/utils/tokenUsageDisplay'
 import { createReducerState, type ReducerState } from './state'
 import { createTurn, payloadString, payloadRecord, statusText, toolResultText, turnProvenance, appendTextPart, trimSnapshotReplay } from './eventValues'
 import { subThreadIdOf, ensureSubthread, applySubthreadEvent, bindLaunchToolForThread, detachToolFromMainParts, closeTurnSubthreads } from './subthreads'
@@ -177,10 +178,18 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
       break
     }
     case 'turn_completed': {
+      const parsedUsage = parseTimelineTurnUsage(event.payload.usage, event.payload.model)
+      if (parsedUsage !== null && turn.usage === null) {
+        turn.usage = parsedUsage
+        mutated = true
+      }
       if (!turn.completed) {
         turn.completed = true
         turn.completedAt = event.created_at
         turn.completionStatus = payloadString(event, 'status') || 'completed'
+        if (parsedUsage !== null) {
+          turn.usage = parsedUsage
+        }
         for (const tool of turn.tools) {
           if (tool.status === 'running') tool.status = 'completed'
         }

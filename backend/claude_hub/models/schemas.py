@@ -170,6 +170,16 @@ from claude_hub.models.schema_domains.terminal import (
     TerminalTabCreate,
     TerminalTabUpdate,
 )
+from claude_hub.models.schema_domains.token_usage import (
+    ChatTokenUsageSummary,
+    ChildAgentUsageItem,
+    ModelTokenUsage,
+    ProviderCoverageSummary,
+    TaskTokenUsageSummary,
+    TokenCounters,
+    TokenUsageCoverageState,
+    TokenUsageResponse,
+)
 from claude_hub.models.schema_domains.workspaces import (
     Workspace,
     WorkspaceCreate,

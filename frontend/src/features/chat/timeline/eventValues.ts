@@ -135,6 +135,7 @@ export function createTurn(key: string, turnId: string | null): TimelineTurn {
     approvals: [],
     completed: false,
     completionStatus: null,
+    usage: null,
     startedAt: null,
     completedAt: null,
     errors: [],
