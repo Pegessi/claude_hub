@@ -35,7 +35,6 @@ from claude_hub.services.dot.scouting import (
     parse_stage2,
     read_hub_tab_titles,
     render_speak_message,
-    resolve_stage2_model,
     score_candidate,
     topic_fingerprint,
     url_fingerprint,
@@ -634,37 +633,6 @@ def test_model_defaults_require_configuration_or_discovery() -> None:
     assert DEFAULT_STAGE2_MODEL == ""
 
 
-def test_resolve_stage2_model_uses_catalog_or_explicit_choice() -> None:
-    advertised = {"example-fast", "example-reasoning-high"}
-    assert resolve_stage2_model(advertised, "") == "example-reasoning-high"
-    assert resolve_stage2_model(advertised, "private-choice") == "private-choice"
-    assert resolve_stage2_model(set(), "") == ""
-
-
-def test_stage2_fallback_chain_uses_distinct_catalog_models() -> None:
-    assert scouting._stage2_fallback_chain("example-a", {"example-a", "example-b"}) == [
-        "example-a",
-        "example-b",
-    ]
-
-
-def test_stage2_ranking_keeps_cheap_models_behind_strong_and_base() -> None:
-    advertised = {"a-flash-high", "b-deepseek-high", "c-base", "z-reasoning-high"}
-    assert resolve_stage2_model(advertised, "") == "z-reasoning-high"
-    assert scouting._stage2_fallback_chain("z-reasoning-high", advertised) == [
-        "z-reasoning-high",
-        "c-base",
-        "a-flash-high",
-        "b-deepseek-high",
-    ]
-    assert resolve_stage2_model(advertised, "a-flash-high") == "a-flash-high"
-
-
-def test_stage2_fallback_chain_is_bounded() -> None:
-    models = {f"example-{n}" for n in range(10)}
-    assert len(scouting._stage2_fallback_chain("primary", models)) == 4
-
-
 # ── active-tab filtering, recency and Chinese radar terms ──────────────────
 
 
@@ -761,3 +729,92 @@ def _blank_run() -> scouting.RunRecord:
         notified=0,
         silenced=0,
     )
+
+
+@pytest.mark.asyncio
+async def test_scouting_automatic_stages_use_distinct_priority_tiers(
+    store: ScoutingStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, call
+
+    from claude_hub.models import AgentType
+
+    light = (
+        AgentType.MASO,
+        "model-flash_reasoning_high",
+        None,
+        {"MASO_MODEL": "model-flash_reasoning_high"},
+    )
+    primary = (AgentType.CODEX, None, "high", {"CODEX_REASONING_EFFORT": "high"})
+    resolver = AsyncMock(side_effect=[light, primary])
+    caller = AsyncMock(return_value="answer")
+    monkeypatch.setattr(scouting, "resolve_priority_target", resolver)
+    monkeypatch.setattr(scouting, "default_model_caller", caller)
+    monkeypatch.setattr(scouting, "_setting", lambda _name, default="": default)
+    engine = ScoutingEngine(store)
+    assert await engine._call_stage1("triage") == "answer"
+    assert await engine._call_stage2("verify") == "answer"
+    assert resolver.await_args_list == [call("lightweight"), call("primary")]
+    assert caller.await_args_list == [
+        call("triage", light[1], target=light),
+        call("verify", "", target=primary),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_scouting_explicit_stage_pins_bypass_priority_resolution(
+    store: ScoutingStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import AsyncMock, call
+
+    resolver = AsyncMock()
+    caller = AsyncMock(return_value="answer")
+    monkeypatch.setattr(scouting, "resolve_priority_target", resolver)
+    monkeypatch.setattr(scouting, "default_model_caller", caller)
+    engine = ScoutingEngine(store, stage1_model="model-flash", stage2_model="model-alpha")
+    await engine._call_stage1("triage")
+    await engine._call_stage2("verify")
+    resolver.assert_not_awaited()
+    assert caller.await_args_list == [call("triage", "model-flash"), call("verify", "model-alpha")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plan_available", [True, False])
+async def test_scouting_cli_target_enters_plan_before_turn(
+    monkeypatch: pytest.MonkeyPatch, plan_available: bool
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from claude_hub.api import agent_stream
+    from claude_hub.models import AgentType
+    from claude_hub.services.workspace_manager import workspace_manager
+
+    session = SimpleNamespace(id="scout-chat")
+    ensure = AsyncMock(return_value=session)
+    monkeypatch.setattr(workspace_manager, "ensure_workspace_agent", ensure)
+    monkeypatch.setattr(scouting, "_resolve_scout_workspace", lambda: "ws")
+    mode = AsyncMock(side_effect=None if plan_available else ValueError("unsupported Plan"))
+    monkeypatch.setattr(
+        agent_stream, "get_managed_tailer_manager", lambda: SimpleNamespace(set_mode=mode)
+    )
+
+    async def turn_after_plan(*args: Any) -> str:
+        mode.assert_awaited_once_with(session, "plan")
+        return "answer"
+
+    turn = AsyncMock(side_effect=turn_after_plan)
+    archive = AsyncMock()
+    monkeypatch.setattr(scouting, "_run_ephemeral_turn", turn)
+    monkeypatch.setattr(scouting, "_shield_archive", archive)
+    target = (AgentType.CODEX, None, "high", {"CODEX_REASONING_EFFORT": "high"})
+    if plan_available:
+        assert await scouting._ephemeral_model_turn("prompt", "", target=target) == "answer"
+    else:
+        with pytest.raises(ValueError, match="unsupported Plan"):
+            await scouting._ephemeral_model_turn("prompt", "", target=target)
+        turn.assert_not_awaited()
+    request = ensure.call_args.args[1]
+    assert request.agent_type == AgentType.CODEX and request.env == target[3]
+    assert not request.solo_mode
+    archive.assert_awaited_once_with("ws", "scout-chat")

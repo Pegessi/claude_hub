@@ -5,28 +5,126 @@ The workspace monitor decides *when* a Task needs a person (see
 and how to tell the user; the Hub never messages the user on its own.
 """
 
+from __future__ import annotations
+
 import hashlib
 import logging
 from datetime import datetime
+from typing import Any
 
-from ..models import WorkspaceTask
+from ..models import WorkspaceTask, WorkspaceTaskRecipe, WorkspaceTaskStatus
 from ..services.agent_stream.redaction import mask_secrets
 from ..services.task_lifecycle import TaskNotice
 
 logger = logging.getLogger(__name__)
 
-# Reasons Dot's own work watcher already raises for Tasks it tracks (worker or
-# reviewer questions, results awaiting acceptance, failures). Everything else,
-# e.g. an agent stuck on an approval prompt, is forwarded.
-_WATCHER_COVERED_REASONS = frozenset(
-    {
-        "reviewer_needs_input",
-        "awaiting_acceptance",
-        "review_skipped",
-        "initiator_ready",
-        "failed",
-    }
-)
+_REASON_TO_KIND = {
+    "awaiting_acceptance": "task_review_passed",
+    "review_skipped": "task_ready",
+    "initiator_ready": "task_ready",
+    "failed": "task_failed",
+    "review_failed_not_resumed": "task_needs_input",
+    "reviewer_needs_input": "task_needs_input",
+    "worker_needs_input": "task_needs_input",
+    "agent_needs_input": "task_needs_input",
+    "initiator_needs_input": "task_needs_input",
+    "initiator_blocked": "task_needs_input",
+    "autonomous_waiting_for_human": "task_needs_input",
+    "liveness_attention": "task_stalled",
+}
+
+
+def _is_readonly_task(task: WorkspaceTask) -> bool:
+    return bool(getattr(task, "readonly", False)) or (
+        task.recipe == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
+    )
+
+
+async def _auto_accept_readonly_task(task: WorkspaceTask, dot: Any) -> None:
+    """Auto-accept a clean read-only / triage_diagnose task after recording its completion event."""
+    try:
+        from ..models import TaskPhase, WorkspaceTaskUpdate
+        from ..services import workspace_manager
+
+        def _still_awaiting_this_round(cur: WorkspaceTask | None) -> bool:
+            if cur is None or cur.status != WorkspaceTaskStatus.REVIEW:
+                return False
+            if (
+                cur.review_cycle != task.review_cycle
+                or cur.execution_epoch != task.execution_epoch
+                or cur.dispatch_attempt != task.dispatch_attempt
+                or cur.human_acceptance_requested_at != task.human_acceptance_requested_at
+            ):
+                return False
+            lifecycles = (
+                workspace_manager.task_lifecycles([cur])
+                if hasattr(workspace_manager, "task_lifecycles")
+                else {}
+            )
+            lc = lifecycles.get(cur.id)
+            if lc is not None:
+                return lc.phase == TaskPhase.AWAITING_ACCEPTANCE
+            return cur.human_acceptance_requested_at is not None
+
+        current = workspace_manager.tasks.get(task.id)
+        if not _still_awaiting_this_round(current):
+            return
+        assert current is not None
+        accepted_now = False
+        accept_fn = getattr(workspace_manager, "accept_task", None)
+        if callable(accept_fn):
+            res = accept_fn(
+                task.id,
+                summary="Auto-accepted clean read-only task completion.",
+                accepted_by="hub_readonly_auto_accept",
+            )
+            if hasattr(res, "__await__"):
+                await res
+            accepted_now = True
+        elif hasattr(workspace_manager, "_workspace_execution_operation") and getattr(
+            workspace_manager, "workspaces", {}
+        ).get(current.workspace_id):
+            async with workspace_manager._workspace_execution_operation(current) as locked_cur:
+                if not _still_awaiting_this_round(locked_cur):
+                    return
+                updated_task = await workspace_manager._update_task_workspace_fields(
+                    task.id,
+                    WorkspaceTaskUpdate(status=WorkspaceTaskStatus.DONE),
+                    precondition=_still_awaiting_this_round,
+                )
+                accepted_now = updated_task.status == WorkspaceTaskStatus.DONE
+        elif hasattr(workspace_manager, "update_task") and getattr(
+            workspace_manager, "workspaces", {}
+        ).get(current.workspace_id):
+            await workspace_manager.update_task(
+                task.id, WorkspaceTaskUpdate(status=WorkspaceTaskStatus.DONE)
+            )
+            accepted_now = True
+        else:
+            workspace_manager.tasks[task.id] = current.model_copy(
+                update={
+                    "status": WorkspaceTaskStatus.DONE,
+                    "closed_reason": "accepted",
+                    "human_accepted_at": datetime.now(),
+                }
+            )
+            accepted_now = True
+        if (
+            accepted_now
+            and dot is not None
+            and getattr(dot.store, "home", None)
+            and dot.store.home.exists()
+        ):
+            work = dot.store.get_work(task.id)
+            if work is not None:
+                dot.store.upsert_work(
+                    task.id,
+                    status=WorkspaceTaskStatus.DONE.value,
+                    review_due=False,
+                    closed=True,
+                )
+    except Exception:
+        logger.debug("Auto-accept readonly task skipped for %s", task.id, exc_info=True)
 
 
 async def deliver_task_notice(task: WorkspaceTask, notice: TaskNotice) -> str:
@@ -39,20 +137,24 @@ async def deliver_task_notice(task: WorkspaceTask, notice: TaskNotice) -> str:
         if task.system_internal:
             # Hub housekeeping is not something the user asked for.
             return "unroutable"
-        item = dot.store.get_work(task.id)
-        tracked = item is not None and not item.get("stopped")
-        if tracked and notice.kind == "attention" and notice.reason in _WATCHER_COVERED_REASONS:
-            # Dot already hears about this from its own work watcher.
-            return "unroutable"
-        kind = "task_plan" if notice.kind == "plan" else "task_attention"
-        if notice.reason == "liveness_attention":
-            kind = "task_stalled"
+        kind = (
+            "task_plan"
+            if notice.kind == "plan"
+            else _REASON_TO_KIND.get(notice.reason, "task_attention")
+        )
         text = mask_secrets(f"{notice.title} — {notice.text}")
         digest = hashlib.sha256(notice.text.encode("utf-8")).hexdigest()[:12]
         key = f"{kind}:{task.id}:{notice.phase}:{notice.reason}:{digest}"
         if notice.reason == "liveness_attention" and task.liveness:
             key += f":{task.liveness.generation}:{task.liveness.incident}"
         received = await dot.receive_hub_notice(task.id, kind, text, key)
+        if (
+            received
+            and notice.kind != "plan"
+            and notice.reason in ("awaiting_acceptance", "review_skipped")
+            and _is_readonly_task(task)
+        ):
+            await _auto_accept_readonly_task(task, dot)
     except Exception:
         logger.exception("Handing task notice to Dot failed task_id=%s", task.id)
         return "failed"

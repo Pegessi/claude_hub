@@ -187,16 +187,16 @@ async def test_resolve_reaper_provider_uses_maso_or_falls_back_to_cli(
 
     monkeypatch.setattr(maso_discovery_mod, "discover_maso_service", fail_discover)
     monkeypatch.setattr(
-        "claude_hub.services.feedback.reaper.shutil.which",
-        lambda cmd: "/usr/bin/codex" if cmd == "codex" else None,
+        "claude_hub.services.agent_stream.native.native_provider_binary_available",
+        lambda agent_type: agent_type == AgentType.CODEX,
     )
     agent_type, env = await resolve_reaper_provider()
     assert agent_type == AgentType.CODEX
-    assert env == {"CODEX_REASONING_EFFORT": "low"}
+    assert env == {}
 
     monkeypatch.setattr(
-        "claude_hub.services.feedback.reaper.shutil.which",
-        lambda cmd: "/usr/bin/claude" if cmd == "claude" else None,
+        "claude_hub.services.agent_stream.native.native_provider_binary_available",
+        lambda agent_type: agent_type == AgentType.CLAUDE,
     )
     agent_type, env = await resolve_reaper_provider()
     assert agent_type == AgentType.CLAUDE

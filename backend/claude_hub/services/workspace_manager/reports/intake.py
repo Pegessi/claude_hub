@@ -183,6 +183,7 @@ class _ReportIntakeMixin(_ReportEventsMixin):
             message=payload.message,
             message_en=payload.message_en,
             message_zh=payload.message_zh,
+            summary_zh=payload.summary_zh,
             changed_files=payload.changed_files,
             validation=payload.validation,
             risks=payload.risks,

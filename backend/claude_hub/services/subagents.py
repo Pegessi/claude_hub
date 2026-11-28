@@ -36,7 +36,7 @@ from typing import (
     Tuple,
 )
 
-from ..models import AgentType, SessionKind, TerminalTab
+from ..models import AgentType, SessionKind, StreamModelOption, TerminalTab
 from ..models.schema_domains.runtime import REASONING_EFFORTS
 from ..models.subagent import (
     SUBAGENT_ID_ENV,
@@ -325,6 +325,7 @@ class SubagentService:
         """Load records, fail interrupted turns and close what no caller can use."""
         from .terminal_runtime.retirement_listeners import add_tab_retired_listener
 
+        self._shutting_down = False
         await asyncio.to_thread(self._load)
         interrupted: set[str] = set()
         now = utc_now()
@@ -373,6 +374,7 @@ class SubagentService:
         start's reconciliation.
         """
         self._shutting_down = True
+        self._started = False
         if self._remove_listener is not None:
             self._remove_listener()
             self._remove_listener = None
@@ -463,15 +465,17 @@ class SubagentService:
         from .cross_review_settings import read_subagent_settings
         from .cross_reviewer import (
             CrossReviewCandidate,
-            is_candidate_ineligible,
+            discover_priority_maso,
+            is_candidate_below_reserve,
             is_candidate_quota_exhausted,
             read_cached_quota_map,
+            resolve_candidate_variant,
+            resolve_priority_target,
         )
 
         agent_type = req.agent_type
         if agent_type == AgentType.TERMINAL:
             raise SubagentError(400, "agent_type must be a Chat provider, not terminal")
-
         try:
             env = self.runtime.resolve_env(req.env_preset, dict(req.env))
         except ValueError as exc:
@@ -479,129 +483,119 @@ class SubagentService:
 
         model = req.model.strip() if req.model else None
         effort = req.effort.strip().lower() if req.effort else None
-
-        settings = await asyncio.to_thread(read_subagent_settings)
-        preferences = settings.preferred_candidates
-        quota_map = await read_cached_quota_map() if (preferences or agent_type is None) else {}
-
+        quota_map = await read_cached_quota_map()
+        default_model: str | None = None
+        default_effort: str | None = None
         if agent_type is None:
+            target = await resolve_priority_target(
+                maso_env=env,
+                quota_by_provider=quota_map,
+                allowed_agent_types={
+                    AgentType.CLAUDE,
+                    AgentType.CODEX,
+                    AgentType.CURSOR,
+                    AgentType.MASO,
+                    AgentType.ANTIGRAVITY,
+                    AgentType.TRAEX,
+                },
+            )
+            if target is None:
+                raise SubagentError(503, "No eligible subagent provider is available")
+            agent_type, default_model, default_effort, target_env = target
+            # Discovery supplies transport details, never overrides caller env.
+            # Apply model/effort defaults below after checking explicit values.
+            spec = all_specs()[agent_type]
+            model_keys = {spec.model_env_key, *spec.effort_env_keys}
+            env = {**{k: v for k, v in target_env.items() if k not in model_keys}, **env}
+
+        spec = all_specs()[agent_type]
+        env_model = (env.get(spec.model_env_key) or "").strip() if spec.model_env_key else ""
+        model = model or env_model or None
+        effort = effort or next(
+            (
+                env[key].strip().lower()
+                for key in spec.effort_env_keys
+                if (env.get(key) or "").strip()
+            ),
+            None,
+        )
+        catalog: list[StreamModelOption] = []
+        discovered_default: str | None = None
+        if req.agent_type is None:
+            model = model or default_model
+            effort = effort or default_effort
+            if agent_type == AgentType.MASO and (not model or effort):
+                base_url, catalog, discovered_default = await discover_priority_maso(env=env)
+                if base_url:
+                    env.setdefault("MASO_BASE_URL", base_url)
+                model = model or discovered_default
+        else:
+            settings = await asyncio.to_thread(read_subagent_settings)
+            matching = [
+                pref
+                for pref in settings.preferred_candidates
+                if pref.provider == agent_type.value
+                and (model is None or pref.model in {None, model})
+            ]
+            needs_maso_discovery = agent_type == AgentType.MASO and (
+                not model
+                or bool(effort)
+                or any(pref.model is None or bool(pref.effort) for pref in matching)
+            )
+            if needs_maso_discovery:
+                base_url, catalog, discovered_default = await discover_priority_maso(env=env)
+                if base_url:
+                    env.setdefault("MASO_BASE_URL", base_url)
+
+            def _pref_candidate(pref: Any) -> CrossReviewCandidate:
+                pref_model = pref.model or (
+                    discovered_default if agent_type == AgentType.MASO else None
+                )
+                cand = CrossReviewCandidate(pref.provider, pref_model, pref.effort, env)
+                if agent_type == AgentType.MASO and pref.effort and catalog:
+                    resolved_pref = resolve_candidate_variant(cand, catalog)
+                    if resolved_pref is not None:
+                        return resolved_pref
+                return cand
+
+            matching.sort(
+                key=lambda pref: is_candidate_below_reserve(
+                    _pref_candidate(pref),
+                    quota_map,
+                    settings.quota_reserve_percent,
+                )
+            )
             chosen = next(
                 (
                     pref
-                    for pref in preferences
-                    if not is_candidate_ineligible(
-                        CrossReviewCandidate(pref.provider, pref.model, pref.effort),
+                    for pref in matching
+                    if not is_candidate_quota_exhausted(
+                        _pref_candidate(pref),
                         quota_map,
                     )
                 ),
-                None,
+                matching[0] if matching else None,
             )
-            if chosen is not None:
-                agent_type = AgentType(chosen.provider)
-            else:
-                agent_type = next(
-                    (
-                        prov
-                        for prov in (
-                            AgentType.CODEX,
-                            AgentType.CLAUDE,
-                            AgentType.CURSOR,
-                        )
-                        if not is_candidate_ineligible(CrossReviewCandidate(prov.value), quota_map)
-                    ),
-                    None,
+            if chosen:
+                model = model or chosen.model
+                effort = effort or chosen.effort
+            if agent_type == AgentType.MASO and not model:
+                model = discovered_default
+        candidate = CrossReviewCandidate(agent_type.value, model, effort, env)
+        if agent_type in {AgentType.MASO, AgentType.CURSOR} and effort:
+            if agent_type == AgentType.CURSOR:
+                from .agent_stream.native import available_models_for
+
+                catalog = await available_models_for("cursor")
+            resolved = resolve_candidate_variant(candidate, catalog)
+            if resolved is None:
+                raise SubagentError(
+                    400, "The selected model does not advertise that reasoning effort"
                 )
-                if agent_type is None:
-                    raise SubagentError(
-                        503,
-                        "No eligible subagent provider is available (all automatic providers are quota-exhausted or not configured)",
-                    )
-
-            env_model_key = _MODEL_ENV_KEYS.get(agent_type)
-            env_model = (env.get(env_model_key) or "").strip() if env_model_key else ""
-            if model is None and env_model:
-                model = env_model
-
-            provider_spec = all_specs().get(agent_type)
-            effort_keys = provider_spec.effort_env_keys if provider_spec is not None else ()
-            env_effort = next(
-                (env[k].strip().lower() for k in effort_keys if (env.get(k) or "").strip()),
-                "",
-            )
-            if effort is None and env_effort:
-                effort = env_effort
-
-            if chosen is not None:
-                if model is None and chosen.model:
-                    model = chosen.model
-                if effort is None and chosen.effort:
-                    effort = chosen.effort
-        else:
-            env_model_key = _MODEL_ENV_KEYS.get(agent_type)
-            env_model = (env.get(env_model_key) or "").strip() if env_model_key else ""
-            if model is None and env_model:
-                model = env_model
-
-            provider_spec = all_specs().get(agent_type)
-            effort_keys = provider_spec.effort_env_keys if provider_spec is not None else ()
-            env_effort = next(
-                (env[k].strip().lower() for k in effort_keys if (env.get(k) or "").strip()),
-                "",
-            )
-            if effort is None and env_effort:
-                effort = env_effort
-
-            matching = [pref for pref in preferences if pref.provider == agent_type.value]
-            if matching:
-                if model is None and effort is None:
-                    chosen = next(
-                        (
-                            pref
-                            for pref in matching
-                            if not is_candidate_quota_exhausted(
-                                CrossReviewCandidate(pref.provider, pref.model, pref.effort),
-                                quota_map,
-                            )
-                        ),
-                        matching[0],
-                    )
-                    if chosen.model:
-                        model = chosen.model
-                    if chosen.effort:
-                        effort = chosen.effort
-                elif model is not None and effort is None:
-                    chosen_for_model = next(
-                        (
-                            pref
-                            for pref in matching
-                            if pref.model in {None, model}
-                            and not is_candidate_quota_exhausted(
-                                CrossReviewCandidate(pref.provider, pref.model, pref.effort),
-                                quota_map,
-                            )
-                        ),
-                        next(
-                            (pref for pref in matching if pref.model in {None, model}),
-                            None,
-                        ),
-                    )
-                    if chosen_for_model is not None and chosen_for_model.effort:
-                        effort = chosen_for_model.effort
-                elif model is None and effort is not None:
-                    chosen_for_effort = next(
-                        (
-                            pref
-                            for pref in matching
-                            if not is_candidate_quota_exhausted(
-                                CrossReviewCandidate(pref.provider, pref.model, pref.effort),
-                                quota_map,
-                            )
-                        ),
-                        matching[0],
-                    )
-                    if chosen_for_effort.model:
-                        model = chosen_for_effort.model
-
+            model, effort = resolved.model, resolved.effort
+            candidate = resolved
+        if is_candidate_quota_exhausted(candidate, quota_map):
+            raise SubagentError(503, "The requested subagent provider/model is quota-exhausted")
         return agent_type, model, effort, env
 
     def _launch_env(

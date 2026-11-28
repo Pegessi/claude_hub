@@ -1,8 +1,9 @@
+import asyncio
 import hashlib
 import json
 import logging
 import uuid
-from typing import Any, Callable, Coroutine, List
+from typing import Any, Callable, Coroutine, List, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -21,9 +22,11 @@ from ..config import settings
 from ..models import (
     AgentReport,
     AgentReportCreate,
+    AgentType,
     ContinueTaskRequest,
     DispatchDecisionRequest,
     EnsureWorkspaceAgentRequest,
+    ExecutionTarget,
     FeedbackLesson,
     FeedbackLessonCreate,
     FeedbackReaperRequest,
@@ -49,12 +52,14 @@ from ..models import (
     WorkspaceEnsure,
     WorkspaceTask,
     WorkspaceTaskCreate,
+    WorkspaceTaskRecipe,
     WorkspaceTaskUpdate,
     WorkspaceUpdate,
     redact_workspace_board_for_public,
 )
 from ..models.schemas import (
     TaskExecutionCapabilities,
+    TaskExecutionControl,
     TaskExecutionHandoffRequest,
     TaskExecutionMutationResult,
     TaskManualProgressRequest,
@@ -315,8 +320,150 @@ async def create_task(
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
+    original_payload = payload
+    existing_replay = (
+        any(
+            t.workspace_id == workspace_id
+            and t.creation_actor_key == actor_key
+            and t.creation_request_key == payload.request_key
+            for t in workspace_manager.tasks.values()
+        )
+        if payload.request_key
+        else False
+    )
+    if (
+        not existing_replay
+        and payload.execution_control == TaskExecutionControl.WORKSPACE
+        and "agent_type" not in payload.model_fields_set
+        and not payload.session_id
+        and payload.model is None
+        and payload.effort is None
+    ):
+        ws_obj = workspace_manager.workspaces.get(workspace_id)
+        if ws_obj is None or ws_obj.target == ExecutionTarget.LOCAL:
+            from ..services.cross_review_settings import read_subagent_settings
+            from ..services.cross_reviewer import (
+                CrossReviewCandidate,
+                is_candidate_below_reserve,
+                is_candidate_ineligible,
+                read_cached_quota_map,
+                resolve_priority_target,
+            )
+
+            prio_settings = await asyncio.to_thread(read_subagent_settings)
+            quotas = await read_cached_quota_map()
+            codex_guarded = is_candidate_below_reserve(
+                CrossReviewCandidate("codex"),
+                quotas,
+                prio_settings.quota_reserve_percent,
+            )
+            if (
+                prio_settings.preferred_candidates
+                or prio_settings.lightweight_candidates
+                or codex_guarded
+            ):
+                tier: Literal["primary", "lightweight"] = (
+                    "lightweight"
+                    if payload.recipe == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
+                    else "primary"
+                )
+                explicit_terminal = (
+                    "session_kind" in payload.model_fields_set
+                    and payload.session_kind == SessionKind.TERMINAL
+                )
+                allowed_agents = (
+                    {
+                        AgentType.CLAUDE,
+                        AgentType.CODEX,
+                        AgentType.CURSOR,
+                    }
+                    if explicit_terminal
+                    else {
+                        AgentType.CLAUDE,
+                        AgentType.CODEX,
+                        AgentType.CURSOR,
+                        AgentType.MASO,
+                        AgentType.ANTIGRAVITY,
+                    }
+                )
+                probe_env: dict[str, str] | None = None
+                if payload.env_preset:
+                    from ..services.env_preset_resolver import (
+                        EnvPresetNotFoundError,
+                        EnvPresetParseError,
+                        merge_env_with_preset,
+                    )
+
+                    try:
+                        probe_env = merge_env_with_preset(
+                            preset=payload.env_preset, explicit_env={}
+                        )
+                    except (EnvPresetNotFoundError, EnvPresetParseError):
+                        probe_env = None
+                resolved = await resolve_priority_target(
+                    tier,
+                    maso_env=probe_env,
+                    quota_by_provider=quotas,
+                    allowed_agent_types=allowed_agents,
+                )
+                if resolved is not None:
+                    r_agent, r_model, r_effort, _r_env = resolved
+                    if probe_env:
+                        from ..services.agent_stream.providers.spec import get_spec
+
+                        r_spec = get_spec(r_agent)
+                        p_model = (
+                            (probe_env.get(r_spec.model_env_key) or "").strip()
+                            if r_spec.model_env_key
+                            else ""
+                        )
+                        p_effort = next(
+                            (
+                                probe_env[k].strip()
+                                for k in r_spec.effort_env_keys
+                                if (probe_env.get(k) or "").strip()
+                            ),
+                            "",
+                        )
+                        if p_model:
+                            r_model = p_model
+                            if not p_effort:
+                                r_effort = None
+                        if p_effort:
+                            r_effort = p_effort
+                    chat_capable = {
+                        AgentType.MASO,
+                        AgentType.CODEX,
+                        AgentType.CLAUDE,
+                        AgentType.CURSOR,
+                        AgentType.ANTIGRAVITY,
+                    }
+                    next_kind = (
+                        SessionKind.CHAT
+                        if "session_kind" not in payload.model_fields_set
+                        and r_agent in chat_capable
+                        else payload.session_kind
+                    )
+                    payload = payload.model_copy(
+                        update={
+                            "agent_type": r_agent,
+                            "model": r_model,
+                            "effort": r_effort,
+                            "session_kind": next_kind,
+                        }
+                    )
+                elif is_candidate_ineligible(CrossReviewCandidate("codex"), quotas):
+                    raise HTTPException(
+                        status_code=503,
+                        detail="No eligible automatic provider available (all configured/installed providers are over quota or unconfigured).",
+                    )
     try:
-        task, replayed = await workspace_manager.register_task(workspace_id, payload, actor_key)
+        task, replayed = await workspace_manager.register_task(
+            workspace_id,
+            payload,
+            actor_key,
+            fingerprint_payload=original_payload,
+        )
     except TaskExecutionConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     except KeyError:

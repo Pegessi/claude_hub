@@ -126,6 +126,24 @@
       </p>
     </div>
 
+    <div
+      v-if="showModelPicker"
+      :class="['acf-field', fieldClass]"
+    >
+      <UnifiedModelSelector
+        :provider="agentType"
+        :model-value="currentModelSelection.baseModelId"
+        :effort="currentModelSelection.effort"
+        :label="`${currentProviderEntry.label} Model`"
+        :disabled="disabled"
+        mode="embedded"
+        @select="onUnifiedModelSelect"
+      />
+      <p :class="['acf-hint', hintClass]">
+        Overrides apply to this launch without modifying the saved environment preset.
+      </p>
+    </div>
+
     <EnvPresetManager
       :model-value="envPreset"
       :visible="showEnvManager"
@@ -138,11 +156,20 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import EnvPresetManager from '@/components/EnvPresetManager.vue'
+import UnifiedModelSelector from '@/components/UnifiedModelSelector.vue'
 import {
   defaultLaunchEnvPresetForAgent,
+  parseLaunchEnv,
   useLaunchEnvPresets,
 } from '@/composables/useLaunchEnvPresets'
+import { useModelCatalog } from '@/composables/useModelCatalog'
 import type { AgentType } from '@/types'
+import {
+  applyModelSelectionToEnvText,
+  defaultProviderCatalogEntry,
+  isCatalogProvider,
+  readModelSelectionFromEnv,
+} from '@/utils/modelCatalog'
 
 interface Props {
   agentType: AgentType
@@ -158,6 +185,7 @@ interface Props {
   typeLabel?: string
   soloLabel?: string
   disabled?: boolean
+  showModelSelector?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -169,6 +197,7 @@ const props = withDefaults(defineProps<Props>(), {
   typeLabel: 'Agent Type',
   soloLabel: 'YOLO mode',
   disabled: false,
+  showModelSelector: false,
 })
 
 const emit = defineEmits<{
@@ -180,9 +209,33 @@ const emit = defineEmits<{
 
 const { envPresets, getPresetText, defaultPresetTextForAgent } =
   useLaunchEnvPresets()
+const modelCatalog = useModelCatalog()
 
 const uid = `acf-${Math.random().toString(36).slice(2, 9)}`
 const showEnvManager = ref(false)
+
+const showModelPicker = computed(
+  () => props.showModelSelector && isCatalogProvider(props.agentType),
+)
+
+const currentProviderEntry = computed(() =>
+  modelCatalog.providerFor(props.agentType) ?? defaultProviderCatalogEntry('codex'),
+)
+
+const currentModelSelection = computed(() =>
+  readModelSelectionFromEnv(currentProviderEntry.value, parseLaunchEnv(props.envText) || {}),
+)
+
+function onUnifiedModelSelect(payload: { model: string; effort: string; resolvedModel: string }) {
+  if (!isCatalogProvider(props.agentType)) return
+  const nextText = applyModelSelectionToEnvText(
+    currentProviderEntry.value,
+    props.envText,
+    payload.model,
+    payload.effort,
+  )
+  emit('update:envText', nextText)
+}
 
 // Update an untouched preset when its server-provided text arrives. A user edit
 // or a switch to another preset wins over the asynchronous response.

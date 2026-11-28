@@ -186,6 +186,7 @@ class SessionCore(ABC):
         # native provider gets the same memory, rotation, and inbox semantics.
         self._dot_system_pack: str = ""
         self._dot_delivery_id: str | None = None
+        self._active_turn_metadata: Optional[Dict[str, Any]] = None
         self._dot_hidden_system_pack_delivered = False
         self._dot_hidden_system_pack_pending = False
         # Forked-tab history seed: a sentinel-wrapped transcript body prepended
@@ -492,9 +493,27 @@ class SessionCore(ABC):
         if not service.is_dot_tab(raw_tab_id):
             return ""
         tab_id = str(raw_tab_id)
-        prepare_task = asyncio.create_task(
-            asyncio.to_thread(service.prepare_turn, text, self._conversation_id)
-        )
+        active_meta = getattr(self, "_active_turn_metadata", None)
+        import inspect
+
+        supports_meta = False
+        try:
+            sig = inspect.signature(service.prepare_turn)
+            supports_meta = "turn_metadata" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            supports_meta = False
+        if supports_meta and active_meta is not None:
+            prepare_coro = asyncio.to_thread(
+                service.prepare_turn,
+                text,
+                self._conversation_id,
+                turn_metadata=dict(active_meta),
+            )
+        else:
+            prepare_coro = asyncio.to_thread(service.prepare_turn, text, self._conversation_id)
+        prepare_task = asyncio.create_task(prepare_coro)
         cancellation: Optional[asyncio.CancelledError] = None
         while not prepare_task.done():
             try:

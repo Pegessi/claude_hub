@@ -6,13 +6,16 @@ import asyncio
 import json
 import logging
 import sqlite3
+import threading
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import cast
 
 from claude_hub.models import WorkspaceAttachmentCreate
 
+from . import local_storage
 from .agent_stream.redaction import mask_secrets
 from .dot.events_gateway import (
     ExternalEvent,
@@ -30,6 +33,111 @@ from .feishu_realtime_agent import (
 from .feishu_realtime_matching import FeishuRealtimeEventConfig
 
 logger = logging.getLogger(__name__)
+_TRIAGE_MIGRATED: set[str] = set()
+_TRIAGE_MIGRATE_LOCK = threading.Lock()
+
+
+def _triage_storage_anchor(store: DotStore) -> Path:
+    return store.home.parent / "feishu_realtime_triage.json"
+
+
+def _ensure_triage_schema_and_migrate(db: sqlite3.Connection, store: DotStore) -> None:
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS realtime_triage (key TEXT PRIMARY KEY, decision TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0)"
+    )
+    columns = {row[1] for row in db.execute("PRAGMA table_info(realtime_triage)")}
+    if "followup_due" not in columns:
+        db.execute("ALTER TABLE realtime_triage ADD COLUMN followup_due INTEGER NOT NULL DEFAULT 0")
+        db.execute(
+            "UPDATE realtime_triage SET followup_due=1 "
+            "WHERE notified=1 AND json_extract(decision, '$.decision')='investigate'"
+        )
+    for name in ("initial_summary", "message_id", "app_id", "event", "attachments"):
+        if name not in columns:
+            db.execute(f"ALTER TABLE realtime_triage ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+    if "initial_summary" not in columns:
+        db.execute(
+            "UPDATE realtime_triage SET initial_summary=json_extract(decision, '$.summary') "
+            "WHERE initial_summary='' AND json_extract(decision, '$.decision')='investigate'"
+        )
+    db.execute("CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY)")
+    mig_key = f"realtime_triage:{store.home.resolve()}"
+    if mig_key in _TRIAGE_MIGRATED:
+        return
+    with _TRIAGE_MIGRATE_LOCK:
+        if mig_key in _TRIAGE_MIGRATED:
+            return
+        if db.execute("SELECT 1 FROM _migrations WHERE name = ?", (mig_key,)).fetchone():
+            _TRIAGE_MIGRATED.add(mig_key)
+            return
+        legacy_path = store.home / "index.sqlite.events"
+        migrated_ok = True
+        if legacy_path.is_file():
+            try:
+                with closing(sqlite3.connect(legacy_path)) as legacy_db:
+                    has_table = legacy_db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='realtime_triage'"
+                    ).fetchone()
+                    if has_table:
+                        leg_cols = {
+                            r[1] for r in legacy_db.execute("PRAGMA table_info(realtime_triage)")
+                        }
+                        select_cols = [
+                            "key",
+                            "decision",
+                            "notified",
+                            "followup_due" if "followup_due" in leg_cols else "0",
+                            "initial_summary" if "initial_summary" in leg_cols else "''",
+                            "message_id" if "message_id" in leg_cols else "''",
+                            "app_id" if "app_id" in leg_cols else "''",
+                            "event" if "event" in leg_cols else "''",
+                            "attachments" if "attachments" in leg_cols else "'[]'",
+                        ]
+                        rows = legacy_db.execute(
+                            f"SELECT {', '.join(select_cols)} FROM realtime_triage"
+                        ).fetchall()
+                        for row in rows:
+                            r_key, r_dec, r_notified, r_fup, r_isum, r_mid, r_aid, r_ev, r_att = row
+                            if "followup_due" not in leg_cols and int(r_notified or 0) == 1:
+                                try:
+                                    if json.loads(r_dec or "null").get("decision") == "investigate":
+                                        r_fup = 1
+                                except Exception:
+                                    pass
+                            if "initial_summary" not in leg_cols and not r_isum:
+                                try:
+                                    parsed_dec = json.loads(r_dec or "null")
+                                    if (
+                                        isinstance(parsed_dec, dict)
+                                        and parsed_dec.get("decision") == "investigate"
+                                    ):
+                                        r_isum = str(parsed_dec.get("summary") or "")
+                                except Exception:
+                                    pass
+                            db.execute(
+                                "INSERT OR IGNORE INTO realtime_triage "
+                                "(key, decision, notified, followup_due, initial_summary, message_id, app_id, event, attachments) "
+                                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (
+                                    r_key,
+                                    r_dec,
+                                    r_notified,
+                                    r_fup,
+                                    r_isum,
+                                    r_mid,
+                                    r_aid,
+                                    r_ev,
+                                    r_att,
+                                ),
+                            )
+            except Exception:
+                migrated_ok = False
+                logger.warning(
+                    "Failed to migrate legacy index.sqlite.events realtime_triage", exc_info=True
+                )
+        if migrated_ok:
+            db.execute("INSERT OR IGNORE INTO _migrations (name) VALUES (?)", (mig_key,))
+            _TRIAGE_MIGRATED.add(mig_key)
 
 
 @dataclass
@@ -46,30 +154,9 @@ class RealtimeDelivery:
 
 def _read_delivery(store: DotStore, key: str) -> RealtimeDelivery:
     store.ensure()
-    with closing(sqlite3.connect(store.home / "index.sqlite.events")) as db, db:
+    with local_storage.connection(_triage_storage_anchor(store)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS realtime_triage (key TEXT PRIMARY KEY, decision TEXT NOT NULL, notified INTEGER NOT NULL DEFAULT 0)"
-        )
-        columns = {row[1] for row in db.execute("PRAGMA table_info(realtime_triage)")}
-        if "followup_due" not in columns:
-            db.execute(
-                "ALTER TABLE realtime_triage ADD COLUMN followup_due INTEGER NOT NULL DEFAULT 0"
-            )
-            db.execute(
-                "UPDATE realtime_triage SET followup_due=1 "
-                "WHERE notified=1 AND json_extract(decision, '$.decision')='investigate'"
-            )
-        for name in ("initial_summary", "message_id", "app_id", "event", "attachments"):
-            if name not in columns:
-                db.execute(
-                    f"ALTER TABLE realtime_triage ADD COLUMN {name} TEXT NOT NULL DEFAULT ''"
-                )
-        if "initial_summary" not in columns:
-            db.execute(
-                "UPDATE realtime_triage SET initial_summary=json_extract(decision, '$.summary') "
-                "WHERE initial_summary='' AND json_extract(decision, '$.decision')='investigate'"
-            )
+        _ensure_triage_schema_and_migrate(db, store)
         row = db.execute(
             "SELECT decision, notified, followup_due, initial_summary, message_id, app_id, event, attachments "
             "FROM realtime_triage WHERE key = ? OR EXISTS ("
@@ -94,7 +181,10 @@ def _read_delivery(store: DotStore, key: str) -> RealtimeDelivery:
 
 
 def _save_delivery(store: DotStore, key: str, state: RealtimeDelivery) -> None:
-    with closing(sqlite3.connect(store.home / "index.sqlite.events")) as db, db:
+    store.ensure()
+    with local_storage.connection(_triage_storage_anchor(store)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        _ensure_triage_schema_and_migrate(db, store)
         db.execute(
             "INSERT INTO realtime_triage (key, decision, notified, followup_due, initial_summary, message_id, app_id, event, attachments) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
@@ -116,7 +206,7 @@ def _save_delivery(store: DotStore, key: str, state: RealtimeDelivery) -> None:
 
 
 def _forget_delivery(store: DotStore, key: str) -> None:
-    with closing(sqlite3.connect(store.home / "index.sqlite.events")) as db, db:
+    with local_storage.connection(_triage_storage_anchor(store)) as db, db:
         db.execute("DELETE FROM realtime_triage WHERE key = ?", (key,))
 
 

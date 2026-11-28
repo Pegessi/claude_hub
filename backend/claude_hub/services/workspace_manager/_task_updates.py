@@ -1,5 +1,6 @@
 """Task updates and task-record writing."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -61,6 +62,7 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
                 "agent_tag" in payload.model_fields_set,
                 payload.agent_type is not None,
                 "model" in payload.model_fields_set,
+                "effort" in payload.model_fields_set,
                 "env_preset" in payload.model_fields_set,
                 "cwd" in payload.model_fields_set,
             ]
@@ -214,6 +216,8 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
             update["auto_push_remote"] = payload.auto_push_remote
         if "model" in payload.model_fields_set:
             update["model"] = (payload.model or "").strip() or None
+        if "effort" in payload.model_fields_set:
+            update["effort"] = (payload.effort or "").strip() or None
         if "env_preset" in payload.model_fields_set:
             update["env_preset"] = (payload.env_preset or "").strip() or None
         if "cwd" in payload.model_fields_set:
@@ -417,7 +421,11 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
                 logger.warning("Failed to delete removed attachment file: %s", path, exc_info=True)
 
     async def _update_task_workspace_fields(
-        self, task_id: str, payload: WorkspaceTaskUpdate
+        self,
+        task_id: str,
+        payload: WorkspaceTaskUpdate,
+        *,
+        precondition: Callable[[WorkspaceTask], bool] | None = None,
     ) -> WorkspaceTask:
         task = self.tasks.get(task_id)
         if task is None:
@@ -426,6 +434,8 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
             task = self.tasks.get(task_id)
             if task is None:
                 raise KeyError(task_id)
+            if precondition is not None and not precondition(task):
+                return task
             now = self._runtime_now()
             plan = self._prepare_task_edit(task, payload, now)
             before = self._read_task_edit_state(task.workspace_id)

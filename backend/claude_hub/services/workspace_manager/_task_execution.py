@@ -97,15 +97,21 @@ class _TaskExecutionMixin(_WorkspaceManagerBase):
         return reporter_key_digest(payload.reporter_key)
 
     async def register_task(
-        self, workspace_id: str, payload: WorkspaceTaskCreate, actor_key: str
+        self,
+        workspace_id: str,
+        payload: WorkspaceTaskCreate,
+        actor_key: str,
+        *,
+        fingerprint_payload: WorkspaceTaskCreate | None = None,
     ) -> tuple[WorkspaceTask, bool]:
         if not actor_key:
             raise ValueError("authenticated_task_creator_required")
+        fp_source = fingerprint_payload if fingerprint_payload is not None else payload
         key_hash = self._validate_task_execution_create(
             payload, system_internal=False, internal_kind=None
         )
-        canonical = payload.model_dump(mode="json")
-        canonical.update(title=payload.title.strip(), prompt=payload.prompt.strip())
+        canonical = fp_source.model_dump(mode="json")
+        canonical.update(title=fp_source.title.strip(), prompt=fp_source.prompt.strip())
         fingerprint = request_fingerprint(
             "task_create", {**canonical, "reporter_key_hash": key_hash}
         )

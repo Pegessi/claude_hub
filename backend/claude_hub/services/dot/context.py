@@ -1,13 +1,12 @@
-"""Build Dot's context packs.
+"""Build Dot's context packs and worker/reviewer preference blocks.
 
 Two packs keep Dot's mind small and fresh:
 
-* the **session pack** (role, tool guide, delegation rules, user profile,
-  concepts) is passed as the system prompt and stays fixed for one provider
-  session;
-* the **turn pack** (time, focus, open work, tasks waiting for review, new
-  events, recalled cards and, on a session's first turn, the recent talk) is
-  rebuilt for every turn.
+* the **session pack** (role, tool guide, delegation rules, brief lessons, and
+  standing `scope="always"` cards) is passed as the system prompt and stays
+  fixed for one provider session;
+* the **turn pack** (time, focus, open work, new events, recalled cards and, on
+  a session's first turn, the recent talk) is rebuilt for every turn.
 
 Both have hard size caps so memory growth never floods the conversation.
 """
@@ -21,23 +20,25 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from .events_gateway import EXTERNAL_EVENT, render_external_event, triggers_wake
-from .index import DotIndex, recallable
+from .index import DotIndex, is_episodic_card, recallable
 from .lessons import session_rules
 from .prompts import DOT_CONTEXT_HEADER, TOOL_GUIDE, TURN_RULES
 from .storage.store import DotStore
-from .store import DEFAULT_NAME, Card, utc_now
+from .store import DEFAULT_NAME, Card, resolve_dot_home, utc_now
 
 logger = logging.getLogger(__name__)
 
 SESSION_PACK_CHARS = 12000
 TURN_PACK_CHARS = 5000
 _LESSONS_CHARS = 1800
-_PROFILE_CHARS = 3600
-_CONCEPT_CHARS = 1800
-# Focus and work come first; caps keep room for reviews and events behind them.
+_ALWAYS_CARDS_CHARS = 1800
+_RECALL_CHARS = 1200
+# Focus and work come first; caps keep room for events and recalled memory behind them.
 _FOCUS_CHARS = 1600
 _WORK_CHARS = 1400
 _LINE_CHARS = 240
+_WORKER_ALWAYS_CHARS = 500
+_WORKER_PREF_TOTAL_CHARS = 1000
 
 
 def _clip(text: str, limit: int = _LINE_CHARS) -> str:
@@ -46,7 +47,8 @@ def _clip(text: str, limit: int = _LINE_CHARS) -> str:
 
 
 def _card_line(card: Card) -> str:
-    summary = f" — {_clip(card.summary)}" if card.summary else ""
+    detail = card.summary or card.body
+    summary = f" — {_clip(detail)}" if detail else ""
     return f"- [{_clip(card.id, 120)}] {_clip(card.title, 120)}{summary}"
 
 
@@ -107,13 +109,26 @@ def _assemble_session_pack(store_or_home: DotStore | Path | str) -> tuple[str, l
 
     rules = session_rules(store.list_lessons(), utc_now())
     lesson_lines = [f"- {_clip(rule.get('rule', ''))} [{rule.get('id')}]" for rule in rules]
-    profile_lines = [_card_line(card) for card in _ranked(store.list_cards("user"))]
-    concept_lines = [_card_line(card) for card in _ranked(store.list_cards("concept"))]
+
+    all_active_cards = store.list_cards()
+    always_dot_cards = [
+        card
+        for card in _ranked(all_active_cards)
+        if card.scope == "always" and not card.shared_with_workers and not is_episodic_card(card)
+    ]
+    always_lines = [_card_line(card) for card in always_dot_cards]
+
+    # Health guard: if contextual user/concept cards grow large (>30), surface 'profile' in cuts
+    # only for `session_pack_cuts` health diagnostics when no always-scoped cards overflowed.
+    contextual_profile_cards = [
+        card for card in all_active_cards if card.kind == "user" and card.scope != "always"
+    ]
+    if len(contextual_profile_cards) > 30 and "profile" not in cuts:
+        cuts.append("profile")
 
     dynamic_sections = (
         ("lessons", "## Brief guidance (learned from past reviews)", lesson_lines, _LESSONS_CHARS),
-        ("profile", "## About the user", profile_lines, _PROFILE_CHARS),
-        ("concepts", "## Key concepts", concept_lines, _CONCEPT_CHARS),
+        ("profile", "## Standing user & assistant preferences", always_lines, _ALWAYS_CARDS_CHARS),
     )
     for section_name, title, lines, section_cap in dynamic_sections:
         if not lines:
@@ -121,7 +136,7 @@ def _assemble_session_pack(store_or_home: DotStore | Path | str) -> tuple[str, l
         sep = 2 if parts else 0
         line_budget = min(section_cap, max(budget - sep - len(title), 0))
         kept = _take_lines(lines, line_budget)
-        if len(kept) < len(lines):
+        if len(kept) < len(lines) and section_name not in cuts:
             cuts.append(section_name)
         if not kept:
             continue
@@ -133,7 +148,7 @@ def _assemble_session_pack(store_or_home: DotStore | Path | str) -> tuple[str, l
 
 
 def build_session_pack(store: DotStore | Path | str) -> str:
-    """Role + name + turn rules + tools + lessons + user profile + concepts, capped at ``SESSION_PACK_CHARS``."""
+    """Role + name + turn rules + tools + lessons + standing `scope='always'` cards."""
     pack, _ = _assemble_session_pack(store)
     return pack
 
@@ -148,14 +163,34 @@ def session_pack_cuts(store: DotStore | Path | str) -> list[str]:
 class TurnPack:
     text: str
     delivered_event_ids: list[str] = field(default_factory=list)
+    max_delivered_seq: int = 0
+
+
+def _render_focus_steps(steps: Any) -> str:
+    if not isinstance(steps, list) or not steps:
+        return ""
+    markers = {"done": "✓", "active": "▶", "todo": "○"}
+    rendered = []
+    for item in steps[:6]:
+        if not isinstance(item, dict):
+            continue
+        label = _clip(item.get("label", ""), 48)
+        status = str(item.get("status") or "todo")
+        if label:
+            rendered.append(f"{markers.get(status, '○')} {label}")
+    return f" [{'; '.join(rendered)}]" if rendered else ""
 
 
 def _focus_lines(store: DotStore) -> list[str]:
     lines = []
     for item in store.list_focus():
-        why = f" — {_clip(item.get('why', ''), 160)}" if item.get("why") else ""
+        why = f" — {_clip(item.get('why', ''), 120)}" if item.get("why") else ""
+        steps = _render_focus_steps(item.get("steps"))
+        waiting = item.get("waiting_on")
+        wait_note = f" (waiting on {waiting})" if waiting in ("user", "agent") else ""
         lines.append(
-            f"- [{item.get('id')}] P{item.get('priority', 3)} {_clip(item.get('title', ''), 120)}{why}"
+            f"- [{item.get('id')}] P{item.get('priority', 3)} "
+            f"{_clip(item.get('title', ''), 120)}{why}{steps}{wait_note}"
         )
     return lines
 
@@ -188,7 +223,7 @@ def _event_lines(events: list[dict[str, Any]]) -> list[str]:
             "see `claude-hub dot inbox`)"
         )
     for event in events[-_EVENTS_PER_TURN:]:
-        if event.get("kind") == EXTERNAL_EVENT:
+        if event.get("kind") == EXTERNAL_EVENT or event.get("trust_level") == "external_untrusted":
             lines.append(render_external_event(event))
             continue
         card = f" (card {event['card_id']})" if event.get("card_id") else ""
@@ -233,6 +268,31 @@ def reach_note(source: str, feishu_bound: bool) -> str:
     return line + " No Feishu bot is bound, so `claude-hub dot notify` cannot reach them."
 
 
+def _build_recall_query(store: DotStore, user_text: str) -> str:
+    parts = [user_text.strip()] if user_text.strip() else []
+    for item in store.list_focus():
+        title = str(item.get("title") or "").strip()
+        if title:
+            parts.append(title)
+        steps = item.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if isinstance(step, dict) and step.get("status") == "active":
+                    label = str(step.get("label") or "").strip()
+                    if label:
+                        parts.append(label)
+    return " ".join(parts)
+
+
+def _allowed_turn_scopes(store: DotStore) -> list[str]:
+    scopes = {"contextual"}
+    for item in store.list_work():
+        ws_id = str(item.get("workspace_id") or "").strip()
+        if ws_id:
+            scopes.add(f"workspace:{ws_id}")
+    return sorted(scopes)
+
+
 def build_turn_pack(
     store: DotStore,
     index: Optional[DotIndex],
@@ -245,6 +305,7 @@ def build_turn_pack(
     inbox: bool = True,
     wake: bool = True,
     reach: str = "",
+    exclude_event_ids: Optional[set[str]] = None,
 ) -> TurnPack:
     """Assemble the per-turn context; a section that does not fit is cut or skipped.
 
@@ -259,7 +320,9 @@ def build_turn_pack(
     )
     if reach:
         header += "\n" + reach
-    events = store.list_inbox() if inbox else []
+    events = store.list_inbox(due_only=wake) if inbox else []
+    if exclude_event_ids:
+        events = [event for event in events if str(event.get("id") or "") not in exclude_event_ids]
     if wake:
         events = [event for event in events if triggers_wake(event)]
     focus = _take_lines(_focus_lines(store), _FOCUS_CHARS)
@@ -273,23 +336,39 @@ def build_turn_pack(
     if events:
         sections.append((events_title, _event_lines(events)))
     if recall and recallable(text) and index is not None:
+        query_text = _build_recall_query(store, text) if text.strip() else text
         try:
-            hits = index.search(text, limit=6)
+            hits = index.search(
+                query_text,
+                limit=6,
+                include_episodic=False,
+                scopes=_allowed_turn_scopes(store),
+                min_relevance=1.0,
+            )
         except Exception:
             # A locked or broken index costs the recall, not the turn's whole pack.
             logger.warning("dot: recall failed", exc_info=True)
             hits = []
         if hits:
-            sections.append(
-                (
-                    "## Memory that may help (use `claude-hub dot show <id>` for detail)",
-                    [
-                        f"- [{_clip(hit.id, 120)}] ({hit.kind}) {_clip(hit.title, 120)}"
-                        + (f" — {_clip(hit.summary)}" if hit.summary else "")
-                        for hit in hits
-                    ],
-                )
+            recall_lines = _take_lines(
+                [
+                    f"- [{_clip(hit.id, 120)}] ({hit.kind}) {_clip(hit.title, 120)}"
+                    + (
+                        f" — {_clip(hit.body or hit.summary, 220)}"
+                        if (hit.body or hit.summary)
+                        else ""
+                    )
+                    for hit in hits[:6]
+                ],
+                _RECALL_CHARS,
             )
+            if recall_lines:
+                sections.append(
+                    (
+                        "## Memory that may help (use `claude-hub dot show <id>` for detail)",
+                        recall_lines,
+                    )
+                )
     if first_turn:
         recent = store.recent_journal()
         if recent:
@@ -312,11 +391,91 @@ def build_turn_pack(
         budget -= len(block) + 2
     # Only events Dot actually saw are delivered; cut ones stay unread.
     shown = events[-_EVENTS_PER_TURN:][:shown_events] if shown_events > 0 else []
+    eligible = [event for event in shown if event.get("id") and (wake or not triggers_wake(event))]
+    max_seq = max((int(event.get("seq") or 0) for event in eligible), default=0)
     return TurnPack(
         text="\n\n".join(blocks),
-        delivered_event_ids=[
-            str(event["id"])
-            for event in shown
-            if event.get("id") and (wake or not triggers_wake(event))
-        ],
+        delivered_event_ids=[str(event["id"]) for event in eligible],
+        max_delivered_seq=max_seq,
     )
+
+
+def recall_worker_preferences(
+    workspace_id: str,
+    workspace_name: str,
+    query: str,
+    *,
+    writable: bool = True,
+    store: Optional[DotStore] = None,
+) -> str:
+    """Return a bounded User & Project Preferences block for worker/reviewer prompts.
+
+    Safe no-op (returns ``""``) when Dot's memory home is not initialized.
+    """
+    try:
+        resolved_store = store or DotStore(resolve_dot_home())
+        if not resolved_store.home.exists() or not (resolved_store.home / "memory").exists():
+            return ""
+        all_cards = resolved_store.list_cards(include_archived=False)
+    except Exception:
+        return ""
+
+    seen_ids: set[str] = set()
+    lines: list[str] = []
+
+    always_shared = [
+        card
+        for card in _ranked(all_cards)
+        if card.scope == "always" and card.shared_with_workers and not is_episodic_card(card)
+    ]
+    always_candidates = [
+        f"- [{_clip(card.id, 80)}] {_clip(card.title, 100)}: "
+        f"{_clip(card.body or card.summary, 220)}"
+        for card in always_shared
+    ]
+    kept_always = _take_lines(always_candidates, _WORKER_ALWAYS_CHARS)
+    for card, line in zip(always_shared, kept_always):
+        seen_ids.add(card.id)
+        lines.append(line)
+
+    allowed_scopes = {"contextual"}
+    if workspace_id:
+        allowed_scopes.add(f"workspace:{workspace_id}")
+    if workspace_name:
+        allowed_scopes.add(f"workspace:{workspace_name}")
+
+    if query and recallable(query):
+        try:
+            idx = DotIndex(resolved_store)
+            hits = idx.search(
+                query,
+                limit=6,
+                include_archived=False,
+                include_episodic=False,
+                scopes=sorted(allowed_scopes),
+                shared_with_workers=True,
+                min_relevance=1.0,
+            )
+        except Exception:
+            hits = []
+        contextual_lines: list[str] = []
+        for hit in hits:
+            if hit.id in seen_ids:
+                continue
+            seen_ids.add(hit.id)
+            detail = _clip(hit.body or hit.summary, 220)
+            contextual_lines.append(
+                f"- [{_clip(hit.id, 80)}] {_clip(hit.title, 100)}"
+                + (f": {detail}" if detail else "")
+            )
+            if len(contextual_lines) >= 4:
+                break
+        lines.extend(contextual_lines)
+
+    if not lines:
+        return ""
+    header = "User & project preferences (from Dot memory):"
+    kept = _take_lines(lines, max(_WORKER_PREF_TOTAL_CHARS - len(header) - 2, 0))
+    if not kept:
+        return ""
+    return header + "\n" + "\n".join(kept) + "\n\n"

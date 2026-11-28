@@ -178,6 +178,8 @@ class _ReportIdentityMixin(_WorkspaceManagerBase):
         )
         data = report.model_dump(mode="json")
         content = {k: data.get(k) for k in content_fields}
+        if data.get("summary_zh") is not None:
+            content["summary_zh"] = data["summary_zh"]
         canonical = json.dumps(content, sort_keys=True, default=str)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

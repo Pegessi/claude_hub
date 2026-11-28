@@ -68,6 +68,7 @@ class _NormalizeMixin(_WorkspaceManagerBase):
             normalized.get("review_profiles")
         )
         normalized.setdefault("clear_context", None)
+        normalized.setdefault("effort", None)
         normalized.setdefault("dispatch_reason", None)
         normalized.setdefault("dispatch_pending", False)
         normalized.setdefault("system_internal", False)

@@ -172,7 +172,7 @@ StrictReviewPreset = Literal["standard", "cross_review_slim", "readonly_brief"]
 class SubagentModelPreference(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["maso", "codex", "claude", "cursor", "traex"]
+    provider: Literal["maso", "codex", "claude", "cursor", "traex", "antigravity"]
     model: str | None = Field(default=None, max_length=120)
     effort: str | None = Field(default=None, max_length=32)
 
@@ -181,7 +181,8 @@ class SubagentModelPreference(BaseModel):
         if self.effort is not None:
             if self.effort not in REASONING_EFFORTS:
                 raise ValueError(f"effort must be one of {', '.join(sorted(REASONING_EFFORTS))}")
-            if not PROVIDER_EFFORT_ENV_KEYS.get(AgentType(self.provider)):
+            variant_effort = self.provider in {"maso", "cursor"} and self.model is not None
+            if not variant_effort and not PROVIDER_EFFORT_ENV_KEYS.get(AgentType(self.provider)):
                 raise ValueError(f"{self.provider} Chat has no separate reasoning-effort setting")
         return self
 

@@ -28,6 +28,10 @@ class SubagentPrioritySettings(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     preferred_candidates: list[SubagentModelPreference] = Field(default_factory=list, max_length=8)
+    lightweight_candidates: list[SubagentModelPreference] = Field(
+        default_factory=list, max_length=8
+    )
+    quota_reserve_percent: int = Field(default=15, ge=0, le=50)
     push_remote_branch: bool = False
     default_preset: Literal["cross_review_slim", "readonly_brief"] = "cross_review_slim"
 
@@ -58,6 +62,8 @@ class SubagentPrioritySettingsPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     preferred_candidates: list[SubagentModelPreference] | None = Field(default=None, max_length=8)
+    lightweight_candidates: list[SubagentModelPreference] | None = Field(default=None, max_length=8)
+    quota_reserve_percent: int | None = Field(default=None, ge=0, le=50)
     push_remote_branch: bool | None = None
     default_preset: Literal["cross_review_slim", "readonly_brief"] | None = None
 
@@ -131,6 +137,12 @@ def patch_subagent_settings(patch: SubagentPrioritySettingsPatch) -> SubagentPri
             merged["preferred_candidates"] = [
                 item.model_dump(mode="python") for item in patch.preferred_candidates
             ]
+        if patch.lightweight_candidates is not None:
+            merged["lightweight_candidates"] = [
+                item.model_dump(mode="python") for item in patch.lightweight_candidates
+            ]
+        if patch.quota_reserve_percent is not None:
+            merged["quota_reserve_percent"] = patch.quota_reserve_percent
         if patch.default_preset is not None:
             merged["default_preset"] = patch.default_preset
             if patch.default_preset == "readonly_brief" and patch.push_remote_branch is None:

@@ -212,7 +212,13 @@ def _resolve_ws_id(client: Any, task_id: str, workspace_id: Optional[str] = None
 def _report_message(report: Optional[dict]) -> str:
     if not report:
         return ""
-    return str(report.get("message_zh") or report.get("message_en") or report.get("message") or "")
+    return str(
+        report.get("summary_zh")
+        or report.get("message_zh")
+        or report.get("message_en")
+        or report.get("message")
+        or ""
+    )
 
 
 def _latest_report(reports: List[dict]) -> Optional[dict]:

@@ -1,6 +1,7 @@
 """Prompt builders split from the compatibility mixin."""
 
 from claude_hub.services.agent_execution_policy import EXECUTION_POLICY
+from claude_hub.services.dot.context import recall_worker_preferences
 
 from .._constants import *  # noqa: F401,F403
 from .bootstrap import _BootstrapPromptsMixin
@@ -39,6 +40,12 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
                 else self._lesson_context_payload(workspace, f"{task.title}\n{task.prompt}")
             ),
             workspace_id=workspace.id,
+        )
+        worker_pref_block = recall_worker_preferences(
+            workspace.id,
+            workspace.name,
+            f"{task.title}\n{task.prompt}",
+            writable=task.recipe != WorkspaceTaskRecipe.TRIAGE_DIAGNOSE,
         )
         assignment_attempt = max(task.dispatch_attempt, 1)
         started_call_id = self._report_prompt_call_id(
@@ -85,7 +92,7 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"State snapshot: {self.snapshot_path(workspace.id)}\n"
             f"Dispatch reason: {task.dispatch_reason or 'not specified'}\n\n"
             f"{clear_note}{failure_note}Task description:\n{task.prompt}\n\n"
-            f"{attachment_note}{lesson_context_block}{contract}\n"
+            f"{attachment_note}{lesson_context_block}{worker_pref_block}{contract}\n"
             f"{self._recipe_assignment_block(workspace, task, session)}"
             f"{self._execution_complexity_assignment_block(task)}"
             f"{self._autonomous_assignment_block(task, session.agent_type)}"
@@ -147,6 +154,12 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             ),
             workspace_id=workspace.id,
         )
+        worker_pref_block = recall_worker_preferences(
+            workspace.id,
+            workspace.name,
+            f"{task.title}\n{task.prompt}",
+            writable=task.recipe != WorkspaceTaskRecipe.TRIAGE_DIAGNOSE,
+        )
         assignment_attempt = max(task.dispatch_attempt, 1)
         started_call_id = self._report_prompt_call_id(
             task.id, "started", attempt=assignment_attempt
@@ -168,6 +181,7 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"Task description:\n{task.prompt}\n\n"
             f"{attachment_note}"
             f"{lesson_context_block}"
+            f"{worker_pref_block}"
             f"{recipe_block}"
             "You are a sub-agent executing a task delegated by another agent.\n"
             "The caller owns acceptance and any required review; no separate Goal Packet or bilingual "

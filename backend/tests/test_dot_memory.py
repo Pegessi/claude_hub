@@ -42,12 +42,12 @@ def test_ensure_creates_layout_and_git(store: DotStore) -> None:
         "DOT.md",
         "focus.json",
         "work.json",
-        "inbox.json",
         "lessons.json",
         "state.json",
         ".gitignore",
     ):
         assert (store.home / name).exists(), name
+    assert not (store.home / "inbox.json").exists()
     for kind in ("user", "work", "knowledge", "concept"):
         assert (store.memory_dir / kind).is_dir()
     log = subprocess.run(
@@ -196,8 +196,18 @@ def test_commit_records_changes(store: DotStore) -> None:
 
 def test_query_terms_split_cjk() -> None:
     assert query_terms("an FA3 paper") == ["fa3", "paper"]
-    terms = query_terms("注意力机制论文")
-    assert terms and all(len(term) == 3 for term in terms)
+    assert query_terms("check CI and MR status for PD and KV") == [
+        "check",
+        "ci",
+        "mr",
+        "status",
+        "pd",
+        "kv",
+    ]
+    terms = query_terms("帮我看看注意力机制论文")
+    assert terms == ["我看", "看看", "看注", "注意", "意力", "力机", "机制", "制论", "论文"]
+    assert all(len(term) == 2 for term in terms)
+    assert "帮我" not in terms
 
 
 def test_search_ranks_and_tracks_edits(store: DotStore) -> None:
@@ -225,13 +235,23 @@ def test_search_ranks_and_tracks_edits(store: DotStore) -> None:
 
 
 def test_session_pack_has_role_tools_profile_and_concepts(store: DotStore) -> None:
-    store.save_card(_card("user", "Prefers simple words", "Short, plain answers", importance=5))
-    store.save_card(_card("concept", "Clean mind", "Dot keeps context small"))
+    store.save_card(
+        _card(
+            "user",
+            "Prefers simple words",
+            "Short, plain answers",
+            importance=5,
+            scope="always",
+        )
+    )
+    store.save_card(_card("concept", "Clean mind", "Dot keeps context small", scope="always"))
+    store.save_card(_card("user", "Contextual user note", "Only recalled on demand"))
     store.save_card(_card("knowledge", "Not in session pack", "detail"))
     pack = build_session_pack(store)
     assert "You are Dot" in pack
     assert "claude-hub dot show|remember|forget|cards|" in pack
     assert "Prefers simple words" in pack and "Clean mind" in pack
+    assert "Contextual user note" not in pack
     assert "Not in session pack" not in pack
 
 
@@ -244,27 +264,17 @@ def test_session_pack_fits_normal_load_and_cuts_whole_lines_without_mid_card_sli
         rule = prefix + ("v" * (200 - len(prefix)))
         assert len(rule) == 200
         store.add_lesson(rule)
-    user_cards = [
+    always_cards = [
         store.save_card(
             _card(
                 "user",
                 f"User preference {i:02d}",
                 f"Pref {i:02d} " + ("p" * 88),
                 importance=(i % 5) + 1,
+                scope="always",
             )
         )
-        for i in range(24)
-    ]
-    concept_cards = [
-        store.save_card(
-            _card(
-                "concept",
-                f"Architecture concept {i:02d}",
-                f"Concept {i:02d} " + ("c" * 150),
-                importance=4,
-            )
-        )
-        for i in range(8)
+        for i in range(10)
     ]
 
     pack = build_session_pack(store)
@@ -274,16 +284,12 @@ def test_session_pack_fits_normal_load_and_cuts_whole_lines_without_mid_card_sli
     assert session_pack_cuts(store.home) == []
     for lesson in store.list_lessons():
         assert f"[{lesson['id']}]" in pack
-    for card in user_cards:
+    for card in always_cards:
         line = f"- [{card.id}] {card.title} — {card.summary}"
         assert len(line) == 149
         assert line in pack
-    for card in concept_cards:
-        line = f"- [{card.id}] {card.title} — {card.summary}"
-        assert len(line) == 224
-        assert line in pack
 
-    # Now intentionally overflow both user and concept budgets; verify whole-line boundaries only.
+    # Overflow standing always-scoped cards and verify whole-line boundaries only.
     overflow_users = [
         store.save_card(
             _card(
@@ -291,63 +297,31 @@ def test_session_pack_fits_normal_load_and_cuts_whole_lines_without_mid_card_sli
                 f"Extra user card {i:02d}",
                 "u" * 180,
                 importance=1,
+                scope="always",
             )
         )
-        for i in range(20)
-    ]
-    overflow_concepts = [
-        store.save_card(
-            _card(
-                "concept",
-                f"Extra concept card {i:02d}",
-                "c" * 180,
-                importance=1,
-            )
-        )
-        for i in range(12)
+        for i in range(15)
     ]
 
     crowded_pack = build_session_pack(store)
     assert len(crowded_pack) <= SESSION_PACK_CHARS
     cuts = session_pack_cuts(store)
-    assert cuts == ["profile", "concepts"]
+    assert cuts == ["profile"]
 
     all_expected_lines = {
-        f"- [{c.id}] {c.title} — {c.summary}"
-        for c in [*user_cards, *overflow_users, *concept_cards, *overflow_concepts]
+        f"- [{c.id}] {c.title} — {c.summary}" for c in [*always_cards, *overflow_users]
     }
     pack_card_lines = [
         line
-        for section in crowded_pack.split("## About the user\n", 1)[1].split("\n\n")
+        for section in crowded_pack.split("## Standing user & assistant preferences\n", 1)[1].split(
+            "\n\n"
+        )
         for line in section.splitlines()
         if line.startswith("- [")
     ]
     assert pack_card_lines
     for line in pack_card_lines:
         assert line in all_expected_lines, f"mid-card truncation detected: {line!r}"
-
-    # Also verify remaining global pack budget cuts are reported in session_pack_cuts
-    # even when concept cards alone are within _CONCEPT_CHARS.
-    custom_store = DotStore(store.home.parent / "dot_tight_budget")
-    custom_store.ensure()
-    custom_store.role_path.write_text(
-        "# Custom Dot\n\n" + "\n".join(f"- rule line {i:03d} " + ("r" * 80) for i in range(90))
-    )
-    for i in range(6):
-        custom_store.save_card(
-            _card(
-                "concept",
-                f"Concept under section cap {i}",
-                "k" * 160,
-                importance=3,
-            )
-        )
-    tight_pack = build_session_pack(custom_store)
-    assert len(tight_pack) <= SESSION_PACK_CHARS
-    assert "concepts" in session_pack_cuts(custom_store)
-    for line in tight_pack.splitlines():
-        if line.startswith("- ["):
-            assert line.endswith("k" * 160)
 
 
 def test_turn_pack_sections_and_budget(store: DotStore) -> None:

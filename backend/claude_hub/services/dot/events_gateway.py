@@ -1,4 +1,4 @@
-"""Authenticated intake for external events and their bounded Dot inbox projection."""
+"""Authenticated intake for external events and their unified SQLite HubEventStream projection."""
 
 from __future__ import annotations
 
@@ -6,17 +6,15 @@ import asyncio
 import hashlib
 import hmac
 import ipaddress
-import math
 import os
 import re
-import sqlite3
 import time
-from contextlib import closing
 from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, Field, HttpUrl, JsonValue, ValidationError
 
+from ..hub_events import EVENTS_PER_HOUR, PASSIVE_INBOX_LIMIT, HubEventRateLimitError
 from .storage.store import DotStore
 
 if TYPE_CHECKING:
@@ -24,8 +22,6 @@ if TYPE_CHECKING:
 
 EXTERNAL_EVENT = "external_event"
 MAX_EVENT_BYTES = 64 * 1024
-EVENTS_PER_HOUR = 60
-PASSIVE_INBOX_LIMIT = 200
 _WINDOW_SECONDS = 3600
 _LOCAL_HOST = re.compile(r"(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?", re.IGNORECASE)
 _PROXY_HEADERS = (
@@ -80,62 +76,61 @@ def authorize_event(request: Request) -> None:
     )
 
 
+def _external_dedupe_key(source: str, dedupe_key: str) -> str:
+    return "external:" + hashlib.sha256(f"{source}\0{dedupe_key}".encode()).hexdigest()
+
+
 def _enqueue(store: DotStore, event: ExternalEvent) -> bool:
-    """Serialize writers and reserve the source budget only after a successful inbox write."""
+    """Persist an external event into the unified SQLite HubEventStream."""
     store.ensure()
-    # The existing Dot gitignore excludes index.sqlite* from memory commits.
-    path = store.home / "index.sqlite.events"
-    key = "external:" + hashlib.sha256(f"{event.source}\0{event.dedupe_key}".encode()).hexdigest()
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS ingress "
-            "(key TEXT PRIMARY KEY, source TEXT NOT NULL, accepted_at REAL NOT NULL)"
-        )
-        db.execute("CREATE INDEX IF NOT EXISTS ingress_window ON ingress(source, accepted_at)")
-        db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM ingress WHERE key = ?", (key,)).fetchone():
-            return False
-
-        now = time.time()
-        count, oldest = db.execute(
-            "SELECT count(*), min(accepted_at) FROM ingress WHERE source = ? AND accepted_at > ?",
-            (event.source, now - _WINDOW_SECONDS),
-        ).fetchone()
-        if count >= EVENTS_PER_HOUR:
-            retry_after = max(1, math.ceil(oldest + _WINDOW_SECONDS - now))
-            raise HTTPException(
-                429,
-                "Dot event source exceeded its sliding-window quota",
-                headers={"Retry-After": str(retry_after)},
-            )
-
+    key = _external_dedupe_key(event.source, event.dedupe_key)
+    now = time.time()
+    text = " — ".join(filter(None, (event.title, event.summary)))
+    user_payload = (
+        {k: v for k, v in event.payload.items() if not str(k).startswith("_")}
+        if event.event_type.startswith("triage.")
+        else {}
+    )
+    payload: dict[str, Any] = {
+        **user_payload,
+        "_text": text,
+        "_event_type": event.event_type,
+    }
+    try:
         with store.lock:
-            # A process can stop after the atomic inbox write but before the ledger commit.
-            # Recover that receipt even if a Dot turn has already acknowledged the entry.
-            inbox = store.list_inbox(unread_only=False)
-            existing = any(item.get("key") == key for item in inbox)
-            if not existing:
-                text = " — ".join(filter(None, (event.title, event.summary)))
-                store.add_inbox(
-                    EXTERNAL_EVENT,
-                    text,
-                    key=key,
+            import claude_hub.services.hub_events as hub_events_mod
+
+            old_limit = hub_events_mod.PASSIVE_INBOX_LIMIT
+            hub_events_mod.PASSIVE_INBOX_LIMIT = PASSIVE_INBOX_LIMIT
+            try:
+                _, created = store.events.publish(
+                    dedupe_key=key,
+                    topic=f"{event.source}.{event.event_type}",
                     source=event.source,
-                    event_type=event.event_type,
+                    kind=EXTERNAL_EVENT,
+                    title=event.title,
+                    summary=event.summary,
                     severity=event.severity,
-                    payload=event.payload if event.event_type.startswith("triage.") else {},
+                    trust_level="external_untrusted",
+                    subscriber="dot",
                     url=str(event.url) if event.url else "",
+                    payload=payload,
+                    now_epoch=now,
+                    enforce_rate_limit=True,
+                    defer_quiet_window=(
+                        "PYTEST_CURRENT_TEST" not in os.environ
+                        or os.environ.get("CLAUDE_HUB_ENABLE_QUIET_WINDOW_IN_TESTS") == "1"
+                    ),
                 )
-                if event.severity != "urgent":
-                    pending = [
-                        item["id"]
-                        for item in inbox
-                        if item.get("id") and not item.get("read") and not triggers_wake(item)
-                    ]
-                    if len(pending) >= PASSIVE_INBOX_LIMIT:
-                        store.mark_inbox_read(pending[: len(pending) - PASSIVE_INBOX_LIMIT + 1])
-        db.execute("INSERT INTO ingress VALUES (?, ?, ?)", (key, event.source, now))
-    return not existing
+            finally:
+                hub_events_mod.PASSIVE_INBOX_LIMIT = old_limit
+    except HubEventRateLimitError as exc:
+        raise HTTPException(
+            429,
+            "Dot event source exceeded its sliding-window quota",
+            headers={"Retry-After": str(exc.retry_after)},
+        ) from None
+    return created
 
 
 def triggers_wake(event: dict[str, Any]) -> bool:
@@ -146,9 +141,10 @@ def render_external_event(event: dict[str, Any]) -> str:
     """Keep each event and its opening/closing markers in one turn-pack budget item."""
     text = " ".join(str(event.get("text", "")).split())[:240]
     url = str(event.get("url") or "")[:160]
-    data = f"{event.get('source')}/{event.get('event_type')} {text} {url}".strip()
+    event_type = event.get("event_type") or event.get("topic") or ""
+    data = f"{event.get('source')}/{event_type} {text} {url}".strip()
     payload = event.get("payload")
-    if str(event.get("event_type", "")).startswith("triage.") and isinstance(payload, dict):
+    if str(event_type).startswith("triage.") and isinstance(payload, dict):
         data += f" Summary: {str(payload.get('triage_summary', ''))[:600]}"
         data += f" Suggested reply: {str(payload.get('reply_draft', ''))[:600]}"
     # Escape angle brackets and line breaks so producer text cannot forge a boundary.
@@ -161,24 +157,17 @@ def render_external_event(event: dict[str, Any]) -> str:
 
 
 def _record_suppressed_ingress(store: DotStore, source: str, dedupe_key: str) -> bool:
-    """Record a suppressed dedupe_key in ingress so out-of-process pollers cannot re-alert it."""
+    """Record a suppressed dedupe_key in HubEventStream without consuming source quota."""
     if not source or not dedupe_key:
         return False
     store.ensure()
-    path = store.home / "index.sqlite.events"
-    key = "external:" + hashlib.sha256(f"{source}\0{dedupe_key}".encode()).hexdigest()
-    with closing(sqlite3.connect(path)) as db, db:
-        db.execute(
-            "CREATE TABLE IF NOT EXISTS ingress "
-            "(key TEXT PRIMARY KEY, source TEXT NOT NULL, accepted_at REAL NOT NULL)"
-        )
-        db.execute("CREATE INDEX IF NOT EXISTS ingress_window ON ingress(source, accepted_at)")
-        db.execute("BEGIN IMMEDIATE")
-        if db.execute("SELECT 1 FROM ingress WHERE key = ?", (key,)).fetchone():
-            return False
-        # Record with accepted_at=0.0 so suppressed noise never consumes the hourly source quota.
-        db.execute("INSERT INTO ingress VALUES (?, ?, ?)", (key, source, 0.0))
-    return True
+    key = _external_dedupe_key(source, dedupe_key)
+    return store.events.record_suppressed(
+        source=source,
+        dedupe_key=key,
+        topic=f"{source}.suppressed",
+        subscriber="dot",
+    )
 
 
 async def record_suppressed_external_event(
@@ -186,7 +175,7 @@ async def record_suppressed_external_event(
     dedupe_key: str,
     service: DotService | None = None,
 ) -> bool:
-    """Persist a suppressed external event key in Dot's ingress ledger without adding an inbox item."""
+    """Persist a suppressed external event key in HubEventStream without adding an inbox item."""
     if service is None:
         from . import get_dot_service
 
@@ -197,14 +186,10 @@ async def record_suppressed_external_event(
 def _has_ingress_receipt(store: DotStore, source: str, dedupe_key: str) -> bool:
     if not source or not dedupe_key:
         return False
-    path = store.home / "index.sqlite.events"
-    if not path.exists():
-        return False
-    key = "external:" + hashlib.sha256(f"{source}\0{dedupe_key}".encode()).hexdigest()
+    key = _external_dedupe_key(source, dedupe_key)
     try:
-        with closing(sqlite3.connect(path)) as db:
-            return bool(db.execute("SELECT 1 FROM ingress WHERE key = ?", (key,)).fetchone())
-    except sqlite3.Error:
+        return store.events.has_receipt(key)
+    except OSError:
         return False
 
 
@@ -213,7 +198,7 @@ async def has_external_event_receipt(
     dedupe_key: str,
     service: DotService | None = None,
 ) -> bool:
-    """Return True if ``dedupe_key`` is already recorded in Dot's durable ingress ledger."""
+    """Return True if ``dedupe_key`` is already recorded in HubEventStream."""
     if service is None:
         from . import get_dot_service
 

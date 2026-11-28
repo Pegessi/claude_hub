@@ -1,6 +1,7 @@
 """Background realtime triage: provider resolution, lifecycle and passive delivery."""
 
 import asyncio
+import shutil
 from pathlib import Path
 from typing import Literal
 from unittest.mock import AsyncMock
@@ -87,10 +88,10 @@ async def test_unavailable_default_falls_back_but_explicit_model_fails(
     monkeypatch.setattr(
         agent, "discover_maso_service", AsyncMock(side_effect=RuntimeError("offline"))
     )
-    monkeypatch.setattr(agent.shutil, "which", lambda name: name if name == "codex" else None)
+    monkeypatch.setattr(shutil, "which", lambda name: name if name == "codex" else None)
     result = await agent.resolve_realtime_agent(FeishuRealtimeEventConfig())
     assert result.provider == AgentType.CODEX
-    assert result.env == {"CODEX_REASONING_EFFORT": "high"}
+    assert result.env == {}  # Shared fallback uses the provider default effort.
     with pytest.raises(RuntimeError, match="offline"):
         await agent.resolve_realtime_agent(FeishuRealtimeEventConfig(model="chosen-model"))
 
@@ -480,3 +481,32 @@ async def test_image_attachment_reaches_the_investigation_session(
     )
     assert turn.call_args_list[0].kwargs["attachments"] == [image]
     assert turn.call_args_list[0].args[0] is turn.call_args_list[1].args[0]
+
+
+@pytest.mark.asyncio
+async def test_realtime_automatic_uses_shared_lightweight_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = (
+        AgentType.CODEX,
+        "gpt-5.4",
+        "high",
+        {"CODEX_MODEL": "gpt-5.4", "CODEX_REASONING_EFFORT": "high"},
+    )
+    resolve = AsyncMock(return_value=target)
+    monkeypatch.setattr(agent, "resolve_priority_target", resolve)
+    monkeypatch.setattr(agent, "local_setting", lambda _name, default="": default)
+    result = await agent.resolve_realtime_agent(FeishuRealtimeEventConfig())
+    assert (result.provider, result.model, result.reasoning_effort, result.env) == target
+    assert resolve.await_args is not None and resolve.await_args.args == ("lightweight",)
+
+
+@pytest.mark.asyncio
+async def test_realtime_pin_does_not_resolve_priorities(
+    monkeypatch: pytest.MonkeyPatch, live_catalog: None
+) -> None:
+    resolve = AsyncMock()
+    monkeypatch.setattr(agent, "resolve_priority_target", resolve)
+    result = await agent.resolve_realtime_agent(FeishuRealtimeEventConfig(model="large-model"))
+    assert result.env["MASO_MODEL"] == "large-model_reasoning_high"
+    resolve.assert_not_awaited()

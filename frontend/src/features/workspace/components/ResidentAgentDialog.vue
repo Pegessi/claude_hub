@@ -154,6 +154,7 @@
           v-model:env-preset="workspaceForm.resident_env_preset"
           v-model:env-text="workspaceForm.resident_env_text"
           :exclude-types="['traex']"
+          :show-model-selector="workspaceForm.resident_agent_target === 'local'"
           variant="modal"
           :disabled="!workspaceForm.resident_agent_enabled"
         />

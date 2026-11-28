@@ -1470,6 +1470,18 @@ async def test_shared_subagent_priority_defaults_and_explicit_overrides(
 ) -> None:
     from claude_hub.models.goal_run import SubagentModelPreference
     from claude_hub.services import cross_review_settings, cross_reviewer
+    from claude_hub.services.agent_stream import native
+
+    monkeypatch.setattr(
+        native,
+        "native_provider_binary_available",
+        lambda provider: provider
+        in {
+            AgentType.CODEX,
+            AgentType.CLAUDE,
+            AgentType.CURSOR,
+        },
+    )
 
     chats, service, client, tmp_path = env
     monkeypatch.setattr(cross_review_settings, "resolve_runtime_home", lambda: tmp_path)
@@ -1661,7 +1673,7 @@ async def test_shared_subagent_priority_defaults_and_explicit_overrides(
 
     # 5d: When all automatic fallback providers are authoritatively over/not_configured,
     # omitted-provider delegation returns 503 instead of resurrecting an unusable provider,
-    # while an explicit caller agent_type still runs (R3).
+    # Explicit selection bypasses reserve protection, but not a hard quota limit.
     async def fake_quota_all_ineligible():
         return {
             "codex": ProviderQuota(
@@ -1711,8 +1723,8 @@ async def test_shared_subagent_priority_defaults_and_explicit_overrides(
             "keep": True,
         },
     )
-    assert explicit_when_over_resp.status_code == 201, explicit_when_over_resp.text
-    assert service.get(explicit_when_over_resp.json()["subagent_id"]).agent_type == AgentType.CODEX
+    assert explicit_when_over_resp.status_code == 503, explicit_when_over_resp.text
+    assert "quota-exhausted" in explicit_when_over_resp.json()["detail"]
 
 
 async def test_integrated_saved_settings_to_cli_delegation_and_cross_review(

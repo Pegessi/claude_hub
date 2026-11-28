@@ -26,6 +26,7 @@ class AgentReportCreate(BaseModel):
     message: str
     message_en: Optional[str] = None
     message_zh: Optional[str] = None
+    summary_zh: Optional[str] = None
     task_id: Optional[str] = None
     # Idempotency key for report intake. When provided, a second report with
     # the same call_id (and identical payload fingerprint) returns the
@@ -96,6 +97,7 @@ class AgentReport(BaseModel):
     message: str
     message_en: Optional[str] = None
     message_zh: Optional[str] = None
+    summary_zh: Optional[str] = None
     changed_files: List[str] = Field(default_factory=list)
     validation: Optional[str] = None
     risks: Optional[str] = None

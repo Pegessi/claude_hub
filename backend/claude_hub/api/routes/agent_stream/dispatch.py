@@ -236,14 +236,14 @@ def _is_background_turn(
         if bool(tailer_meta.get("yields_to_user")):
             return True, is_dot_tab and (
                 service.is_system_schedule(tailer_meta.get("scheduled_task_id"))
-                or origin in {"wake", "tidy"}
+                or origin in {"event_wake", "wake", "tidy", "patrol"}
             )
         if origin in {"web", "feishu", "hub_message"}:
             return False, False
-        if origin in {"scheduled_task", "wake", "tidy"}:
+        if origin in {"scheduled_task", "event_wake", "wake", "tidy", "patrol"}:
             return True, is_dot_tab and (
                 service.is_system_schedule(tailer_meta.get("scheduled_task_id"))
-                or origin in {"wake", "tidy"}
+                or origin in {"event_wake", "wake", "tidy", "patrol"}
             )
 
     runs = [
@@ -279,9 +279,13 @@ def _is_background_turn(
                 if (
                     item.scheduled_run_id is not None
                     or item.actor == "scheduler"
-                    or meta.get("origin") in {"scheduled_task", "wake", "tidy"}
+                    or meta.get("origin")
+                    in {"scheduled_task", "event_wake", "wake", "tidy", "patrol"}
                 ):
-                    return True, is_dot_tab and service.is_system_schedule(item.scheduled_task_id)
+                    return True, is_dot_tab and (
+                        service.is_system_schedule(item.scheduled_task_id)
+                        or meta.get("origin") in {"event_wake", "wake", "tidy", "patrol"}
+                    )
                 return False, False
     except Exception:
         pass

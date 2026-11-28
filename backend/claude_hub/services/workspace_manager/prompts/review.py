@@ -282,6 +282,14 @@ class _ReviewPromptsMixin(_AssignmentPromptsMixin):
             workspace_id=workspace.id,
             role="review",
         )
+        from claude_hub.services.dot.context import recall_worker_preferences
+
+        reviewer_pref_block = recall_worker_preferences(
+            workspace.id,
+            workspace.name,
+            f"{task.title}\n{task.prompt}\n{trigger_report.message}",
+            writable=False,
+        )
         return (
             "Review workspace task.\n\n"
             f"Workspace: {workspace.name}; Task ID: {task.id}\n"
@@ -299,6 +307,7 @@ class _ReviewPromptsMixin(_AssignmentPromptsMixin):
             f"{self._review_profile_prompt_block(profiles)}"
             f"{self._review_guidance_block(workspace, trigger_report)}"
             f"{lesson_context_block}"
+            f"{reviewer_pref_block}"
             f"{self._review_workflow_block(task, trigger_report)}"
             "Final report format: keep the message SHORT (<=12 lines total). Detailed "
             "evidence goes in structured fields (validation/risks/acceptance_check/"

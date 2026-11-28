@@ -101,7 +101,7 @@ class DotService(DotWorkService):
             not long_running,
             f"open > 3 days: {', '.join(map(str, long_running)) or 'none'}",
         )
-        unread = len(self.store.list_inbox())
+        unread = len(self.visible_inbox())
         check("inbox", unread <= 5, f"{unread} unread event(s)")
         pending = len(self.store.pending_reviews())
         check("reviews", pending <= 3, f"{pending} returned task(s) waiting for a verdict")
@@ -172,7 +172,7 @@ class DotService(DotWorkService):
             "cards": counts,
             "focus": len(self.store.list_focus()) if set_up else 0,
             "open_work": len(self.store.list_work()) if set_up else 0,
-            "unread_events": len(self.store.list_inbox()) if set_up else 0,
+            "unread_events": len(self.visible_inbox()) if set_up else 0,
             "pending_reviews": len(self.store.pending_reviews()) if set_up else 0,
             "wake_schedule_id": state.get("wake_schedule_id"),
             "tidy_schedule_id": state.get("tidy_schedule_id"),

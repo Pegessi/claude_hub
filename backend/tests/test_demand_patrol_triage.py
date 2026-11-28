@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,20 @@ from claude_hub.services.demand_patrol.feishu_triage import (
 from claude_hub.services.demand_patrol.models import (
     DEFAULT_PATROL_WORKSPACE_ID,
 )
+
+
+@pytest.fixture(autouse=True)
+def read_only_mode(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream
+
+    mode = AsyncMock()
+    monkeypatch.setattr(
+        agent_stream, "get_managed_tailer_manager", lambda: SimpleNamespace(set_mode=mode)
+    )
+    return mode
+
 
 NOW = datetime(2026, 11, 14, 3, 0, tzinfo=timezone.utc)
 
@@ -351,7 +366,7 @@ async def test_workspace_chat_adapter_falls_back_workspace_and_cancellation_arch
         AsyncMock(side_effect=triage_module.MasoServiceUnavailable("absent")),
     )
     monkeypatch.setattr(
-        triage_module.shutil,
+        shutil,
         "which",
         lambda value: "/fake/codex" if value == "codex" else None,
     )
@@ -444,7 +459,7 @@ async def test_rc5_rc6_maso_effort_model_discovery_and_prompt_metadata(
     assert '"reply_to": "om_parent_456"' in captured_prompts[0]
 
 
-async def test_patrol_keeps_original_fallback_when_configured_model_unavailable(
+async def test_patrol_uses_shared_fallback_when_configured_model_unavailable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from claude_hub.services.agent_stream.maso_http import _model_options
@@ -452,7 +467,7 @@ async def test_patrol_keeps_original_fallback_when_configured_model_unavailable(
     wm = FakeWorkspaceManager()
     monkeypatch.setattr(triage_module, "workspace_manager", wm)
     monkeypatch.setenv("CLAUDE_HUB_PATROL_MODEL", "preferred_reasoning_high")
-    models = _model_options([{"key": "alternative_reasoning_high"}])
+    models = _model_options([{"key": "model-flash_reasoning_high"}])
     monkeypatch.setattr(
         triage_module,
         "discover_maso_service",
@@ -464,7 +479,8 @@ async def test_patrol_keeps_original_fallback_when_configured_model_unavailable(
 
     monkeypatch.setattr(triage_module, "_run_workspace_triage_turn", fake_run_turn)
     await diagnose_message(candidate_for_adapter())
-    assert wm.ensure_calls[0][1].agent_type == AgentType.CODEX
+    assert wm.ensure_calls[0][1].agent_type == AgentType.MASO
+    assert wm.ensure_calls[0][1].env["MASO_MODEL"] == "model-flash_reasoning_high"
 
 
 async def test_failed_turn_and_archive_quarantine_then_recover_without_duplicate_session(
@@ -477,7 +493,7 @@ async def test_failed_turn_and_archive_quarantine_then_recover_without_duplicate
         "discover_maso_service",
         AsyncMock(side_effect=triage_module.MasoServiceUnavailable("absent")),
     )
-    monkeypatch.setattr(triage_module.shutil, "which", lambda name: "/fake/codex")
+    monkeypatch.setattr(shutil, "which", lambda name: "/fake/codex")
     monkeypatch.setattr(triage_module, "fence_session_stream", AsyncMock(return_value=True))
     original_archive = wm.archive_session
     archive = AsyncMock(side_effect=RuntimeError("archive temporarily unavailable"))
@@ -505,3 +521,36 @@ async def test_failed_turn_and_archive_quarantine_then_recover_without_duplicate
     assert await diagnose_message(candidate) == diagnosis()
     assert len(wm.ensure_calls) == 2
     assert all(session.archived for session in wm.sessions.values())
+
+
+@pytest.mark.parametrize("require_read_only", [False, True])
+async def test_patrol_uses_lightweight_priority_for_both_adapters(
+    monkeypatch: pytest.MonkeyPatch, require_read_only: bool
+) -> None:
+    env = {"MASO_MODEL": "model-flash_reasoning_high", "MASO_BASE_URL": "http://localhost:9000"}
+    resolver = AsyncMock(return_value=(AgentType.MASO, env["MASO_MODEL"], None, env))
+    monkeypatch.setattr(triage_module, "resolve_priority_target", resolver)
+    monkeypatch.setattr(triage_module, "local_setting", lambda _name, default="": default)
+    assert await triage_module.patrol_provider_env(require_read_only=require_read_only) == (
+        AgentType.MASO,
+        env,
+    )
+    resolver.assert_awaited_once_with("lightweight", maso_probe=triage_module.discover_maso_service)
+
+
+async def test_patrol_cli_mode_failure_never_dispatches_a_prompt(
+    monkeypatch: pytest.MonkeyPatch, read_only_mode: AsyncMock
+) -> None:
+    manager = FakeWorkspaceManager()
+    monkeypatch.setattr(triage_module, "workspace_manager", manager)
+    monkeypatch.setattr(
+        triage_module, "patrol_provider_env", AsyncMock(return_value=(AgentType.CODEX, {}))
+    )
+    turn = AsyncMock()
+    monkeypatch.setattr(triage_module, "_run_workspace_triage_turn", turn)
+    read_only_mode.side_effect = ValueError("unsupported Plan")
+    with pytest.raises(ValueError, match="unsupported Plan"):
+        await diagnose_message(candidate_for_adapter())
+    turn.assert_not_awaited()
+    assert not manager.ensure_calls[0][1].solo_mode
+    assert manager.archived == [(DEFAULT_PATROL_WORKSPACE_ID, "patrol-session-1")]

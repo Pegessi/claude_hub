@@ -106,6 +106,9 @@ class Card:
     links: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     source: str = ""
+    scope: str = "contextual"
+    shared_with_workers: bool = False
+    superseded_by: str = ""
     created: str = ""
     updated: str = ""
     archived: bool = False
@@ -122,6 +125,9 @@ class Card:
             "links": self.links,
             "files": self.files,
             "source": self.source,
+            "scope": self.scope,
+            "shared_with_workers": self.shared_with_workers,
+            "superseded_by": self.superseded_by,
             "created": self.created,
             "updated": self.updated,
             "archived": self.archived,
@@ -143,6 +149,9 @@ class Card:
             "links": self.links,
             "files": self.files,
             "source": self.source,
+            "scope": self.scope,
+            "shared_with_workers": self.shared_with_workers,
+            "superseded_by": self.superseded_by,
             "created": self.created,
             "updated": self.updated,
             "archived": self.archived,
@@ -217,6 +226,9 @@ def parse_card(text: str, path: Optional[Path] = None) -> Optional[Card]:
         importance = int(meta.get("importance", 2))
     except (TypeError, ValueError, OverflowError):
         importance = 2
+    raw_scope = str(meta.get("scope") or "").strip()
+    if raw_scope not in ("always", "contextual") and not raw_scope.startswith("workspace:"):
+        raw_scope = "contextual"
     return Card(
         id=str(meta.get("id") or fallback_id),
         kind=kind if kind in CARD_KINDS else "knowledge",
@@ -228,6 +240,9 @@ def parse_card(text: str, path: Optional[Path] = None) -> Optional[Card]:
         links=_as_str_list(meta.get("links")),
         files=_as_str_list(meta.get("files")),
         source=str(meta.get("source") or ""),
+        scope=raw_scope,
+        shared_with_workers=meta.get("shared_with_workers") in (True, "true", "yes", 1),
+        superseded_by=str(meta.get("superseded_by") or "").strip(),
         created=str(meta.get("created") or ""),
         updated=str(meta.get("updated") or ""),
         archived=meta.get("archived") in (True, "true", "yes", 1),

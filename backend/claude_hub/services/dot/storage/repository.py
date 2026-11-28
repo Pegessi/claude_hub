@@ -110,7 +110,6 @@ class DotRepository(ABC):
             for name, empty in (
                 ("focus.json", []),
                 ("work.json", []),
-                ("inbox.json", []),
                 ("lessons.json", []),
                 ("state.json", {}),
             ):
@@ -314,6 +313,11 @@ class DotRepository(ABC):
         self.ensure()
         if card.kind not in CARD_KINDS:
             raise ValueError(f"kind must be one of {', '.join(CARD_KINDS)}")
+        card.scope = (card.scope or "contextual").strip()
+        if card.scope not in ("always", "contextual") and not (
+            card.scope.startswith("workspace:") and len(card.scope) > len("workspace:")
+        ):
+            raise ValueError("scope must be 'always', 'contextual', or 'workspace:<id>'")
         card.title = card.title.strip()
         if not card.title:
             raise ValueError("title is required")
@@ -339,6 +343,15 @@ class DotRepository(ABC):
                 old_path.unlink(missing_ok=True)
             card.path = path
             return card
+
+    def supersede_card(self, old_card_id: str, new_card_id: str) -> Optional[Card]:
+        """Mark ``old_card_id`` archived and superseded by ``new_card_id``."""
+        old = self.get_card(old_card_id)
+        if old is None:
+            return None
+        old.archived = True
+        old.superseded_by = new_card_id
+        return self.save_card(old)
 
     def archive_card(self, card_id: str) -> Optional[Card]:
         card = self.get_card(card_id)

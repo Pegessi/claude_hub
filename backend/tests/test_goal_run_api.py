@@ -924,19 +924,22 @@ def test_cross_review_settings_api(goal_client, monkeypatch, tmp_path):
     assert providers["claude"]["effort_options"] == []
     support = {item["provider"]: item["supports_effort"] for item in response.json()["providers"]}
     assert support == {
-        "maso": False,
+        "maso": True,
         "codex": True,
         "claude": False,
-        "cursor": False,
+        "cursor": True,
         "traex": True,
+        "antigravity": False,
     }
     assert settings == {
         "preferred_candidates": [],
+        "lightweight_candidates": [],
+        "quota_reserve_percent": 15,
         "push_remote_branch": False,
         "default_preset": "cross_review_slim",
     }
     settings["preferred_candidates"] = [
-        {"provider": "codex", "model": "reviewer-alpha", "effort": "high"}
+        {"provider": "codex", "model": "model-alpha", "effort": "high"}
     ]
     settings["push_remote_branch"] = True
     assert goal_client.put("/api/subagents/settings", json=settings).status_code == 200
@@ -945,21 +948,27 @@ def test_cross_review_settings_api(goal_client, monkeypatch, tmp_path):
     legacy_payload = {
         "default_preset": "readonly_brief",
         "review_mode": "dual",
-        "preferred_candidates": [{"provider": "claude", "model": "opus", "effort": None}],
+        "preferred_candidates": [
+            {"provider": "claude", "model": "claude-sonnet-4-6", "effort": None}
+        ],
         "push_remote_branch": True,
     }
     res = goal_client.put("/api/goals/cross-review-settings", json=legacy_payload)
     assert res.status_code == 200
     assert res.json()["settings"] == {
-        "preferred_candidates": [{"provider": "claude", "model": "opus", "effort": None}],
+        "preferred_candidates": [
+            {"provider": "claude", "model": "claude-sonnet-4-6", "effort": None}
+        ],
+        "lightweight_candidates": [],
+        "quota_reserve_percent": 15,
         "push_remote_branch": False,
         "default_preset": "readonly_brief",
     }
     # Narrow PATCH updates push_remote_branch / default_preset without overwriting preferred_candidates (R2),
     # and a push-only PATCH against saved readonly_brief preserves readonly_brief / push_remote_branch=False (S1).
     two_candidates = [
-        {"provider": "codex", "model": "reviewer-alpha", "effort": "ultra"},
-        {"provider": "claude", "model": "opus", "effort": None},
+        {"provider": "codex", "model": "model-alpha", "effort": "ultra"},
+        {"provider": "claude", "model": "claude-sonnet-4-6", "effort": None},
     ]
     assert (
         goal_client.put(
@@ -979,16 +988,22 @@ def test_cross_review_settings_api(goal_client, monkeypatch, tmp_path):
     assert stale_push_patch.status_code == 200
     assert stale_push_patch.json()["settings"] == {
         "preferred_candidates": two_candidates,
+        "lightweight_candidates": [],
+        "quota_reserve_percent": 15,
         "push_remote_branch": False,
         "default_preset": "readonly_brief",
     }
     assert goal_client.get("/api/subagents/settings").json()["settings"] == {
         "preferred_candidates": two_candidates,
+        "lightweight_candidates": [],
+        "quota_reserve_percent": 15,
         "push_remote_branch": False,
         "default_preset": "readonly_brief",
     }
     assert cross_review_settings.read_subagent_settings().model_dump(mode="json") == {
         "preferred_candidates": two_candidates,
+        "lightweight_candidates": [],
+        "quota_reserve_percent": 15,
         "push_remote_branch": False,
         "default_preset": "readonly_brief",
     }
@@ -999,6 +1014,8 @@ def test_cross_review_settings_api(goal_client, monkeypatch, tmp_path):
     assert patched_mode.status_code == 200
     assert patched_mode.json()["settings"] == {
         "preferred_candidates": two_candidates,
+        "lightweight_candidates": [],
+        "quota_reserve_percent": 15,
         "push_remote_branch": False,
         "default_preset": "cross_review_slim",
     }
@@ -1009,6 +1026,191 @@ def test_cross_review_settings_api(goal_client, monkeypatch, tmp_path):
     assert patched_push.status_code == 200
     assert patched_push.json()["settings"] == {
         "preferred_candidates": two_candidates,
+        "lightweight_candidates": [],
+        "quota_reserve_percent": 15,
         "push_remote_branch": True,
         "default_preset": "cross_review_slim",
     }
+
+
+def test_model_catalog_preserves_live_efforts_and_quota(goal_client, monkeypatch, tmp_path):
+    from claude_hub.models import ProviderQuota, QuotaLimit, StreamModelOption
+    from claude_hub.services import cross_review_settings
+    from claude_hub.services.agent_stream import native
+    from claude_hub.services.agent_stream.providers.contracts import ModelCatalog
+
+    monkeypatch.setattr(cross_review_settings, "resolve_runtime_home", lambda: tmp_path)
+    monkeypatch.setenv("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS", "1")
+    settings = cross_review_settings.SubagentPrioritySettings(
+        quota_reserve_percent=25,
+        lightweight_candidates=[{"provider": "maso", "model": "model-flash", "effort": "high"}],
+    )
+    cross_review_settings.write_subagent_settings(settings)
+
+    def option(model_id, variant):
+        return StreamModelOption.model_validate(
+            {
+                "id": model_id,
+                "label": "Model Alpha",
+                "description": "Live catalog entry",
+                "provider_model_id": model_id,
+                "default_reasoning_effort": "high",
+                "supported_reasoning_efforts": [
+                    {"id": "high", "label": "High", "provider_model_id": variant}
+                ],
+            }
+        )
+
+    options = {
+        "maso": option("model-alpha", "model-alpha_reasoning_high"),
+        "cursor": option("model-beta", "model-beta-high"),
+        "codex": option("gpt-5.4", None),
+    }
+    codex_envs = []
+
+    async def discover(env):
+        return "http://127.0.0.1:9999", [options["maso"]], "model-alpha"
+
+    def codex_catalog(env):
+        codex_envs.append(env)
+        return [options["codex"]]
+
+    async def cli_catalog(provider):
+        return ModelCatalog([options[provider]] if provider in options else [])
+
+    async def quotas():
+        return {
+            "maso": ProviderQuota(
+                provider="maso",
+                available=True,
+                state="within",
+                enforcing=True,
+                limits=[
+                    QuotaLimit(
+                        scope="endpoint-1",
+                        label="model-alpha",
+                        state="within",
+                        used_percent=26,
+                        remaining_percent=74,
+                        resets_at="2026-01-01T00:00:00Z",
+                    )
+                ],
+            ),
+            "codex": ProviderQuota(
+                provider="codex", available=True, state="near", stale=True, enforcing=True
+            ),
+        }
+
+    monkeypatch.setattr(goal_api, "discover_maso_service", discover)
+    monkeypatch.setattr(goal_api, "read_cached_quota_map", quotas)
+    monkeypatch.setattr(native, "_codex_model_options", codex_catalog)
+    monkeypatch.setattr(native, "model_catalog_for", cli_catalog)
+    response = goal_client.get("/api/models/catalog")
+    assert response.status_code == 200
+    payload = response.json()
+    assert set(payload) == {"providers", "quota_reserve_percent"}
+    assert payload["quota_reserve_percent"] == 25
+    assert codex_envs == [{}]
+    providers = {item["provider"]: item for item in payload["providers"]}
+    assert list(providers) == ["maso", "codex", "claude", "cursor", "traex", "antigravity"]
+    for provider, model_option in options.items():
+        entry = providers[provider]
+        assert entry["models"] == [model_option.id]
+        assert entry["model_options"] == [model_option.model_dump(mode="json")]
+        assert entry["supports_effort"] is True
+        assert "high" in entry["effort_options"]
+    assert providers["maso"]["effort_mode"] == "model_variants"
+    assert providers["cursor"]["effort_mode"] == "model_id_suffix"
+    assert providers["codex"]["effort_mode"] == "env_key"
+    assert providers["maso"]["model_env_key"] == "MASO_MODEL"
+    assert providers["cursor"]["model_env_key"] == "CURSOR_MODEL"
+    assert providers["maso"]["effort_env_key"] is None
+    assert providers["codex"]["effort_env_key"] == "CODEX_REASONING_EFFORT"
+    assert providers["maso"]["quota_summary"] == {
+        "state": "within",
+        "available": True,
+        "stale": False,
+        "enforcing": True,
+        "limits": [
+            {
+                "scope": "endpoint-1",
+                "label": "model-alpha",
+                "state": "within",
+                "used_percent": 26,
+                "remaining_percent": 74,
+                "used": 26,
+                "remaining": 74,
+                "resets_at": "2026-01-01T00:00:00Z",
+            }
+        ],
+    }
+    assert providers["traex"]["quota_summary"] == providers["codex"]["quota_summary"]
+    assert providers["codex"]["quota_summary"]["stale"] is True
+    assert providers["claude"]["quota_summary"] == {
+        "state": "unknown",
+        "available": False,
+        "stale": False,
+        "enforcing": None,
+        "limits": [],
+    }
+    for url in ("/api/subagents/settings", "/api/goals/cross-review-settings"):
+        assert goal_client.get(url).json()["providers"] == payload["providers"]
+    patched = goal_client.patch("/api/subagents/settings", json={"push_remote_branch": True})
+    assert patched.status_code == 200
+    assert patched.json()["settings"]["quota_reserve_percent"] == 25
+    assert patched.json()["settings"]["lightweight_candidates"] == [
+        {"provider": "maso", "model": "model-flash", "effort": "high"}
+    ]
+
+
+@pytest.mark.parametrize("probe_enabled", [False, True])
+def test_model_catalog_has_safe_offline_fallbacks(
+    goal_client, monkeypatch, tmp_path, probe_enabled
+):
+    from claude_hub.models import StreamModelOption
+    from claude_hub.services import cross_review_settings
+    from claude_hub.services.agent_stream import native
+
+    monkeypatch.setattr(cross_review_settings, "resolve_runtime_home", lambda: tmp_path)
+    monkeypatch.setenv(
+        "CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS", "1" if probe_enabled else "0"
+    )
+    calls = []
+
+    def fallback(provider):
+        ids = ["model-alpha", "model-alpha-high"] if provider == "cursor" else ["model-alpha"]
+        return [StreamModelOption(id=model, label=model) for model in ids]
+
+    def unavailable(*args):
+        calls.append(args)
+        raise TimeoutError("Catalog unavailable")
+
+    async def unavailable_async(*args):
+        unavailable(*args)
+
+    async def empty_quotas():
+        return {}
+
+    monkeypatch.setattr(goal_api, "read_cached_quota_map", empty_quotas)
+
+    monkeypatch.setattr(native, "_static_options", fallback)
+    monkeypatch.setattr(native, "_codex_model_options", unavailable)
+    monkeypatch.setattr(native, "model_catalog_for", unavailable_async)
+    monkeypatch.setattr(goal_api, "discover_maso_service", unavailable_async)
+    response = goal_client.get("/api/models/catalog")
+    assert response.status_code == 200
+    assert bool(calls) is probe_enabled
+    assert response.json()["quota_reserve_percent"] == 15
+    providers = {item["provider"]: item for item in response.json()["providers"]}
+    for entry in providers.values():
+        assert entry["models"]
+        assert [item["id"] for item in entry["model_options"]] == entry["models"]
+    assert providers["cursor"]["effort_options"] == ["high", "medium"]
+    assert any(
+        option["supported_reasoning_efforts"]
+        and option["supported_reasoning_efforts"][0]["provider_model_id"] == "model-alpha-high"
+        for option in providers["cursor"]["model_options"]
+    )
+    assert providers["antigravity"]["supports_effort"] is False
+    assert providers["antigravity"]["effort_mode"] == "none"
+    assert providers["antigravity"]["effort_options"] == []

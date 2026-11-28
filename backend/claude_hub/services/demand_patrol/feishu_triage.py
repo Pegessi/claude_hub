@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -20,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from claude_hub.models import (
     AgentType,
+    ChatMode,
     EnsureWorkspaceAgentRequest,
     ExecutionTarget,
     ManagedSession,
@@ -29,9 +29,8 @@ from claude_hub.models import (
 )
 from claude_hub.services import managed_chat
 from claude_hub.services.agent_stream.maso_http import MasoServiceUnavailable
-from claude_hub.services.agent_stream.providers.spec import all_specs
 from claude_hub.services.agent_stream.tailer import fence_session_stream
-from claude_hub.services.cross_reviewer import _advertised_model_ids
+from claude_hub.services.cross_reviewer import _advertised_model_ids, resolve_priority_target
 from claude_hub.services.demand_patrol.commands import (
     CommandError,
     extract_cli_error_detail,
@@ -78,11 +77,6 @@ def _private_items(name: str) -> frozenset[str]:
     )
 
 
-_MODEL_ENV_KEYS = {
-    agent_type: spec.model_env_key
-    for agent_type, spec in all_specs().items()
-    if spec.model_env_key is not None
-}
 _AUTOMATED_FALLBACK_NAME_PATTERNS = re.compile(
     r"^(?:"
     r"[\w\s\u4e00-\u9fff·._-]{0,30}(?:小助手|机器人|助手|通知|提醒)"
@@ -732,45 +726,27 @@ def _find_retained_patrol_session(workspace_id: str, title: str) -> ManagedSessi
 async def patrol_provider_env(
     *, require_read_only: bool = False
 ) -> tuple[AgentType, dict[str, str]]:
-    """Select a provider the caller can use with the requested permissions."""
-    if require_read_only:
-        # The daily adapter requires a successful Codex Plan-mode transition
-        # before it submits any prompt. MASO has no equivalent Hub mode.
-        if not shutil.which("codex"):
-            raise CommandError("No provider with a read-only patrol mode is installed")
-        return AgentType.CODEX, {"CODEX_REASONING_EFFORT": "low"}
-    agent_type, model, env = AgentType.CODEX, None, {}
-    try:
-        base_url, models, _ = await discover_maso_service(
-            {"MASO_BASE_URL": os.environ["MASO_BASE_URL"]}
-            if os.environ.get("MASO_BASE_URL")
-            else {}
-        )
-        preferred = local_setting("CLAUDE_HUB_PATROL_MODEL", "").strip()
-        advertised = sorted(_advertised_model_ids(models))
-        selected = (
-            (preferred if preferred in advertised else None)
-            if preferred
-            else next((name for name in advertised if name.endswith("_reasoning_high")), None)
-        )
-        if selected:
-            agent_type, model, env = (
-                AgentType.MASO,
-                selected,
-                {"MASO_BASE_URL": base_url},
+    """Use shared lightweight priorities, preserving an explicit local model pin.
+
+    Read-only callers must set Plan mode for CLI providers or enforce the MASO
+    read-only prompt/approval contract, as the daily digest adapter does.
+    """
+    preferred = local_setting("CLAUDE_HUB_PATROL_MODEL", "").strip()
+    if preferred:
+        try:
+            base_url, models, _ = await discover_maso_service(
+                {"MASO_BASE_URL": os.environ["MASO_BASE_URL"]}
+                if os.environ.get("MASO_BASE_URL")
+                else {}
             )
-    except MasoServiceUnavailable:
-        pass
-    if agent_type != AgentType.MASO:
-        if shutil.which("codex"):
-            agent_type = AgentType.CODEX
-        elif shutil.which("claude"):
-            agent_type = AgentType.CLAUDE
-        else:
-            raise CommandError("No supported read-only diagnosis provider is available")
-    launch_env = dict(env)
-    if model and agent_type in _MODEL_ENV_KEYS:
-        launch_env[_MODEL_ENV_KEYS[agent_type]] = model.strip()
+            if preferred in _advertised_model_ids(models):
+                return AgentType.MASO, {"MASO_BASE_URL": base_url, "MASO_MODEL": preferred}
+        except MasoServiceUnavailable:
+            pass
+    target = await resolve_priority_target("lightweight", maso_probe=discover_maso_service)
+    if target is None:
+        raise CommandError("No supported read-only diagnosis provider is available")
+    agent_type, _model, _effort, launch_env = target
     return agent_type, launch_env
 
 
@@ -796,7 +772,7 @@ async def diagnose_message(
                 session_kind=SessionKind.CHAT,
                 role=WorkspaceSessionRole.WORKER,
                 title=session_title,
-                solo_mode=True,
+                solo_mode=(agent_type == AgentType.MASO),
                 reuse_existing=False,
                 ephemeral=True,
                 caller_owned_ephemeral=True,
@@ -813,6 +789,10 @@ async def diagnose_message(
         raise CommandError(f"Failed to provision patrol triage workspace session: {exc}") from exc
     primary_exc: BaseException | None = None
     try:
+        if agent_type != AgentType.MASO:
+            from claude_hub.api.agent_stream import get_managed_tailer_manager
+
+            await get_managed_tailer_manager().set_mode(session, ChatMode.PLAN.value)
         answer = await _run_workspace_triage_turn(
             session,
             _diagnosis_prompt(candidate),

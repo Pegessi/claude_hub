@@ -193,12 +193,12 @@ async def test_local_chat_agents_default_to_ephemeral_chat_and_isolated_worktree
 
     receipt = result["receipt_summary"]
     lines = receipt.splitlines()
-    assert len(lines) == 4 and [line[0] for line in lines] == ["①", "②", "③", "④"]
+    assert len(lines) == 3 and [line[0] for line in lines] == ["①", "②", "③"]
     assert "Summarize FA3" in lines[0]
-    assert "1) notes/fa3.md has 5 bullets" in lines[1] and "2) each bullet cites" in lines[1]
-    assert agent_type in lines[2] and "chat+ephemeral" in lines[2]
-    assert "worktree" in lines[2] and "fast local lane" in lines[2]
-    assert "Notify" in lines[3]
+    assert "1) notes/fa3.md has 5 bullets" in lines[0] and "2) each bullet cites" in lines[0]
+    assert agent_type in lines[1] and "chat+ephemeral" not in receipt
+    assert "worktree" in lines[1] and "fast local lane" in lines[1]
+    assert "Notify" in lines[2]
 
 
 @pytest.mark.asyncio
@@ -336,7 +336,7 @@ async def test_legacy_workspace_double_without_chat_provisioning_still_delegates
     assert not result["held"] and result["work"]["task_id"] == "task-1"
     assert started and started[0].target_session_id is None
     # The receipt is still built from the intended fast-lane configuration.
-    assert len(result["receipt_summary"].splitlines()) == 4
+    assert len(result["receipt_summary"].splitlines()) == 3
 
 
 def test_brief_and_wake_prompts_drop_the_blocking_ceremony() -> None:
@@ -348,4 +348,4 @@ def test_brief_and_wake_prompts_drop_the_blocking_ceremony() -> None:
     assert "dot review" not in WAKE_MESSAGE
     assert "awaiting_acceptance" in WAKE_MESSAGE
     assert "review_failed_not_resumed" in WAKE_MESSAGE
-    assert "4-line contract receipt" in TURN_RULES
+    assert "3-line contract receipt" in TURN_RULES

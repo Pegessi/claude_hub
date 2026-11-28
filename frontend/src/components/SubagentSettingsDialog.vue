@@ -29,33 +29,95 @@
             id="subagent-settings-subtitle"
             class="goal-dialog-subtitle"
           >
-            Shared default provider and model priority for normal subagent delegation (<code>claude-hub agent run</code>) and Cross-Review &amp; Slim. Explicit provider/model flags always override.
+            Two-tier global provider and model priority for Workspace tasks, <code>claude-hub agent run</code>, Cross-Review, and lightweight triage. Explicit flags always override.
           </p>
         </header>
 
         <div class="goal-dialog-body sa-body">
+          <!-- Tier switcher -->
+          <div
+            class="sa-tier-tabs"
+            role="tablist"
+            aria-label="Priority tiers"
+          >
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeTier === 'primary'"
+              :class="['sa-tier-tab', { 'sa-tier-tab--active': activeTier === 'primary' }]"
+              data-testid="sa-tier-primary"
+              @click="activeTier = 'primary'"
+            >
+              <span>Primary Tier</span>
+              <span class="sa-tier-count">{{ settings.preferred_candidates.length }}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              :aria-selected="activeTier === 'lightweight'"
+              :class="['sa-tier-tab', { 'sa-tier-tab--active': activeTier === 'lightweight' }]"
+              data-testid="sa-tier-lightweight"
+              @click="activeTier = 'lightweight'"
+            >
+              <span>Lightweight Tier</span>
+              <span class="sa-tier-count">{{ settings.lightweight_candidates.length }}</span>
+            </button>
+          </div>
+
+          <!-- Active tier queue + candidate builder -->
           <fieldset
             class="sa-section"
             :disabled="loading || saving || loadError"
           >
             <legend class="sa-section-title">
-              Default subagent priority
+              {{ activeTier === 'primary' ? 'Primary tier priority' : 'Lightweight tier priority' }}
             </legend>
             <p class="sa-note">
-              When an agent delegates without specifying a provider or runs Cross-Review, Hub tries these entries in order (skipping exhausted quota) before falling back to automatic heterogeneous routing.
+              <template v-if="activeTier === 'primary'">
+                Used for coding, deep analysis, Workspace tasks, <code>agent run</code>, and heterogeneous Cross-Review (picks the first different-family model). Channels exhausted or below reserve are skipped automatically.
+              </template>
+              <template v-else>
+                Used for Feishu realtime triage, quick read-only lookups, scouting Stage 1, and background lesson extraction. Falls back to the Primary tier when empty.
+              </template>
             </p>
 
             <div
-              v-if="settings.preferred_candidates.length"
+              v-if="activeCandidates.length"
               class="sa-candidate-list"
             >
               <div
-                v-for="(candidate, index) in settings.preferred_candidates"
-                :key="index"
-                class="candidate"
+                v-for="(candidate, index) in activeCandidates"
+                :key="`${activeTier}-${index}-${candidate.provider}-${candidate.model || ''}-${candidate.effort || ''}`"
+                :class="[
+                  'candidate',
+                  { 'candidate--skipped': candidateQuota(candidate).willAutoSkip },
+                ]"
               >
                 <span class="sa-candidate-rank">#{{ index + 1 }}</span>
-                <span class="sa-candidate-label">{{ formatCandidateLabel(candidate) }}</span>
+                <div class="sa-candidate-main">
+                  <div class="sa-candidate-identity">
+                    <span class="sa-provider-badge">{{ candidateProviderLabel(candidate) }}</span>
+                    <span class="sa-candidate-label">{{ candidateModelText(candidate) }}</span>
+                    <span
+                      v-if="candidateEffortText(candidate)"
+                      class="sa-effort-chip"
+                    >{{ candidateEffortText(candidate) }}</span>
+                  </div>
+                  <div class="sa-candidate-quota-row">
+                    <span
+                      v-if="candidateQuota(candidate).state !== 'unknown'"
+                      :class="['sa-quota-pill', `sa-quota-pill--${candidateQuota(candidate).tone}`]"
+                      :title="candidateQuota(candidate).tooltip"
+                      :data-testid="`sa-candidate-quota-${index}`"
+                    >
+                      {{ candidateQuota(candidate).label }}
+                    </span>
+                    <span
+                      v-if="candidateQuota(candidate).willAutoSkip"
+                      class="sa-skip-note"
+                    >Auto-skipped</span>
+                  </div>
+                </div>
                 <div class="sa-candidate-controls">
                   <button
                     type="button"
@@ -69,7 +131,7 @@
                   <button
                     type="button"
                     class="sa-icon-btn"
-                    :disabled="index === settings.preferred_candidates.length - 1"
+                    :disabled="index === activeCandidates.length - 1"
                     :aria-label="`Move subagent ${index + 1} down`"
                     @click="move(index, 1)"
                   >
@@ -90,16 +152,30 @@
               v-else
               class="sa-empty"
             >
-              No custom priority set — using automatic heterogeneous routing.
+              <template v-if="activeTier === 'primary'">
+                No custom primary priority set — using automatic heterogeneous routing.
+              </template>
+              <template v-else>
+                No lightweight models pinned — lightweight work falls back to the Primary tier.
+              </template>
             </p>
 
             <div class="sa-builder">
               <div class="sa-builder-row">
                 <div class="sa-field">
-                  <label
-                    class="sa-field-label"
-                    for="subagent-provider"
-                  >Provider</label>
+                  <div class="sa-field-head">
+                    <label
+                      class="sa-field-label"
+                      for="subagent-provider"
+                    >Provider</label>
+                    <span
+                      v-if="currentProviderQuota.state !== 'unknown'"
+                      :class="['sa-quota-pill', `sa-quota-pill--${currentProviderQuota.tone}`]"
+                      :title="currentProviderQuota.tooltip"
+                    >
+                      {{ currentProviderQuota.label }}
+                    </span>
+                  </div>
                   <select
                     id="subagent-provider"
                     v-model="provider"
@@ -129,11 +205,11 @@
                       Provider default
                     </option>
                     <option
-                      v-for="item in providerModels"
-                      :key="item"
-                      :value="item"
+                      v-for="opt in providerModelOptions"
+                      :key="opt.id"
+                      :value="opt.id"
                     >
-                      {{ item }}
+                      {{ formatModelOptionLabel(opt) }}
                     </option>
                     <option value="__custom__">
                       Custom model ID…
@@ -150,17 +226,17 @@
                     id="subagent-effort"
                     v-model="effort"
                     class="sa-control"
-                    :disabled="!supportsEffort"
+                    :disabled="!effortEnabled"
                   >
                     <option value="">
-                      Provider default
+                      {{ effortDefaultLabel }}
                     </option>
                     <option
-                      v-for="item in effortOptions"
-                      :key="item"
-                      :value="item"
+                      v-for="item in supportedEfforts"
+                      :key="item.id"
+                      :value="item.id"
                     >
-                      {{ formatEffortLabel(item) }}
+                      {{ item.label || effortLabel(item.id) }}
                     </option>
                   </select>
                 </div>
@@ -168,7 +244,7 @@
                 <button
                   type="button"
                   class="sa-btn sa-add-btn"
-                  :disabled="settings.preferred_candidates.length >= 8 || (selectedModelChoice === '__custom__' && !customModel.trim())"
+                  :disabled="activeCandidates.length >= MAX_TIER_CANDIDATES || (selectedModelChoice === '__custom__' && !customModel.trim())"
                   @click="add"
                 >
                   Add priority
@@ -190,6 +266,57 @@
                   maxlength="120"
                   placeholder="Enter provider model identifier…"
                 >
+              </div>
+
+              <p
+                v-if="effortHelperHint"
+                class="sa-builder-hint"
+              >
+                {{ effortHelperHint }}
+              </p>
+            </div>
+          </fieldset>
+
+          <!-- Quota Reserve Guard -->
+          <fieldset
+            class="sa-section sa-reserve-section"
+            :disabled="loading || saving || loadError"
+          >
+            <div class="sa-reserve-head">
+              <div class="sa-reserve-copy">
+                <label
+                  class="sa-section-title"
+                  for="subagent-quota-reserve"
+                >Quota Reserve Guard</label>
+                <p class="sa-note">
+                  Automatic routing skips channels whose remaining quota drops below this threshold so manual capacity stays protected.
+                </p>
+              </div>
+              <div class="sa-reserve-controls">
+                <input
+                  v-model.number="settings.quota_reserve_percent"
+                  type="range"
+                  class="sa-reserve-slider"
+                  :min="MIN_QUOTA_RESERVE_PERCENT"
+                  :max="MAX_QUOTA_RESERVE_PERCENT"
+                  step="5"
+                  aria-label="Quota reserve slider"
+                  data-testid="sa-quota-reserve-slider"
+                >
+                <div class="sa-reserve-input-wrap">
+                  <input
+                    id="subagent-quota-reserve"
+                    v-model.number="settings.quota_reserve_percent"
+                    type="number"
+                    class="sa-control sa-reserve-input"
+                    :min="MIN_QUOTA_RESERVE_PERCENT"
+                    :max="MAX_QUOTA_RESERVE_PERCENT"
+                    aria-label="Quota reserve percent"
+                    data-testid="sa-quota-reserve-input"
+                    @blur="clampReservePercent"
+                  >
+                  <span class="sa-reserve-unit">%</span>
+                </div>
               </div>
             </div>
           </fieldset>
@@ -241,66 +368,39 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { SubagentModelPreference } from '@/types'
+import { hydrateModelCatalog } from '@/composables/useModelCatalog'
+import type {
+  ModelCatalogProviderId,
+  ProviderCatalogEntry,
+  StreamModelOption,
+  SubagentModelPreference,
+  SubagentPrioritySettings,
+} from '@/types'
+import {
+  CATALOG_PROVIDERS,
+  MAX_QUOTA_RESERVE_PERCENT,
+  MAX_TIER_CANDIDATES,
+  MIN_QUOTA_RESERVE_PERCENT,
+  computeProviderQuotaBadge,
+  defaultProviderCatalogEntry,
+  effortLabel,
+  getSupportedEffortsForModel,
+  normalizeProviderCatalogEntry,
+  normalizeQuotaReservePercent,
+  normalizeSubagentPrioritySettings,
+  providerLabel,
+  resolveModelSelection,
+  serializeCandidatePreference,
+  type QuotaBadgeInfo,
+} from '@/utils/modelCatalog'
 
-type Settings = {
-  preferred_candidates: SubagentModelPreference[]
-  push_remote_branch: boolean
-  default_preset: 'cross_review_slim' | 'readonly_brief'
-}
-type Provider = {
-  provider: SubagentModelPreference['provider']
-  label: string
-  models: string[]
-  supports_effort: boolean
-  effort_options: string[]
-  quota_state: string | null
-}
+type PriorityTier = 'primary' | 'lightweight'
 
-function cloneSettings(src: Partial<Settings> | null | undefined): Settings {
-  const rawPreset = src?.default_preset === 'readonly_brief' ? 'readonly_brief' : 'cross_review_slim'
-  const push = rawPreset === 'readonly_brief' ? false : Boolean(src?.push_remote_branch)
-  return {
-    preferred_candidates: Array.isArray(src?.preferred_candidates)
-      ? src.preferred_candidates.map(c => ({
-          provider: c.provider,
-          model: c.model ?? null,
-          effort: c.effort ?? null,
-        }))
-      : [],
-    push_remote_branch: push,
-    default_preset: rawPreset,
-  }
-}
-
-const PROVIDER_LABELS: Record<string, string> = {
-  maso: 'Maso',
-  codex: 'Codex',
-  claude: 'Claude',
-  cursor: 'Cursor',
-  traex: 'Traex',
+function cloneSettings(src: Partial<SubagentPrioritySettings> | null | undefined): SubagentPrioritySettings {
+  return normalizeSubagentPrioritySettings(src)
 }
 
-const QUOTA_LABELS: Record<string, string> = {
-  near: 'Near limit',
-  over: 'Limit reached',
-  unavailable: 'Unavailable',
-  not_configured: 'Not configured',
-}
-
-const EFFORT_LABELS: Record<string, string> = {
-  default: 'Default',
-  none: 'None',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra high (xhigh)',
-  max: 'Max',
-  ultra: 'Ultra',
-}
-
-const emit = defineEmits<{ close: []; saved: [settings: Settings] }>()
+const emit = defineEmits<{ close: []; saved: [settings: SubagentPrioritySettings] }>()
 
 const dialog = ref<HTMLFormElement | null>(null)
 const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -311,46 +411,122 @@ const saving = ref(false)
 const loadError = ref(false)
 const statusMessage = ref('')
 const statusError = ref(false)
-const providers = ref<Provider[]>([
-  { provider: 'maso', label: 'Maso', models: [], supports_effort: false, effort_options: [], quota_state: null },
-  { provider: 'codex', label: 'Codex', models: ['gpt-5.4', 'gpt-5.4-mini'], supports_effort: true, effort_options: ['minimal', 'low', 'medium', 'high', 'xhigh'], quota_state: null },
-  { provider: 'claude', label: 'Claude', models: ['sonnet', 'opus', 'haiku'], supports_effort: false, effort_options: [], quota_state: null },
-  { provider: 'cursor', label: 'Cursor', models: ['auto', 'claude-4.6-opus-high-thinking'], supports_effort: false, effort_options: [], quota_state: null },
-  { provider: 'traex', label: 'Traex', models: ['gpt-5.4'], supports_effort: true, effort_options: ['minimal', 'low', 'medium', 'high', 'xhigh'], quota_state: null },
-])
-const settings = ref<Settings>(cloneSettings(null))
-const provider = ref<SubagentModelPreference['provider']>('codex')
+
+const activeTier = ref<PriorityTier>('primary')
+const providers = ref<ProviderCatalogEntry[]>(CATALOG_PROVIDERS.map(defaultProviderCatalogEntry))
+const settings = ref<SubagentPrioritySettings>(cloneSettings(null))
+
+const provider = ref<ModelCatalogProviderId>('codex')
 const selectedModelChoice = ref('')
 const customModel = ref('')
 const effort = ref('')
+
 let activeLoad: AbortController | null = null
 let activeSave: AbortController | null = null
 
-const currentProvider = computed(() => providers.value.find(item => item.provider === provider.value))
-const providerModels = computed(() => currentProvider.value?.models ?? [])
-const supportsEffort = computed(() => Boolean(currentProvider.value?.supports_effort))
-const effortOptions = computed(() => currentProvider.value?.effort_options ?? [])
+const activeCandidates = computed<SubagentModelPreference[]>({
+  get: () => (activeTier.value === 'primary' ? settings.value.preferred_candidates : settings.value.lightweight_candidates),
+  set: (next) => {
+    if (activeTier.value === 'primary') {
+      settings.value.preferred_candidates = next
+    } else {
+      settings.value.lightweight_candidates = next
+    }
+  },
+})
+
+const currentProvider = computed<ProviderCatalogEntry>(
+  () => providers.value.find(item => item.provider === provider.value) ?? defaultProviderCatalogEntry(provider.value),
+)
+
+const providerModelOptions = computed<StreamModelOption[]>(() => currentProvider.value.model_options)
+
+const activeModelId = computed(() =>
+  selectedModelChoice.value === '__custom__' ? customModel.value.trim() : selectedModelChoice.value.trim(),
+)
+
+const supportedEfforts = computed(() =>
+  getSupportedEffortsForModel(currentProvider.value, activeModelId.value),
+)
+
+const effortEnabled = computed(() => supportedEfforts.value.length > 0)
+
+const selectedModelOption = computed(() =>
+  selectedModelChoice.value && selectedModelChoice.value !== '__custom__'
+    ? providerModelOptions.value.find(opt => opt.id === selectedModelChoice.value) ?? null
+    : null,
+)
+
+const effortDefaultLabel = computed(() => {
+  const def = selectedModelOption.value?.default_reasoning_effort
+  return def ? `Default (${effortLabel(def)})` : 'Provider default'
+})
+
+const effortHelperHint = computed(() => {
+  const mode = currentProvider.value.effort_mode
+  if ((mode === 'model_variants' || mode === 'model_id_suffix') && !activeModelId.value) {
+    return `Select a ${currentProvider.value.label} model to unlock its supported reasoning efforts.`
+  }
+  return ''
+})
+
+const currentProviderQuota = computed(() =>
+  computeProviderQuotaBadge(currentProvider.value, settings.value.quota_reserve_percent),
+)
 
 watch(provider, () => {
   selectedModelChoice.value = ''
   customModel.value = ''
-  if (!supportsEffort.value) effort.value = ''
+  effort.value = ''
 })
 
-function formatProviderOption(item: Provider): string {
-  const status = item.quota_state ? QUOTA_LABELS[item.quota_state] : ''
-  return status ? `${item.label} (${status})` : item.label
+watch(supportedEfforts, (nextEfforts) => {
+  if (effort.value && !nextEfforts.some(item => item.id === effort.value)) {
+    effort.value = ''
+  }
+})
+
+function providerEntryFor(providerId: ModelCatalogProviderId): ProviderCatalogEntry {
+  return providers.value.find(item => item.provider === providerId) ?? defaultProviderCatalogEntry(providerId)
 }
 
-function formatEffortLabel(value: string): string {
-  return EFFORT_LABELS[value] ?? value
+function candidateProviderLabel(candidate: SubagentModelPreference): string {
+  return providerEntryFor(candidate.provider).label || providerLabel(candidate.provider)
 }
 
-function formatCandidateLabel(candidate: SubagentModelPreference): string {
-  const parts = [PROVIDER_LABELS[candidate.provider] ?? candidate.provider]
-  parts.push(candidate.model || 'default model')
-  if (candidate.effort) parts.push(`effort: ${candidate.effort}`)
-  return parts.join(' · ')
+function candidateModelText(candidate: SubagentModelPreference): string {
+  const resolved = resolveModelSelection(providerEntryFor(candidate.provider), candidate.model, candidate.effort)
+  if (resolved.option) return resolved.option.label || resolved.option.id
+  return resolved.baseModelId || 'Provider default'
+}
+
+function candidateEffortText(candidate: SubagentModelPreference): string {
+  const resolved = resolveModelSelection(providerEntryFor(candidate.provider), candidate.model, candidate.effort)
+  const effectiveEffort = resolved.effort || candidate.effort || ''
+  return effectiveEffort ? effortLabel(effectiveEffort) : ''
+}
+
+function candidateQuota(candidate: SubagentModelPreference): QuotaBadgeInfo {
+  return computeProviderQuotaBadge(
+    providerEntryFor(candidate.provider),
+    settings.value.quota_reserve_percent,
+    candidate.model,
+  )
+}
+
+function formatProviderOption(item: ProviderCatalogEntry): string {
+  const badge = computeProviderQuotaBadge(item, settings.value.quota_reserve_percent)
+  if (badge.state === 'unknown') return item.label
+  return `${item.label} (${badge.label})`
+}
+
+function formatModelOptionLabel(opt: StreamModelOption): string {
+  if (opt.label && opt.label !== opt.id) return `${opt.label} (${opt.id})`
+  return opt.id
+}
+
+function clampReservePercent() {
+  settings.value.quota_reserve_percent = normalizeQuotaReservePercent(settings.value.quota_reserve_percent)
 }
 
 function focusableControls() {
@@ -422,7 +598,16 @@ async function load() {
       return
     }
     if (Array.isArray(body.providers) && body.providers.length) {
-      providers.value = body.providers
+      const normalizedProviders = body.providers
+        .map(normalizeProviderCatalogEntry)
+        .filter((item: ProviderCatalogEntry | null): item is ProviderCatalogEntry => item !== null)
+      if (normalizedProviders.length > 0) {
+        providers.value = normalizedProviders
+        hydrateModelCatalog(normalizedProviders, settings.value.quota_reserve_percent)
+        if (!normalizedProviders.some((item: ProviderCatalogEntry) => item.provider === provider.value)) {
+          provider.value = normalizedProviders[0].provider
+        }
+      }
     }
   } catch {
     if (!controller.signal.aborted) {
@@ -436,16 +621,14 @@ async function load() {
 }
 
 function add() {
-  if (loadError.value || settings.value.preferred_candidates.length >= 8) return
-  const resolvedModel = selectedModelChoice.value === '__custom__'
-    ? customModel.value.trim()
-    : selectedModelChoice.value.trim()
-  if (selectedModelChoice.value === '__custom__' && !resolvedModel) return
-  settings.value.preferred_candidates.push({
-    provider: provider.value,
-    model: resolvedModel || null,
-    effort: supportsEffort.value && effort.value ? effort.value : null,
-  })
+  if (loadError.value || activeCandidates.value.length >= MAX_TIER_CANDIDATES) return
+  if (selectedModelChoice.value === '__custom__' && !customModel.value.trim()) return
+  const candidate = serializeCandidatePreference(
+    currentProvider.value,
+    activeModelId.value,
+    effortEnabled.value ? effort.value : '',
+  )
+  activeCandidates.value = [...activeCandidates.value, candidate]
   selectedModelChoice.value = ''
   customModel.value = ''
   effort.value = ''
@@ -455,21 +638,25 @@ function add() {
 function move(index: number, delta: number) {
   if (loadError.value) return
   const target = index + delta
-  const list = settings.value.preferred_candidates
+  const list = [...activeCandidates.value]
   if (target < 0 || target >= list.length) return
   const [item] = list.splice(index, 1)
   list.splice(target, 0, item)
+  activeCandidates.value = list
   statusMessage.value = ''
 }
 
 function remove(index: number) {
   if (loadError.value) return
-  settings.value.preferred_candidates.splice(index, 1)
+  const list = [...activeCandidates.value]
+  list.splice(index, 1)
+  activeCandidates.value = list
   statusMessage.value = ''
 }
 
 async function save() {
   if (loading.value || saving.value || loadError.value) return
+  clampReservePercent()
   activeSave?.abort()
   const controller = new AbortController()
   activeSave = controller
@@ -478,21 +665,39 @@ async function save() {
   statusError.value = false
   const payload = cloneSettings(settings.value)
   try {
-    const response = await fetch('/api/subagents/settings', {
+    let response = await fetch('/api/subagents/settings', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
       signal: controller.signal,
     })
     if (controller.signal.aborted) return
+    // Graceful compatibility if an older Hub backend rejects new two-tier fields with 422.
+    if (response.status === 422) {
+      response = await fetch('/api/subagents/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferred_candidates: payload.preferred_candidates,
+          push_remote_branch: payload.push_remote_branch,
+          default_preset: payload.default_preset,
+        }),
+        signal: controller.signal,
+      })
+      if (controller.signal.aborted) return
+    }
     if (!response.ok) {
       statusError.value = true
       statusMessage.value = 'Could not save subagent priority.'
       return
     }
     const body = await response.json().catch(() => null)
-    const committed = cloneSettings(body?.settings ?? payload)
+    const committed = cloneSettings({
+      ...payload,
+      ...(body?.settings ?? {}),
+    })
     settings.value = cloneSettings(committed)
+    hydrateModelCatalog(providers.value, committed.quota_reserve_percent)
     statusError.value = false
     statusMessage.value = 'Subagent priority saved.'
     window.dispatchEvent(
@@ -532,7 +737,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .goal-dialog-backdrop { position: fixed; inset: 0; z-index: 900; display: grid; place-items: center; padding: 16px; background: var(--ch-color-backdrop, rgba(9, 10, 14, 0.68)); }
-.dialog { width: min(640px, 100%); max-height: min(88dvh, 760px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-xl, 12px); background: var(--ch-color-surface); color: var(--ch-color-text); box-shadow: var(--ch-shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.45)); }
+.dialog { width: min(680px, 100%); max-height: min(88dvh, 780px); display: flex; flex-direction: column; overflow: hidden; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-xl, 12px); background: var(--ch-color-surface); color: var(--ch-color-text); box-shadow: var(--ch-shadow-lg, 0 24px 64px rgba(0, 0, 0, 0.45)); }
 .sa-head { display: grid; gap: 4px; padding: 16px 20px 12px; border-bottom: 1px solid var(--ch-color-border-muted); flex-shrink: 0; }
 .sa-head-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .goal-dialog-eyebrow { font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ch-color-accent); }
@@ -540,27 +745,54 @@ onBeforeUnmount(() => {
 .sa-head h2 { margin: 0; font-size: 18px; line-height: 1.25; color: var(--ch-color-text-strong); }
 .goal-dialog-subtitle { margin: 0; color: var(--ch-color-text-muted); font-size: 12.5px; line-height: 1.45; }
 .sa-body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 14px 20px; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; min-height: 0; }
+.sa-tier-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; padding: 4px; border: 1px solid var(--ch-color-border-muted); border-radius: var(--ch-radius-lg, 10px); background: var(--ch-color-surface-sunken); }
+.sa-tier-tab { min-height: 36px; padding: 6px 12px; border: 1px solid transparent; border-radius: var(--ch-radius-md, 8px); background: transparent; color: var(--ch-color-text-muted); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 8px; transition: background 120ms ease, color 120ms ease, border-color 120ms ease; }
+.sa-tier-tab:hover { color: var(--ch-color-text); background: var(--ch-color-surface-hover); }
+.sa-tier-tab--active { background: var(--ch-color-surface); border-color: var(--ch-color-border-strong); color: var(--ch-color-text-strong); box-shadow: var(--ch-shadow-xs, 0 1px 2px rgba(0, 0, 0, 0.08)); }
+.sa-tier-count { font-family: var(--ch-font-mono); font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--ch-color-surface-sunken); color: var(--ch-color-text-muted); border: 1px solid var(--ch-color-border-muted); }
+.sa-tier-tab--active .sa-tier-count { background: var(--ch-color-accent-soft); border-color: var(--ch-color-accent-border); color: var(--ch-color-accent-text, var(--ch-color-accent)); }
 .sa-section { margin: 0; padding: 12px; border: 1px solid var(--ch-color-border-muted); border-radius: var(--ch-radius-lg, 10px); background: var(--ch-color-surface-sunken); display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; min-width: 0; }
 .sa-section-title { float: left; width: 100%; margin: 0; padding: 0; font-size: 12px; font-weight: 650; color: var(--ch-color-text-strong); }
-.sa-note, .sa-empty { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ch-color-text-muted); }
+.sa-note, .sa-empty, .sa-builder-hint { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ch-color-text-muted); }
 .sa-candidate-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
-.candidate { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: 6px 10px; border: 1px solid var(--ch-color-border-muted); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface); font-size: 12px; min-width: 0; }
+.candidate { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--ch-color-border-muted); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface); font-size: 12px; min-width: 0; }
+.candidate--skipped { border-color: var(--ch-color-warning-border); background: var(--ch-color-warning-bg); }
 .sa-candidate-rank { font-family: var(--ch-font-mono); font-size: 11px; font-weight: 700; color: var(--ch-color-accent); padding: 2px 6px; border-radius: 4px; background: var(--ch-color-accent-soft); }
-.sa-candidate-label { min-width: 0; overflow-wrap: anywhere; word-break: break-word; font-weight: 500; color: var(--ch-color-text-strong); }
+.sa-candidate-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
+.sa-candidate-identity { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; max-width: 100%; }
+.sa-provider-badge { flex: 0 0 auto; font-size: 11px; font-weight: 650; padding: 1px 7px; border-radius: 999px; background: var(--ch-color-surface-sunken); border: 1px solid var(--ch-color-border); color: var(--ch-color-text); }
+.sa-candidate-label { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; font-weight: 550; color: var(--ch-color-text-strong); }
+.sa-effort-chip { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--ch-color-accent-soft); border: 1px solid var(--ch-color-accent-border); color: var(--ch-color-accent-text, var(--ch-color-accent)); }
+.sa-candidate-quota-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.sa-quota-pill { flex: 0 0 auto; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; }
+.sa-quota-pill--ok { background: var(--ch-color-success-bg); color: var(--ch-color-success-text, var(--ch-color-success)); border: 1px solid var(--ch-color-success-border); }
+.sa-quota-pill--warn { background: var(--ch-color-warning-bg); color: var(--ch-color-warning-text, var(--ch-color-warning)); border: 1px solid var(--ch-color-warning-border); }
+.sa-quota-pill--danger { background: var(--ch-color-danger-bg); color: var(--ch-color-danger-text, var(--ch-color-danger)); border: 1px solid var(--ch-color-danger-border); }
+.sa-quota-pill--muted { background: var(--ch-color-surface-sunken); color: var(--ch-color-text-muted); border: 1px solid var(--ch-color-border); }
+.sa-skip-note { font-size: 10.5px; font-weight: 650; color: var(--ch-color-warning-text, var(--ch-color-warning)); }
 .sa-candidate-controls { display: flex; align-items: center; gap: 6px; }
 .sa-icon-btn { min-height: 30px; min-width: 30px; padding: 0 8px; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-sm, 6px); background: var(--ch-color-surface-control); color: var(--ch-color-text); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; }
 .sa-icon-btn:hover:not(:disabled) { background: var(--ch-color-surface-control-hover); }
 .sa-icon-btn--remove:hover:not(:disabled) { border-color: var(--ch-color-danger); color: var(--ch-color-danger); }
 .sa-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .sa-builder { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 8px; border-top: 1px solid var(--ch-color-border-muted); min-width: 0; }
-.sa-builder-row { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(140px, 1.3fr) minmax(110px, 1fr) auto; gap: 8px; align-items: end; min-width: 0; }
+.sa-builder-row { display: grid; grid-template-columns: minmax(120px, 1.05fr) minmax(150px, 1.35fr) minmax(115px, 1fr) auto; gap: 8px; align-items: end; min-width: 0; }
 .sa-field { display: grid; gap: 4px; min-width: 0; }
+.sa-field-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
 .sa-field-label { font-size: 11px; font-weight: 600; color: var(--ch-color-text-muted); }
 .sa-control { width: 100%; min-width: 0; min-height: 36px; box-sizing: border-box; padding: 6px 10px; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface); color: var(--ch-color-text); font: inherit; font-size: 12.5px; }
 .sa-btn { min-height: 36px; padding: 6px 12px; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface-control); color: var(--ch-color-text); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
 .sa-btn:hover:not(:disabled) { background: var(--ch-color-surface-control-hover); }
 .sa-btn:disabled { opacity: 0.55; cursor: not-allowed; }
 .sa-custom-model-row { display: grid; gap: 4px; min-width: 0; }
+.sa-reserve-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; min-width: 0; }
+.sa-reserve-copy { display: grid; gap: 3px; flex: 1 1 240px; min-width: 0; }
+.sa-reserve-copy .sa-section-title { float: none; width: auto; }
+.sa-reserve-controls { display: flex; align-items: center; gap: 10px; flex: 0 1 auto; min-width: 0; }
+.sa-reserve-slider { width: 110px; min-width: 0; accent-color: var(--ch-color-accent-strong); cursor: pointer; }
+.sa-reserve-input-wrap { display: inline-flex; align-items: center; gap: 4px; }
+.sa-reserve-input { width: 64px; text-align: right; font-family: var(--ch-font-mono); }
+.sa-reserve-unit { font-size: 12px; font-weight: 600; color: var(--ch-color-text-muted); }
 .sa-status-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .sa-status { margin: 0; font-size: 12px; font-weight: 600; color: var(--ch-color-text-muted); min-width: 0; overflow-wrap: anywhere; }
 .sa-status[data-error='true'] { color: var(--ch-color-danger-text, var(--ch-color-danger)); }
@@ -568,6 +800,7 @@ onBeforeUnmount(() => {
 .goal-dialog-button { min-height: 38px; padding: 8px 14px; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface-control); color: var(--ch-color-text); font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; }
 .goal-dialog-button--primary { border-color: var(--ch-color-accent-strong); background: var(--ch-color-accent-strong); color: var(--ch-color-on-accent, var(--ch-color-text-inverse)); }
 .goal-dialog-button:disabled { opacity: 0.55; cursor: not-allowed; }
+.dialog :is(button, input, select, textarea):focus-visible { outline: 2px solid var(--ch-color-accent-ring); outline-offset: 2px; }
 @media (max-width: 640px), (pointer: coarse) {
   .sa-head { padding: 12px 16px 8px; gap: 2px; }
   .sa-body { padding: 10px 16px; gap: 8px; }
@@ -576,7 +809,9 @@ onBeforeUnmount(() => {
   .sa-builder-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .candidate { grid-template-columns: auto minmax(0, 1fr); padding: 6px 8px; gap: 6px; }
   .sa-candidate-controls { grid-column: 1 / -1; justify-content: flex-end; }
+  .sa-reserve-controls { width: 100%; justify-content: space-between; }
+  .sa-reserve-slider { flex: 1 1 auto; width: auto; }
   .sa-footer { padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px)); }
-  .goal-dialog-button, .sa-btn, .sa-control, .sa-icon-btn { min-height: 44px; min-width: 44px; }
+  .goal-dialog-button, .sa-btn, .sa-control, .sa-icon-btn, .sa-tier-tab { min-height: 44px; min-width: 44px; }
 }
 </style>

@@ -380,6 +380,22 @@ def _upload(ctx: click.Context, path: str) -> str:
     help="Local file to store with the card (repeatable).",
 )
 @click.option("--source", default=None, help="Where this came from (URL, task id, ...).")
+@click.option(
+    "--scope",
+    default=None,
+    help="Card scope: 'always', 'contextual' (default), or 'workspace:<id>'.",
+)
+@click.option(
+    "--share-with-workers/--dot-only",
+    "shared_with_workers",
+    default=None,
+    help="Share this card with workspace workers and reviewers.",
+)
+@click.option(
+    "--supersedes",
+    default=None,
+    help="Existing card id to mark archived and superseded by this card.",
+)
 @click.pass_context
 def dot_remember(
     ctx: click.Context,
@@ -393,6 +409,9 @@ def dot_remember(
     links: Tuple[str, ...],
     files: Tuple[str, ...],
     source: Optional[str],
+    scope: Optional[str],
+    shared_with_workers: Optional[bool],
+    supersedes: Optional[str],
 ) -> None:
     """Save a memory card (or update one with --id; unset fields are kept)."""
     if body == "-":
@@ -415,7 +434,10 @@ def dot_remember(
                 "links",
                 "files",
                 "source",
+                "scope",
+                "shared_with_workers",
             )
+            if card.get(key) is not None
         }
     elif not title:
         raise click.ClickException("--title is required for a new card.")
@@ -427,6 +449,9 @@ def dot_remember(
         "body": body,
         "importance": importance,
         "source": source,
+        "scope": scope,
+        "shared_with_workers": shared_with_workers,
+        "supersedes": supersedes,
     }
     card.update({key: value for key, value in updates.items() if value is not None})
     card.setdefault("kind", "knowledge")
@@ -441,6 +466,11 @@ def dot_remember(
         emit(saved, True)
     else:
         click.echo(f"saved {saved['id']} ({saved['kind']}): {saved['title']}")
+        for sim in saved.get("similar_cards") or []:
+            click.echo(
+                f"  similar card [{sim.get('id')}] ({sim.get('kind')}): {sim.get('title')} "
+                "— consider `--supersedes <id>` if replacing."
+            )
 
 
 @dot.command("forget")
@@ -483,13 +513,55 @@ def dot_focus_list(ctx: click.Context, include_all: bool) -> None:
     _rows(ctx, _call(ctx, "GET", "/focus", params={"all": include_all}), FOCUS_COLUMNS)
 
 
+def _parse_focus_steps_arg(steps: Tuple[str, ...]) -> Optional[List[Dict[str, str]]]:
+    if not steps:
+        return None
+    parsed: List[Dict[str, str]] = []
+    for raw in steps:
+        part = raw.strip()
+        if not part:
+            continue
+        if ":" in part:
+            prefix, rest = part.split(":", 1)
+            if prefix.strip() in ("done", "active", "todo") and rest.strip():
+                parsed.append({"status": prefix.strip(), "label": rest.strip()})
+                continue
+        parsed.append({"status": "todo", "label": part})
+    return parsed
+
+
 @dot_focus.command("add")
 @click.argument("title")
 @click.option("--why", default="")
 @click.option("--priority", type=click.IntRange(1, 5), default=3, show_default=True)
+@click.option(
+    "--step",
+    "steps",
+    multiple=True,
+    help="Step item ('done:label', 'active:label', or 'todo:label'; repeatable).",
+)
+@click.option(
+    "--waiting-on",
+    type=click.Choice(["user", "agent"]),
+    default=None,
+    help="Who this Focus item is waiting on.",
+)
 @click.pass_context
-def dot_focus_add(ctx: click.Context, title: str, why: str, priority: int) -> None:
-    item = _call(ctx, "POST", "/focus", json={"title": title, "why": why, "priority": priority})
+def dot_focus_add(
+    ctx: click.Context,
+    title: str,
+    why: str,
+    priority: int,
+    steps: Tuple[str, ...],
+    waiting_on: Optional[str],
+) -> None:
+    body: Dict[str, Any] = {"title": title, "why": why, "priority": priority}
+    parsed_steps = _parse_focus_steps_arg(steps)
+    if parsed_steps is not None:
+        body["steps"] = parsed_steps
+    if waiting_on is not None:
+        body["waiting_on"] = waiting_on
+    item = _call(ctx, "POST", "/focus", json=body)
     emit(item, cli_main.as_json(ctx))
 
 
@@ -504,6 +576,18 @@ def _set_focus(ctx: click.Context, focus_id: str, **changes: Any) -> None:
 @click.option("--title", default=None)
 @click.option("--why", default=None)
 @click.option("--priority", type=click.IntRange(1, 5), default=None)
+@click.option(
+    "--step",
+    "steps",
+    multiple=True,
+    help="Replace steps ('done:label', 'active:label', or 'todo:label'; repeatable).",
+)
+@click.option(
+    "--waiting-on",
+    type=click.Choice(["user", "agent", "none"]),
+    default=None,
+    help="Who this Focus item is waiting on ('none' clears).",
+)
 @click.pass_context
 def dot_focus_update(
     ctx: click.Context,
@@ -511,8 +595,22 @@ def dot_focus_update(
     title: Optional[str],
     why: Optional[str],
     priority: Optional[int],
+    steps: Tuple[str, ...],
+    waiting_on: Optional[str],
 ) -> None:
-    _set_focus(ctx, focus_id, title=title, why=why, priority=priority)
+    parsed_steps = _parse_focus_steps_arg(steps)
+    resolved_waiting: Optional[str] = None
+    if waiting_on is not None:
+        resolved_waiting = "" if waiting_on == "none" else waiting_on
+    _set_focus(
+        ctx,
+        focus_id,
+        title=title,
+        why=why,
+        priority=priority,
+        steps=parsed_steps,
+        waiting_on=resolved_waiting,
+    )
 
 
 @dot_focus.command("done")
@@ -603,7 +701,7 @@ def dot_unwatch(ctx: click.Context, task_id: str) -> None:
 @click.option("--context", default="", help="Facts, paths and links the worker needs.")
 @click.option("--out-of-scope", default="", help="What the worker must not do or change.")
 @click.option("--constraints", default="", help="Limits: style, tools, budget.")
-@click.option("--agent", "agent_type", type=click.Choice(AGENT_TYPES), default="codex")
+@click.option("--agent", "agent_type", type=click.Choice(AGENT_TYPES), default=None)
 @click.option("--mode", "task_mode", type=click.Choice(TASK_MODES), default=None)
 @click.option(
     "--model",
@@ -655,7 +753,7 @@ def dot_delegate(
     context: str,
     out_of_scope: str,
     constraints: str,
-    agent_type: str,
+    agent_type: Optional[str],
     task_mode: Optional[str],
     model: Optional[str],
     env_preset: Optional[str],
@@ -682,12 +780,13 @@ def dot_delegate(
                 "context": context,
                 "out_of_scope": out_of_scope,
                 "constraints": constraints,
-                "agent_type": agent_type,
                 "readonly": readonly,
                 "why": why,
                 "start": not no_start,
                 "confirm": confirm,
             }
+            if agent_type:
+                body["agent_type"] = agent_type
             if task_mode:
                 body["task_mode"] = task_mode
             if model:

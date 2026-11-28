@@ -422,6 +422,8 @@ class InputMixin(SessionState):
             #    the store and is fanned out to subscribers.
             self._active_turn_id = client_turn_id
             self._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
+            if hasattr(transport, "_active_turn_metadata"):
+                transport._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
             self._active_turn_summary = text if visible_text is None else visible_text
             self._reset_turn_watchdog_state()
             self._goal_protocol_turn = bool(

@@ -7,6 +7,13 @@
 
 ## Released
 
+### feat(dot,models): unify two-tier model priority, HubEventStream, on-demand preferences, and frontend model selector
+
+- Extend `SubagentPrioritySettings` with two-tier priority queues (`preferred_candidates` for Primary work and `lightweight_candidates` for Lightweight triage/scouting/reaping), configurable `quota_reserve_percent` (default `15%` automatic reserve guard), advertised model-variant/suffix effort resolution (`maso`, `cursor`), and `GET /api/models/catalog` + enriched `/api/subagents/settings` payloads; route `agent run`, `dot delegate`, auto-routed Workspace tasks, Cross-Review heterogeneous family selection, Feishu realtime agent, demand patrol/digest, Dot scouting Stages 1 & 2, and feedback reaper through one unified priority resolver.
+- Converge frontend model, reasoning effort, quota badge, and env-preset selection onto `modelCatalog.ts`, `useModelCatalog.ts`, `UnifiedModelSelector.vue`, and an upgraded two-tier `SubagentSettingsDialog.vue` across `AgentConfigFields`, `SessionCreator`, `CodexModelSelector`, `ResidentAgentDialog`, `TaskCreateDialog`, `DotExecutionEditor`, `FeishuRealtimeAgentSettings`, and `ChatModelPicker`, plus `summary_zh` rendering in Workspace triage views.
+- Replace Dot's fragmented notification pipes (`inbox.json`, `index.sqlite.events`, `work.py` polling report-diff loop, and `[Dot ` string-prefix wake parsing) with a single SQLite-backed `HubEventStream` (`hub_events` + `hub_event_cursors` in `storage.sqlite3`) fed by post-commit `deliver_task_notice` without `_WATCHER_COVERED_REASONS`, structured `event_wake` + `target_seq` cursor ack on uninterrupted turn completion, and `23:30–09:00` quiet-window `deliver_after` deferral while keeping transactional `TaskMailbox` and `ChatMessageInbox` intact.
+- Upgrade Dot's preference & memory engine to `unicode61` bilingual indexing (`>=2`-char ASCII identifiers preserving `CI`/`MR`/`PD`/`KV` + overlapping Chinese 2-char bigrams, episodic `w-result-*` isolation, `scope` × `shared_with_workers` deterministic worker/reviewer guardrail injection, near-duplicate hints, and `--supersedes`), add zero-shadow-table obligation scanning over live `WorkspaceTask` + `Focus(steps, waiting_on, remind_count)` with clean read-only task auto-acceptance, and standardize concise 3-line delegation/continuation receipts plus `AgentReport.summary_zh`.
+
 ### refactor(cli,workspaces): streamline CLI command surface, O(1) lookups, and per-task session config
 
 - Reduce top-level CLI groups from 19 to 13 by removing UI-only `filesystem`

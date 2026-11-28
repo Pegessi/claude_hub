@@ -190,12 +190,63 @@ export interface ChatGoalStrictReviewRound {
 }
 
 export type StrictReviewPreset = 'standard' | 'cross_review_slim' | 'readonly_brief' | 'mr_slim' | 'bug_only'
+export type ModelCatalogProviderId = 'maso' | 'codex' | 'claude' | 'cursor' | 'traex' | 'antigravity'
+export type ProviderEffortMode = 'env_key' | 'model_variants' | 'model_id_suffix' | 'none'
+
 export interface SubagentModelPreference {
-  provider: 'maso' | 'codex' | 'claude' | 'cursor' | 'traex'
+  provider: ModelCatalogProviderId
   model: string | null
   effort: string | null
 }
 export type CrossReviewCandidate = SubagentModelPreference
+
+export interface SubagentPrioritySettings {
+  preferred_candidates: SubagentModelPreference[]
+  lightweight_candidates: SubagentModelPreference[]
+  quota_reserve_percent: number
+  push_remote_branch: boolean
+  default_preset: 'cross_review_slim' | 'readonly_brief'
+}
+
+export interface CatalogQuotaLimit {
+  scope: string
+  label: string
+  state: string
+  used?: number | null
+  remaining?: number | null
+  used_percent?: number | null
+  remaining_percent?: number | null
+  resets_at?: string | null
+}
+
+export interface CatalogQuotaSummary {
+  state: string
+  available: boolean
+  stale: boolean
+  enforcing?: boolean | null
+  limits: CatalogQuotaLimit[]
+}
+
+export interface ProviderCatalogEntry {
+  provider: ModelCatalogProviderId
+  label: string
+  default_model?: string | null
+  models: string[]
+  model_options: StreamModelOption[]
+  supports_effort: boolean
+  effort_mode: ProviderEffortMode
+  effort_options: string[]
+  model_env_key: string | null
+  effort_env_key: string | null
+  quota_state: string | null
+  quota_summary?: CatalogQuotaSummary | null
+}
+
+export interface ModelCatalogResponse {
+  providers: ProviderCatalogEntry[]
+  quota_reserve_percent?: number
+}
+
 export interface StrictReviewOptions {
   strict_review_preset?: StrictReviewPreset
   strict_review_push_branch?: boolean
@@ -317,6 +368,7 @@ export interface AgentReport {
   message: string
   message_en?: string | null
   message_zh?: string | null
+  summary_zh?: string | null
   changed_files: string[]
   validation?: string | null
   risks?: string | null
@@ -360,6 +412,7 @@ export interface AgentReportCreate {
   message: string
   message_en?: string | null
   message_zh?: string | null
+  summary_zh?: string | null
   task_id?: string | null
   changed_files?: string[]
   validation?: string | null
