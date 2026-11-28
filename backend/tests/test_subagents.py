@@ -1760,7 +1760,10 @@ async def test_integrated_saved_settings_to_cli_delegation_and_cross_review(
 
     chats = FakeChats()
     parent_tab = chats.add_tab("parent-tab", cwd=str(tmp_path)).model_copy(
-        update={"agent_type": AgentType.CURSOR}
+        update={
+            "agent_type": AgentType.CURSOR,
+            "env": {"CURSOR_MODEL": "gemini-4-neon-xhigh"},
+        }
     )
     chats.tabs["parent-tab"] = parent_tab
     monkeypatch.setattr(ttyd_manager, "get_tab", lambda tab_id: chats.tabs.get(tab_id))

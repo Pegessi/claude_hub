@@ -8,26 +8,19 @@ from typing import Any, Literal, Optional
 
 from claude_hub.services.dot.events_gateway import triggers_wake
 from claude_hub.services.dot.runtime.common import (
-    _ATTENTION_REPORT_STATES,
-    _QUESTION_REPORT_STATES,
     _TERMINAL_TASK_STATES,
-    BRIEF_TEMPLATE,
     REVIEW_CAUSES,
     REVIEW_VERDICTS,
     STATS_WINDOW,
     Card,
     DelegateNotStarted,
-    DotStore,
     LessonNotFound,
     _build_delegate_receipt,
     _checklist,
     _clip_text,
-    _continue_report,
     _ended_at,
     _final_review_report,
     _first_line,
-    _hub_report,
-    _parse_time,
     _report_state,
     _report_summary_text,
     _reviewed_worker_return,
@@ -42,6 +35,12 @@ from claude_hub.services.dot.runtime.common import (
     same_rule,
     session_rules,
     time,
+)
+from claude_hub.services.dot.runtime.obligations import (
+    apply_morning_patrol_scan,
+    collect_pending_obligations,
+    project_committed_task_transition,
+    watch_own_created_task,
 )
 from claude_hub.services.dot.runtime.session import DotSessionService
 
@@ -68,7 +67,8 @@ async def _resolve_default_delegate_target(
         quotas = await read_cached_quota_map()
     except Exception:
         logger.debug(
-            "Priority routing unavailable for dot delegate; falling back to codex", exc_info=True
+            "Priority routing unavailable for dot delegate; falling back to codex",
+            exc_info=True,
         )
         return "codex", None, None
 
@@ -105,106 +105,6 @@ async def _resolve_default_delegate_target(
                 "No eligible automatic provider available (all configured/installed providers are over quota or unconfigured)."
             )
     return "codex", None, None
-
-
-def collect_pending_obligations(
-    store: DotStore,
-    wm: Any = None,
-) -> dict[str, Any]:
-    """Scan live WorkspaceManager tasks and active Focus items needing user action.
-
-    Zero shadow tables: reads live ``workspace_manager.tasks`` and ``store.list_focus()``.
-    """
-    from claude_hub.models.schemas import TaskPhase, WorkspaceTaskRecipe
-    from claude_hub.services import workspace_manager as default_wm
-
-    manager = wm or default_wm
-    awaiting_acceptance: list[dict[str, Any]] = []
-    needs_input: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
-
-    live_tasks = list(getattr(manager, "tasks", {}).values())
-    lifecycles = (
-        manager.task_lifecycles(live_tasks)
-        if live_tasks and hasattr(manager, "task_lifecycles")
-        else {}
-    )
-    work_by_id = (
-        {item.get("task_id"): item for item in store.list_work(include_closed=True)}
-        if store.home.exists()
-        else {}
-    )
-
-    for task in live_tasks:
-        if getattr(task, "system_internal", False):
-            continue
-        status_val = getattr(
-            getattr(task, "status", None), "value", str(getattr(task, "status", ""))
-        )
-        if status_val in ("done", "archived"):
-            continue
-        work_item = work_by_id.get(task.id)
-        if work_item and work_item.get("stopped"):
-            continue
-        lifecycle = lifecycles.get(task.id)
-        reason = getattr(lifecycle, "reason", "") if lifecycle else ""
-        phase = getattr(lifecycle, "phase", None) if lifecycle else None
-        is_failed_state = reason in ("failed", "liveness_attention") or status_val == "failed"
-        if work_item and work_item.get("closed") and not is_failed_state:
-            continue
-        if is_failed_state and work_item and not work_item.get("review_due"):
-            # Skip failed tasks Dot/user already explicitly reviewed in the current run
-            rev = work_item.get("review")
-            if isinstance(rev, dict) and rev.get("verdict") in ("ok", "skip"):
-                rev_at = _parse_time(rev.get("at"))
-                fail_at = _parse_time(getattr(task, "failed_at", None)) or _parse_time(
-                    getattr(task, "started_at", None)
-                )
-                if rev_at is not None and (fail_at is None or rev_at >= fail_at):
-                    continue
-        is_readonly = bool(getattr(task, "readonly", False)) or (
-            getattr(task, "recipe", None) == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
-        )
-        entry = {
-            "task_id": task.id,
-            "workspace_id": getattr(task, "workspace_id", ""),
-            "title": getattr(task, "title", task.id),
-            "status": status_val,
-            "reason": reason,
-        }
-        if reason in ("awaiting_acceptance", "review_skipped"):
-            if not is_readonly:
-                awaiting_acceptance.append(entry)
-        elif (
-            reason in ("worker_needs_input", "reviewer_needs_input", "review_failed_not_resumed")
-            or phase == TaskPhase.NEEDS_USER
-        ):
-            needs_input.append(entry)
-        elif reason in ("failed", "liveness_attention") or status_val == "failed":
-            failed.append(entry)
-
-    focus_waiting_on_user: list[dict[str, Any]] = []
-    if store.home.exists():
-        for item in store.list_focus():
-            if item.get("waiting_on") == "user" and int(item.get("remind_count") or 0) < 2:
-                focus_waiting_on_user.append(
-                    {
-                        "id": item.get("id"),
-                        "title": item.get("title"),
-                        "priority": item.get("priority", 3),
-                        "remind_count": int(item.get("remind_count") or 0),
-                        "steps": item.get("steps") or [],
-                    }
-                )
-
-    total = len(awaiting_acceptance) + len(needs_input) + len(failed) + len(focus_waiting_on_user)
-    return {
-        "total": total,
-        "awaiting_acceptance": awaiting_acceptance,
-        "needs_input": needs_input,
-        "failed": failed,
-        "focus_waiting_on_user": focus_waiting_on_user,
-    }
 
 
 class DotWorkService(DotSessionService, ABC):
@@ -245,7 +145,7 @@ class DotWorkService(DotSessionService, ABC):
                 str(getattr(task, "failure_reason", None) or "") if status_val == "failed" else ""
             )
 
-            # Check if _sync_tracked_item already announced this exact transition before notice settled
+            # Check if an earlier post-commit hook or notice already announced this transition
             if item is not None:
                 if kind == "task_review_passed" and item.get("announced_review_cycle") == getattr(
                     task, "review_cycle", 0
@@ -293,7 +193,7 @@ class DotWorkService(DotSessionService, ABC):
                         "announced_status": status_val,
                         "announced_report_id": result_id,
                     }
-                    if not item.get("watched"):
+                    if not item.get("watched") and not already_announced:
                         pending_work_sync["review_due"] = True
                     if card_id:
                         pending_work_sync["result_card"] = card_id
@@ -307,6 +207,8 @@ class DotWorkService(DotSessionService, ABC):
                         pending_work_sync["closed"] = True
                         if ended:
                             pending_work_sync["ended_at"] = ended
+                    elif item.get("closed"):
+                        pending_work_sync["closed"] = False
             elif kind == "task_needs_input" and item is not None:
                 pending_work_sync = {"status": status_val}
                 if report_id:
@@ -316,7 +218,7 @@ class DotWorkService(DotSessionService, ABC):
                     pending_work_sync["asked"] = True
 
         if not already_announced:
-            extra: dict[str, Any] = {"task_id": task_id, "key": key or f"{kind}:{task_id}"}
+            extra = {"task_id": task_id, "key": key or f"{kind}:{task_id}"}
             if card_id:
                 extra["card_id"] = card_id
             self.store.add_inbox(kind, text, **extra)
@@ -328,6 +230,31 @@ class DotWorkService(DotSessionService, ABC):
             self.store.upsert_work(task_id, **pending_work_sync)
         return True
 
+    def on_task_created(self, task: Any) -> bool:
+        """Auto-watch non-terminal tasks created directly from Dot's Chat tab."""
+        return watch_own_created_task(self, task)
+
+    def on_task_deleted(self, task_id: str) -> int:
+        """Emit ``task_missing`` immediately when a tracked task is deleted."""
+        if not self.is_set_up():
+            return 0
+        item = self.store.get_work(task_id)
+        if item is None or item.get("stopped") or item.get("closed"):
+            return 0
+        self.store.add_inbox(
+            "task_missing",
+            f"{item.get('title') or task_id} — task no longer exists",
+            task_id=task_id,
+            key=f"task_missing:{task_id}",
+        )
+        self.store.upsert_work(task_id, status="missing", closed=True)
+        self._wake_pending = True
+        return 1
+
+    def on_workspace_task_committed(self, task: Any) -> int:
+        """Project a committed Workspace task/report mutation into Dot's HubEventStream."""
+        return project_committed_task_transition(self, task)
+
     @abstractmethod
     async def wake(self) -> bool:
         """Wake the Dot chat after tracked work changes."""
@@ -337,36 +264,12 @@ class DotWorkService(DotSessionService, ABC):
         """Run a zero-shadow-table obligation scan and optionally increment Focus remind_count."""
         from ... import workspace_manager
 
-        result = collect_pending_obligations(self.store, workspace_manager)
-        if advance_reminders and result["focus_waiting_on_user"]:
-            for item in result["focus_waiting_on_user"]:
-                fid = item.get("id")
-                if isinstance(fid, str) and fid:
-                    self.store.update_focus(
-                        fid,
-                        remind_count=int(item.get("remind_count") or 0) + 1,
-                    )
-        if advance_reminders and result["total"] > 0 and self.store.home.exists():
-            stamp = self._utc_now().strftime("%Y-%m-%d")
-            parts: list[str] = []
-            if result["awaiting_acceptance"]:
-                parts.append(f"{len(result['awaiting_acceptance'])} awaiting acceptance")
-            if result["needs_input"]:
-                parts.append(f"{len(result['needs_input'])} needing user input")
-            if result["failed"]:
-                parts.append(f"{len(result['failed'])} failed/stalled")
-            if result["focus_waiting_on_user"]:
-                parts.append(
-                    f"{len(result['focus_waiting_on_user'])} Focus item(s) waiting on user"
-                )
-            summary = "Pending obligations: " + ", ".join(parts)
-            self.store.add_inbox(
-                "system.morning_patrol",
-                summary,
-                key=f"system.morning_patrol:{stamp}",
-                topic="system.morning_patrol",
-            )
-        return result
+        return apply_morning_patrol_scan(
+            self.store,
+            workspace_manager,
+            stamp=self._utc_now().strftime("%Y-%m-%d"),
+            advance_reminders=advance_reminders,
+        )
 
     async def delegate(
         self,
@@ -525,9 +428,11 @@ class DotWorkService(DotSessionService, ABC):
                         )
                     except (EnvPresetNotFoundError, EnvPresetParseError):
                         pass
-                resolved_agent, priority_model, priority_effort = (
-                    await _resolve_default_delegate_target(**target_kwargs)
-                )
+                (
+                    resolved_agent,
+                    priority_model,
+                    priority_effort,
+                ) = await _resolve_default_delegate_target(**target_kwargs)
                 preset_dict = target_kwargs.get("maso_env")
                 if isinstance(preset_dict, dict):
                     r_spec = get_spec(AgentType(resolved_agent))
@@ -805,7 +710,10 @@ class DotWorkService(DotSessionService, ABC):
                                         raise ValueError(
                                             "The selected model does not advertise that reasoning effort"
                                         )
-                                    model, effort = resolved_var.model, resolved_var.effort
+                                    model, effort = (
+                                        resolved_var.model,
+                                        resolved_var.effort,
+                                    )
                             elif parsed_agent == AgentType.CURSOR and effort:
                                 from ...agent_stream.native import available_models_for
                                 from ...cross_reviewer import (
@@ -1266,217 +1174,8 @@ class DotWorkService(DotSessionService, ABC):
         return 1
 
     async def check_work(self) -> int:
-        """Synchronize tracked work items and check disk usage (>90% emits `disk_alert`)."""
-        from ... import workspace_manager
-
-        await self._watch_own_tasks(workspace_manager)
-        events = 0
-        for item in self.store.list_work(include_closed=True):
-            try:
-                events += self._sync_tracked_item(workspace_manager, item)
-            except Exception:
-                logger.exception("dot: checking task %s failed", item.get("task_id"))
-        events += self._check_disk()
+        """Check local disk usage (>90% emits ``disk_alert``); task events push post-commit."""
+        events = self._check_disk()
         if events:
-            await asyncio.to_thread(self.store.commit, f"dot: {events} task event(s)")
+            await asyncio.to_thread(self.store.commit, f"dot: {events} disk event(s)")
         return events
-
-    async def _watch_own_tasks(self, workspace_manager: Any) -> None:
-        tab_id = self.tab_id()
-        if not tab_id:
-            return
-        for task in list(workspace_manager.tasks.values()):
-            source = getattr(task, "source", None)
-            if (
-                getattr(source, "kind", None) != "chat"
-                or getattr(source, "tab_id", None) != tab_id
-                or task.status.value in _TERMINAL_TASK_STATES
-                or self.store.get_work(task.id) is not None
-            ):
-                continue
-            try:
-                await self.watch(task.id)
-            except Exception:
-                logger.exception("dot: watching task %s failed", task.id)
-
-    def _sync_tracked_item(self, workspace_manager: Any, item: dict[str, Any]) -> int:
-        """Project one tracked task's state transitions into HubEventStream."""
-        task_id = str(item.get("task_id") or "")
-        task = workspace_manager.tasks.get(task_id)
-        ended = _ended_at(task)
-        rerun = (
-            task is not None
-            and ended is not None
-            and task.status.value == item.get("status")
-            and "ended_at" in item
-            and ended != item["ended_at"]
-        )
-        if item.get("closed"):
-            if ended and "ended_at" not in item and not item.get("stopped"):
-                self.store.upsert_work(task_id, ended_at=ended)
-            if (
-                item.get("stopped")
-                or task is None
-                or (task.status.value == item.get("status") and not rerun)
-            ):
-                return 0
-        if task is None:
-            self.store.add_inbox(
-                "task_missing",
-                f"{item.get('title') or task_id} — task no longer exists",
-                task_id=task_id,
-                key=f"task_missing:{task_id}",
-            )
-            self.store.upsert_work(task_id, status="missing", closed=True)
-            return 1
-        status = task.status.value
-        previous = item.get("status")
-        reports = self._reports(str(item.get("workspace_id") or ""), task_id)
-        report = reports[-1] if reports else None
-        report_id = getattr(report, "id", None)
-        seen_ids = [getattr(old, "id", None) for old in reports]
-        last_seen = item.get("last_report_id")
-        new_reports = reports[seen_ids.index(last_seen) + 1 :] if last_seen in seen_ids else reports
-        fresh = [new for new in new_reports if not _hub_report(new)]
-        latest = fresh[-1] if fresh else None
-        returned = [new for new in fresh if _worker_report(new)]
-        changes: dict[str, Any] = {}
-        notices: list[tuple[str, str, Optional[str]]] = []
-        if status != previous:
-            changes["status"] = status
-        if not item.get("first_verdict") and any(
-            _report_state(new) in _QUESTION_REPORT_STATES for new in fresh
-        ):
-            changes["asked"] = True
-        review_due = None if item.get("watched") else True
-        new_returns = [new for new in returned if _worker_return(new)]
-        new_result = bool(new_returns)
-        again = status == previous and new_result
-        title = item.get("title") or task_id
-        result = new_returns[-1] if new_returns else None
-        for old in [] if new_returns else reversed(reports):
-            if _continue_report(old, task):
-                break
-            if _worker_report(old):
-                result = old
-                break
-        result_id = getattr(result, "id", None)
-        announced = item.get("announced_report_id")
-        at = seen_ids.index(announced) if announced in seen_ids else None
-        since = reports[at + 1 :] if at is not None else None
-        announced_return = at is not None and _worker_return(reports[at])
-        same_result = (
-            bool(announced)
-            and since is not None
-            and not any(_worker_return(old) for old in since)
-            and (
-                any(_report_state(new).startswith("review_") for new in fresh)
-                if status == "review"
-                else (
-                    item.get("announced_status") in ("review", "done")
-                    or (item.get("announced_status") != "failed" and announced_return)
-                    if status == "done"
-                    else ended is not None and ended == item.get("ended_at")
-                )
-            )
-        )
-        failure = str(getattr(task, "failure_reason", None) or "") if status == "failed" else ""
-        final_review = _final_review_report(task, reports)
-        if (
-            status in ("review", "failed")
-            and final_review is None
-            and (status != previous or again or rerun)
-            and not same_result
-        ):
-            card = self._result_card(item, status, result, failure)
-            changes.update(result_card=card.id, review_due=review_due)
-            changes.update(announced_report_id=result_id, announced_status=status)
-            said = _report_summary_text(result)
-            if failure and _report_state(result) != "failed":
-                said = failure
-            summary = _first_line(said, 300)
-            kind = "task_ready" if status == "review" else "task_failed"
-            notices.append((kind, f"{title} — {summary or status}", card.id))
-        elif (
-            status == "done"
-            and (previous not in ("review", "done") or rerun or new_result)
-            and not same_result
-        ):
-            card = self._result_card(item, status, result)
-            changes.update(result_card=card.id, review_due=review_due)
-            changes.update(announced_report_id=result_id, announced_status=status)
-            notices.append(("task_done", f"{title} — done", card.id))
-        if final_review is not None and item.get("announced_review_cycle") != task.review_cycle:
-            worker_result = _reviewed_worker_return(task, reports)
-            if worker_result is not None and worker_result.id != item.get("announced_report_id"):
-                changes.update(
-                    announced_report_id=worker_result.id,
-                    announced_status=status,
-                    review_due=review_due,
-                )
-            event_key = f"task_review_passed:{task_id}:{task.review_cycle}"
-            existing = next(
-                (
-                    event
-                    for event in self.store.list_inbox(unread_only=False)
-                    if event.get("key") == event_key
-                ),
-                None,
-            )
-            if existing is not None:
-                changes["result_card"] = existing.get("card_id")
-            else:
-                card = self._result_card(item, status, worker_result, final_review=final_review)
-                changes["result_card"] = card.id
-                notices.append(
-                    (
-                        "task_review_passed",
-                        "Final independent review passed; awaiting human acceptance. "
-                        f"{_first_line(title, 80)} — {_first_line(_report_summary_text(final_review, final_review.message), 200)}",
-                        card.id,
-                    )
-                )
-            changes["announced_review_cycle"] = task.review_cycle
-        asking = latest if _report_state(latest) in _ATTENTION_REPORT_STATES else None
-        if asking is None and status == "review":
-            step = next(
-                (
-                    new
-                    for new in reversed(fresh)
-                    if _report_state(new).startswith("review_") or _worker_return(new)
-                ),
-                None,
-            )
-            asking = step if _report_state(step) == "review_needs_input" else None
-        if final_review is not None:
-            asking = None
-        if (
-            asking is not None
-            and status not in _TERMINAL_TASK_STATES
-            and (not notices or _report_state(asking) == "review_needs_input")
-            and getattr(asking, "id", None) != item.get("announced_question_report_id")
-        ):
-            question = _first_line(_report_summary_text(asking), 300)
-            notices.append(("task_needs_input", f"{title} — {question}", None))
-            if getattr(asking, "id", None):
-                changes["announced_question_report_id"] = getattr(asking, "id", None)
-        if report_id and report_id != last_seen:
-            changes["last_report_id"] = report_id
-        if status in _TERMINAL_TASK_STATES:
-            changes["closed"] = True
-            if ended and ended != item.get("ended_at"):
-                changes["ended_at"] = ended
-        elif item.get("closed"):
-            changes["closed"] = False
-        key = ":".join(str(part or "") for part in (task_id, status, report_id, ended))
-        for kind, text, card_id in notices:
-            extra = {"card_id": card_id} if card_id else {}
-            event_key = (
-                f"task_review_passed:{task_id}:{task.review_cycle}"
-                if kind == "task_review_passed"
-                else f"{kind}:{key}"
-            )
-            self.store.add_inbox(kind, text, task_id=task_id, key=event_key, **extra)
-        if changes:
-            self.store.upsert_work(task_id, **changes)
-        return len(notices)

@@ -33,7 +33,6 @@ from ..cross_reviewer import (
     _ORIGINAL_DISCOVER_MASO_SERVICE,
     CrossReviewCandidate,
     StrictReviewerTarget,
-    are_candidates_distinct_families,
     canonical_maso_base_model,
     is_candidate_quota_exhausted,
     read_cached_quota_map,
@@ -125,7 +124,7 @@ class StrictReviewContext:
                 f"{self.lessons_summary}"
             )
         if self.review_md_excerpt:
-            sections.append("Repository REVIEW.md Guidance Excerpt:\n" f"{self.review_md_excerpt}")
+            sections.append(f"Repository REVIEW.md Guidance Excerpt:\n{self.review_md_excerpt}")
         if not sections:
             return ""
         return "\n\n".join(sections) + "\n"
@@ -1003,10 +1002,18 @@ async def run_subagent_strict_review(
     if tab is None:
         raise RuntimeError(f"Goal tab {goal.tab_id} no longer exists")
     parent_env = dict(tab.env or {})
-    if tab.agent_type == AgentType.MASO and not parent_env.get("MASO_MODEL"):
+    spec_key = (
+        "MASO_MODEL"
+        if tab.agent_type == AgentType.MASO
+        else ("CURSOR_MODEL" if tab.agent_type == AgentType.CURSOR else "")
+    )
+    if spec_key and (
+        not parent_env.get(spec_key)
+        or parent_env.get(spec_key, "").strip().lower() in {"auto", "default", "recommended"}
+    ):
         active_model = resolve_active_maso_tab_model(goal.tab_id)
         if active_model:
-            parent_env["MASO_MODEL"] = active_model
+            parent_env[spec_key] = active_model
 
     maso_url: str | None = None
     maso_model_ids: list[str] = []
@@ -1052,6 +1059,7 @@ async def run_subagent_strict_review(
         default_maso_model=default_maso_model,
         cursor_models=cursor_models,
         quota_by_provider=quota_map,
+        allow_same_model_fallback=False,
         preferred_candidates=settings.preferred_candidates,
         quota_reserve_percent=getattr(settings, "quota_reserve_percent", 15),
     )

@@ -29,7 +29,7 @@ def get_goal_admission_lock(tab_id: str) -> Any:
 
 
 PROVIDERS = providers_for_surface(Surface.DOT)
-_SCHEDULE_KEYS = ("wake_schedule_id", "tidy_schedule_id")
+_SCHEDULE_KEYS = ("wake_schedule_id", "tidy_schedule_id", "patrol_schedule_id")
 _ACTIVE_RUNS = {"queued", "waiting", "dispatching", "running", "uncertain"}
 
 

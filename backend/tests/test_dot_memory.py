@@ -18,7 +18,7 @@ from claude_hub.services.dot.context import (
     session_pack_cuts,
 )
 from claude_hub.services.dot.index import DotIndex, query_terms
-from claude_hub.services.dot.prompts import DEFAULT_ROLE, WAKE_MESSAGE
+from claude_hub.services.dot.prompts import DEFAULT_ROLE, TIDY_MESSAGE, WAKE_MESSAGE
 from claude_hub.services.dot.service import MAX_SESSION_AGE, MAX_SESSION_TURNS
 from claude_hub.services.dot.store import FOCUS_LIMIT, parse_card, utc_now
 
@@ -411,7 +411,7 @@ def test_prepare_turn_rotation_rules(store: DotStore) -> None:
         "provider-3", prepared_generation=old.prepared_generation, tab_id="tab-dot"
     )
 
-    tidy = service.prepare_turn("[Dot tidy] go", "provider-3")
+    tidy = service.prepare_turn(TIDY_MESSAGE, "provider-3")
     assert tidy.rotate
     assert service.associate_conversation(
         "provider-tidy", prepared_generation=tidy.prepared_generation, tab_id="tab-dot"
@@ -468,6 +468,9 @@ def test_events_cut_from_the_pack_stay_unread(store: DotStore) -> None:
     assert shown and shown[0] == 3 and len(shown) < 12
     assert len(plan.delivered_event_ids) == len(shown)
     service.mark_delivered(plan.delivery_id)
+    assert len(service.visible_inbox()) == 15 - len(shown)
+    assert len(store.list_inbox()) == 15, "unacked in DB until turn completes cleanly"
+    service._turn_ended(None, None, service._utc_now().isoformat(), False, False)
     assert len(store.list_inbox()) == 15 - len(shown)
 
 

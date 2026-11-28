@@ -317,6 +317,7 @@ class _TaskAbortMixin(_TaskFollowupMixin):
                 self._restore_report_intake_workspace(resolved_workspace_id, snapshot)
                 raise
             self.task_mailbox._wake_compat_waiters(abort_event)
+            self._notify_dot_task_committed(self.tasks.get(live.id))
 
             try:
                 if sessions_to_interrupt:

@@ -614,6 +614,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
         )
         self._save_workspace_state(task.workspace_id)
         self.task_mailbox.wake_events([event])
+        self._notify_dot_task_committed(self.tasks.get(task.id))
 
     def _liveness_delivery_current(self, session: ManagedSession, call_id: str) -> bool:
         """Ownership fence for reserved recovery envelopes, including old upgrades."""
@@ -1129,6 +1130,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                 session_id=dead_session.id if dead_session else "system",
             )
             self._save_state()
+            self._notify_dot_task_committed(failed)
             if dead_session is not None:
                 await self._liveness_retire_worker(failed, dead_session)
 
@@ -1147,16 +1149,8 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
         if not task or not session:
             return
 
-        # When the prompt is stuck for a REVIEWER, the task was already in
-        # REVIEW state (reviewer binding completed before send). Keep it there
-        # and mark the session NEEDS_INPUT so the human sees attention needed.
-        # When the prompt is stuck for any other role (worker/orchestrator/
-        # dispatcher — i.e. an implementation-phase session), the task is
-        # already in WORKING state; do NOT demote it to REVIEW — that would
-        # incorrectly close the work phase and confuse the dispatch loop.
-        # Instead, keep the task in WORKING and mark the session NEEDS_INPUT;
-        # the monitor's auto-continue / stall-detector will nudge the worker
-        # and retry the prompt.
+        # Reviewer stays REVIEW; implementation roles stay WORKING (never demoted
+        # to REVIEW) while marking NEEDS_INPUT so auto-continue/stall recovery runs.
         is_reviewer = session.role == WorkspaceSessionRole.REVIEWER
         updated_task_status = WorkspaceTaskStatus.REVIEW if is_reviewer else task.status
         updated_session_status = ManagedSessionStatus.NEEDS_INPUT
@@ -1201,6 +1195,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
             }
         )
         self._save_state()
+        self._notify_dot_task_committed(self.tasks.get(task.id))
 
     def configure_task_notifier(self, notifier: TaskNotifier | None) -> None:
         self._task_notifier = notifier

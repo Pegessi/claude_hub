@@ -37,8 +37,9 @@ _RECALL_CHARS = 1200
 _FOCUS_CHARS = 1600
 _WORK_CHARS = 1400
 _LINE_CHARS = 240
-_WORKER_ALWAYS_CHARS = 500
-_WORKER_PREF_TOTAL_CHARS = 1000
+_WORKER_ALWAYS_CHARS = 1200
+_WORKER_CONTEXTUAL_CHARS = 600
+_WORKER_PREF_TOTAL_CHARS = 1800
 
 
 def _clip(text: str, limit: int = _LINE_CHARS) -> str:
@@ -74,7 +75,9 @@ def _coerce_store(store: DotStore | Path | str) -> DotStore:
     return store if isinstance(store, DotStore) else DotStore(Path(store))
 
 
-def _assemble_session_pack(store_or_home: DotStore | Path | str) -> tuple[str, list[str]]:
+def _assemble_session_pack(
+    store_or_home: DotStore | Path | str,
+) -> tuple[str, list[str]]:
     """Assemble the session pack by whole lines and record any sections that were cut."""
     store = _coerce_store(store_or_home)
     budget = SESSION_PACK_CHARS
@@ -127,8 +130,18 @@ def _assemble_session_pack(store_or_home: DotStore | Path | str) -> tuple[str, l
         cuts.append("profile")
 
     dynamic_sections = (
-        ("lessons", "## Brief guidance (learned from past reviews)", lesson_lines, _LESSONS_CHARS),
-        ("profile", "## Standing user & assistant preferences", always_lines, _ALWAYS_CARDS_CHARS),
+        (
+            "lessons",
+            "## Brief guidance (learned from past reviews)",
+            lesson_lines,
+            _LESSONS_CHARS,
+        ),
+        (
+            "profile",
+            "## Standing user & assistant preferences",
+            always_lines,
+            _ALWAYS_CARDS_CHARS,
+        ),
     )
     for section_name, title, lines, section_cap in dynamic_sections:
         if not lines:
@@ -243,7 +256,7 @@ def reach_note(source: str, feishu_bound: bool) -> str:
     """Where this turn came from, where Dot's answer goes, and whether
     ``claude-hub dot notify`` can reach the user on Feishu.
 
-    ``source`` is ``feishu``, ``web``, ``wake`` or ``tidy``.
+    ``source`` is ``feishu``, ``web``, ``wake``, ``patrol`` or ``tidy``.
     """
     if source == "feishu":
         return (
@@ -255,10 +268,10 @@ def reach_note(source: str, feishu_bound: bool) -> str:
         if feishu_bound:
             return line + " A Feishu bot is bound to this Chat, but they are here now."
         return line
-    line = (
-        f"Reach: a Hub {'tidy' if source == 'tidy' else 'wake-up'}, not the user; your answer "
-        "shows in the web Chat only."
+    turn_label = (
+        "tidy" if source == "tidy" else "morning patrol" if source == "patrol" else "wake-up"
     )
+    line = f"Reach: a Hub {turn_label}, not the user; your answer " "shows in the web Chat only."
     if feishu_bound:
         return line + (
             " A Feishu bot is bound and the user reads there: a task they asked for that "
@@ -423,20 +436,53 @@ def recall_worker_preferences(
     seen_ids: set[str] = set()
     lines: list[str] = []
 
+    header = "User & project preferences (from Dot memory):"
+    total_body_budget = max(_WORKER_PREF_TOTAL_CHARS - len(header) - 4, 0)
+    always_budget = min(_WORKER_ALWAYS_CHARS, total_body_budget)
+
     always_shared = [
         card
         for card in _ranked(all_cards)
         if card.scope == "always" and card.shared_with_workers and not is_episodic_card(card)
     ]
-    always_candidates = [
-        f"- [{_clip(card.id, 80)}] {_clip(card.title, 100)}: "
-        f"{_clip(card.body or card.summary, 220)}"
-        for card in always_shared
-    ]
-    kept_always = _take_lines(always_candidates, _WORKER_ALWAYS_CHARS)
-    for card, line in zip(always_shared, kept_always):
-        seen_ids.add(card.id)
-        lines.append(line)
+    if always_shared:
+        count = len(always_shared)
+        per_card_budget = max(56, (always_budget - count * 10) // count)
+        id_cap = min(80, max(20, per_card_budget // 3))
+        title_cap = min(100, max(24, per_card_budget // 2))
+        detail_cap = min(220, max(16, per_card_budget - id_cap - title_cap))
+        always_lines: list[str] = []
+        for card in always_shared:
+            seen_ids.add(card.id)
+            detail_src = (
+                (card.summary or card.body) if detail_cap < 120 else (card.body or card.summary)
+            )
+            detail = _clip(detail_src, detail_cap)
+            always_lines.append(
+                f"- [{_clip(card.id, id_cap)}] {_clip(card.title, title_cap)}"
+                + (f": {detail}" if detail else "")
+            )
+        joined_len = sum(len(line) for line in always_lines) + max(len(always_lines) - 1, 0)
+        if joined_len <= always_budget:
+            lines.extend(always_lines)
+        else:
+            overflow_reserve = 220
+            inline_always = _take_lines(always_lines, max(always_budget - overflow_reserve, 0))
+            omitted_cards = always_shared[len(inline_always) :]
+            lines.extend(inline_always)
+            if omitted_cards:
+                omitted_ids = ", ".join(_clip(c.id, 40) for c in omitted_cards)
+                overflow_line = (
+                    f"- (+{len(omitted_cards)} standing guardrails; inspect via `claude-hub dot show <id>`: "
+                    f"{_clip(omitted_ids, max(always_budget - sum(len(x) + 1 for x in inline_always) - 72, 40))})"
+                )
+                lines.append(overflow_line)
+
+    used_by_always = sum(len(line) for line in lines) + max(len(lines) - 1, 0)
+    contextual_budget = min(
+        _WORKER_CONTEXTUAL_CHARS,
+        max(total_body_budget - used_by_always - (1 if lines else 0), 0),
+    )
 
     allowed_scopes = {"contextual"}
     if workspace_id:
@@ -444,7 +490,7 @@ def recall_worker_preferences(
     if workspace_name:
         allowed_scopes.add(f"workspace:{workspace_name}")
 
-    if query and recallable(query):
+    if query and recallable(query) and contextual_budget > 40:
         try:
             idx = DotIndex(resolved_store)
             hits = idx.search(
@@ -458,24 +504,23 @@ def recall_worker_preferences(
             )
         except Exception:
             hits = []
-        contextual_lines: list[str] = []
+        contextual_candidates: list[str] = []
         for hit in hits:
             if hit.id in seen_ids:
                 continue
             seen_ids.add(hit.id)
             detail = _clip(hit.body or hit.summary, 220)
-            contextual_lines.append(
+            contextual_candidates.append(
                 f"- [{_clip(hit.id, 80)}] {_clip(hit.title, 100)}"
                 + (f": {detail}" if detail else "")
             )
-            if len(contextual_lines) >= 4:
+            if len(contextual_candidates) >= 4:
                 break
-        lines.extend(contextual_lines)
+        lines.extend(_take_lines(contextual_candidates, contextual_budget))
 
     if not lines:
         return ""
-    header = "User & project preferences (from Dot memory):"
-    kept = _take_lines(lines, max(_WORKER_PREF_TOTAL_CHARS - len(header) - 2, 0))
+    kept = _take_lines(lines, total_body_budget)
     if not kept:
         return ""
     return header + "\n" + "\n".join(kept) + "\n\n"

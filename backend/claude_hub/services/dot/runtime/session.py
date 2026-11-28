@@ -49,15 +49,18 @@ def _classify_dot_system_turn(
     *,
     state: Optional[dict[str, Any]] = None,
 ) -> tuple[bool, bool, bool]:
-    """Return ``(is_hub_system_turn, is_tidy_turn, is_patrol_turn)`` from metadata or schedules."""
+    """Return ``(is_hub_system_turn, is_tidy_turn, is_patrol_turn)`` from structured metadata or schedules."""
     meta = turn_metadata or {}
     origin = str(meta.get("origin") or "")
     if origin in ("web", "feishu", "hub_message"):
         return False, False, False
-    if origin == "tidy":
+    system_kind = str(meta.get("system_turn_kind") or "")
+    if system_kind == "tidy" or origin == "tidy":
         return True, True, False
-    if origin == "patrol":
+    if system_kind == "patrol" or origin == "patrol":
         return True, False, True
+    if system_kind == "event_wake" or bool(meta.get("event_wake")):
+        return True, False, False
     sched_id = str(meta.get("scheduled_task_id") or "")
     if sched_id and isinstance(state, dict):
         if sched_id == state.get("tidy_schedule_id"):
@@ -72,23 +75,21 @@ def _classify_dot_system_turn(
             return True, True, False
         if "patrol" in sched_name or "morning" in sched_name:
             return True, False, True
-        if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES or text.startswith("[Dot tidy]"):
+        if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES:
             return True, True, False
-        if text == MORNING_PATROL_MESSAGE or text.startswith("[Dot patrol]"):
+        if text == MORNING_PATROL_MESSAGE:
             return True, False, True
         return True, False, False
     if origin == "scheduled_task":
-        # Non-system user-created scheduled chat_turn (yields_to_user is False and not an owned schedule_id)
         return False, False, False
     if meta:
-        # Explicit metadata with another origin is not a Dot system wake turn.
         return False, False, False
-    # Fallback ONLY for direct unit-test calls to prepare_turn(...) with turn_metadata=None
-    if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES or text.startswith("[Dot tidy]"):
+    # Exact schedule prompt match only for direct unit-test calls without turn_metadata
+    if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES:
         return True, True, False
-    if text == MORNING_PATROL_MESSAGE or text.startswith("[Dot patrol]"):
+    if text == MORNING_PATROL_MESSAGE:
         return True, False, True
-    if text == WAKE_MESSAGE or text in RETIRED_WAKE_MESSAGES or text.startswith("[Dot wake]"):
+    if text == WAKE_MESSAGE or text in RETIRED_WAKE_MESSAGES:
         return True, False, False
     return False, False, False
 
@@ -106,7 +107,10 @@ class DotSessionService(object):
         self._woke_at = float("-inf")
         self._notified: dict[str, float] = {}
         self._watch_task: Optional[asyncio.Task[None]] = None
-        self._state_cache: tuple[tuple[int, int, int], dict[str, Any]] = ((-1, -1, -1), {})
+        self._state_cache: tuple[tuple[int, int, int], dict[str, Any]] = (
+            (-1, -1, -1),
+            {},
+        )
 
     def _utc_now(self) -> datetime:
         return utc_now()
@@ -228,9 +232,10 @@ class DotSessionService(object):
     def yield_turn(self) -> None:
         """A wake-up or tidy turn was stopped for the user: it did not happen.
 
-        Its events are unread again and wait for the next wake-up (asked for
-        here). Its end may not be synced yet; the turn's record forgets them, so
-        that end cannot give them back a second time after a later turn read them.
+        Its events remain unread in HubEventStream and are released from in-flight
+        reservation so the next wake-up delivers them cleanly. Legacy tentatively-read
+        rows (if any) are rolled back BEFORE clearing ``ids`` in ``state.json`` so a
+        process crash mid-yield can never drop events.
         """
         self._wake_pending = True
         self._yielded_at = time.monotonic()
@@ -239,11 +244,17 @@ class DotSessionService(object):
             turn = sent[-1] if sent else {}
             if not turn.get("hub"):
                 return
-            ids = [str(one) for one in turn.get("ids") or []] if turn.get("acked") else []
+            ids = (
+                [str(one) for one in turn.get("ids") or [] if one]
+                if (turn.get("db_tentative_read") or "db_tentative_read" not in turn)
+                else []
+            )
+            if ids:
+                self.store.mark_inbox_unread(ids)
+            turn["acked"] = False
+            turn["db_tentative_read"] = False
             turn["ids"] = []
             self.store.update_state(sent_turns=sent)
-        if ids:
-            self.store.mark_inbox_unread(ids)
 
     def setup_lock(self) -> asyncio.Lock:
         """Serialize setup, identity edits and execution replacement on one owner."""
@@ -320,7 +331,7 @@ class DotSessionService(object):
         tab_id: str,
         *,
         migrate: bool = False,
-        include_patrol: bool = False,
+        include_patrol: bool = True,
     ) -> None:
         """Keep standing schedules and migrate custom Chat schedules with their Dot tab."""
         from ....models.schemas import (
@@ -466,6 +477,43 @@ class DotSessionService(object):
         now = self._utc_now()
         stripped = text.lstrip()
         hub, tidy, patrol = _classify_dot_system_turn(stripped, turn_metadata, state=state)
+        patrol_seed = ""
+        patrol_stamp = now.strftime("%Y-%m-%d")
+        patrol_focus_ids: list[str] = []
+        if patrol:
+            from ... import workspace_manager
+            from .obligations import apply_morning_patrol_scan
+
+            scan = apply_morning_patrol_scan(
+                self.store,
+                workspace_manager,
+                stamp=patrol_stamp,
+                advance_reminders=False,
+                emit_event=True,
+            )
+            if state.get("last_patrol_reminder_stamp") != patrol_stamp:
+                patrol_focus_ids = [
+                    str(item["id"])
+                    for item in (scan.get("focus_waiting_on_user") or [])
+                    if isinstance(item.get("id"), str) and item.get("id")
+                ]
+            seed_parts: list[str] = []
+            for bucket in (
+                "awaiting_acceptance",
+                "needs_input",
+                "failed",
+                "focus_waiting_on_user",
+            ):
+                for entry in scan.get(bucket) or []:
+                    title = str(entry.get("title") or "").strip()
+                    if title:
+                        seed_parts.append(title)
+            if not seed_parts:
+                for focus_item in self.store.list_focus():
+                    title = str(focus_item.get("title") or "").strip()
+                    if title:
+                        seed_parts.append(title)
+            patrol_seed = " ".join(seed_parts)
         started = _parse_time(state.get("session_started_at"))
         turns = int(state.get("session_turns") or 0)
         same_session = bool(conversation_id) and conversation_id == state.get(
@@ -488,19 +536,20 @@ class DotSessionService(object):
         else:
             system_pack = str(state.get("session_pack") or "") or build_session_pack(self.store)
         turns += 1
+        recall_text = "" if tidy else (patrol_seed or text if patrol else text)
         pack: TurnPack = build_turn_pack(
             self.store,
             self.index,
-            "" if tidy else text,
+            recall_text,
             first_turn=new_session,
             session_turn=turns,
-            recall=not hub,
+            recall=(not hub) or patrol,
             inbox=not tidy,
             wake=hub,
             exclude_event_ids=self._in_flight_hub_event_ids(state),
             reach=reach_note(
                 (
-                    ("tidy" if tidy else "wake")
+                    ("tidy" if tidy else "patrol" if patrol else "wake")
                     if hub
                     else "feishu" if is_feishu_provider_text(stripped) else "web"
                 ),
@@ -509,19 +558,35 @@ class DotSessionService(object):
         )
         delivered = pack.delivered_event_ids
         delivery_id = str(uuid.uuid4()) if delivered else None
+        meta_target_seq = 0
+        if isinstance(turn_metadata, dict):
+            try:
+                meta_target_seq = int(turn_metadata.get("target_seq") or 0)
+            except (TypeError, ValueError):
+                meta_target_seq = 0
+            if hub and not tidy and not patrol:
+                turn_metadata.setdefault("event_wake", True)
+                turn_metadata["target_seq"] = max(meta_target_seq, pack.max_delivered_seq)
         sent: dict[str, Any] = {
             "at": self._utc_now().isoformat(),
             "ids": delivered,
             "max_seq": pack.max_delivered_seq,
+            "target_seq": pack.max_delivered_seq,
             "delivery_id": delivery_id,
             "first": new_session,
+            "db_tentative_read": False,
         }
         if hub:
             sent["hub"] = True
+            if not tidy and not patrol:
+                sent["event_wake"] = True
         if tidy:
             sent["tidy"] = True
         if patrol:
             sent["patrol"] = True
+            sent["patrol_stamp"] = patrol_stamp
+            if patrol_focus_ids:
+                sent["patrol_focus_ids"] = patrol_focus_ids
         updates: dict[str, Any] = {
             "session_conversation_id": None if rotate else conversation_id,
             "session_prepared_generation": prepared_generation,
@@ -587,7 +652,12 @@ class DotSessionService(object):
             return True
 
     def _turn_ended(
-        self, started_at: Any, until: Any, ended_at: Any, failed: bool, cancelled: bool = False
+        self,
+        started_at: Any,
+        until: Any,
+        ended_at: Any,
+        failed: bool,
+        cancelled: bool = False,
     ) -> None:
         """Match a finished turn to the turn Dot prepared for it.
 
@@ -595,7 +665,11 @@ class DotSessionService(object):
         completes normally without cancellation or failure. If preempted or
         cancelled, unread events remain unread and ``ack_seq`` is rolled back.
         """
-        started, bound, ended = _parse_time(started_at), _parse_time(until), _parse_time(ended_at)
+        started, bound, ended = (
+            _parse_time(started_at),
+            _parse_time(until),
+            _parse_time(ended_at),
+        )
         if ended is None:
             return
         with self.store.lock:
@@ -618,20 +692,40 @@ class DotSessionService(object):
             changes: dict[str, Any] = {"sent_turns": rest or None}
             if failed and turn.get("first"):
                 changes["rotate_requested"] = True
-            tidied, last = _parse_time(turn.get("at")), _parse_time(state.get("last_tidy_at"))
+            tidied, last = (
+                _parse_time(turn.get("at")),
+                _parse_time(state.get("last_tidy_at")),
+            )
             finished = not failed and not cancelled
             if turn.get("tidy") and finished and tidied and (last is None or tidied > last):
                 changes["last_tidy_at"] = turn["at"]
+            patrol_stamp = str(turn.get("patrol_stamp") or "")
+            if (
+                turn.get("patrol")
+                and finished
+                and patrol_stamp
+                and state.get("last_patrol_reminder_stamp") != patrol_stamp
+            ):
+                changes["last_patrol_reminder_stamp"] = patrol_stamp
+                focus_by_id = {str(item.get("id") or ""): item for item in self.store.list_focus()}
+                for fid in turn.get("patrol_focus_ids") or []:
+                    live_focus = focus_by_id.get(str(fid))
+                    if live_focus and live_focus.get("waiting_on") == "user":
+                        self.store.update_focus(
+                            str(fid),
+                            remind_count=int(live_focus.get("remind_count") or 0) + 1,
+                        )
             self.store.update_state(**changes)
-            ids = [str(one) for one in turn.get("ids") or []]
+            ids = [str(one) for one in turn.get("ids") or [] if one]
             if ids and finished:
                 self.store.mark_inbox_read(ids)
             elif ids and turn.get("hub") and turn.get("acked"):
-                self.store.mark_inbox_unread(ids)
+                if turn.get("db_tentative_read") or "db_tentative_read" not in turn:
+                    self.store.mark_inbox_unread(ids)
                 self._yielded_at = time.monotonic()
 
     def recover_interrupted_deliveries(self) -> int:
-        """Roll back tentatively consumed wake events from turns interrupted by a process crash/restart."""
+        """Release in-flight wake reservations (and any legacy tentative reads) interrupted by a crash/restart."""
         if not self.store.home.exists():
             return 0
         restored = 0
@@ -644,12 +738,15 @@ class DotSessionService(object):
                 if turn.get("hub") and turn.get("acked"):
                     ids = [str(one) for one in turn.get("ids") or [] if one]
                     if ids:
-                        restored += self.store.mark_inbox_unread(ids)
+                        if turn.get("db_tentative_read") or "db_tentative_read" not in turn:
+                            restored += self.store.mark_inbox_unread(ids)
+                        else:
+                            restored += len(ids)
             self.store.update_state(sent_turns=None)
         return restored
 
     def mark_delivered(self, delivery_id: str | None) -> None:
-        """Tentatively consume wake events while their prepared turn is live; startup/failure rolls back."""
+        """Record wake events as in-flight after provider input acceptance without advancing read/ACK cursor."""
         if not delivery_id:
             return
         with self.store.lock:
@@ -658,7 +755,6 @@ class DotSessionService(object):
                 if turn.get("delivery_id") == delivery_id and turn.get("hub"):
                     turn["acked"] = True
                     self.store.update_state(sent_turns=sent)
-                    self.store.mark_inbox_read(turn.get("ids") or [])
                     return
 
     def request_rotation(
@@ -760,7 +856,12 @@ class DotSessionService(object):
                         last_completed = event.stream_sequence
                         status = payload.get("status")
                         ended.append(
-                            (asked_at, event.created_at, status == "failed", status == "cancelled")
+                            (
+                                asked_at,
+                                event.created_at,
+                                status == "failed",
+                                status == "cancelled",
+                            )
                         )
                         is_sys, _, _ = _classify_dot_system_turn(
                             asked.lstrip(), meta, state=self.store.read_state()

@@ -144,6 +144,7 @@ async def test_final_pass_wakes_with_verdict_after_worker_event_was_consumed(
     wake = AsyncMock(return_value=True)
     monkeypatch.setattr(dot, "wake", wake)
     monkeypatch.setattr(dot, "_wake_in_flight", lambda: False)
+    assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 1
     await dot._wake_if_due()
     wake.assert_awaited_once()
     events = dot.store.list_inbox()
@@ -174,7 +175,11 @@ async def test_final_pass_wakes_with_verdict_after_worker_event_was_consumed(
     assert "goes there with `claude-hub dot notify`" in plan.turn_pack
     assert len(plan.turn_pack) <= TURN_PACK_CHARS
     dot.mark_delivered(plan.delivery_id)
+    assert dot.visible_inbox() == []
+    assert len(dot.store.list_inbox()) == 1, "stays unread in SQLite while wake turn is in-flight"
+    dot._turn_ended(None, None, dot._utc_now().isoformat(), False, False)
     assert dot.store.list_inbox() == []
+    assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 0
     assert await dot.check_work() == 0
 
     # Restart and late audit/progress reports must not re-announce this review round.
@@ -190,6 +195,7 @@ async def test_final_pass_wakes_with_verdict_after_worker_event_was_consumed(
         ]
     )
     restarted = DotService(DotStore(dot.store.home))
+    assert restarted.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 0
     assert await restarted.check_work() == 0
     assert len(restarted.store.list_inbox(unread_only=False)) == 1
     assert restarted.store.get_card(card.id) == card
@@ -208,7 +214,7 @@ async def test_same_poll_result_and_pass_produces_one_complete_event(
     )
     _track(dot, monkeypatch, _task(), [worker, _report()], watched=False)
     dot.store.upsert_work("task-1", status="working")
-    assert await dot.check_work() == 1
+    assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 1
     events = dot.store.list_inbox()
     assert [e["kind"] for e in events] == ["task_review_passed"]
     assert len(dot.store.list_cards("work")) == 1
@@ -266,7 +272,7 @@ async def test_nonfinal_or_stale_reports_do_not_announce_acceptance(
     report_changes: dict[str, Any],
 ) -> None:
     _track(dot, monkeypatch, _task(**task_changes), [_report(**report_changes)])
-    await dot.check_work()
+    dot.on_workspace_task_committed(workspace_manager.tasks["task-1"])
     assert not any(e["kind"] == "task_review_passed" for e in dot.store.list_inbox())
 
 
@@ -280,7 +286,7 @@ async def test_late_same_cycle_reviewer_echo_does_not_replace_applied_verdict(
         _report("echo", message="Outdated plan approved", created_at=NOW + timedelta(seconds=1)),
     ]
     _track(dot, monkeypatch, _task(), reports)
-    assert await dot.check_work() == 1
+    assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 1
     event = dot.store.list_inbox()[0]
     assert "PARTIAL" in event["text"] and "Outdated plan" not in event["text"]
 
@@ -295,7 +301,7 @@ async def test_new_review_cycle_rearms_but_watch_does_not_replay_history(
     workspace_manager.tasks[task.id] = task
     monkeypatch.setattr(workspace_manager, "reports_for_task", lambda _ws, _id: reports)
     await dot.watch(task.id)
-    assert await dot.check_work() == 0
+    assert dot.on_workspace_task_committed(workspace_manager.tasks[task.id]) == 0
     assert dot.store.list_inbox() == []
     task = _task(
         review_cycle=3,
@@ -306,9 +312,9 @@ async def test_new_review_cycle_rearms_but_watch_does_not_replay_history(
     )
     workspace_manager.tasks[task.id] = task
     reports.append(_report("next-pass", review_cycle=3, created_at=NOW + timedelta(minutes=2)))
-    assert await dot.check_work() == 1
+    assert dot.on_workspace_task_committed(workspace_manager.tasks[task.id]) == 1
     assert dot.store.list_inbox()[0]["key"] == "task_review_passed:task-1:3"
-    assert await dot.check_work() == 0
+    assert dot.on_workspace_task_committed(workspace_manager.tasks[task.id]) == 0
 
 
 @pytest.mark.asyncio
@@ -325,16 +331,17 @@ async def test_inbox_write_before_work_marker_is_idempotent_on_retry(
         raise OSError("disk failure after inbox write")
 
     monkeypatch.setattr(dot.store, "upsert_work", fail_save)
-    await dot.check_work()
+    with pytest.raises(OSError, match="disk failure after inbox write"):
+        dot.on_workspace_task_committed(workspace_manager.tasks["task-1"])
     assert len(dot.store.list_inbox()) == 1
     if delivered:
         dot.store.mark_inbox_read()
     monkeypatch.setattr(dot.store, "upsert_work", save)
-    await dot.check_work()
+    dot.on_workspace_task_committed(workspace_manager.tasks["task-1"])
     assert len(dot.store.list_inbox(unread_only=False)) == 1
     assert len(dot.store.list_cards("work")) == 1
     assert len(dot.store.list_inbox()) == (0 if delivered else 1)
-    assert await dot.check_work() == 0
+    assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 0
 
 
 @pytest.mark.asyncio
@@ -344,7 +351,7 @@ async def test_unwatch_suppresses_final_review_notification(
 ) -> None:
     _track(dot, monkeypatch, _task(), [_report()])
     await dot.unwatch("task-1")
-    assert await dot.check_work() == 0
+    assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 0
     assert dot.store.list_inbox() == []
 
 
@@ -386,10 +393,10 @@ async def test_late_returns_and_questions_cannot_replace_reviewed_evidence(
     _track(dot, monkeypatch, _task(), reports)
     if before_poll:
         reports.append(late)
-    assert await dot.check_work() == 1
+    assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 1
     if not before_poll:
         reports.append(late)
-        assert await dot.check_work() == 0
+        assert dot.on_workspace_task_committed(workspace_manager.tasks["task-1"]) == 0
     events = dot.store.list_inbox()
     assert [e["kind"] for e in events] == ["task_review_passed"]
     card = dot.store.get_card(events[0]["card_id"])

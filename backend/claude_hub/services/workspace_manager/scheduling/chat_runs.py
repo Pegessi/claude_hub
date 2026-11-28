@@ -182,8 +182,26 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         }
         from ...dot import get_dot_service
 
-        if get_dot_service().is_system_schedule(run.scheduled_task_id):
+        dot = get_dot_service()
+        if dot.is_system_schedule(run.scheduled_task_id):
             metadata["yields_to_user"] = True
+            state = dot._peek_state()
+            if run.scheduled_task_id == state.get("wake_schedule_id"):
+                metadata["system_turn_kind"] = "event_wake"
+                metadata["event_wake"] = True
+                try:
+                    due_items = dot.visible_inbox(due_only=True)
+                    target_seq = max(
+                        (int(item.get("seq") or 0) for item in due_items),
+                        default=0,
+                    )
+                except Exception:
+                    target_seq = 0
+                metadata["target_seq"] = target_seq
+            elif run.scheduled_task_id == state.get("tidy_schedule_id"):
+                metadata["system_turn_kind"] = "tidy"
+            elif run.scheduled_task_id == state.get("patrol_schedule_id"):
+                metadata["system_turn_kind"] = "patrol"
         return metadata
 
     def _admit_scheduled_intents(self) -> ChatMessageInbox:
@@ -287,7 +305,10 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         if not task.enabled and not consumed_one_shot:
             self._cancel_scheduled_task_runs(
                 task.id,
-                statuses={ScheduledTaskRunStatus.QUEUED, ScheduledTaskRunStatus.WAITING},
+                statuses={
+                    ScheduledTaskRunStatus.QUEUED,
+                    ScheduledTaskRunStatus.WAITING,
+                },
                 reason="automation is disabled",
                 now=self._runtime_now(),
             )
@@ -308,7 +329,10 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
             self._delivery_inbox().cancel_scheduled(item.message_id)
             self._cancel_scheduled_task_runs(
                 task.id,
-                statuses={ScheduledTaskRunStatus.QUEUED, ScheduledTaskRunStatus.WAITING},
+                statuses={
+                    ScheduledTaskRunStatus.QUEUED,
+                    ScheduledTaskRunStatus.WAITING,
+                },
                 reason=reason,
                 now=self._runtime_now(),
             )
@@ -435,5 +459,5 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         if inbox._runner is not None:
             return
         tabs = {m.tab_id for m in inbox.messages.values() if m.blocks_queue}
-        for current in ([tab_id] if tab_id else sorted(tabs)):
+        for current in [tab_id] if tab_id else sorted(tabs):
             await inbox.pump(current)

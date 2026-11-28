@@ -13,7 +13,6 @@ from claude_hub.services import subagents as subagents_mod
 from claude_hub.services.cross_review_settings import read_cross_review_settings
 from claude_hub.services.cross_reviewer import (
     _ORIGINAL_DISCOVER_MASO_SERVICE,
-    CrossReviewCandidate,
     read_cached_quota_map,
     resolve_active_maso_tab_model,
     select_cross_reviewer_candidates,
@@ -50,7 +49,10 @@ class _SubagentTaskReviewMixin:
         return None
 
     def _should_use_subagent_task_review(
-        self: Any, workspace: Workspace, task: WorkspaceTask, trigger_report: AgentReport
+        self: Any,
+        workspace: Workspace,
+        task: WorkspaceTask,
+        trigger_report: AgentReport,
     ) -> bool:
         reviewer = self.sessions.get(task.review_session_id) if task.review_session_id else None
         return bool(
@@ -67,7 +69,10 @@ class _SubagentTaskReviewMixin:
         )
 
     def _start_subagent_task_review(
-        self: Any, workspace: Workspace, task: WorkspaceTask, trigger_report: AgentReport
+        self: Any,
+        workspace: Workspace,
+        task: WorkspaceTask,
+        trigger_report: AgentReport,
     ) -> None:
         if not self._liveness_review_claim_valid(task):
             return
@@ -79,7 +84,8 @@ class _SubagentTaskReviewMixin:
         run = task.autonomous_run
         if task.task_mode == WorkspaceTaskMode.AUTONOMOUS:
             run = run or self._default_autonomous_run(
-                task.id, task.autonomy_policy.max_iterations if task.autonomy_policy else 3
+                task.id,
+                task.autonomy_policy.max_iterations if task.autonomy_policy else 3,
             )
             phase = AutonomousRunPhase.EVALUATING
             run = run.model_copy(
@@ -248,15 +254,20 @@ class _SubagentTaskReviewMixin:
             )
             worker_agent_type = worker.agent_type if worker else task.agent_type
             worker_env = dict(worker.env or {}) if worker else {}
-            if (
-                worker
-                and worker_agent_type == AgentType.MASO
-                and not worker_env.get("MASO_MODEL")
-                and worker.tab_id
-            ):
-                active_model = resolve_active_maso_tab_model(worker.tab_id)
-                if active_model:
-                    worker_env["MASO_MODEL"] = active_model
+            if worker and worker.tab_id:
+                spec_key = (
+                    "MASO_MODEL"
+                    if worker_agent_type == AgentType.MASO
+                    else ("CURSOR_MODEL" if worker_agent_type == AgentType.CURSOR else "")
+                )
+                if spec_key and (
+                    not worker_env.get(spec_key)
+                    or worker_env.get(spec_key, "").strip().lower()
+                    in {"auto", "default", "recommended"}
+                ):
+                    active_model = resolve_active_maso_tab_model(worker.tab_id)
+                    if active_model:
+                        worker_env[spec_key] = active_model
             maso_url: str | None = None
             maso_model_options: list[str | StreamModelOption] = []
             default_maso_model: str | None = None
@@ -300,17 +311,11 @@ class _SubagentTaskReviewMixin:
                     default_maso_model=default_maso_model,
                     cursor_models=cursor_models,
                     quota_by_provider=quota_map,
+                    allow_same_model_fallback=False,
                     preferred_candidates=settings.preferred_candidates,
                     quota_reserve_percent=getattr(settings, "quota_reserve_percent", 15),
                 )
             )
-            if not candidates and worker_agent_type in _CHAT_SUBAGENT_PROVIDERS:
-                candidates.append(
-                    CrossReviewCandidate(
-                        provider=worker_agent_type.value,
-                        env=dict(worker_env) if worker_env else None,
-                    )
-                )
             errors = []
             service = self._get_live_subagent_service()
             for index, candidate in enumerate(candidates):
@@ -340,7 +345,9 @@ class _SubagentTaskReviewMixin:
                     if turn.status != SubagentTurnStatus.COMPLETED or not turn.final_text:
                         raise ValueError(str(turn.error or turn.status))
                     match = re.search(
-                        r"<task-review>\s*(.*?)\s*</task-review>", turn.final_text, re.DOTALL
+                        r"<task-review>\s*(.*?)\s*</task-review>",
+                        turn.final_text,
+                        re.DOTALL,
                     )
                     if not match:
                         raise ValueError("missing task-review JSON")
@@ -456,8 +463,12 @@ class _SubagentTaskReviewMixin:
                     if wake_targets:
                         self._wake_report_intake_runs(wake_targets)
                 await self._handle_review_report(
-                    self.tasks[live.id], reviewer, report, autonomous_next_phase_override=phase
+                    self.tasks[live.id],
+                    reviewer,
+                    report,
+                    autonomous_next_phase_override=phase,
                 )
+                self._notify_dot_task_committed(self.tasks.get(live.id))
         except (KeyError, TaskExecutionConflict):
             # Ownership or the task itself changed while the reviewer was running.
             return

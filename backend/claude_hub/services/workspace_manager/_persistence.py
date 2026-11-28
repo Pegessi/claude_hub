@@ -5,6 +5,8 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import claude_hub.services.dot as dot_service_mod
+
 from ..local_storage import has_stored_document, read_document, write_document
 from ..workspace_snapshot import render_workspace_snapshot
 from ._base import _WorkspaceManagerBase
@@ -163,6 +165,28 @@ class _PersistenceMixin(_WorkspaceManagerBase):
             self._save_workspace_state(workspace.id)
         if self._maso_archive_source is not None:
             self._maso_archive_source.committed()
+
+    def _notify_dot_task_created(self, task: WorkspaceTask | None) -> None:
+        if task is None:
+            return
+        try:
+            dot_service_mod.get_dot_service().on_task_created(task)
+        except Exception:
+            logger.debug("Dot task-created projection failed task_id=%s", task.id, exc_info=True)
+
+    def _notify_dot_task_deleted(self, task_id: str) -> None:
+        try:
+            dot_service_mod.get_dot_service().on_task_deleted(task_id)
+        except Exception:
+            logger.debug("Dot task-deleted projection failed task_id=%s", task_id, exc_info=True)
+
+    def _notify_dot_task_committed(self, task: WorkspaceTask | None) -> None:
+        if task is None:
+            return
+        try:
+            dot_service_mod.get_dot_service().on_workspace_task_committed(task)
+        except Exception:
+            logger.debug("Dot task-committed projection failed task_id=%s", task.id, exc_info=True)
 
     def _write_snapshot(self, workspace_id: str, *, state_text: str | None = None) -> None:
         """Render a committed payload; direct/cold-start calls read the authoritative file."""
