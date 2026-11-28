@@ -708,5 +708,12 @@ class HubClient:
             params={"turn_id": turn_id} if turn_id else None,
         )
 
+    def notify_subagent_parent(self, subagent_id: str, turn_id: Optional[str] = None) -> Any:
+        return self._request(
+            "POST",
+            f"/api/subagents/{subagent_id}/notify-parent",
+            params={"turn_id": turn_id} if turn_id else None,
+        )
+
     def close_subagent(self, subagent_id: str) -> Any:
         return self._request("POST", f"/api/subagents/{subagent_id}/close")

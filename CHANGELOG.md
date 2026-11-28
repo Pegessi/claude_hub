@@ -7,6 +7,34 @@
 
 ## Released
 
+### feat(subagents): unify parent-Chat wakeup, runtime guardrails, and waiting status across providers
+
+- Add framework-level parent-Chat wakeup for Hub subagents (`notify_parent:
+  "auto" | "always" | "never"`, defaulting `--background` to `always`), with
+  a 2s auto-mode grace period so background/uncollected child completions
+  automatically queue a `kind="subagent_result"` turn through
+  `ChatMessageInbox` without double-waking synchronous callers that already
+  collected the result during an active turn.
+- Add durable delivery status tracking (`parent_notify_status`,
+  `parent_notify_message_id`, `parent_notify_error`, `parent_notified_at`),
+  startup reconciliation for stale `pending` deliveries, terminal inbox
+  observer callbacks, and `POST /api/subagents/{id}/notify-parent` for manual
+  delivery or retry; keep Goal strict-review and Workspace blind-review
+  children explicitly `notify_parent="never"`.
+- Extend the agent-stream runtime guardrails across all providers (Claude,
+  Codex, Cursor, Antigravity, MASO): `SessionCore.has_pending_background_work()`,
+  active native subagent thread tracking in `watchdog.py` (exempting
+  `STREAM_INACTIVITY_TIMEOUT_S` while preserving the hard ceiling and guarding
+  active-turn EOF replay), and unified idle-reap protection
+  (`_native_idle_protected()` + persistent `ClaudeSession` idle-process reap
+  deferral) while native or Hub subagents are active.
+- Add `ChatSubagentWaitingFooter.vue` at the bottom of the idle parent Chat
+  timeline to display active background subagents (matching the working
+  indicator), pending/queued auto-resume notices, and one-click
+  `Deliver to chat` recovery when delivery fails; expose the same delivery
+  status/action in `ChatNativeSubagentOverlay.vue` and render descriptive
+  `receipt.label` headers in `ChatMessageInbox.vue`.
+
 ### feat(dot,prompts): add TurnPack consecutive-turn incremental diff and CI context byte budget guards
 
 - Upgrade `build_turn_pack` in `backend/claude_hub/services/dot/context.py` and `DotSessionService` in `backend/claude_hub/services/dot/runtime/session.py` to record per-session snapshot fingerprints across `Focus`, `Tracked work`, `Memory`, and `Pending obligations`, emitting compact 1-line unchanged markers or `+` added / `~` changed / `-` removed deltas on consecutive turns while automatically refreshing full baselines on first turn, session rotation, turn-span ceiling, or idle time gap (`> 30m`) and rolling back snapshots on preempted (`yield_turn`) or failed/cancelled turns.

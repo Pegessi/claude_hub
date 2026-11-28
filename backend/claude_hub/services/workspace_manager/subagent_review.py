@@ -50,6 +50,8 @@ class _SubagentTaskReviewMixin:
 
     def _get_live_subagent_service(self: Any) -> Any:
         service = subagents_mod.get_subagent_service()
+        if getattr(service, "_shutting_down", False) is True:
+            return None
         if getattr(self, "_subagent_task_review_enabled", False) or getattr(
             service, "_started", False
         ):
@@ -639,6 +641,7 @@ class _SubagentTaskReviewMixin:
                             prompt=prompt,
                             keep=False,
                             solo_mode=True,
+                            notify_parent="never",
                             call_id=f"task-review:{task.id}:{task.review_cycle}:{task.review_attempts}:{index}",
                         )
                     )

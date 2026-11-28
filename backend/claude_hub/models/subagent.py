@@ -7,11 +7,14 @@ record that survives the request which started it.
 
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .schema_domains.runtime import AgentType
+
+SubagentNotifyParent = Literal["auto", "always", "never"]
+SubagentParentNotifyStatus = Literal["pending", "queued", "delivered", "skipped", "failed"]
 
 SUBAGENT_PROMPT_MAX_BYTES = 256 * 1024
 SUBAGENT_DEFAULT_TIMEOUT_SECONDS = 30 * 60
@@ -79,6 +82,10 @@ class SubagentTurnCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     prompt: str
+    notify_parent: Optional[SubagentNotifyParent] = Field(
+        default=None,
+        description="When to auto-notify the parent Chat via inbox: auto, always, or never.",
+    )
     call_id: Optional[str] = Field(
         default=None,
         min_length=1,
@@ -135,6 +142,12 @@ class SubagentCreate(SubagentTurnCreate):
 
 
 class SubagentTurn(BaseModel):
+    notify_parent: SubagentNotifyParent = "auto"
+    caller_collected_at: Optional[datetime] = None
+    parent_notify_status: Optional[SubagentParentNotifyStatus] = None
+    parent_notify_message_id: Optional[str] = None
+    parent_notify_error: Optional[str] = None
+    parent_notified_at: Optional[datetime] = None
     turn_id: str
     call_id: Optional[str] = None
     status: SubagentTurnStatus
@@ -148,6 +161,7 @@ class SubagentTurn(BaseModel):
 
 
 class Subagent(BaseModel):
+    notify_parent: SubagentNotifyParent = "auto"
     id: str
     tab_id: Optional[str] = None
     parent_tab_id: Optional[str] = None
@@ -172,6 +186,13 @@ class Subagent(BaseModel):
 class SubagentTurnResult(BaseModel):
     """What a caller needs from one turn: identity, status and the final answer."""
 
+    notify_parent: SubagentNotifyParent = "auto"
+    caller_collected_at: Optional[datetime] = None
+    parent_notify_status: Optional[SubagentParentNotifyStatus] = None
+    parent_notify_message_id: Optional[str] = None
+    parent_notify_error: Optional[str] = None
+    parent_notified_at: Optional[datetime] = None
+
     subagent_id: str
     tab_id: Optional[str]
     turn_id: str
@@ -187,6 +208,12 @@ class SubagentTurnResult(BaseModel):
     @classmethod
     def of(cls, subagent: Subagent, turn: SubagentTurn) -> "SubagentTurnResult":
         return cls(
+            notify_parent=turn.notify_parent,
+            caller_collected_at=turn.caller_collected_at,
+            parent_notify_status=turn.parent_notify_status,
+            parent_notify_message_id=turn.parent_notify_message_id,
+            parent_notify_error=turn.parent_notify_error,
+            parent_notified_at=turn.parent_notified_at,
             subagent_id=subagent.id,
             tab_id=subagent.tab_id,
             turn_id=turn.turn_id,
@@ -202,6 +229,12 @@ class SubagentTurnResult(BaseModel):
 
 
 class SubagentSummary(BaseModel):
+    notify_parent: SubagentNotifyParent = "auto"
+    last_caller_collected: bool = False
+    parent_notify_status: Optional[SubagentParentNotifyStatus] = None
+    parent_notify_message_id: Optional[str] = None
+    parent_notify_error: Optional[str] = None
+    parent_notified_at: Optional[datetime] = None
     id: str
     tab_id: Optional[str]
     parent_tab_id: Optional[str]
@@ -232,6 +265,12 @@ class SubagentSummary(BaseModel):
             close_reason=subagent.close_reason,
             created_at=subagent.created_at,
             turn_count=len(subagent.turns),
+            notify_parent=last.notify_parent if last else subagent.notify_parent,
+            last_caller_collected=last is not None and last.caller_collected_at is not None,
+            parent_notify_status=last.parent_notify_status if last else None,
+            parent_notify_message_id=last.parent_notify_message_id if last else None,
+            parent_notify_error=last.parent_notify_error if last else None,
+            parent_notified_at=last.parent_notified_at if last else None,
             last_turn_id=last.turn_id if last else None,
             last_status=last.status if last else None,
             last_summary=subagent_summary_text(last.final_text) if last else None,

@@ -97,6 +97,7 @@ async def main(browser_run: BrowserRun) -> None:
     arch_restored = asyncio.Event()
     # Flip once the phone has shown a running child, to prove history-only.
     all_done = asyncio.Event()
+    delivered = asyncio.Event()
 
     live_sub = subagent(
         "sa-live0000001",
@@ -213,12 +214,27 @@ async def main(browser_run: BrowserRun) -> None:
                 )
                 live = finished_live if all_done.is_set() else live_sub
                 body = [live, arch_sub] if parent_id == PARENT else []
+            elif path == "/api/subagents/sa-live0000001/notify-parent" and request.method == "POST":
+                delivered.set()
+                body = {"status": "queued"}
             elif path == f"/api/tabs/{ARCH}/unarchive" and request.method == "POST":
                 unarchived.append(path)
                 arch_restored.set()
                 body = {"ok": True}
             elif path.startswith("/api/workspaces/tabs/") and path.endswith("/messages"):
-                body = {"messages": []}
+                body = (
+                    {
+                        "messages": [
+                            {
+                                "message_id": "result-123",
+                                "state": "queued",
+                                "label": "Sub-agent result: analyze parser",
+                            }
+                        ]
+                    }
+                    if delivered.is_set()
+                    else {"messages": []}
+                )
             elif path.startswith("/api/tabs/sidebar-preferences"):
                 body = {"pinned_tab_ids": []}
             elif path == "/api/env-presets":
@@ -273,6 +289,32 @@ async def main(browser_run: BrowserRun) -> None:
                 body = {"hostname": "fixture", "addresses": []}
             elif path == "/api/dot/identity":
                 body = {"name": "Dot", "avatar": "", "avatar_image": None}
+            elif path == "/api/token-usage" and request.method == "GET":
+                body = {
+                    "generated_at": NOW,
+                    "totals": {
+                        "input": 0,
+                        "output": 0,
+                        "cached_input": 0,
+                        "reasoning": 0,
+                        "total": 0,
+                    },
+                    "by_model": [],
+                    "by_tab": [],
+                    "by_task": [],
+                    "by_subagent": [],
+                    "daily_series": [],
+                    "today": {
+                        "date": "2026-10-15",
+                        "totals": {
+                            "input": 0,
+                            "output": 0,
+                            "cached_input": 0,
+                            "reasoning": 0,
+                            "total": 0,
+                        },
+                    },
+                }
             else:
                 unknown_requests.append((request.method, path))
                 await route.fulfill(
@@ -305,6 +347,9 @@ async def main(browser_run: BrowserRun) -> None:
         # old full-width list above the composer is gone.
         pill = page.get_by_test_id("subagent-dock-pill")
         await expect(pill).to_be_visible()
+        waiting = page.get_by_test_id("chat-subagent-waiting")
+        await expect(waiting).to_contain_text("Waiting on 1 sub-agent")
+        await expect(waiting).to_contain_text("Will resume automatically when done")
         await expect(pill).to_contain_text("1 running")
         await expect(page.get_by_test_id("subagent-jump-card")).to_have_count(0)
         await expect(page.get_by_test_id("subagent-popover")).to_have_count(0)
@@ -373,6 +418,9 @@ async def main(browser_run: BrowserRun) -> None:
         # view still groups the workspace-attributed child under its workspace
         # and keeps the sub marker, and one click opens the child Chat.
         assert LIVE not in event_tabs
+        await waiting.get_by_role("button", name="analyze parser").click()
+        await expect(page.get_by_test_id("native-subagent-overlay")).to_be_visible()
+        await page.get_by_test_id("native-subagent-close").click()
         inbox_trigger = page.locator(".inbox-trigger").first
         await inbox_trigger.click()
         inbox_panel = page.locator(".inbox-panel")
@@ -427,6 +475,8 @@ async def main(browser_run: BrowserRun) -> None:
         # to the session-name pill, instead of adding a bar above the composer.
         await page.locator(".tab-bar .tab", has_text="Parent Chat").click()
         await page.set_viewport_size(MOBILE)
+        await expect(waiting).to_be_visible()
+        assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         await expect(pill).to_be_visible()
         # One control for one pane: no second sub-agent control anywhere.
         await expect(page.locator("[data-testid=subagent-dock-pill]")).to_have_count(1)
@@ -436,7 +486,10 @@ async def main(browser_run: BrowserRun) -> None:
         pill_box = await pill.bounding_box()
         name_box = await name_pill.bounding_box()
         assert chrome_box and pill_box and name_box, "chrome cluster must be laid out"
-        assert pill_box["y"] < chrome_box["y"] + chrome_box["height"], (chrome_box, pill_box)
+        assert pill_box["y"] < chrome_box["y"] + chrome_box["height"], (
+            chrome_box,
+            pill_box,
+        )
         assert (
             abs((pill_box["y"] + pill_box["height"] / 2) - (name_box["y"] + name_box["height"] / 2))
             < 2
@@ -517,12 +570,24 @@ async def main(browser_run: BrowserRun) -> None:
         await page.set_viewport_size(MOBILE)
         all_done.set()
         await expect(pill).to_contain_text("2 done", timeout=15000)
+        await expect(waiting).to_have_count(0)
+        assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
         await pill.click()
         await expect(sheet).to_be_visible()
         await expect(sheet.get_by_test_id("subagent-row-sa-live0000001")).to_have_attribute(
             "data-state", "closed"
         )
         await expect(sheet.get_by_test_id("subagent-row-sa-arch0000002")).to_be_visible()
+        await sheet.get_by_test_id("subagent-row-sa-live0000001").click()
+        await page.get_by_test_id("hub-subagent-deliver").click()
+        await expect(page.get_by_label("Hub message inbox")).to_contain_text(
+            "Sub-agent result: analyze parser", timeout=10000
+        )
+        assert ("POST", "/api/subagents/sa-live0000001/notify-parent") in requests
+        await page.get_by_test_id("native-subagent-close").click()
+        await pill.click()
+        await expect(sheet).to_be_visible()
         await page.screenshot(path=str(output / "05-mobile-history-sheet.png"))
         await page.keyboard.press("Escape")
         await expect(page.get_by_test_id("subagent-sheet")).to_have_count(0)

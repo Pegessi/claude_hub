@@ -148,3 +148,16 @@ async def close_subagent(
     except SubagentError as exc:
         raise _http(exc) from None
     return SubagentSummary.of(record)
+
+
+@router.post("/{subagent_id}/notify-parent", response_model=SubagentTurnResult)
+async def notify_subagent_parent(
+    subagent_id: str,
+    turn_id: Optional[str] = Query(default=None),
+    current_user: User = Depends(get_current_user),
+) -> SubagentTurnResult:
+    try:
+        record, turn = await get_subagent_service().notify_parent(subagent_id, turn_id)
+    except SubagentError as exc:
+        raise _http(exc) from None
+    return SubagentTurnResult.of(record, turn)

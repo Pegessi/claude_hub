@@ -1,0 +1,110 @@
+<template>
+  <div
+    v-if="visible"
+    class="subagent-waiting"
+    data-testid="chat-subagent-waiting"
+    role="status"
+  >
+    <div
+      v-if="notice.running.length"
+      class="waiting-line"
+    >
+      <span
+        class="waiting-orb"
+        aria-hidden="true"
+      />
+      <span>Waiting on {{ notice.running.length }} sub-agent{{ notice.running.length === 1 ? '' : 's' }}</span>
+      <button
+        v-for="chip in notice.running"
+        :key="chip.key"
+        type="button"
+        @click="open(chip, $event)"
+      >
+        {{ subagentDisplayName(chip.name) }}
+      </button>
+      <time class="waiting-clock">{{ elapsed }}</time>
+    </div>
+    <div
+      v-if="notice.running.length"
+      class="waiting-hint"
+    >
+      {{ notice.autoResumeExpected ? 'Will resume automatically when done' : 'Auto-resume off · open a sub-agent to deliver its result' }}
+    </div>
+    <div
+      v-else-if="notice.pendingDeliveries.length"
+      class="waiting-line"
+    >
+      <span
+        class="waiting-orb"
+        aria-hidden="true"
+      />
+      <span>Sub-agent finished · preparing result for this chat…</span>
+    </div>
+    <div
+      v-for="chip in notice.failedDeliveries"
+      :key="chip.key"
+      class="waiting-line waiting-failure"
+    >
+      <span aria-hidden="true">⚠</span>
+      <span>Could not deliver {{ subagentDisplayName(chip.name) }} result<span v-if="chip.parentNotifyError"> · {{ chip.parentNotifyError }}</span><span v-if="errors[chip.subagentId] && errors[chip.subagentId] !== chip.parentNotifyError"> · {{ errors[chip.subagentId] }}</span></span>
+      <button
+        type="button"
+        data-testid="subagent-deliver-btn"
+        :disabled="dock?.deliveringIds.value.has(chip.subagentId)"
+        @click="deliver(chip)"
+      >
+        Deliver to chat
+      </button>
+    </div>
+  </div>
+</template>
+<script setup lang="ts">
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { formatStopwatch } from '@/utils/duration'
+import { chatDeliveryKey, chatIdentityKey, requireChatOwner } from '../owners'
+import { useSubagentDock } from '../controllers/subagentDock'
+import { useNativeSubagentDock } from '../controllers/nativeSubagentDock'
+import { subagentDisplayName, subagentWaitingNotice, type SubagentJumpChip } from '../presentation/subagentJump'
+
+const dock = useSubagentDock()
+const nativeDock = useNativeSubagentDock()
+const { turnInFlight } = requireChatOwner(chatDeliveryKey)
+const { isManagedChat } = requireChatOwner(chatIdentityKey)
+const notice = computed(() => subagentWaitingNotice(dock?.chips.value ?? []))
+const visible = computed(() => !isManagedChat.value && !turnInFlight.value && (notice.value.running.length > 0 || notice.value.pendingDeliveries.length > 0 || notice.value.failedDeliveries.length > 0))
+const clockActive = computed(() => visible.value && notice.value.running.length > 0)
+const now = ref(Date.now())
+const errors = ref<Record<string, string>>({})
+let timer: ReturnType<typeof setInterval> | undefined
+watch(clockActive, active => {
+  clearInterval(timer)
+  timer = undefined
+  if (active) {
+    now.value = Date.now()
+    timer = setInterval(() => { now.value = Date.now() }, 1000)
+  }
+}, { immediate: true })
+onUnmounted(() => clearInterval(timer))
+const elapsed = computed(() => {
+  const starts = notice.value.running.map(chip => Date.parse(chip.createdAt)).filter(Number.isFinite)
+  return formatStopwatch(starts.length ? Math.max(0, now.value - Math.min(...starts)) : 0)
+})
+function open(chip: SubagentJumpChip, event: Event) {
+  nativeDock?.open(chip, event.currentTarget as HTMLElement, null)
+}
+async function deliver(chip: SubagentJumpChip) {
+  const result = await dock?.deliverToParent(chip)
+  errors.value = { ...errors.value, [chip.subagentId]: result?.error ?? '' }
+}
+</script>
+<style scoped>
+.subagent-waiting { max-width: 100%; padding: 2px 8px; color: var(--ch-color-text-muted); font-size: 12.5px; }
+.waiting-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; line-height: 20px; overflow-wrap: anywhere; }
+.waiting-orb { flex: none; width: 7px; height: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--ch-color-text-subtle); }
+.waiting-hint { padding-left: 15px; color: var(--ch-color-text-subtle); font-size: 11.5px; }
+.waiting-clock { color: var(--ch-color-text-subtle); font-variant-numeric: tabular-nums; }
+.waiting-failure { color: var(--ch-color-warning-strong, var(--ch-color-text)); }
+button { min-height: 28px; max-width: 100%; padding: 2px 6px; border: 0; border-radius: var(--ch-radius-sm); color: var(--ch-color-accent); background: transparent; font: inherit; cursor: pointer; overflow-wrap: anywhere; }
+button:focus-visible { outline: 2px solid var(--ch-color-accent); }
+@media (max-width: 768px), (pointer: coarse) { button { min-height: 44px; min-width: 44px; } }
+</style>
