@@ -159,6 +159,7 @@ class _TaskCoreMixin(_WorkspaceManagerBase):
             review_profiles=payload.review_profiles,
             agent_type=payload.agent_type,
             model=payload.model,
+            effort=payload.effort,
             env_preset=payload.env_preset,
             cwd=task_cwd,
             session_kind=session_kind,

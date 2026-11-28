@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import re
-import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
@@ -23,6 +22,7 @@ from claude_hub.models import (
     WorkspaceAttachmentCreate,
     WorkspaceSessionRole,
 )
+from claude_hub.services.cross_reviewer import resolve_priority_target
 from claude_hub.services.feishu_ai_command_models import (
     register_live_maso_model_variants,
     resolve_ai_command_agent_env,
@@ -62,57 +62,44 @@ def catalog_selection(
 async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeAgent:
     provider, model, effort = config.provider, config.model, config.reasoning_effort
     base_env: dict[str, str] = {}
-    if provider == "maso":
-        try:
-            base_url, options, default = await discover_maso_service({})
-        except Exception:
-            if model:
-                raise
-            options = []
-        else:
-            register_live_maso_model_variants(options, default)
-            base_env["MASO_BASE_URL"] = base_url
-        if model:
-            selection = catalog_selection(options, model, effort)
-            if selection is None:
-                raise ValueError("Realtime model is not in the live provider catalog")
-            model, effort = selection
-        else:
-            preferred = local_setting("CLAUDE_HUB_PATROL_MODEL", "").strip()
-            selection = catalog_selection(options, preferred, effort) if preferred else None
-            if selection is None:
-                # Prefer small reasoning models, without embedding installation-specific IDs.
-                ranked = sorted(
-                    options,
-                    key=lambda row: (
-                        not any(x in row.id.lower() for x in ("flash", "fast")),
-                        row.id,
-                    ),
-                )
-                for option in ranked:
-                    high = next(
-                        (
-                            v
-                            for v in option.supported_reasoning_efforts
-                            if v.id == "high"
-                            or (v.provider_model_id or "").endswith("_reasoning_high")
-                        ),
-                        None,
+    if provider == "maso" and not model:
+        # A local model pin remains explicit; otherwise the shared lightweight
+        # tier owns model/provider selection and the quota reserve policy.
+        model = local_setting("CLAUDE_HUB_PATROL_MODEL", "").strip()
+        if not model:
+            options: list[StreamModelOption] = []
+
+            async def probe(env: dict[str, str]) -> tuple[str, list[StreamModelOption], str | None]:
+                nonlocal options
+                base_url, options, default = await discover_maso_service(env)
+                register_live_maso_model_variants(options, default)
+                return base_url, options, default
+
+            target = await resolve_priority_target("lightweight", maso_probe=probe)
+            if target is None:
+                raise ValueError("No available realtime diagnosis provider")
+            resolved, selected_model, selected_effort, launch_env = target
+            model, effort = selected_model or "", selected_effort or ""
+            if resolved == AgentType.MASO:
+                selection = catalog_selection(options, model, effort)
+                if selection is not None:
+                    model, effort = selection
+                # Non-default effort is an explicit local override, not a new
+                # model priority list. Keep the resolved provider/endpoint.
+                if config.reasoning_effort not in {"", "high"}:
+                    effort = config.reasoning_effort
+                    launch_env = resolve_ai_command_agent_env(
+                        resolved, model, effort, base_env=launch_env
                     )
-                    if high is not None:
-                        selection = (option.id, high.id)
-                        break
-                    if (option.provider_model_id or option.id).endswith("_reasoning_high"):
-                        selection = (option.id, "high")
-                        break
-            if selection is not None:
-                model, _catalog_effort = selection
-            else:
-                base_env = {}
-                provider = next((p for p in ("codex", "claude") if shutil.which(p)), "")
-                if not provider:
-                    raise ValueError("No available realtime diagnosis provider")
-                effort = "high" if provider == "codex" else ""
+            return RealtimeAgent(resolved, model, effort, launch_env)
+    if provider == "maso":
+        base_url, options, default = await discover_maso_service({})
+        register_live_maso_model_variants(options, default)
+        base_env["MASO_BASE_URL"] = base_url
+        selection = catalog_selection(options, model, effort)
+        if selection is None:
+            raise ValueError("Realtime model is not in the live provider catalog")
+        model, effort = selection
     resolved, _, _ = validate_ai_command_agent_config(provider, model, effort)
     env = resolve_ai_command_agent_env(resolved, model, effort, base_env=base_env)
     return RealtimeAgent(resolved, model, effort, env)

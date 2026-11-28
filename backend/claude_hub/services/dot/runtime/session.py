@@ -1,8 +1,13 @@
 """Dot tab ownership, turn preparation, and journal synchronization."""
 
 from datetime import datetime
+from typing import Any, Optional
 
-from claude_hub.services.dot.prompts import RETIRED_TIDY_MESSAGES
+from claude_hub.services.dot.prompts import (
+    MORNING_PATROL_CRON,
+    MORNING_PATROL_MESSAGE,
+    RETIRED_TIDY_MESSAGES,
+)
 from claude_hub.services.dot.runtime.common import (
     _JOURNAL_TEXT_LIMIT,
     _SENT_TURNS_KEPT,
@@ -19,10 +24,8 @@ from claude_hub.services.dot.runtime.common import (
     WAKE_MESSAGE,
     WATCH_INTERVAL_SECONDS,
     YIELD_PAUSE_SECONDS,
-    Any,
     DotIndex,
     DotStore,
-    Optional,
     TurnPack,
     TurnPlan,
     _parse_time,
@@ -30,7 +33,6 @@ from claude_hub.services.dot.runtime.common import (
     asyncio,
     build_session_pack,
     build_turn_pack,
-    datetime,
     json,
     logger,
     now_iso,
@@ -39,6 +41,56 @@ from claude_hub.services.dot.runtime.common import (
     utc_now,
     uuid,
 )
+
+
+def _classify_dot_system_turn(
+    text: str,
+    turn_metadata: Optional[dict[str, Any]] = None,
+    *,
+    state: Optional[dict[str, Any]] = None,
+) -> tuple[bool, bool, bool]:
+    """Return ``(is_hub_system_turn, is_tidy_turn, is_patrol_turn)`` from metadata or schedules."""
+    meta = turn_metadata or {}
+    origin = str(meta.get("origin") or "")
+    if origin in ("web", "feishu", "hub_message"):
+        return False, False, False
+    if origin == "tidy":
+        return True, True, False
+    if origin == "patrol":
+        return True, False, True
+    sched_id = str(meta.get("scheduled_task_id") or "")
+    if sched_id and isinstance(state, dict):
+        if sched_id == state.get("tidy_schedule_id"):
+            return True, True, False
+        if sched_id == state.get("patrol_schedule_id"):
+            return True, False, True
+        if sched_id == state.get("wake_schedule_id"):
+            return True, False, False
+    if origin in ("event_wake", "wake") or bool(meta.get("yields_to_user")):
+        sched_name = str(meta.get("scheduled_task_name") or "").lower()
+        if "tidy" in sched_name:
+            return True, True, False
+        if "patrol" in sched_name or "morning" in sched_name:
+            return True, False, True
+        if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES or text.startswith("[Dot tidy]"):
+            return True, True, False
+        if text == MORNING_PATROL_MESSAGE or text.startswith("[Dot patrol]"):
+            return True, False, True
+        return True, False, False
+    if origin == "scheduled_task":
+        # Non-system user-created scheduled chat_turn (yields_to_user is False and not an owned schedule_id)
+        return False, False, False
+    if meta:
+        # Explicit metadata with another origin is not a Dot system wake turn.
+        return False, False, False
+    # Fallback ONLY for direct unit-test calls to prepare_turn(...) with turn_metadata=None
+    if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES or text.startswith("[Dot tidy]"):
+        return True, True, False
+    if text == MORNING_PATROL_MESSAGE or text.startswith("[Dot patrol]"):
+        return True, False, True
+    if text == WAKE_MESSAGE or text in RETIRED_WAKE_MESSAGES or text.startswith("[Dot wake]"):
+        return True, False, False
+    return False, False, False
 
 
 class DotSessionService(object):
@@ -78,8 +130,6 @@ class DotSessionService(object):
             info = path.stat()
         except OSError:
             return {}
-        # Writes are atomic replaces (new inode), so this key changes even when
-        # two writes land in the same mtime tick.
         key = (info.st_ino, info.st_mtime_ns, info.st_size)
         cached_key, cached = self._state_cache
         if cached_key == key:
@@ -91,6 +141,37 @@ class DotSessionService(object):
         state = value if isinstance(value, dict) else {}
         self._state_cache = (key, state)
         return state
+
+    def _in_flight_hub_event_ids(self, state: Optional[dict[str, Any]] = None) -> set[str]:
+        """Event IDs currently held in-flight by provider-accepted wake turns."""
+        data = state if isinstance(state, dict) else self.store.read_state()
+        held: set[str] = set()
+        for turn in _sent_turns(data):
+            if turn.get("hub") and turn.get("acked"):
+                for item_id in turn.get("ids") or []:
+                    if item_id:
+                        held.add(str(item_id))
+        return held
+
+    def visible_inbox(
+        self,
+        *,
+        unread_only: bool = True,
+        due_only: bool = False,
+        now_epoch: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
+        """List inbox items, hiding wake events currently held in-flight when unread_only=True."""
+        items = self.store.list_inbox(
+            unread_only=unread_only,
+            due_only=due_only,
+            now_epoch=now_epoch,
+        )
+        if not unread_only:
+            return items
+        held = self._in_flight_hub_event_ids()
+        if not held:
+            return items
+        return [item for item in items if str(item.get("id") or "") not in held]
 
     def tab_id(self) -> Optional[str]:
         value = self._peek_state().get("tab_id")
@@ -107,15 +188,16 @@ class DotSessionService(object):
         return self.tab_id() is not None
 
     def is_system_schedule(self, schedule_id: Optional[str]) -> bool:
-        """Dot's own wake-up or tidy schedule: its turns give way to the user."""
+        """Dot's own wake-up, tidy, or morning patrol schedule: its turns give way to the user."""
         state = self._peek_state()
         return bool(schedule_id) and schedule_id in (
             state.get("wake_schedule_id"),
             state.get("tidy_schedule_id"),
+            state.get("patrol_schedule_id"),
         )
 
     def is_system_turn(self, turn_id: Optional[str]) -> bool:
-        """The Chat turn is a run of Dot's wake-up or tidy schedule."""
+        """The Chat turn is a run of Dot's wake-up, tidy, or patrol schedule."""
         from ... import workspace_manager
 
         if not turn_id:
@@ -126,7 +208,7 @@ class DotSessionService(object):
         )
 
     def drop_queued_system_runs(self) -> None:
-        """Queued wake-up or tidy runs would take the Chat when a stopped turn ends.
+        """Queued wake-up, tidy, or patrol runs would take the Chat when a stopped turn ends.
 
         The user's message goes first; the wake-up is asked for again by ``yield_turn``.
         """
@@ -134,13 +216,12 @@ class DotSessionService(object):
 
         state = self._peek_state()
         dropped = 0
-        for key in ("wake_schedule_id", "tidy_schedule_id"):
+        for key in ("wake_schedule_id", "tidy_schedule_id", "patrol_schedule_id"):
             if state.get(key):
                 dropped += workspace_manager.drop_pending_scheduled_task_runs(
                     state[key], "gave way to the user"
                 )
         if dropped:
-            # Even when the running turn ends before the stop lands.
             self._wake_pending = True
             self._yielded_at = time.monotonic()
 
@@ -171,13 +252,7 @@ class DotSessionService(object):
         return self._setup_lock
 
     async def ensure_tab(self, env: Optional[dict[str, str]] = None) -> str:
-        """Create (or reuse) the Dot Chat tab and its standing schedules.
-
-        ``env`` is the provider launch env (API endpoint/key/model) for a new
-        tab, exactly like a normal new Chat. See ``env_seed_needed`` for an
-        existing tab.
-        """
-        # Two setups at once (double click, CLI) must not create two tabs.
+        """Create (or reuse) the Dot Chat tab and its standing schedules."""
         async with self.setup_lock():
             from ..execution import recover_execution_locked
 
@@ -198,8 +273,6 @@ class DotSessionService(object):
             if tab_id:
                 from ..execution import execution_view, replace_execution_locked
 
-                # A deleted tab still owns custom schedules. Use the same durable
-                # replacement/rollback path as an explicit provider change.
                 result = await replace_execution_locked(
                     self,
                     expected_revision=execution_view(self)["revision"],
@@ -208,8 +281,6 @@ class DotSessionService(object):
                     restore_standing_schedules=True,
                 )
                 return str(result["tab_id"])
-            # Legacy setup callers supply a Claude env. Never copy that into a
-            # different backend when restoring a deleted Dot tab.
             created = await ttyd_manager.create_tab(
                 name=self.store.read_identity()["name"],
                 cwd=str(self.store.home),
@@ -232,11 +303,7 @@ class DotSessionService(object):
         return tab_id
 
     def env_seed_needed(self, env: Optional[dict[str, str]]) -> bool:
-        """True when the Dot tab still runs on the built-in fallback env.
-
-        Such a tab has no working provider yet, so setup may give it ``env``;
-        a tab whose env the user chose keeps it.
-        """
+        """True when the Dot tab still runs on the built-in fallback env."""
         from ....models.schemas import AgentType
         from ... import ttyd_manager
         from ...ttyd_manager import DEFAULT_CLAUDE_LAUNCH_ENV
@@ -248,7 +315,13 @@ class DotSessionService(object):
         current = dict(getattr(tab, "env", None) or {})
         return current in ({}, DEFAULT_CLAUDE_LAUNCH_ENV) and current != dict(env or {})
 
-    def ensure_schedules(self, tab_id: str, *, migrate: bool = False) -> None:
+    def ensure_schedules(
+        self,
+        tab_id: str,
+        *,
+        migrate: bool = False,
+        include_patrol: bool = False,
+    ) -> None:
         """Keep standing schedules and migrate custom Chat schedules with their Dot tab."""
         from ....models.schemas import (
             ScheduledTaskCreate,
@@ -259,7 +332,11 @@ class DotSessionService(object):
 
         state = self.store.read_state()
         previous_tab_id = state.get("tab_id")
-        system_ids = {state.get("wake_schedule_id"), state.get("tidy_schedule_id")}
+        system_ids = {
+            state.get("wake_schedule_id"),
+            state.get("tidy_schedule_id"),
+            state.get("patrol_schedule_id"),
+        }
         if previous_tab_id and previous_tab_id != tab_id:
             for task in list(workspace_manager.scheduled_tasks.values()):
                 if (
@@ -267,12 +344,10 @@ class DotSessionService(object):
                     and task.tab_id == previous_tab_id
                     and task.id not in system_ids
                 ):
-                    # Retarget only: keep disabled/completed one-shots, due times,
-                    # text and run history rather than recreating or rearming them.
                     workspace_manager.update_scheduled_task(
                         task.id, ScheduledTaskUpdate(tab_id=tab_id)
                     )
-        timings: tuple[tuple[str, str, dict[str, Any], str, tuple[str, ...]], ...] = (
+        timings: list[tuple[str, str, dict[str, Any], str, tuple[str, ...]]] = [
             (
                 "wake_schedule_id",
                 "Dot wake-up",
@@ -287,13 +362,21 @@ class DotSessionService(object):
                 TIDY_MESSAGE,
                 RETIRED_TIDY_MESSAGES,
             ),
-        )
+        ]
+        if include_patrol or state.get("patrol_schedule_id"):
+            timings.append(
+                (
+                    "patrol_schedule_id",
+                    "Dot morning obligation check",
+                    {"cron": MORNING_PATROL_CRON},
+                    MORNING_PATROL_MESSAGE,
+                    (),
+                )
+            )
         for key, name, timing, message, retired_messages in timings:
             existing = workspace_manager.scheduled_tasks.get(state.get(key) or "")
             if existing is not None:
                 if migrate:
-                    # An explicit provider switch preserves timing, text and the
-                    # user's enabled/disabled choice, even for retired defaults.
                     if existing.tab_id != tab_id:
                         workspace_manager.update_scheduled_task(
                             existing.id, ScheduledTaskUpdate(tab_id=tab_id)
@@ -301,8 +384,6 @@ class DotSessionService(object):
                     continue
                 update: dict[str, Any] = {}
                 if existing.tab_id != tab_id:
-                    # The Hub turns off a schedule whose Chat was deleted. Its time is
-                    # sent again so the next run is worked out anew, not a missed one.
                     update.update(tab_id=tab_id, enabled=True)
                     update.update(
                         {
@@ -310,8 +391,6 @@ class DotSessionService(object):
                             for field, value in timing.items()
                         }
                     )
-                # Older homes woke Dot every morning; move them to events only. A
-                # time the user picked in the right form is kept.
                 if any(getattr(existing, field, None) is None for field in timing):
                     update.update(timing)
                 if existing.message in retired_messages:
@@ -330,23 +409,38 @@ class DotSessionService(object):
                     **timing,
                 )
             )
-            # Kept at once: if the next one fails, a retry must not create this again.
             self.store.update_state(**{key: created.id})
 
-    def prepare_turn(self, text: str, conversation_id: Optional[str]) -> TurnPlan:
+    def ensure_morning_patrol_schedule(self, tab_id: Optional[str] = None) -> Optional[str]:
+        """Ensure the standing 10:30 local morning obligation check schedule exists."""
+        resolved_tab = tab_id or self.tab_id()
+        if not resolved_tab:
+            return None
+        self.ensure_schedules(resolved_tab, include_patrol=True)
+        raw = self.store.read_state().get("patrol_schedule_id")
+        return raw if isinstance(raw, str) else None
+
+    def prepare_turn(
+        self,
+        text: str,
+        conversation_id: Optional[str],
+        *,
+        turn_metadata: Optional[dict[str, Any]] = None,
+    ) -> TurnPlan:
         """Decide rotation and build both packs for one Dot turn."""
         self.store.ensure()
-        # Read-decide-write under the store lock so a concurrent rotation
-        # request is not overwritten.
-        # A cold index can take seconds to fill; not while holding the lock every
-        # Dot route (on the event loop) waits for.
         try:
             self.index.sync()
         except Exception:
             logger.warning("dot: index sync failed", exc_info=True)
         feishu_bound = self._feishu_bound()
         with self.store.lock:
-            return self._prepare_turn(text, conversation_id, feishu_bound)
+            return self._prepare_turn(
+                text,
+                conversation_id,
+                feishu_bound,
+                turn_metadata=turn_metadata,
+            )
 
     def _feishu_bound(self) -> bool:
         from ....api.feishu_bot import feishu_bound_to_tab
@@ -359,15 +453,19 @@ class DotSessionService(object):
             return False
 
     def _prepare_turn(
-        self, text: str, conversation_id: Optional[str], feishu_bound: bool = False
+        self,
+        text: str,
+        conversation_id: Optional[str],
+        feishu_bound: bool = False,
+        *,
+        turn_metadata: Optional[dict[str, Any]] = None,
     ) -> TurnPlan:
         from ...agent_stream.turn_source import is_feishu_provider_text
 
         state = self.store.read_state()
         now = self._utc_now()
         stripped = text.lstrip()
-        hub = stripped.startswith("[Dot ")
-        tidy = stripped.startswith("[Dot tidy]")
+        hub, tidy, patrol = _classify_dot_system_turn(stripped, turn_metadata, state=state)
         started = _parse_time(state.get("session_started_at"))
         turns = int(state.get("session_turns") or 0)
         same_session = bool(conversation_id) and conversation_id == state.get(
@@ -396,11 +494,10 @@ class DotSessionService(object):
             "" if tidy else text,
             first_turn=new_session,
             session_turn=turns,
-            # A Hub wake-up's fixed words would recall the same cards every time.
             recall=not hub,
-            # A tidy turn has other work: events wait for a wake-up.
             inbox=not tidy,
             wake=hub,
+            exclude_event_ids=self._in_flight_hub_event_ids(state),
             reach=reach_note(
                 (
                     ("tidy" if tidy else "wake")
@@ -410,30 +507,26 @@ class DotSessionService(object):
                 feishu_bound,
             ),
         )
-        # The pack selects which shown events this turn may acknowledge.
         delivered = pack.delivered_event_ids
         delivery_id = str(uuid.uuid4()) if delivered else None
-        # Remembered until the turn ends: a failed turn gives its events and its
-        # first-turn context back (see ``_turn_ended``).
         sent: dict[str, Any] = {
             "at": self._utc_now().isoformat(),
             "ids": delivered,
+            "max_seq": pack.max_delivered_seq,
             "delivery_id": delivery_id,
             "first": new_session,
         }
         if hub:
             sent["hub"] = True
         if tidy:
-            # Counted as a tidy only when the turn ends well (see ``_turn_ended``).
             sent["tidy"] = True
+        if patrol:
+            sent["patrol"] = True
         updates: dict[str, Any] = {
-            # Rotation is provider-owned. Until it succeeds, no provider id is
-            # associated with this prepared generation.
             "session_conversation_id": None if rotate else conversation_id,
             "session_prepared_generation": prepared_generation,
             "session_turns": turns,
             "session_pack": system_pack,
-            # A tidy runs in its own session; the next real turn starts clean.
             "rotate_requested": True if tidy else None,
             "sent_turns": [*_sent_turns(state), sent][-_SENT_TURNS_KEPT:],
         }
@@ -498,15 +591,9 @@ class DotSessionService(object):
     ) -> None:
         """Match a finished turn to the turn Dot prepared for it.
 
-        A turn is prepared after it starts and before the next one starts
-        (``until``). A turn the provider never accepted ends with its start time,
-        so the end time alone cannot place it. Otherwise the latest turn prepared
-        before the end is taken.
-
-        A failed turn never reached Dot: its events are unread again, and when it
-        opened a session the next turn opens a fresh one (with the recent talk).
-        A stopped turn may not have handled its events either: they are unread
-        again too, and a stopped tidy is no tidy.
+        Advances ``hub_event_cursors`` to ``target_seq`` ONLY when a turn
+        completes normally without cancellation or failure. If preempted or
+        cancelled, unread events remain unread and ``ack_seq`` is rolled back.
         """
         started, bound, ended = _parse_time(started_at), _parse_time(until), _parse_time(ended_at)
         if ended is None:
@@ -531,7 +618,6 @@ class DotSessionService(object):
             changes: dict[str, Any] = {"sent_turns": rest or None}
             if failed and turn.get("first"):
                 changes["rotate_requested"] = True
-            # A failed tidy is no tidy; two tidies may end out of order.
             tidied, last = _parse_time(turn.get("at")), _parse_time(state.get("last_tidy_at"))
             finished = not failed and not cancelled
             if turn.get("tidy") and finished and tidied and (last is None or tidied > last):
@@ -539,24 +625,40 @@ class DotSessionService(object):
             self.store.update_state(**changes)
             ids = [str(one) for one in turn.get("ids") or []]
             if ids and finished:
-                # A successful terminal event also proves acceptance when it arrives first.
                 self.store.mark_inbox_read(ids)
             elif ids and turn.get("hub") and turn.get("acked"):
                 self.store.mark_inbox_unread(ids)
-                # Give back wake events after a pause so provider failures do not spin.
                 self._yielded_at = time.monotonic()
 
+    def recover_interrupted_deliveries(self) -> int:
+        """Roll back tentatively consumed wake events from turns interrupted by a process crash/restart."""
+        if not self.store.home.exists():
+            return 0
+        restored = 0
+        with self.store.lock:
+            state = self.store.read_state()
+            sent = _sent_turns(state)
+            if not sent:
+                return 0
+            for turn in sent:
+                if turn.get("hub") and turn.get("acked"):
+                    ids = [str(one) for one in turn.get("ids") or [] if one]
+                    if ids:
+                        restored += self.store.mark_inbox_unread(ids)
+            self.store.update_state(sent_turns=None)
+        return restored
+
     def mark_delivered(self, delivery_id: str | None) -> None:
-        """Tentatively consume wake events only while their prepared turn is live."""
+        """Tentatively consume wake events while their prepared turn is live; startup/failure rolls back."""
         if not delivery_id:
             return
         with self.store.lock:
             sent = _sent_turns(self.store.read_state())
             for turn in sent:
                 if turn.get("delivery_id") == delivery_id and turn.get("hub"):
-                    self.store.mark_inbox_read(turn.get("ids") or [])
                     turn["acked"] = True
                     self.store.update_state(sent_turns=sent)
+                    self.store.mark_inbox_read(turn.get("ids") or [])
                     return
 
     def request_rotation(
@@ -578,10 +680,7 @@ class DotSessionService(object):
             return True
 
     async def notify(self, text: str, *, title: Optional[str] = None, tone: str = "info") -> str:
-        """Dot chose to reach the user now: send ``text`` to the Feishu chat bound
-        to the Dot tab, as a card when it has a ``title``. ``sent``; ``repeat``
-        when the same notice was sent a short while ago (not sent again);
-        ``failed`` when no bot is bound there or the send failed."""
+        """Send ``text`` to the Feishu chat bound to the Dot tab."""
         from ....api.feishu_bot import push_to_tab
         from ...agent_stream.redaction import mask_secrets
 
@@ -635,9 +734,7 @@ class DotSessionService(object):
             cursor = int(self.store.read_state().get("journal_seq", -1))
             if cursor >= 0 and await stream.count() == 0:
                 cursor = -1
-            starts: dict[str, tuple[str, Any]] = {}
-            # Ended turns wait for the next start, the end of the window they were
-            # prepared in; the last ones wait for the time of the last read.
+            starts: dict[str, tuple[str, Any, dict[str, Any]]] = {}
             ended: list[tuple[Any, Any, bool, bool]] = []
             added = 0
             last_completed = cursor
@@ -647,27 +744,33 @@ class DotSessionService(object):
                 for event in page.events:
                     payload = event.payload if isinstance(event.payload, dict) else {}
                     if event.type == AgentStreamEventType.TURN_STARTED and event.turn_id:
+                        raw_meta = payload.get("metadata")
+                        meta = raw_meta if isinstance(raw_meta, dict) else {}
                         starts[event.turn_id] = (
                             str(payload.get("summary") or ""),
                             event.created_at,
+                            meta,
                         )
                         for turn in ended:
                             self._turn_ended(turn[0], event.created_at, *turn[1:])
                         ended.clear()
                     elif event.type == AgentStreamEventType.TURN_COMPLETED:
-                        asked, asked_at = starts.pop(event.turn_id or "", ("", None))
+                        asked, asked_at, meta = starts.pop(event.turn_id or "", ("", None, {}))
                         answer = str(payload.get("assistant_text") or "")
                         last_completed = event.stream_sequence
                         status = payload.get("status")
                         ended.append(
                             (asked_at, event.created_at, status == "failed", status == "cancelled")
                         )
-                        from_hub = asked.lstrip().startswith("[Dot ") or (
-                            event.turn_id or ""
-                        ).startswith("scheduled-")
+                        is_sys, _, _ = _classify_dot_system_turn(
+                            asked.lstrip(), meta, state=self.store.read_state()
+                        )
+                        from_hub = (
+                            is_sys
+                            or self.is_system_turn(event.turn_id)
+                            or (event.turn_id or "").startswith("scheduled-")
+                        )
                         if from_hub and (answer.strip() == QUIET_REPLY or status == "cancelled"):
-                            # Nothing needed the user, or the turn gave way to the user
-                            # and runs again later; keep it out of the recent talk.
                             continue
                         if asked.strip():
                             who = "hub" if from_hub else "you"
@@ -675,7 +778,6 @@ class DotSessionService(object):
                                 who, asked[:_JOURNAL_TEXT_LIMIT], _parse_time(asked_at)
                             )
                         if payload.get("status") == "failed":
-                            # Error text is not something Dot said; keep a short note only.
                             self.store.append_journal(
                                 "hub", "(turn failed)", _parse_time(event.created_at)
                             )

@@ -550,6 +550,7 @@ def session_delete(ctx: click.Context, session_id: str) -> None:
 @click.option("--message", required=True, help="Report message.")
 @click.option("--message-en", default=None, help="English report message.")
 @click.option("--message-zh", default=None, help="Chinese report message.")
+@click.option("--summary-zh", default=None, help="Concise Chinese summary for handoff/receipts.")
 @click.option("--task-id", default=None, help="Task id this report applies to.")
 @click.option("--validation", default=None, help="Validation summary.")
 @click.option("--risks", default=None, help="Known risks.")
@@ -580,6 +581,7 @@ def session_report(
     message: str,
     message_en: Optional[str],
     message_zh: Optional[str],
+    summary_zh: Optional[str],
     task_id: Optional[str],
     validation: Optional[str],
     risks: Optional[str],
@@ -611,6 +613,8 @@ def session_report(
         body["message_en"] = message_en
     if message_zh is not None:
         body["message_zh"] = message_zh
+    if summary_zh is not None:
+        body["summary_zh"] = summary_zh
     if task_id is not None:
         body["task_id"] = task_id
     if validation is not None:

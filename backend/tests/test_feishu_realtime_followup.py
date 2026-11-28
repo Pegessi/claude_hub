@@ -181,9 +181,11 @@ async def test_failed_followup_retry_keeps_original_summary(monkeypatch, runtime
 
 @pytest.mark.asyncio
 async def test_legacy_schema_migrates_announced_investigation(monkeypatch, runtime):
+    from claude_hub.services import local_storage
+
     dot, _, send = runtime
     dot.store.ensure()
-    with closing(sqlite3.connect(dot.store.home / "index.sqlite.events")) as db, db:
+    with local_storage.connection(delivery._triage_storage_anchor(dot.store)) as db, db:
         db.execute(
             "CREATE TABLE realtime_triage (key TEXT PRIMARY KEY, decision TEXT, notified INTEGER)"
         )

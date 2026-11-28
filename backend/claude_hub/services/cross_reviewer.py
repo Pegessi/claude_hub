@@ -13,10 +13,11 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Mapping, Sequence
+from typing import Awaitable, Callable, Literal, Mapping, Sequence
 
 from claude_hub.models import AgentType, ProviderQuota, SessionKind, StreamModelOption
 from claude_hub.models.goal_run import CrossReviewModelPreference
+from claude_hub.models.schema_domains.runtime import REASONING_EFFORTS
 from claude_hub.services import maso_discovery
 from claude_hub.services.local_runtime_settings import local_setting
 from claude_hub.services.maso_discovery import discover_maso_service
@@ -27,9 +28,10 @@ DEFAULT_ARGON_REVIEW_MODEL = local_setting("CLAUDE_HUB_REVIEW_MODEL_ARGON", "")
 DEFAULT_ASTRA_REVIEW_MODEL = local_setting("CLAUDE_HUB_REVIEW_MODEL_ASTRA", "")
 _ORIGINAL_DISCOVER_MASO_SERVICE = maso_discovery.discover_maso_service
 _QUOTA_READ_TIMEOUT_SECONDS = 1.5
+_EFFORT_PATTERN = "|".join(sorted(REASONING_EFFORTS))
 _MASO_VARIANT_SUFFIX_RE = re.compile(
-    r"(?:[_-]reasoning(?:[_-](?:xhigh|high|medium|low|max))?"
-    r"|[_-]thinking(?:[_-](?:xhigh|high|medium|low|max))?)$",
+    rf"(?:[_-]reasoning(?:[_-](?:{_EFFORT_PATTERN}))?"
+    rf"|[_-]thinking(?:[_-](?:{_EFFORT_PATTERN}))?)$",
     re.IGNORECASE,
 )
 _INTERNAL_TAB_ENV_KEYS = frozenset(
@@ -222,6 +224,52 @@ def is_candidate_ineligible(
     return False
 
 
+def is_candidate_below_reserve(
+    candidate: CrossReviewCandidate,
+    quota_by_provider: Mapping[str, ProviderQuota] | None,
+    reserve_percent: int = 15,
+) -> bool:
+    """Protect automatic headroom without treating stale/advisory data as a limit."""
+    if is_candidate_ineligible(candidate, quota_by_provider):
+        return True
+    provider = candidate.provider
+    quota = (quota_by_provider or {}).get("codex" if provider == "traex" else provider)
+    if (
+        quota is None
+        or quota.stale
+        or not quota.available
+        or quota.enforcing is False
+        or quota.state == "no_limit"
+        or (provider == "maso" and quota.enforcing is not True)
+    ):
+        return False
+    model = candidate.model or (candidate.env or {}).get("MASO_MODEL", "")
+    for limit in quota.limits:
+        if limit.state in {"no_limit", "unknown", "no_data"}:
+            continue
+        if provider == "maso" and not _maso_limit_matches_model(limit.label, limit.scope, model):
+            continue
+        if provider == "antigravity":
+            third_party = any(
+                tag in model.lower() for tag in ("claude", "gpt", "3p", "sonnet", "opus")
+            )
+            tags = ("3p", "claude", "gpt", "third") if third_party else ("gemini",)
+            if not any(tag in f"{limit.scope} {limit.label}".lower() for tag in tags):
+                continue
+        # Quota ingestion normalizes used/remaining to percentages for every
+        # provider; their ratio preserves the upstream headroom calculation.
+        used, remaining = limit.used_percent, limit.remaining_percent
+        if used is not None and remaining is not None and used + remaining > 0:
+            if remaining / (used + remaining) * 100.0 < reserve_percent:
+                return True
+        elif remaining is not None:
+            if remaining < reserve_percent:
+                return True
+        elif limit.state == "near" and reserve_percent > 0:
+            return True
+    return False
+
+
 def sanitize_reviewer_env(env: Mapping[str, str] | None) -> dict[str, str]:
     """Copy provider environment without parent tab/subagent identity markers."""
     if not env:
@@ -301,6 +349,248 @@ def _advertised_model_ids(models: Sequence[str | StreamModelOption]) -> set[str]
     return ids
 
 
+def resolve_candidate_variant(
+    candidate: CrossReviewCandidate, models: Sequence[str | StreamModelOption]
+) -> CrossReviewCandidate | None:
+    """Translate a base model plus effort to its advertised transport model ID."""
+    if candidate.provider not in {"maso", "cursor"} or not candidate.effort:
+        return candidate
+    if not candidate.model:
+        return None
+    suffix = (
+        f"_reasoning_{candidate.effort}" if candidate.provider == "maso" else f"-{candidate.effort}"
+    )
+    variant = candidate.model + suffix
+    for option in models:
+        if isinstance(option, str):
+            continue
+        option_ids = {option.id, option.provider_model_id}
+        for advertised_effort in option.supported_reasoning_efforts or []:
+            option_ids.add(
+                advertised_effort.provider_model_id
+                or (option.provider_model_id or option.id)
+                + (
+                    f"_reasoning_{advertised_effort.id}"
+                    if candidate.provider == "maso"
+                    else f"-{advertised_effort.id}"
+                )
+            )
+        if candidate.model not in option_ids:
+            continue
+        for effort in option.supported_reasoning_efforts or []:
+            if effort.id == candidate.effort:
+                variant = (
+                    effort.provider_model_id or (option.provider_model_id or option.id) + suffix
+                )
+                return CrossReviewCandidate(candidate.provider, variant, None, candidate.env)
+    advertised = _advertised_model_ids(models)
+    if variant not in advertised and candidate.model in advertised:
+        base = (
+            _MASO_VARIANT_SUFFIX_RE.sub("", candidate.model)
+            if candidate.provider == "maso"
+            else re.sub(rf"-(?:{_EFFORT_PATTERN})$", "", candidate.model)
+        )
+        variant = base + suffix
+    if variant in advertised:
+        return CrossReviewCandidate(candidate.provider, variant, None, candidate.env)
+    return None
+
+
+async def discover_priority_maso(
+    maso_probe: MasoProbeFn | None = None, env: Mapping[str, str] | None = None
+) -> tuple[str | None, list[StreamModelOption], str | None]:
+    """Discover once per resolution, retaining the existing offline-test boundary."""
+    if (
+        maso_probe is None
+        and os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS") != "1"
+        and discover_maso_service is _ORIGINAL_DISCOVER_MASO_SERVICE
+        and maso_discovery.discover_maso_service is _ORIGINAL_DISCOVER_MASO_SERVICE
+    ):
+        return None, [], None
+    probe = maso_probe or (
+        discover_maso_service
+        if discover_maso_service is not _ORIGINAL_DISCOVER_MASO_SERVICE
+        else maso_discovery.discover_maso_service
+    )
+    probe_env = {"MASO_BASE_URL": env["MASO_BASE_URL"]} if env and env.get("MASO_BASE_URL") else {}
+    try:
+        return await probe(probe_env)
+    except Exception:
+        logger.debug("Model priority discovery unavailable; trying CLI providers", exc_info=True)
+        return None, [], None
+
+
+def _live_maso_candidates(
+    models: Sequence[str | StreamModelOption], base_url: str | None, *, lightweight: bool = False
+) -> list[CrossReviewCandidate]:
+    if not base_url:
+        return []
+    ids = _advertised_model_ids(models)
+    high_ids = set()
+    lightweight_ids = {
+        model
+        for model in ids
+        if any(tag in model.lower() for tag in ("flash", "fast", "mini", "lite"))
+    }
+    # Effort metadata can advertise a supported conventional variant without
+    # spelling out its transport ID.
+    for option in models:
+        if isinstance(option, str):
+            continue
+        resolved = resolve_candidate_variant(
+            CrossReviewCandidate("maso", option.id, "high"), models
+        )
+        if resolved and resolved.model:
+            ids.add(resolved.model)
+            high_ids.add(resolved.model)
+            if option.id in lightweight_ids or option.provider_model_id in lightweight_ids:
+                lightweight_ids.add(resolved.model)
+    if lightweight:
+        ids &= lightweight_ids
+    ordered = sorted(
+        ids,
+        key=lambda model: (
+            (
+                0
+                if model in high_ids
+                or re.search(r"[_-](?:reasoning|thinking)[_-](?:high|xhigh|max)$", model, re.I)
+                else 1
+            ),
+            0 if re.search(r"[_-](?:reasoning|thinking)", model, re.I) else 1,
+            model,
+        ),
+    )
+    return [
+        CrossReviewCandidate("maso", model, env={"MASO_BASE_URL": base_url}) for model in ordered
+    ]
+
+
+def _available_cli_candidates(quotas: Mapping[str, ProviderQuota]) -> list[CrossReviewCandidate]:
+    from .agent_stream.native import native_provider_binary_available
+
+    fallback = [
+        CrossReviewCandidate(provider.value)
+        for provider in (
+            AgentType.CODEX,
+            AgentType.CLAUDE,
+            AgentType.CURSOR,
+            AgentType.TRAEX,
+            AgentType.ANTIGRAVITY,
+        )
+        if native_provider_binary_available(provider)
+    ]
+
+    def uncertainty(candidate: CrossReviewCandidate) -> bool:
+        quota = quotas.get("codex" if candidate.provider == "traex" else candidate.provider)
+        return not (
+            quota and quota.available and not quota.stale and quota.state in {"within", "no_limit"}
+        )
+
+    return sorted(fallback, key=uncertainty)
+
+
+async def resolve_priority_target(
+    tier: Literal["primary", "lightweight"] = "primary",
+    *,
+    exclude_worker: tuple[AgentType, Mapping[str, str] | None] | None = None,
+    maso_probe: MasoProbeFn | None = None,
+    maso_env: Mapping[str, str] | None = None,
+    quota_by_provider: Mapping[str, ProviderQuota] | None = None,
+    allowed_agent_types: set[AgentType] | None = None,
+) -> tuple[AgentType, str | None, str | None, dict[str, str]] | None:
+    """Resolve automatic delegation, spending reserved quota only as a last resort."""
+    from .agent_stream.native import available_models_for, native_provider_binary_available
+    from .agent_stream.providers.spec import get_spec
+    from .cross_review_settings import read_subagent_settings
+
+    settings = await asyncio.to_thread(read_subagent_settings)
+    quotas = quota_by_provider if quota_by_provider is not None else await read_cached_quota_map()
+    probe_env = (
+        maso_env if maso_env is not None else (exclude_worker[1] if exclude_worker else None)
+    )
+    base_url, models, default_model = await discover_priority_maso(maso_probe, probe_env)
+    cursor_models: list[StreamModelOption] | None = None
+
+    async def configured(
+        preferences: Sequence[CrossReviewModelPreference],
+    ) -> list[CrossReviewCandidate]:
+        nonlocal cursor_models
+        result = []
+        for pref in preferences:
+            agent_type = AgentType(pref.provider)
+            if agent_type == AgentType.MASO:
+                if not base_url:
+                    continue
+            elif not native_provider_binary_available(agent_type):
+                continue
+            candidate = CrossReviewCandidate(
+                pref.provider,
+                pref.model,
+                pref.effort,
+                {"MASO_BASE_URL": base_url} if base_url and pref.provider == "maso" else None,
+            )
+            catalog = models
+            if pref.provider == "cursor" and pref.effort:
+                if cursor_models is None:
+                    cursor_models = await available_models_for("cursor")
+                catalog = cursor_models
+            resolved = resolve_candidate_variant(candidate, catalog)
+            if resolved is None:
+                continue
+            if pref.provider == "maso":
+                if not resolved.model:
+                    resolved = CrossReviewCandidate("maso", default_model, env=resolved.env)
+                if not resolved.model or (
+                    models
+                    and resolved.model not in _advertised_model_ids(models)
+                    and not pref.effort
+                ):
+                    continue
+            result.append(resolved)
+        return result
+
+    candidates: list[CrossReviewCandidate] = []
+    if tier == "lightweight":
+        candidates.extend(await configured(settings.lightweight_candidates))
+        candidates.extend(_live_maso_candidates(models, base_url, lightweight=True))
+    candidates.extend(await configured(settings.preferred_candidates))
+    candidates.extend(_live_maso_candidates(models, base_url))
+
+    candidates.extend(_available_cli_candidates(quotas))
+    eligible = [
+        candidate
+        for candidate in candidates
+        if not is_candidate_ineligible(candidate, quotas)
+        and (
+            allowed_agent_types is not None
+            and AgentType(candidate.provider) in allowed_agent_types
+            or (allowed_agent_types is None and AgentType(candidate.provider) != AgentType.TRAEX)
+        )
+    ]
+    # Stable partition: an explicitly ordered tier wins within a health class,
+    # but never consumes its reserve while any healthy option can run.
+    eligible.sort(
+        key=lambda candidate: is_candidate_below_reserve(
+            candidate, quotas, settings.quota_reserve_percent
+        )
+    )
+    for candidate in eligible:
+        agent_type = AgentType(candidate.provider)
+        spec = get_spec(agent_type)
+        launch_env = dict(candidate.env or {})
+        if candidate.model and spec.model_env_key:
+            launch_env[spec.model_env_key] = candidate.model
+        if candidate.effort and spec.effort_env_keys:
+            launch_env[spec.effort_env_keys[0]] = candidate.effort
+        if exclude_worker and not is_heterogeneous_reviewer(
+            *exclude_worker, agent_type, launch_env, default_maso_model=default_model
+        ):
+            continue
+        return agent_type, candidate.model, candidate.effort, launch_env
+    return None
+
+
 def _pick_family_model(
     models: Sequence[str | StreamModelOption],
     *,
@@ -371,6 +661,8 @@ def select_cross_reviewer_candidates(
     quota_by_provider: Mapping[str, ProviderQuota] | None = None,
     allow_same_model_fallback: bool = True,
     preferred_candidates: Sequence[CrossReviewModelPreference] | None = None,
+    quota_reserve_percent: int | None = None,
+    cursor_models: Sequence[str | StreamModelOption] = (),
 ) -> list[CrossReviewCandidate]:
     """Choose quota-filtered independent reviewer subagent candidates for ``parent_agent_type``.
 
@@ -378,6 +670,10 @@ def select_cross_reviewer_candidates(
     a clean-context same-model/same-provider subagent candidate is appended at the tail so
     independent review still proceeds when cross-providers are unavailable or over quota.
     """
+    if quota_reserve_percent is None:
+        from .cross_review_settings import read_subagent_settings
+
+        quota_reserve_percent = read_subagent_settings().quota_reserve_percent
     env = sanitize_reviewer_env(parent_env)
     candidates: list[CrossReviewCandidate] = []
     model_seq: Sequence[str | StreamModelOption] = list(maso_models or [])
@@ -492,23 +788,32 @@ def select_cross_reviewer_candidates(
 
     preferred_heterogeneous: list[CrossReviewCandidate] = []
     preferred_same: list[CrossReviewCandidate] = []
-    advertised = _advertised_model_ids(model_seq)
     for preference in preferred_candidates or []:
         if preference.provider == "maso":
-            if not maso_base_url or (
-                advertised and preference.model and preference.model not in advertised
-            ):
+            if not maso_base_url:
                 continue
             candidate_env = {"MASO_BASE_URL": maso_base_url}
         else:
             candidate_env = {}
-        candidate = CrossReviewCandidate(
-            preference.provider,
-            preference.model,
-            preference.effort,
-            candidate_env or None,
+        candidate = resolve_candidate_variant(
+            CrossReviewCandidate(
+                preference.provider, preference.model, preference.effort, candidate_env or None
+            ),
+            cursor_models if preference.provider == "cursor" else model_seq,
         )
-        review_env = {**candidate_env, "MASO_MODEL": preference.model or ""}
+        if candidate is None:
+            continue
+        if candidate.provider == "maso" and not candidate.model and default_maso_model:
+            candidate = CrossReviewCandidate("maso", default_maso_model, env=candidate.env)
+        if (
+            candidate.provider == "maso"
+            and model_seq
+            and candidate.model
+            and not preference.effort
+            and candidate.model not in _advertised_model_ids(model_seq)
+        ):
+            continue
+        review_env = {**candidate_env, "MASO_MODEL": candidate.model or ""}
         if is_heterogeneous_reviewer(
             parent_agent_type,
             env,
@@ -519,6 +824,17 @@ def select_cross_reviewer_candidates(
             preferred_heterogeneous.append(candidate)
         elif allow_same_model_fallback:
             preferred_same.append(candidate)
+    # Include all live endpoints, not only the historical family pair: another
+    # endpoint may retain quota after both preferred review families run low.
+    known_bases = {
+        canonical_maso_base_model(c.model or "") for c in candidates if c.provider == "maso"
+    }
+    candidates.extend(
+        c
+        for c in _live_maso_candidates(model_seq, maso_base_url)
+        if canonical_maso_base_model(c.model or "") not in known_bases
+    )
+    candidates.sort(key=lambda candidate: candidate.provider != "maso")
     heterogeneous = [
         c
         for c in candidates
@@ -530,7 +846,7 @@ def select_cross_reviewer_candidates(
             default_maso_model=default_maso_model,
         )
     ]
-    same = [c for c in candidates if c not in heterogeneous]
+    same = [c for c in candidates if c not in heterogeneous] if allow_same_model_fallback else []
     result: list[CrossReviewCandidate] = []
     seen: set[tuple[str, str | None]] = set()
     for candidate in preferred_heterogeneous + heterogeneous + preferred_same + same:
@@ -538,7 +854,10 @@ def select_cross_reviewer_candidates(
         if key not in seen and not is_candidate_ineligible(candidate, quota_by_provider):
             result.append(candidate)
             seen.add(key)
-    return result
+    return sorted(
+        result,
+        key=lambda c: is_candidate_below_reserve(c, quota_by_provider, quota_reserve_percent),
+    )
 
 
 def are_candidates_distinct_families(a: CrossReviewCandidate, b: CrossReviewCandidate) -> bool:
@@ -603,12 +922,15 @@ async def resolve_cross_reviewer_target(
                 "Local MASO service unavailable for heterogeneous cross-review; falling back",
                 exc_info=True,
             )
-            if not has_non_maso_preference:
-                return None
 
     effective_quota = (
         dict(quota_by_provider) if quota_by_provider is not None else await read_cached_quota_map()
     )
+    cursor_models: list[StreamModelOption] = []
+    if any(pref.provider == "cursor" and pref.effort for pref in settings.preferred_candidates):
+        from .agent_stream.native import available_models_for
+
+        cursor_models = await available_models_for("cursor")
     candidates = select_cross_reviewer_candidates(
         worker_agent_type,
         env,
@@ -618,8 +940,19 @@ async def resolve_cross_reviewer_target(
         quota_by_provider=effective_quota,
         allow_same_model_fallback=False,
         preferred_candidates=settings.preferred_candidates,
+        quota_reserve_percent=settings.quota_reserve_percent,
+        cursor_models=cursor_models,
     )
     preferred_providers = {pref.provider for pref in settings.preferred_candidates}
+    candidates = [
+        c for c in candidates if c.provider == "maso" or c.provider in preferred_providers
+    ]
+    candidates.extend(_available_cli_candidates(effective_quota))
+    candidates = [c for c in candidates if not is_candidate_ineligible(c, effective_quota)]
+    candidates.sort(
+        key=lambda c: is_candidate_below_reserve(c, effective_quota, settings.quota_reserve_percent)
+    )
+    from .agent_stream.native import native_provider_binary_available
 
     for cand in candidates:
         cand_type = AgentType(cand.provider)
@@ -657,7 +990,7 @@ async def resolve_cross_reviewer_target(
                 default_maso_model=default_model,
             )
 
-        if cand.provider not in preferred_providers:
+        if not native_provider_binary_available(cand_type):
             continue
         reviewer_env = {}
         if cand.model and spec.model_env_key:

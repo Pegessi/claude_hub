@@ -1,4 +1,10 @@
-"""Dot focus, work, lesson, and inbox memory collections."""
+"""Dot focus, work, lesson, and unified event inbox memory collections."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from typing import Literal
 
 from claude_hub.services.dot.storage.cards import (
     FOCUS_LIMIT,
@@ -13,6 +19,42 @@ from claude_hub.services.dot.storage.cards import (
     uuid,
 )
 from claude_hub.services.dot.storage.repository import DotRepository
+from claude_hub.services.hub_events import HubEventStream
+
+FOCUS_STEP_STATUSES = ("done", "active", "todo")
+FOCUS_WAITING_ON = ("user", "agent")
+
+
+def _clean_focus_steps(raw: Any) -> list[dict[str, str]]:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("steps must be a list of {label, status} items")
+    cleaned: list[dict[str, str]] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            label = " ".join(entry.split())
+            status = "todo"
+        elif isinstance(entry, dict):
+            label = " ".join(str(entry.get("label") or "").split())
+            status = str(entry.get("status") or "todo").strip()
+        else:
+            raise ValueError("each step must have a label and status")
+        if not label:
+            raise ValueError("each step requires a non-empty label")
+        if status not in FOCUS_STEP_STATUSES:
+            raise ValueError("step status must be done, active or todo")
+        cleaned.append({"label": label[:200], "status": status})
+    return cleaned[:20]
+
+
+def _clean_waiting_on(raw: Any) -> Optional[Literal["user", "agent"]]:
+    if raw is None or raw == "":
+        return None
+    val = str(raw).strip()
+    if val not in FOCUS_WAITING_ON:
+        raise ValueError("waiting_on must be 'user', 'agent', or null")
+    return "user" if val == "user" else "agent"
 
 
 class DotMemoryStore(DotRepository):
@@ -27,21 +69,35 @@ class DotMemoryStore(DotRepository):
         # Stable: same priority keeps the order items were added in.
         return sorted(items, key=_priority)
 
-    def add_focus(self, title: str, why: str = "", priority: int = 3) -> dict[str, Any]:
+    def add_focus(
+        self,
+        title: str,
+        why: str = "",
+        priority: int = 3,
+        *,
+        steps: Optional[list[dict[str, str]]] = None,
+        waiting_on: Optional[str] = None,
+        remind_count: int = 0,
+    ) -> dict[str, Any]:
         title = title.strip()
         if not title:
             raise ValueError("title is required")
+        cleaned_steps = _clean_focus_steps(steps)
+        cleaned_waiting = _clean_waiting_on(waiting_on)
         with self._lock:
             items = self._read_json("focus.json", [], update=True)
             active = [item for item in items if item.get("status", "active") == "active"]
             if len(active) >= FOCUS_LIMIT:
                 raise ValueError(f"focus is full ({FOCUS_LIMIT} active); close or drop one first")
-            item = {
+            item: dict[str, Any] = {
                 "id": f"f-{uuid.uuid4().hex[:6]}",
                 "title": title,
                 "why": why.strip(),
                 "priority": max(1, min(5, int(priority))),
                 "status": "active",
+                "steps": cleaned_steps,
+                "waiting_on": cleaned_waiting,
+                "remind_count": max(0, int(remind_count or 0)),
                 "created": self._now_iso(),
                 "updated": self._now_iso(),
             }
@@ -55,25 +111,47 @@ class DotMemoryStore(DotRepository):
             for item in items:
                 if item.get("id") != focus_id:
                     continue
-                for key in ("title", "why", "priority", "status"):
+                for key in (
+                    "title",
+                    "why",
+                    "priority",
+                    "status",
+                    "steps",
+                    "waiting_on",
+                    "remind_count",
+                ):
+                    if key not in changes:
+                        continue
                     value = changes.get(key)
-                    if value is None:
+                    if value is None and key not in ("waiting_on",):
                         continue
                     if key == "title":
-                        value = value.strip()
+                        value = str(value).strip()
                         if not value:
                             raise ValueError("title is required")
-                    if key == "priority":
-                        value = max(1, min(5, int(value)))
-                    if key == "status" and value not in ("active", "done", "dropped"):
-                        raise ValueError("status must be active, done or dropped")
-                    if key == "status" and value == "active" != item.get("status", "active"):
-                        active = [one for one in items if one.get("status", "active") == "active"]
-                        if len(active) >= FOCUS_LIMIT:
-                            raise ValueError(
-                                f"focus is full ({FOCUS_LIMIT} active); close or drop one first"
-                            )
+                    elif key == "priority":
+                        value = max(1, min(5, int(value if value is not None else 3)))
+                    elif key == "status":
+                        if value not in ("active", "done", "dropped"):
+                            raise ValueError("status must be active, done or dropped")
+                        if value == "active" != item.get("status", "active"):
+                            active = [
+                                one for one in items if one.get("status", "active") == "active"
+                            ]
+                            if len(active) >= FOCUS_LIMIT:
+                                raise ValueError(
+                                    f"focus is full ({FOCUS_LIMIT} active); close or drop one first"
+                                )
+                    elif key == "steps":
+                        value = _clean_focus_steps(value)
+                    elif key == "waiting_on":
+                        value = _clean_waiting_on(value)
+                    elif key == "remind_count":
+                        value = max(0, int(value or 0))
                     item[key] = value
+                item.setdefault("steps", [])
+                item.setdefault("waiting_on", None)
+                item.setdefault("remind_count", 0)
                 item["updated"] = self._now_iso()
                 self._write_json("focus.json", items)
                 return dict(item)
@@ -270,64 +348,118 @@ class DotMemoryStore(DotRepository):
             self._write_json("lessons.json", items)
             return dict(keep)
 
-    # ── inbox ───────────────────────────────────────────────────────────
+    # ── event stream / inbox projection ─────────────────────────────────
 
-    def list_inbox(self, *, unread_only: bool = True) -> list[dict[str, Any]]:
+    @property
+    def events(self) -> HubEventStream:
+        """Unified SQLite event stream backing Dot's inbox."""
+        return HubEventStream(self.home)
+
+    def list_inbox(
+        self,
+        *,
+        unread_only: bool = True,
+        due_only: bool = False,
+        now_epoch: Optional[float] = None,
+    ) -> list[dict[str, Any]]:
         self.ensure()
-        items = [item for item in self._read_json("inbox.json", []) if isinstance(item, dict)]
-        if unread_only:
-            items = [item for item in items if not item.get("read")]
-        return items
+        records = self.events.list_events(
+            subscriber="dot",
+            unread_only=unread_only,
+            due_only=due_only,
+            now_epoch=now_epoch,
+        )
+        return [rec.to_inbox_dict() for rec in records]
 
     def add_inbox(self, kind: str, text: str, **extra: Any) -> dict[str, Any]:
-        """Add one event; one with the ``key`` of an unread event is that event."""
-        with self._lock:
-            items = self._read_json("inbox.json", [], update=True)
-            key = extra.get("key")
-            for entry in items:
-                if key and entry.get("key") == key and not entry.get("read"):
-                    return dict(entry)
-            item = {
-                "id": f"e-{uuid.uuid4().hex[:8]}",
-                "at": self._now_iso(),
-                "kind": kind,
-                "text": text,
-                "read": False,
-                **extra,
+        """Add one event to the unified SQLite HubEventStream."""
+        self.ensure()
+        raw_key = extra.get("key")
+        dedupe_key = str(raw_key) if raw_key else f"dot:{kind}:{uuid.uuid4().hex[:12]}"
+        source = str(extra.get("source") or "hub")
+        severity_raw = str(extra.get("severity") or "")
+        if severity_raw in ("urgent", "normal", "digest"):
+            severity: Literal["urgent", "normal", "digest"] = severity_raw  # type: ignore[assignment]
+        elif kind in ("task_failed", "task_needs_input", "task_stalled", "disk_alert"):
+            severity = "urgent"
+        else:
+            severity = "normal"
+        trust_level: Literal["trusted_internal", "external_untrusted"] = (
+            "external_untrusted" if kind == "external_event" else "trusted_internal"
+        )
+        title, sep, summary = text.partition(" — ")
+        if not sep:
+            title = text[:220]
+            summary = text
+        topic = str(extra.get("topic") or extra.get("event_type") or f"hub.{kind}")
+        user_payload = (
+            dict(extra.get("payload") or {}) if isinstance(extra.get("payload"), dict) else {}
+        )
+        extra_preserved = {
+            k: v
+            for k, v in extra.items()
+            if k
+            not in {
+                "key",
+                "source",
+                "severity",
+                "topic",
+                "event_type",
+                "payload",
+                "url",
+                "task_id",
+                "workspace_id",
+                "card_id",
+                "deliver_after",
+                "now_epoch",
+                "defer_quiet_window",
             }
-            items.append(item)
-            # Keep the file small: drop the oldest read events beyond 200.
-            read = [entry for entry in items if entry.get("read")]
-            if len(read) > 200:
-                drop = {entry.get("id") for entry in read[: len(read) - 200]}
-                items = [entry for entry in items if entry.get("id") not in drop]
-            self._write_json("inbox.json", items)
-            return item
+        }
+        payload_dict: dict[str, Any] = {
+            **user_payload,
+            "_text": text,
+        }
+        if extra.get("event_type"):
+            payload_dict["_event_type"] = str(extra["event_type"])
+        if extra_preserved:
+            payload_dict["_extra"] = extra_preserved
+        deliver_after = extra.get("deliver_after")
+        now_epoch = extra.get("now_epoch")
+        defer_quiet = extra.get("defer_quiet_window")
+        if defer_quiet is None:
+            defer_quiet = (
+                "PYTEST_CURRENT_TEST" not in os.environ
+                or os.environ.get("CLAUDE_HUB_ENABLE_QUIET_WINDOW_IN_TESTS") == "1"
+            )
+        rec, _ = self.events.publish(
+            dedupe_key=dedupe_key,
+            topic=topic,
+            source=source,
+            kind=kind,
+            title=title[:220] or kind,
+            summary=summary,
+            severity=severity,
+            trust_level=trust_level,
+            subscriber="dot",
+            url=str(extra.get("url") or ""),
+            task_id=str(extra.get("task_id") or ""),
+            workspace_id=str(extra.get("workspace_id") or ""),
+            card_id=str(extra.get("card_id") or ""),
+            payload=payload_dict,
+            deliver_after=float(deliver_after) if deliver_after is not None else None,
+            now_epoch=float(now_epoch) if now_epoch is not None else None,
+            defer_quiet_window=bool(defer_quiet),
+            allow_republish_when_read=(
+                bool(raw_key)
+                and kind not in {"external_event", "system.morning_patrol", "morning_patrol"}
+            ),
+        )
+        return rec.to_inbox_dict()
 
     def mark_inbox_read(self, ids: Optional[Iterable[str]] = None) -> int:
-        wanted = set(ids) if ids is not None else None
-        with self._lock:
-            items = self._read_json("inbox.json", [], update=True)
-            count = 0
-            for item in items:
-                if item.get("read"):
-                    continue
-                if wanted is None or item.get("id") in wanted:
-                    item["read"] = True
-                    count += 1
-            if count:
-                self._write_json("inbox.json", items)
-            return count
+        self.ensure()
+        return self.events.mark_read(ids, subscriber="dot")
 
     def mark_inbox_unread(self, ids: Iterable[str]) -> int:
-        wanted = set(ids)
-        with self._lock:
-            items = self._read_json("inbox.json", [], update=True)
-            count = 0
-            for item in items:
-                if item.get("read") and item.get("id") in wanted:
-                    item["read"] = False
-                    count += 1
-            if count:
-                self._write_json("inbox.json", items)
-            return count
+        self.ensure()
+        return self.events.mark_unread(ids, subscriber="dot")

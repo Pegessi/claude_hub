@@ -67,6 +67,7 @@ class WorkspaceTaskCreate(BaseModel):
     review_profiles: List[ReviewProfile] = Field(default_factory=list)
     autonomy_policy: Optional[AutonomyPolicy] = None
     model: Optional[str] = None
+    effort: Optional[str] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
     session_id: Optional[str] = None
@@ -78,7 +79,7 @@ class WorkspaceTaskCreate(BaseModel):
     depends_on_task_ids: List[str] = Field(default_factory=list)
     agent_tag: Optional[str] = None
 
-    @field_validator("model", "env_preset", "cwd")
+    @field_validator("model", "effort", "env_preset", "cwd")
     @classmethod
     def _normalize_optional_task_strings(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -179,6 +180,7 @@ class WorkspaceTaskUpdate(BaseModel):
     clear_context: Optional[bool] = None
     agent_type: Optional[AgentType] = None
     model: Optional[str] = None
+    effort: Optional[str] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
     session_id: Optional[str] = None
@@ -231,6 +233,7 @@ class WorkspaceTask(BaseModel):
     review_profiles: List[ReviewProfile] = Field(default_factory=list)
     agent_type: AgentType
     model: Optional[str] = None
+    effort: Optional[str] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
     session_kind: SessionKind = SessionKind.TERMINAL

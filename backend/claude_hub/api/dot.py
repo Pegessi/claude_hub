@@ -43,6 +43,9 @@ class CardWrite(BaseModel):
     links: List[str] = Field(default_factory=list, max_length=64)
     files: List[str] = Field(default_factory=list, max_length=32)
     source: str = Field(default="", max_length=500)
+    scope: str = Field(default="contextual", max_length=256)
+    shared_with_workers: bool = False
+    supersedes: Optional[str] = Field(default=None, max_length=128)
 
 
 class SetupRequest(BaseModel):
@@ -76,6 +79,9 @@ class FocusCreate(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     why: str = Field(default="", max_length=1000)
     priority: int = Field(default=3, ge=1, le=5)
+    steps: Optional[List[Dict[str, str]]] = None
+    waiting_on: Optional[Literal["user", "agent"]] = None
+    remind_count: int = Field(default=0, ge=0)
 
 
 class FocusUpdate(BaseModel):
@@ -85,6 +91,9 @@ class FocusUpdate(BaseModel):
     why: Optional[str] = Field(default=None, max_length=1000)
     priority: Optional[int] = Field(default=None, ge=1, le=5)
     status: Optional[Literal["active", "done", "dropped"]] = None
+    steps: Optional[List[Dict[str, str]]] = None
+    waiting_on: Optional[Literal["user", "agent", ""]] = None
+    remind_count: Optional[int] = Field(default=None, ge=0)
 
 
 class DelegateRequest(BaseModel):
@@ -101,7 +110,9 @@ class DelegateRequest(BaseModel):
     context: str = Field(default="", max_length=20_000)
     out_of_scope: str = Field(default="", max_length=4000)
     constraints: str = Field(default="", max_length=4000)
-    agent_type: Literal["codex", "claude", "cursor", "traex", "maso", "antigravity"] = "codex"
+    agent_type: Optional[Literal["codex", "claude", "cursor", "traex", "maso", "antigravity"]] = (
+        None
+    )
     task_mode: Optional[Literal["direct", "reviewed", "autonomous", "subagent"]] = None
     model: Optional[str] = Field(default=None, min_length=1, max_length=256)
     env_preset: Optional[str] = Field(default=None, min_length=1, max_length=200)
@@ -383,9 +394,19 @@ async def dot_patrol_status(
 ) -> dict[str, Any]:
     from .patrol import demand_patrol_service
 
+    service = _service()
     status = await demand_patrol_service.status()
     status["realtime"] = await dot_patrol_realtime_status(current_user)
+    status["obligations"] = await service.patrol_obligations()
     return status
+
+
+@router.get("/patrol/obligations")
+async def dot_patrol_obligations(
+    advance_reminders: bool = False,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    return await _service().patrol_obligations(advance_reminders=advance_reminders)
 
 
 @router.get("/patrol/realtime")
@@ -491,6 +512,9 @@ async def dot_save_card(
             continue
         if service.store.resolve_home_path(path) is None:
             raise HTTPException(status_code=400, detail=f"File not found in Dot home: {path}")
+    supersedes_id = (payload.supersedes or "").strip()
+    if supersedes_id and service.store.get_card(supersedes_id) is None:
+        raise HTTPException(status_code=400, detail=f"Superseded card not found: {supersedes_id}")
     card = Card(
         id=card_id,
         kind=payload.kind,
@@ -502,16 +526,25 @@ async def dot_save_card(
         links=payload.links,
         files=payload.files,
         source=payload.source,
+        scope=payload.scope.strip() or "contextual",
+        shared_with_workers=payload.shared_with_workers,
+        superseded_by=existing.superseded_by if existing else "",
         created=existing.created if existing else "",
         # An update keeps the card archived; it is not a way to bring it back.
         archived=existing.archived if existing else False,
     )
     try:
         saved = service.store.save_card(card)
+        if supersedes_id and supersedes_id != saved.id:
+            service.store.supersede_card(supersedes_id, saved.id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    similar = await asyncio.to_thread(service.index.find_similar_cards, saved)
     await _commit(service, f"dot: {'update' if existing else 'remember'} {saved.id}")
-    return saved.to_dict()
+    out = saved.to_dict()
+    if similar:
+        out["similar_cards"] = similar
+    return out
 
 
 @router.delete("/cards/{card_id}")
@@ -604,10 +637,18 @@ async def dot_add_focus(
         raise HTTPException(status_code=400, detail="title is required")
     service = _service()
     try:
-        item = service.store.add_focus(payload.title, payload.why, payload.priority)
+        item = service.store.add_focus(
+            payload.title,
+            payload.why,
+            payload.priority,
+            steps=payload.steps,
+            waiting_on=payload.waiting_on,
+            remind_count=payload.remind_count,
+        )
     except ValueError as exc:
         # The only other refusal is a full focus list.
-        raise HTTPException(status_code=409, detail=str(exc)) from None
+        status_code = 409 if "full" in str(exc) else 400
+        raise HTTPException(status_code=status_code, detail=str(exc)) from None
     await _commit(service, f"dot: focus + {item['id']}")
     return item
 
@@ -617,8 +658,11 @@ async def dot_update_focus(
     focus_id: str, payload: FocusUpdate, current_user: User = Depends(get_current_user)
 ) -> dict[str, Any]:
     service = _service()
+    changes = payload.model_dump(exclude_none=True)
+    if "waiting_on" in payload.model_fields_set and payload.waiting_on in (None, ""):
+        changes["waiting_on"] = None
     try:
-        item = service.store.update_focus(focus_id, **payload.model_dump(exclude_none=True))
+        item = service.store.update_focus(focus_id, **changes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     if item is None:
@@ -769,7 +813,7 @@ async def dot_inbox(
     include_all: bool = Query(default=False, alias="all"),
     current_user: User = Depends(get_current_user),
 ) -> List[dict[str, Any]]:
-    return _service().store.list_inbox(unread_only=not include_all)
+    return _service().visible_inbox(unread_only=not include_all)
 
 
 @router.post("/inbox/ack")

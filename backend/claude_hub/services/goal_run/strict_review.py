@@ -13,9 +13,9 @@ import signal
 import stat
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Awaitable, Callable, Literal, Sequence
+from typing import Any, Awaitable, Callable, Literal, Sequence
 
-from ...models import AgentType
+from ...models import AgentType, StreamModelOption
 from ...models.goal_run import (
     GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS,
     GOAL_STRICT_REVIEW_MAX_ROUNDS,
@@ -1026,21 +1026,34 @@ async def run_subagent_strict_review(
         try:
             discovered_url, discovered_models, discovered_default = await probe(parent_env)
             maso_url = discovered_url
-            maso_model_ids = [m.id for m in discovered_models]
+            maso_model_options: list[str | StreamModelOption] = list(discovered_models)
             default_maso_model = discovered_default
         except Exception:
             maso_url = None
+            maso_model_options = []
+    else:
+        maso_model_options = []
 
     quota_map = await read_cached_quota_map()
     settings = await asyncio.to_thread(read_cross_review_settings)
+    cursor_models: list[Any] = []
+    if any(p.provider == "cursor" and p.effort for p in (settings.preferred_candidates or ())):
+        from ..agent_stream.native import available_models_for
+
+        try:
+            cursor_models = list(await available_models_for("cursor"))
+        except Exception:
+            cursor_models = []
     candidates = select_cross_reviewer_candidates(
         tab.agent_type,
         parent_env,
         maso_base_url=maso_url,
-        maso_models=maso_model_ids,
+        maso_models=maso_model_options,
         default_maso_model=default_maso_model,
+        cursor_models=cursor_models,
         quota_by_provider=quota_map,
         preferred_candidates=settings.preferred_candidates,
+        quota_reserve_percent=getattr(settings, "quota_reserve_percent", 15),
     )
     if not candidates:
         raise RuntimeError(

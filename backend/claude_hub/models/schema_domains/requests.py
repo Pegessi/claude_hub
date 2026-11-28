@@ -125,10 +125,11 @@ class StartTaskRequest(BaseModel):
     clear_context: Optional[bool] = None
     related_task_id: Optional[str] = None
     model: Optional[str] = None
+    effort: Optional[str] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
 
-    @field_validator("model", "env_preset", "cwd")
+    @field_validator("model", "effort", "env_preset", "cwd")
     @classmethod
     def _normalize_optional_start_strings(cls, value: Optional[str]) -> Optional[str]:
         if value is None:

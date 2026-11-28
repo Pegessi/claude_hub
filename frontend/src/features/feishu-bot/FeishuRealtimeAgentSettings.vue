@@ -26,7 +26,7 @@
             v-for="provider in providers"
             :key="provider"
             :value="provider"
-          >{{ provider }}</option>
+          >{{ providerLabel(provider) }}</option>
         </select>
       </label>
       <label>
@@ -122,6 +122,7 @@ import {
   type FeishuAiCommandCapabilities, type FeishuAiCommandProvider,
   type FeishuAiCommandReasoningEffort, type FeishuRealtimeEventConfig,
 } from '@/utils/feishuBotConfig'
+import { providerLabel } from '@/utils/modelCatalog'
 import { aiEffortLabel, matchesAiModelOption, resolveAiModelOptionsForProvider, resolveEffortsForModel } from './feishuModelOptions'
 
 const props = defineProps<{ capabilities: FeishuAiCommandCapabilities | null }>()
@@ -210,7 +211,7 @@ onUnmounted(() => controller.abort())
 <style scoped>
 .realtime-agent { margin-top: 0.8rem; }
 .realtime-agent h4 { margin: 0 0 0.4rem; }
-.realtime-agent p { margin: 0 0 0.8rem; color: var(--text-muted); }
+.realtime-agent p { margin: 0 0 0.8rem; color: var(--ch-color-text-muted); }
 .realtime-agent__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.7rem; }
 .realtime-agent__fields label { display: grid; gap: 0.3rem; min-width: 0; }
 .realtime-agent__fields select { min-width: 0; width: 100%; }

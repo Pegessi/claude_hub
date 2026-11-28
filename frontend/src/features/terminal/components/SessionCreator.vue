@@ -254,6 +254,23 @@
           v-if="form.agent_type === 'codex' && form.target === 'local'"
           v-model:env-text="form.env_text"
         />
+        <div
+          v-else-if="form.target === 'local' && isCatalogProvider(form.agent_type)"
+          class="form-group"
+        >
+          <UnifiedModelSelector
+            :provider="form.agent_type"
+            :model-value="sessionModelSelection.baseModelId"
+            :effort="sessionModelSelection.effort"
+            :label="`${sessionProviderEntry.label} Model`"
+            mode="embedded"
+            test-id-prefix="session-model"
+            @select="onSessionModelSelect"
+          />
+          <p class="form-hint">
+            Overrides apply to this launch without modifying the saved preset.
+          </p>
+        </div>
         <CodexSessionSelector
           v-if="form.agent_type === 'codex' && form.target === 'local'"
           v-model:session-id="form.agent_session_id"
@@ -411,12 +428,20 @@ import AgentConfigFields from '@/components/AgentConfigFields.vue'
 import CodexModelSelector from '@/components/CodexModelSelector.vue'
 import CodexSessionSelector from '@/components/CodexSessionSelector.vue'
 import LoadingButton from '@/components/LoadingButton.vue'
+import UnifiedModelSelector from '@/components/UnifiedModelSelector.vue'
 import { defaultLaunchEnvPresetForAgent, parseLaunchEnv, useLaunchEnvPresets } from '@/composables/useLaunchEnvPresets'
 import { useCwdHistory } from '@/composables/useCwdHistory'
 import { useMasoPreflight } from '@/composables/useMasoPreflight'
+import { useModelCatalog } from '@/composables/useModelCatalog'
 import { usePendingActions } from '@/composables/usePendingActions'
 import { useTerminalStore } from '@/stores/terminalStore'
 import { shouldAutoFocusTextInput } from '@/utils/mobileInputFocus'
+import {
+  applyModelSelectionToEnvText,
+  defaultProviderCatalogEntry,
+  isCatalogProvider,
+  readModelSelectionFromEnv,
+} from '@/utils/modelCatalog'
 import { remoteInteractive, remoteProfileBadge } from '@/utils/remoteProfiles'
 import type { AgentType, RemoteProfile, SessionKind } from '@/types'
 interface FileInfo {
@@ -466,6 +491,22 @@ const {
 const supportsSoloMode = computed(
   () => ['claude', 'codex', 'traex', 'cursor', 'antigravity'].includes(form.agent_type)
 )
+const modelCatalog = useModelCatalog()
+const sessionProviderEntry = computed(() =>
+  modelCatalog.providerFor(form.agent_type) ?? defaultProviderCatalogEntry('claude'),
+)
+const sessionModelSelection = computed(() =>
+  readModelSelectionFromEnv(sessionProviderEntry.value, parseLaunchEnv(form.env_text) || {}),
+)
+function onSessionModelSelect(payload: { model: string; effort: string; resolvedModel: string }) {
+  if (!isCatalogProvider(form.agent_type)) return
+  form.env_text = applyModelSelectionToEnvText(
+    sessionProviderEntry.value,
+    form.env_text,
+    payload.model,
+    payload.effort,
+  )
+}
 const browserCurrentPath = ref('')
 const browserPathInput = ref('')
 const browserParentPath = ref<string | null>(null)

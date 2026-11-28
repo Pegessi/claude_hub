@@ -488,13 +488,15 @@ async def test_daily_provider_requires_read_only_plan_before_sending(
     from claude_hub.api import agent_stream
     from claude_hub.services.demand_patrol import digest_provider, feishu_triage
 
-    monkeypatch.setattr(
-        feishu_triage.shutil,
-        "which",
-        lambda binary: f"/bin/{binary}" if plan_available is not None else None,
+    resolve = AsyncMock(
+        return_value=(
+            (AgentType.CODEX, None, "low", {"CODEX_REASONING_EFFORT": "low"})
+            if plan_available is not None
+            else None
+        )
     )
-    discover = AsyncMock()
-    monkeypatch.setattr(feishu_triage, "discover_maso_service", discover)
+    monkeypatch.setattr(feishu_triage, "resolve_priority_target", resolve)
+    monkeypatch.setattr(feishu_triage, "local_setting", lambda _name, default="": default)
     session = SimpleNamespace(workspace_id="ws", id="daily-chat")
     ensure = AsyncMock(return_value=session)
     monkeypatch.setattr(
@@ -519,13 +521,15 @@ async def test_daily_provider_requires_read_only_plan_before_sending(
     monkeypatch.setattr(digest_provider, "_archive_patrol_session", archive)
 
     if plan_available is None:
-        with pytest.raises(CommandError, match="No provider with a read-only patrol mode"):
+        with pytest.raises(CommandError, match="No supported read-only diagnosis provider"):
             await digest_provider.recommend_daily_decisions("recommend", "ws")
         ensure.assert_not_awaited()
         set_mode.assert_not_awaited()
         turn.assert_not_awaited()
         archive.assert_not_awaited()
-        discover.assert_not_awaited()
+        resolve.assert_awaited_once_with(
+            "lightweight", maso_probe=feishu_triage.discover_maso_service
+        )
         return
     if plan_available:
         assert await digest_provider.recommend_daily_decisions("recommend", "ws") == '[[1,"A"]]'
@@ -541,7 +545,7 @@ async def test_daily_provider_requires_read_only_plan_before_sending(
     assert request.env["CODEX_REASONING_EFFORT"] == "low"
     assert request.ephemeral and request.caller_owned_ephemeral and not request.solo_mode
     assert ensure.await_args.kwargs == {"bootstrap": False}
-    discover.assert_not_awaited()
+    resolve.assert_awaited_once_with("lightweight", maso_probe=feishu_triage.discover_maso_service)
     archive.assert_awaited_once_with("ws", "daily-chat")
 
 
@@ -710,3 +714,43 @@ def test_hub_task_details_select_current_reviewer_question(monkeypatch: pytest.M
     )
     monkeypatch.setattr(services, "workspace_manager", manager)
     assert _hub_tasks() == ([task], {task.id: lifecycle}, {task.id: question.message_zh})
+
+
+@pytest.mark.asyncio
+async def test_daily_digest_uses_maso_without_cli_plan_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream
+    from claude_hub.services.demand_patrol import digest_provider, feishu_triage
+
+    env = {"MASO_MODEL": "model-flash_reasoning_high"}
+    resolver = AsyncMock(return_value=(AgentType.MASO, env["MASO_MODEL"], None, env))
+    monkeypatch.setattr(feishu_triage, "resolve_priority_target", resolver)
+    monkeypatch.setattr(feishu_triage, "local_setting", lambda _name, default="": default)
+    session = SimpleNamespace(workspace_id="ws", id="daily-chat")
+    ensure = AsyncMock(return_value=session)
+    monkeypatch.setattr(
+        digest_provider, "workspace_manager", SimpleNamespace(ensure_workspace_agent=ensure)
+    )
+    monkeypatch.setattr(
+        digest_provider, "_resolve_patrol_workspace_id", lambda workspace_id: workspace_id
+    )
+    monkeypatch.setattr(digest_provider, "_find_retained_patrol_session", lambda *_: None)
+    mode = AsyncMock(side_effect=ValueError("unsupported Plan"))
+    monkeypatch.setattr(
+        agent_stream, "get_managed_tailer_manager", lambda: SimpleNamespace(set_mode=mode)
+    )
+    turn, archive = AsyncMock(return_value="recommendation"), AsyncMock()
+    monkeypatch.setattr(digest_provider, "_run_workspace_triage_turn", turn)
+    monkeypatch.setattr(digest_provider, "_archive_patrol_session", archive)
+    assert (
+        await digest_provider.recommend_daily_decisions("supplied evidence", "ws")
+        == "recommendation"
+    )
+    mode.assert_not_awaited()
+    assert "Do not use tools" in turn.call_args.args[1]
+    assert "supplied evidence" in turn.call_args.args[1]
+    assert not ensure.call_args.args[1].solo_mode
+    archive.assert_awaited_once_with("ws", "daily-chat")

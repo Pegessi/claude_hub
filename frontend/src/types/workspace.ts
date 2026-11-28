@@ -255,6 +255,9 @@ export interface WorkspaceTask {
   goal_packet?: GoalPacket | null
   review_profiles?: ReviewProfile[]
   agent_type: AgentType
+  model?: string | null
+  effort?: string | null
+  env_preset?: string | null
   session_kind: SessionKind
   task_mode: WorkspaceTaskMode
   execution_complexity: WorkspaceTaskExecutionComplexity
@@ -326,6 +329,9 @@ export interface WorkspaceTaskCreate {
   goal_packet?: GoalPacket | null
   review_profiles?: ReviewProfile[]
   autonomy_policy?: AutonomyPolicy | null
+  model?: string | null
+  effort?: string | null
+  env_preset?: string | null
   session_id?: string | null
   clear_context?: boolean | null
   agent_tag?: string | null
@@ -346,6 +352,10 @@ export interface WorkspaceTaskUpdate {
   clear_context?: boolean | null
   session_id?: string | null
   agent_tag?: string | null
+  agent_type?: AgentType
+  model?: string | null
+  effort?: string | null
+  env_preset?: string | null
 }
 
 export interface StartTaskRequest {
@@ -353,6 +363,9 @@ export interface StartTaskRequest {
   target_session_id?: string | null
   clear_context?: boolean | null
   related_task_id?: string | null
+  model?: string | null
+  effort?: string | null
+  env_preset?: string | null
 }
 
 export interface ContinueTaskRequest {

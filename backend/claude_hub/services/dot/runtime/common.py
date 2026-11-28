@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
+from claude_hub.services import workspace_state_policy as state_policy
+
 from ..context import TurnPack, build_session_pack, build_turn_pack, reach_note
 from ..index import DotIndex
 from ..lessons import lesson_score, lint_brief, same_rule, session_rules
@@ -143,6 +145,24 @@ def _worker_return(report: Any) -> bool:
     return _worker_report(report) and _report_state(report) in _RETURN_REPORT_STATES
 
 
+def _reviewed_worker_return(task: Any, reports: list[Any]) -> Any:
+    """Return the worker result reviewed in the current ``task.review_cycle``."""
+    requested_at = _parse_time(getattr(task, "review_requested_at", None))
+    cycle = getattr(task, "review_cycle", 0)
+    return next(
+        (
+            old
+            for old in reversed(reports)
+            if _worker_return(old)
+            and getattr(old, "review_cycle", 0) == cycle
+            and (returned_at := _parse_time(getattr(old, "created_at", None))) is not None
+            and requested_at is not None
+            and returned_at <= requested_at
+        ),
+        None,
+    )
+
+
 def _continue_report(report: Any, task: Any) -> bool:
     """The report the Hub writes when a person continues the task (their message, or
     "Task continued ..."). It is written as the run starts, with the same time.
@@ -186,3 +206,74 @@ def _first_line(text: str, limit: int = 200) -> str:
         if line:
             return line if len(line) <= limit else line[: limit - 1] + "…"
     return ""
+
+
+def _report_summary_text(report: Any, fallback: str = "") -> str:
+    if report is None:
+        return fallback
+    zh = _first_line(str(getattr(report, "summary_zh", None) or ""), 240)
+    en = _first_line(str(getattr(report, "message", None) or ""), 240)
+    if zh and en and zh != en:
+        return f"{zh} ({en})"
+    return zh or en or fallback
+
+
+def _build_delegate_receipt(
+    *,
+    goal: str,
+    checks: list[str],
+    agent_type: str,
+    model: Optional[str] = None,
+    session_kind: Any = None,
+    use_ephemeral: Optional[bool] = None,
+    auto_worktree: bool = True,
+    readonly: bool = False,
+    why: str = "",
+) -> str:
+    """Build a concise 3-line human-readable contract receipt (What & step; Who & boundary; When notified)."""
+    goal_line = _first_line(goal, 200) or goal.strip()[:200]
+    acceptance = " | ".join(
+        f"{index}) {_first_line(check, 140)}" for index, check in enumerate(checks, 1)
+    )
+    model_label = f"{agent_type}:{model.strip()}" if model else agent_type
+    if readonly:
+        isolation = "readonly investigation (no edits, no worktree)"
+    elif auto_worktree:
+        isolation = "isolated git worktree (auto-push off)"
+    else:
+        isolation = "workspace path (no worktree)"
+    why_label = f" · why: {why}" if why else ""
+    return "\n".join(
+        [
+            f"① What & step: {goal_line} — Done when: {acceptance}",
+            f"② Who & boundary: {model_label} · {isolation}{why_label}",
+            f"③ Notify: only when it finishes or is truly stuck; routine progress stays quiet.",
+        ]
+    )
+
+
+def _final_review_report(task: Any, reports: list[Any]) -> Any:
+    """Return the applied final verdict, not a later reviewer echo or plan approval."""
+    completed = _parse_time(getattr(task, "review_completed_at", None))
+    requested = _parse_time(getattr(task, "review_requested_at", None))
+    cycle = getattr(task, "review_cycle", 1)
+    if (
+        task.status.value != "review"
+        or not getattr(task, "human_acceptance_requested_at", None)
+        or getattr(task, "human_accepted_at", None)
+        or completed is None
+        or requested is None
+        or not state_policy.current_round_has_verdict(cycle, getattr(task, "reviewed_cycle", 0))
+    ):
+        return None
+    for report in reversed(reports):
+        at = _parse_time(getattr(report, "created_at", None))
+        if (
+            getattr(report, "review_cycle", 0) == cycle
+            and getattr(report, "session_id", None) == getattr(task, "review_session_id", None)
+            and at is not None
+            and requested <= at <= completed
+            and _report_state(report) in {"review_passed", "review_failed", "review_needs_input"}
+        ):
+            return report if _report_state(report) == "review_passed" else None
+    return None

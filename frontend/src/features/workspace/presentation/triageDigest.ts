@@ -479,7 +479,7 @@ export function parseStructuredValidation(
 }
 
 function summarizeReportOneLiner(report: AgentReport): string {
-  const raw = (report.message_zh || report.message || report.message_en || '').trim()
+  const raw = (report.summary_zh || report.message_zh || report.message || report.message_en || '').trim()
   if (!raw) return report.state.replace(/_/g, ' ')
   const lines = raw.split(/\n+/).map(l => l.trim()).filter(l => l && !NOISE_REPORT_LINE_RE.test(l))
   for (const line of lines) {

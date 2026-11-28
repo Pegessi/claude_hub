@@ -16,7 +16,6 @@ import json
 import logging
 import os
 import re
-import shutil
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -102,39 +101,28 @@ def select_maso_reaper_model(
 
 async def resolve_reaper_provider() -> tuple[AgentType, dict[str, str]]:
     """Resolve the model provider and launch env for a silent Feedback Reaper turn."""
-    from ..agent_stream.maso_http import MasoServiceUnavailable
-    from ..agent_stream.providers.spec import all_specs
-    from ..cross_reviewer import _advertised_model_ids
+    from ..cross_reviewer import _advertised_model_ids, resolve_priority_target
     from ..local_runtime_settings import local_setting
     from ..maso_discovery import discover_maso_service
 
     feedback_pref = local_setting(FEEDBACK_MODEL_SETTING, "").strip()
-    patrol_pref = local_setting(PATROL_MODEL_SETTING, "").strip()
-    env_hint = (
-        {"MASO_BASE_URL": os.environ["MASO_BASE_URL"]} if os.environ.get("MASO_BASE_URL") else {}
-    )
-    try:
-        base_url, models, _default_model = await discover_maso_service(env_hint)
-        advertised = _advertised_model_ids(models)
-        selected = select_maso_reaper_model(
-            advertised,
-            feedback_model=feedback_pref,
-            patrol_model=patrol_pref,
+    if feedback_pref:
+        env_hint = (
+            {"MASO_BASE_URL": os.environ["MASO_BASE_URL"]}
+            if os.environ.get("MASO_BASE_URL")
+            else {}
         )
-        if selected:
-            launch_env: dict[str, str] = {"MASO_BASE_URL": base_url}
-            maso_spec = all_specs().get(AgentType.MASO)
-            if maso_spec is not None and maso_spec.model_env_key:
-                launch_env[maso_spec.model_env_key] = selected
-            return AgentType.MASO, launch_env
-    except (MasoServiceUnavailable, Exception):  # noqa: BLE001 - fall back to CLI chat
-        logger.debug("feedback reaper: live MASO catalog unavailable; using CLI fallback")
-
-    if shutil.which("codex"):
-        return AgentType.CODEX, {"CODEX_REASONING_EFFORT": "low"}
-    if shutil.which("claude"):
-        return AgentType.CLAUDE, {}
-    raise RuntimeError("No supported model provider available for silent Feedback Reaper")
+        try:
+            base_url, models, _default_model = await discover_maso_service(env_hint)
+            if feedback_pref in _advertised_model_ids(models):
+                return AgentType.MASO, {"MASO_BASE_URL": base_url, "MASO_MODEL": feedback_pref}
+        except Exception:
+            logger.debug("feedback reaper: pinned MASO model unavailable", exc_info=True)
+    target = await resolve_priority_target("lightweight")
+    if target is None:
+        raise RuntimeError("No supported model provider available for silent Feedback Reaper")
+    agent_type, _model, _effort, launch_env = target
+    return agent_type, launch_env
 
 
 def _resolve_ephemeral_host_workspace_id(workspace_id: str) -> str:

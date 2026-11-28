@@ -257,12 +257,10 @@ def test_plan_digest_tracks_objective_and_scope_only() -> None:
     [
         (False, None, "attention", "failed", False, "unroutable"),
         (True, None, "attention", "failed", False, "sent"),
-        # Dot's own watcher already raises failures for Tasks it tracks.
-        (True, {}, "attention", "failed", False, "unroutable"),
-        # ...but never an agent stuck on an approval prompt.
+        # Unified HubEventStream routes all settled task notices once through deliver_task_notice.
+        (True, {}, "attention", "failed", False, "sent"),
         (True, {}, "attention", "agent_needs_input", False, "sent"),
         (True, {}, "attention", "initiator_chat_gone", False, "sent"),
-        # An unwatched Task is no longer covered by the watcher.
         (True, {"stopped": True}, "attention", "failed", False, "sent"),
         (True, {}, "plan", "agent_working", False, "sent"),
         # Hub housekeeping is not something the user asked for.
@@ -305,7 +303,12 @@ def test_task_notice_is_handed_to_dot_to_decide(
     assert asyncio.run(task_notifications.deliver_task_notice(task, notice)) == expected
     assert bool(received) == (expected == "sent")
     if received:
-        assert received[0][1] == ("task_plan" if kind == "plan" else "task_attention")
+        expected_kind = (
+            "task_plan"
+            if kind == "plan"
+            else task_notifications._REASON_TO_KIND.get(reason, "task_attention")
+        )
+        assert received[0][1] == expected_kind
         assert "sk-abcdefghijklmnopqrstuvwx" not in received[0][2]
 
 

@@ -168,6 +168,9 @@ def test_heterogeneity_matrix() -> None:
 async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
     monkeypatch: MonkeyPatch,
 ) -> None:
+    from claude_hub.services.agent_stream import native
+
+    monkeypatch.setattr(native, "native_provider_binary_available", lambda provider: False)
     # By default in pytest without custom probe or env flag, live network probing is disabled.
     monkeypatch.delenv("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS", raising=False)
     assert await resolve_cross_reviewer_target(AgentType.CLAUDE, {}) is None
@@ -281,6 +284,7 @@ async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
         ]
     )
     monkeypatch.setattr(cross_review_settings, "read_subagent_settings", lambda: saved_settings)
+    monkeypatch.setattr(native, "native_provider_binary_available", lambda provider: True)
 
     pref_target_with_maso = await resolve_cross_reviewer_target(
         AgentType.CODEX,
@@ -493,6 +497,9 @@ async def test_reviewer_selection_reuses_independent_same_model_reviewer_and_fal
     monkeypatch: MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    from claude_hub.services.agent_stream import native
+
+    monkeypatch.setattr(native, "native_provider_binary_available", lambda provider: False)
     root = tmp_path / "state"
     root.mkdir()
     index = root / "index.json"

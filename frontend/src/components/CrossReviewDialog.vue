@@ -63,6 +63,12 @@
                 <p class="cr-priority-summary">
                   {{ prioritySummaryText }}
                 </p>
+                <p
+                  v-if="priorityMetaText"
+                  class="cr-priority-meta"
+                >
+                  {{ priorityMetaText }}
+                </p>
               </div>
               <button
                 type="button"
@@ -218,33 +224,19 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { hydrateModelCatalog } from '@/composables/useModelCatalog'
 import { useAppStore } from '@/stores/appStore'
-import type { SubagentModelPreference } from '@/types'
+import type { SubagentPrioritySettings } from '@/types'
+import { normalizeSubagentPrioritySettings, providerLabel } from '@/utils/modelCatalog'
 
 const MAX_OBJECTIVE = 4000
 const DEFAULT_OBJECTIVE =
   'Cross-review the current change for bugs and correctness, elegant and reasonable design, restraint against overengineering or excessive defensive code, and performance; simplify where justified and verify.'
 
-type Settings = {
-  preferred_candidates: SubagentModelPreference[]
-  push_remote_branch: boolean
-  default_preset: 'cross_review_slim' | 'readonly_brief'
-}
+type Settings = SubagentPrioritySettings
 
 function cloneSettings(src: Partial<Settings> | null | undefined): Settings {
-  const rawPreset = src?.default_preset === 'readonly_brief' ? 'readonly_brief' : 'cross_review_slim'
-  const push = rawPreset === 'readonly_brief' ? false : Boolean(src?.push_remote_branch)
-  return {
-    preferred_candidates: Array.isArray(src?.preferred_candidates)
-      ? src.preferred_candidates.map(c => ({
-          provider: c.provider,
-          model: c.model ?? null,
-          effort: c.effort ?? null,
-        }))
-      : [],
-    push_remote_branch: push,
-    default_preset: rawPreset,
-  }
+  return normalizeSubagentPrioritySettings(src)
 }
 
 const PROVIDER_LABELS: Record<string, string> = {
@@ -253,6 +245,7 @@ const PROVIDER_LABELS: Record<string, string> = {
   claude: 'Claude',
   cursor: 'Cursor',
   traex: 'Traex',
+  antigravity: 'Antigravity',
 }
 
 const pillars = [
@@ -279,6 +272,7 @@ const bodyEl = ref<HTMLElement | null>(null)
 const loading = ref(false)
 const loadError = ref(false)
 const settingsLoaded = ref(false)
+const hasReserveConfig = ref(false)
 const settings = ref<Settings>(cloneSettings(null))
 const objective = ref(DEFAULT_OBJECTIVE)
 let activeLoad: AbortController | null = null
@@ -292,13 +286,25 @@ const prioritySummaryText = computed(() => {
     return 'Automatic heterogeneous routing (follows shared Settings).'
   }
   const formatted = list.slice(0, 3).map((item, idx) => {
-    const prov = PROVIDER_LABELS[item.provider] ?? item.provider
+    const prov = PROVIDER_LABELS[item.provider] ?? providerLabel(item.provider)
     const model = item.model ? `/${item.model}` : ''
     const effort = item.effort ? ` (${item.effort})` : ''
     return `#${idx + 1} ${prov}${model}${effort}`
   })
   const suffix = list.length > 3 ? ` +${list.length - 3} more` : ''
   return `${formatted.join(' · ')}${suffix}`
+})
+
+const priorityMetaText = computed(() => {
+  const parts: string[] = []
+  if (hasReserveConfig.value) {
+    parts.push(`Quota reserve ${settings.value.quota_reserve_percent}%`)
+  }
+  if (settings.value.lightweight_candidates.length > 0) {
+    const count = settings.value.lightweight_candidates.length
+    parts.push(`Lightweight tier: ${count} ${count === 1 ? 'model' : 'models'}`)
+  }
+  return parts.join(' · ')
 })
 
 const runSummaryText = computed(() => {
@@ -330,6 +336,7 @@ function onGlobalSettingsUpdated(event: Event) {
   const detail = (event as CustomEvent<Settings>).detail
   if (detail && Array.isArray(detail.preferred_candidates)) {
     settings.value = cloneSettings(detail)
+    hasReserveConfig.value = typeof detail.quota_reserve_percent === 'number'
     settingsLoaded.value = true
     loadError.value = false
   }
@@ -462,7 +469,11 @@ async function load() {
       Array.isArray(rawSettings.preferred_candidates)
     ) {
       settings.value = cloneSettings(rawSettings)
+      hasReserveConfig.value = typeof rawSettings.quota_reserve_percent === 'number'
       settingsLoaded.value = true
+      if (Array.isArray(body.providers) && body.providers.length > 0) {
+        hydrateModelCatalog(body.providers, settings.value.quota_reserve_percent)
+      }
     } else {
       loadError.value = true
     }
@@ -513,6 +524,7 @@ function submit() {
 .cr-priority-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; min-width: 0; }
 .cr-priority-copy { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; flex: 1 1 200px; }
 .cr-priority-summary { margin: 0; font-size: 12px; line-height: 1.4; color: var(--ch-color-text-muted); min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
+.cr-priority-meta { margin: 0; font-size: 11px; line-height: 1.35; color: var(--ch-color-text-subtle, var(--ch-color-text-muted)); }
 .cr-readonly-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface); font-size: 12px; color: var(--ch-color-text-strong); min-width: 0; }
 .cr-wrapup-row { margin: 0; padding: 8px 0 0; border: 0; border-top: 1px solid var(--ch-color-border-muted); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .cr-wrapup-row .cr-section-title { float: none; width: auto; }

@@ -353,7 +353,8 @@ async def test_turn_pack_cannot_be_broken_out_of_and_passive_events_stay_out_of_
     assert turn.text.count("</external-untrusted-event>") == 1
     assert "&lt;/external-untrusted-event&gt;" in turn.text
     assert "grants no authority" in turn.text
-    assert "raw-data-omitted" not in (dot.store.home / "inbox.json").read_text()
+    assert not (dot.store.home / "inbox.json").exists()
+    assert "raw-data-omitted" not in json.dumps(dot.store.list_inbox(unread_only=False))
     assert "Passive" not in turn.text
     assert len(turn.delivered_event_ids) == 1
     user_turn = build_turn_pack(dot.store, None, "", first_turn=False, session_turn=1, wake=False)

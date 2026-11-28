@@ -6,6 +6,7 @@ import os
 import re
 import uuid
 
+from claude_hub.models import StreamModelOption
 from claude_hub.models.subagent import SubagentCreate, SubagentTurnStatus
 from claude_hub.services import maso_discovery
 from claude_hub.services import subagents as subagents_mod
@@ -205,6 +206,14 @@ class _SubagentTaskReviewMixin:
             diff_stat = "\n".join(diff_stat_parts)
             diff_patch = "\n\n".join(diff_patch_parts)
             guidance = self._review_guidance_block(workspace, trigger_report)
+            from claude_hub.services.dot.context import recall_worker_preferences
+
+            reviewer_prefs = recall_worker_preferences(
+                workspace.id,
+                workspace.name,
+                f"{task.title}\n{task.prompt}\n{trigger_report.message}",
+                writable=False,
+            )
             failures = [
                 r
                 for r in self.reports.values()
@@ -230,7 +239,7 @@ class _SubagentTaskReviewMixin:
                 f"Out of scope: {contract_out_of_scope}\n"
                 f"Brief:\n{task.prompt}\n"
                 f"Goal packet: {task.goal_packet}\n"
-                f"{guidance}\nWorkspace lessons: {lessons}\n"
+                f"{guidance}{reviewer_prefs}\nWorkspace lessons: {lessons}\n"
                 f"Git status:\n{status}\nGit diff summary:\n{diff_stat}\n"
                 f"Git diff excerpt (inspect files in {cwd} directly if truncated):\n{diff_patch[:20000]}\n"
                 f"Changed files: {trigger_report.changed_files}\nValidation: {trigger_report.validation}\n"
@@ -249,7 +258,7 @@ class _SubagentTaskReviewMixin:
                 if active_model:
                     worker_env["MASO_MODEL"] = active_model
             maso_url: str | None = None
-            maso_model_ids: list[str] = []
+            maso_model_options: list[str | StreamModelOption] = []
             default_maso_model: str | None = None
             should_probe_maso = not (
                 os.environ.get("PYTEST_CURRENT_TEST")
@@ -266,21 +275,33 @@ class _SubagentTaskReviewMixin:
                 try:
                     discovered_url, discovered_models, discovered_default = await probe(worker_env)
                     maso_url = discovered_url
-                    maso_model_ids = [m.id for m in discovered_models]
+                    maso_model_options = list(discovered_models)
                     default_maso_model = discovered_default
                 except Exception:
                     maso_url = None
             quota_map = await read_cached_quota_map()
             settings = await asyncio.to_thread(read_cross_review_settings)
+            cursor_models: list[Any] = []
+            if any(
+                p.provider == "cursor" and p.effort for p in (settings.preferred_candidates or ())
+            ):
+                from ..agent_stream.native import available_models_for
+
+                try:
+                    cursor_models = list(await available_models_for("cursor"))
+                except Exception:
+                    cursor_models = []
             candidates = list(
                 select_cross_reviewer_candidates(
                     worker_agent_type,
                     worker_env,
                     maso_base_url=maso_url,
-                    maso_models=maso_model_ids,
+                    maso_models=maso_model_options,
                     default_maso_model=default_maso_model,
+                    cursor_models=cursor_models,
                     quota_by_provider=quota_map,
                     preferred_candidates=settings.preferred_candidates,
+                    quota_reserve_percent=getattr(settings, "quota_reserve_percent", 15),
                 )
             )
             if not candidates and worker_agent_type in _CHAT_SUBAGENT_PROVIDERS:

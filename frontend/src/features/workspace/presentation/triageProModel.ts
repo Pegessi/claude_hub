@@ -330,7 +330,7 @@ export function buildTaskSpine(
       badge = `${report.changed_files.length} files`
     }
 
-    const msg = evidenceLine(report.message_zh || report.message || report.message_en)
+    const msg = evidenceLine(report.summary_zh || report.message_zh || report.message || report.message_en)
     const filesTouched = report.changed_files?.length
       ? (report.changed_files.length <= 2
           ? report.changed_files.join(', ')
@@ -548,7 +548,14 @@ export function buildTriageTaskViewModel(input: {
       ? `${ev.changedFiles.length} changed file${ev.changedFiles.length > 1 ? 's' : ''} · ${checksLabel}`
       : checksLabel
 
+  const newestReport = evidenceReport(reports)
+  const newestReportSummary = newestReport
+    ? evidenceLine(newestReport.summary_zh)
+    : ''
+
   const outcomeSummary =
+    (task.status === 'failed' && task.failure_reason ? evidenceLine(task.failure_reason) : '') ||
+    newestReportSummary ||
     ev.outcome ||
     evidenceLine(task.goal_packet?.objective) ||
     evidenceLine(task.prompt).slice(0, 240) ||
@@ -572,16 +579,21 @@ export function buildTriageTaskViewModel(input: {
   const liveStep =
     bucket === 'working'
       ? (evidenceLine(task.latest_progress?.summary) ||
-         evidenceLine(reports[reports.length - 1]?.message) ||
+         evidenceLine(
+           reports[reports.length - 1]?.summary_zh ||
+             reports[reports.length - 1]?.message_zh ||
+             reports[reports.length - 1]?.message,
+         ) ||
          (task.status === 'todo' ? 'Ready to start when dispatched' : 'Agent working…'))
       : ''
 
   const spine = buildTaskSpine(task, reports, sessionsById)
 
-  const newestReport = evidenceReport(reports)
   const rawDigestSource =
     (task.status === 'failed' && task.failure_reason ? task.failure_reason : '') ||
-    (newestReport ? (newestReport.message_zh || newestReport.message || newestReport.message_en || '') : '') ||
+    (newestReport
+      ? (newestReport.summary_zh || newestReport.message_zh || newestReport.message || newestReport.message_en || '')
+      : '') ||
     (task.latest_progress?.summary || '')
   const digest = parseStructuredDigest(rawDigestSource, task, lifecycle)
   const deliverables = extractDeliverables(task, reports, markdownDocs)

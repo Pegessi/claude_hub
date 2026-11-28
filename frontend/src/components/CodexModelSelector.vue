@@ -81,6 +81,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { parseLaunchEnv } from '@/composables/useLaunchEnvPresets'
 import type { StreamModelOption } from '@/types'
+import { updateEnvTextLines } from '@/utils/modelCatalog'
 
 const props = defineProps<{ envText: string }>()
 const emit = defineEmits<{ (e: 'update:envText', value: string): void }>()
@@ -95,19 +96,8 @@ const selectedModel = computed(() => models.value.find(model => model.id === mod
 const efforts = computed(() => selectedModel.value?.supported_reasoning_efforts || [])
 
 function updateEnv(updates: Record<string, string>) {
-  // Keep unrelated preset lines verbatim: parsing and serializing them again
-  // can strip a second layer of quotes from an unrelated environment value.
-  const lines = (props.envText ? props.envText.split('\n') : []).filter(raw => {
-    const line = raw.trim()
-    if (!line || line.startsWith('#')) return true
-    const normalized = line.startsWith('export ') ? line.slice(7).trim() : line
-    const equals = normalized.indexOf('=')
-    return equals <= 0 || !Object.hasOwn(updates, normalized.slice(0, equals).trim())
-  })
-  for (const [key, value] of Object.entries(updates)) {
-    if (value) lines.push(`${key}=${value}`)
-  }
-  emit('update:envText', lines.join('\n'))
+  // Keep unrelated preset lines verbatim via the shared non-destructive env-text updater.
+  emit('update:envText', updateEnvTextLines(props.envText, updates))
 }
 
 function selectModel(id: string) {

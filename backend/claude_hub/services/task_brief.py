@@ -31,7 +31,13 @@ def build_task_brief_payload(
     prog = task.latest_progress
 
     if latest_report is not None:
-        raw_summary = latest_report.message_zh or latest_report.message or latest_report.message_en
+        raw_summary = (
+            getattr(latest_report, "summary_zh", None)
+            or latest_report.message_zh
+            or latest_report.message
+            or latest_report.message_en
+        )
+        summary_zh_val = getattr(latest_report, "summary_zh", None) or latest_report.message_zh
         validation = latest_report.validation or ""
         risks = latest_report.risks or ""
         artifacts = list(
@@ -39,11 +45,13 @@ def build_task_brief_payload(
         )
     elif prog is not None:
         raw_summary = prog.summary
+        summary_zh_val = None
         validation = prog.validation or ""
         risks = prog.risks or ""
         artifacts = list(prog.artifact_refs)
     else:
         raw_summary = ""
+        summary_zh_val = None
         validation = ""
         risks = ""
         artifacts = []
@@ -61,7 +69,10 @@ def build_task_brief_payload(
     if reports:
         meaningful = [r for r in reports if r.state.value not in {"started", "review_started"}]
         for r in meaningful[-4:]:
-            msg = _clean_line(r.message_zh or r.message or r.message_en, limit=110)
+            msg = _clean_line(
+                getattr(r, "summary_zh", None) or r.message_zh or r.message or r.message_en,
+                limit=110,
+            )
             milestones.append(f"[{r.state.value}] {msg}")
     else:
         prog_events = [
@@ -135,6 +146,7 @@ def build_task_brief_payload(
         "source_tab_id": task.source.tab_id if task.source else None,
         "objective": objective,
         "latest_outcome": summary_text,
+        "summary_zh": _clean_line(summary_zh_val, limit=420) if summary_zh_val else None,
         "validation": validation_text,
         "risks": risks_text,
         "deliverables": artifact_list,

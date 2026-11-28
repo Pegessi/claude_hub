@@ -80,7 +80,12 @@ export function useTaskCreateFlow() {
   const taskForm = reactive({
     execution_control: 'workspace' as WorkspaceTaskExecutionControl,
     session_kind: (isRemoteWorkspace.value ? 'terminal' : 'chat') as SessionKind,
+    routing_mode: 'explicit' as 'auto' | 'explicit',
     agent_type: 'codex' as AgentType,
+    model: '',
+    effort: '',
+    resolved_model: '',
+    env_preset: '',
     title: '',
     prompt: '',
     goal: '',
@@ -103,12 +108,23 @@ export function useTaskCreateFlow() {
       )),
   )
 
-  // Remote workspaces use SSH terminals; Chat-only providers cannot run there.
+  // Remote workspaces use SSH terminals; Chat-only providers and local Global Priority Auto cannot run there.
   watch([isRemoteWorkspace, () => taskForm.session_kind], ([remote]) => {
-    if (remote) taskForm.session_kind = 'terminal'
+    if (remote) {
+      taskForm.session_kind = 'terminal'
+      if (taskForm.routing_mode === 'auto') {
+        taskForm.routing_mode = 'explicit'
+      }
+    }
     if (!availableAgentTypes.value.includes(taskForm.agent_type)) {
       taskForm.agent_type = 'codex'
     }
+  }, { flush: 'sync' })
+
+  watch(() => taskForm.agent_type, () => {
+    taskForm.model = ''
+    taskForm.effort = ''
+    taskForm.resolved_model = ''
   }, { flush: 'sync' })
 
   watch(() => taskForm.related_task_id, (relatedId) => {
@@ -290,6 +306,14 @@ export function useTaskCreateFlow() {
           return
         }
 
+        const explicitRouting = isRemoteWorkspace.value || taskForm.routing_mode !== 'auto'
+        const effectiveModel = explicitRouting
+          ? (taskForm.resolved_model.trim() || taskForm.model.trim() || null)
+          : null
+        const effectiveEffort = explicitRouting
+          ? (taskForm.effort.trim() || null)
+          : null
+        const effectiveEnvPreset = taskForm.env_preset.trim() || null
         const payload: WorkspaceTaskCreate = {
           ...(hasTaskContract
             ? {
@@ -305,7 +329,10 @@ export function useTaskCreateFlow() {
           done_when: taskForm.done_when.split(/\r?\n/).map(line => line.trim()).filter(Boolean),
           out_of_scope: taskForm.out_of_scope.split(/\r?\n/).map(line => line.trim()).filter(Boolean),
           session_kind: taskForm.session_kind,
-          agent_type: taskForm.agent_type,
+          ...(explicitRouting ? { agent_type: taskForm.agent_type } : {}),
+          ...(effectiveModel ? { model: effectiveModel } : {}),
+          ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+          ...(effectiveEnvPreset ? { env_preset: effectiveEnvPreset } : {}),
           task_mode: taskForm.task_mode,
           execution_complexity: taskForm.execution_complexity,
           autonomy_policy: autonomyPolicy,
@@ -418,7 +445,12 @@ export function useTaskCreateFlow() {
   function resetTaskForm() {
     taskForm.execution_control = 'workspace'
     taskForm.session_kind = isRemoteWorkspace.value ? 'terminal' : 'chat'
+    taskForm.routing_mode = 'explicit'
     taskForm.agent_type = 'codex'
+    taskForm.model = ''
+    taskForm.effort = ''
+    taskForm.resolved_model = ''
+    taskForm.env_preset = ''
     taskForm.title = ''
     taskForm.prompt = ''
     taskForm.goal = ''

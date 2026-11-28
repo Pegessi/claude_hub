@@ -39,6 +39,12 @@
           :value="modelSearch"
           @input="modelSearch = ($event.target as HTMLInputElement).value"
         >
+        <span
+          v-if="activeQuotaBadge.state !== 'unknown'"
+          class="composer-quota-pill"
+          :class="`composer-quota-pill--${activeQuotaBadge.state}`"
+          :title="activeQuotaBadge.tooltip"
+        >{{ activeQuotaBadge.label }}</span>
       </div>
       <div class="composer-model-columns">
         <div
@@ -129,11 +135,24 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { requireChatOwner, chatSettingsKey, chatDeliveryKey } from '../owners'
 import { effortLabel } from '@/features/chat/presentation/chatModelPresentation'
+import { useModelCatalog } from '@/composables/useModelCatalog'
+import { useTerminalStore } from '@/stores/terminalStore'
+
 const { modelPickerEl, modelTriggerEl, isModelMenuOpen, combinedModelLabel, isUpdatingModel, isUpdatingReasoningEffort, toggleModelMenu, modelSearchEl, modelSearch, filteredModelOptions, selectedMenuModel, chooseMenuModel, isModelActive, selectModelAndEffort, isModelEffortActive, defaultReasoningEffortLabel, modelInputEl, currentModel, selectModel } = requireChatOwner(chatSettingsKey)
 const { modeInteractionLocked } = requireChatOwner(chatDeliveryKey)
+const terminalStore = useTerminalStore()
+const catalog = useModelCatalog()
+const activeQuotaBadge = computed(() => {
+  const provider = terminalStore.activeTab?.agent_type ?? ''
+  return catalog.quotaBadgeFor(
+    provider,
+    catalog.quotaReservePercent.value,
+    currentModel.value || selectedMenuModel.value?.id || null,
+  )
+})
 const modelMenuEl = ref<HTMLElement | null>(null)
 const shortTouchViewport = ref(false)
 function updateShortViewport() {
@@ -141,6 +160,9 @@ function updateShortViewport() {
     && (window.visualViewport?.height ?? window.innerHeight) < 320
 }
 watch([isModelMenuOpen, shortTouchViewport], ([open, short]) => {
+  if (open) {
+    void catalog.ensureLoaded()
+  }
   if (open && short && isModelMenuOpen.value && shortTouchViewport.value) {
     // The top layer escapes the toolbar's stacking context when a landscape
     // keyboard leaves too little room for an anchored menu. No modal/inert UI.
@@ -247,15 +269,48 @@ onUnmounted(() => {
 
 .composer-mode-search {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 6px 8px;
   border-bottom: 1px solid var(--ch-color-border-strong);
 }
 
 .composer-mode-search-input {
-  width: 100%;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 28px;
   padding: 4px 8px;
   font-size: 12px;
+}
+
+.composer-quota-pill {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid var(--ch-color-border-subtle);
+  background: var(--ch-color-surface-subtle);
+  color: var(--ch-color-text-muted);
+}
+
+.composer-quota-pill--within,
+.composer-quota-pill--no_limit {
+  color: var(--ch-color-status-success-text, var(--ch-color-text));
+}
+
+.composer-quota-pill--near,
+.composer-quota-pill--below_reserve {
+  border-color: var(--ch-color-status-warning-border, var(--ch-color-border-strong));
+  color: var(--ch-color-status-warning-text, var(--ch-color-text));
+}
+
+.composer-quota-pill--over {
+  border-color: var(--ch-color-status-danger-border, var(--ch-color-border-strong));
+  color: var(--ch-color-status-danger-text, var(--ch-color-text));
 }
 
 .composer-mode-list {

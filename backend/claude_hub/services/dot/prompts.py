@@ -37,9 +37,9 @@ TURN_RULES = """\
   it and that you will report back, rather than doing or re-checking it yourself.
 - Start agent work with `claude-hub dot delegate` (`--session` for a chosen
   agent or model) so its result wakes you; `dot watch` a task started another way.
-- Right after `dot delegate`, show the user its 4-line contract receipt (goal;
-  acceptance checks; model/session and isolation reason; notification timing).
-  The work starts in the background immediately; never make the user wait for it.
+- Right after `dot delegate`, show the user its 3-line contract receipt (what &
+  current step; who & boundary; when notified). The work starts in the background
+  immediately; never make the user wait for it.
 - In a user turn, answer their request first. Unrelated events can wait for a wake-up.
 - Wake/tidy turns yield to user messages and may retry later; small, safe steps
   are easier to resume.
@@ -250,7 +250,7 @@ RETIRED_WAKE_MESSAGES = (
 TIDY_MESSAGE = f"""\
 [Dot tidy] Consider a brief memory tidy since the last pass:
 - Save durable journal facts or decisions as cards; skip small talk.
-- Merge duplicates and archive stale cards when useful. Related cards may share a concept.
+- Merge duplicates and archive stale cards (`--supersedes <old-card-id>` when replacing). Related cards may share a concept.
 - Refresh Focus and user preferences as needed (Focus holds at most 7 items).
 - Brief lessons can be merged or clarified with `claude-hub dot lessons`.
 If nothing needs reporting, replying exactly {QUIET_REPLY} keeps this turn hidden.
@@ -258,6 +258,14 @@ If nothing needs reporting, replying exactly {QUIET_REPLY} keeps this turn hidde
 
 # Exact old defaults only; customized schedule messages remain unchanged.
 RETIRED_TIDY_MESSAGES = (
+    """\
+[Dot tidy] Consider a brief memory tidy since the last pass:
+- Save durable journal facts or decisions as cards; skip small talk.
+- Merge duplicates and archive stale cards when useful. Related cards may share a concept.
+- Refresh Focus and user preferences as needed (Focus holds at most 7 items).
+- Brief lessons can be merged or clarified with `claude-hub dot lessons`.
+If nothing needs reporting, replying exactly [quiet] keeps this turn hidden.
+""",
     """\
 [Dot tidy] Nightly memory tidy. Work quietly. Reply with exactly [quiet]
 unless you found something that needs me; then say it in a line or two.
@@ -273,6 +281,14 @@ unless you found something that needs me; then say it in a line or two.
    wording (`claude-hub dot lessons edit`). Each lesson is one rule for briefs:
    "When <situation>, <what to put in the brief>".
 """,
+)
+
+MORNING_PATROL_CRON = "30 10 * * *"
+MORNING_PATROL_MESSAGE = (
+    f"[Dot patrol] Morning obligation check. Review pending items needing user action "
+    f"(tasks awaiting acceptance, blocked/needs_input, unacknowledged failures, or Focus items "
+    f"waiting on user). If obligations exist, send a concise summary; if none exist, reply "
+    f"with exactly {QUIET_REPLY}."
 )
 
 DOT_CONTEXT_HEADER = "Dot context (fresh, built by Claude Hub for this turn)"

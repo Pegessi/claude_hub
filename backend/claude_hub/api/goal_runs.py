@@ -10,11 +10,13 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from ..auth.dependencies import get_current_user
 from ..models import (
+    AgentType,
     ChatMode,
     GoalMutationRequest,
     GoalRun,
     GoalRunCreate,
     SessionKind,
+    StreamModelOption,
     User,
 )
 from ..models.chat_image import ChatImageAttachment
@@ -43,51 +45,125 @@ from .routes.goal_provider import resolve_goal_provider
 router = APIRouter(tags=["goals"])
 
 
-async def _cross_review_payload(settings: CrossReviewSettings) -> dict[str, object]:
-    models: list[str] = []
+_CATALOG_PROVIDERS = ("maso", "codex", "claude", "cursor", "traex", "antigravity")
+
+
+async def _catalog_model_options(provider: str) -> tuple[list[StreamModelOption], str | None]:
+    from ..services.agent_stream.native import (
+        _codex_model_options,
+        _group_cursor_model_options,
+        _static_options,
+        model_catalog_for,
+    )
+
+    fallback = await asyncio.to_thread(_static_options, provider)
+    if provider == "cursor":
+        fallback = _group_cursor_model_options(fallback)
+    default_fallback = fallback[0].id if fallback else None
     if (
-        not os.environ.get("PYTEST_CURRENT_TEST")
-        or os.environ.get("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS") == "1"
+        os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS") != "1"
     ):
-        try:
-            _, discovered, _ = await asyncio.wait_for(discover_maso_service({}), timeout=1.5)
-            models = [item.id for item in discovered]
-        except Exception:
-            pass
-    from ..models import AgentType
-    from ..services.agent_stream.providers.spec import get_spec
+        return fallback, default_fallback
+    try:
+        if provider == "maso":
+            _, options, default_model = await asyncio.wait_for(
+                discover_maso_service({}), timeout=1.5
+            )
+            resolved_opts = options or fallback
+            return resolved_opts, default_model or (resolved_opts[0].id if resolved_opts else None)
+        if provider == "codex":
+            opts = await asyncio.to_thread(_codex_model_options, {}) or fallback
+            return opts, opts[0].id if opts else None
+        if provider in {"cursor", "antigravity"}:
+            catalog = await asyncio.wait_for(model_catalog_for(provider), timeout=1.5)
+            opts = catalog.options or fallback
+            return opts, getattr(catalog, "default_model", None) or (opts[0].id if opts else None)
+    except Exception:
+        # Catalog outages must not make persisted preferences inaccessible.
+        pass
+    return fallback, default_fallback
+
+
+async def _provider_catalog() -> list[dict[str, object]]:
+    from ..services.agent_stream.providers.spec import ReasoningEffortKind, get_spec
 
     quotas = await read_cached_quota_map()
-    from ..services.agent_stream.native import _static_options
+    catalogs = await asyncio.gather(*(_catalog_model_options(p) for p in _CATALOG_PROVIDERS))
+    providers: list[dict[str, object]] = []
+    for provider, (options, default_model) in zip(_CATALOG_PROVIDERS, catalogs):
+        spec = get_spec(AgentType(provider))
+        supports_effort = spec.reasoning_effort in {
+            ReasoningEffortKind.ENV_KEY,
+            ReasoningEffortKind.MODEL_VARIANTS,
+            ReasoningEffortKind.MODEL_ID_SUFFIX,
+        }
+        effort_options = (
+            sorted(REASONING_EFFORTS)
+            if spec.reasoning_effort == ReasoningEffortKind.ENV_KEY
+            else (
+                sorted(
+                    {
+                        effort.id
+                        for option in options
+                        for effort in option.supported_reasoning_efforts
+                    }
+                )
+                if supports_effort
+                else []
+            )
+        )
+        quota = quotas.get("codex" if provider == "traex" else provider)
+        quota_summary = (
+            quota.model_dump(
+                mode="json", include={"state", "available", "stale", "enforcing", "limits"}
+            )
+            if quota is not None
+            else {
+                "state": "unknown",
+                "available": False,
+                "stale": False,
+                "enforcing": None,
+                "limits": [],
+            }
+        )
+        # The quota reader reports normalized percentages rather than raw units.
+        # Expose these as used/remaining too, without inventing missing readings.
+        for limit in quota_summary["limits"]:
+            limit["used"] = limit.get("used_percent")
+            limit["remaining"] = limit.get("remaining_percent")
+        providers.append(
+            {
+                "provider": provider,
+                "label": provider.capitalize(),
+                "default_model": default_model,
+                "models": [option.id for option in options],
+                "model_options": [option.model_dump(mode="json") for option in options],
+                "supports_effort": supports_effort,
+                "effort_mode": spec.reasoning_effort.value,
+                "effort_options": effort_options,
+                "model_env_key": spec.model_env_key,
+                "effort_env_key": spec.effort_env_keys[0] if spec.effort_env_keys else None,
+                "quota_state": quota_summary["state"],
+                "quota_summary": quota_summary,
+            }
+        )
+    return providers
 
-    fallback = await asyncio.to_thread(
-        lambda: {
-            provider: [item.id for item in _static_options(provider)]
-            for provider in ("maso", "codex", "claude", "cursor", "traex")
-        }
-    )
-    providers = [
-        {
-            "provider": provider,
-            "label": label,
-            "models": (
-                (models or fallback[provider]) if provider == "maso" else fallback[provider]
-            ),
-            "supports_effort": bool(get_spec(AgentType(provider)).effort_env_keys),
-            "effort_options": (
-                sorted(REASONING_EFFORTS) if get_spec(AgentType(provider)).effort_env_keys else []
-            ),
-            "quota_state": quotas[provider].state if provider in quotas else None,
-        }
-        for provider, label in [
-            ("maso", "Maso"),
-            ("codex", "Codex"),
-            ("claude", "Claude"),
-            ("cursor", "Cursor"),
-            ("traex", "Traex"),
-        ]
-    ]
-    return {"settings": settings, "providers": providers}
+
+async def _cross_review_payload(settings: CrossReviewSettings) -> dict[str, object]:
+    return {"settings": settings, "providers": await _provider_catalog()}
+
+
+@router.get("/api/models/catalog")
+async def get_model_catalog(
+    current_user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    settings = await asyncio.to_thread(read_cross_review_settings)
+    return {
+        "providers": await _provider_catalog(),
+        "quota_reserve_percent": settings.quota_reserve_percent,
+    }
 
 
 @router.get("/api/subagents/settings")

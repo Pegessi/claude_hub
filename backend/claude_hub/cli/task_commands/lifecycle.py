@@ -110,6 +110,22 @@ def task_continue(
             data = client.continue_task(task_id, body)
     except HubError as e:
         raise click.ClickException(str(e)) from e
+    if isinstance(data, dict) and "receipt_summary" not in data:
+        title = str(data.get("title") or task_id)[:120]
+        agent = str(data.get("agent_type") or "worker")
+        session_id = data.get("session_id")
+        who = f"{agent} ({session_id})" if session_id else agent
+        step = " ".join((message or "Continue from current task state").split())[:140]
+        data = {
+            **data,
+            "receipt_summary": "\n".join(
+                [
+                    f"① What & step: {title} (`{task_id}`) — Resumed: {step}",
+                    f"② Who & boundary: {who} · isolated task scope",
+                    "③ Notify: only when it finishes or is truly stuck; routine progress stays quiet.",
+                ]
+            ),
+        }
     emit(data, cli_main.as_json(ctx))
 
 

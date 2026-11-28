@@ -1,4 +1,8 @@
 import type { StreamCapabilities, StreamModelOption, TerminalTab } from '@/types'
+import {
+  effortLabel as formatCatalogEffortLabel,
+  matchesCatalogModelOption,
+} from '@/utils/modelCatalog'
 
 // Providers select models through different environment variables. These keys
 // are also used by the pane's existing switch-env action, not just its labels.
@@ -31,9 +35,7 @@ export interface ChatModelPresentation {
 }
 
 export function effortLabel(effort?: string | null): string {
-  if (!effort) return 'Default'
-  return ({ xhigh: 'Extra High' } as Record<string, string>)[effort]
-    ?? effort.replace(/(^|[-_])\w/g, part => part.replace(/[-_]/, ' ').toUpperCase())
+  return formatCatalogEffortLabel(effort)
 }
 
 function selectedReasoningEffort(
@@ -75,9 +77,7 @@ export function presentChatModel(
   const effectiveCurrentModel = currentModel && currentModel !== 'auto'
     ? currentModel : capabilities?.current_model ?? ''
   const currentModelOption = modelOptions.find(model =>
-    model.id === effectiveCurrentModel
-    || model.provider_model_id === effectiveCurrentModel
-    || model.supported_reasoning_efforts.some(effort => effort.provider_model_id === effectiveCurrentModel),
+    matchesCatalogModelOption(model, effectiveCurrentModel),
   ) ?? null
   // Codex-family providers report an effective thread model. Cursor instead
   // exposes an explicit Auto row; unknown custom model ids remain visible.

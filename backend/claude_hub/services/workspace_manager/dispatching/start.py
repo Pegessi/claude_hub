@@ -3,7 +3,13 @@
 import os
 
 from claude_hub.models.schemas import validate_workspace_session_surface
-from claude_hub.services import work_pipeline, workspace_identity
+from claude_hub.services import (
+    cross_reviewer,
+    env_preset_resolver,
+    work_pipeline,
+    workspace_identity,
+)
+from claude_hub.services.agent_stream import native as native_agent_stream
 from claude_hub.services.agent_stream.providers.spec import get_spec
 from claude_hub.services.task_dependencies import require_task_dependencies
 from claude_hub.services.task_transitions import apply_task_update
@@ -287,11 +293,68 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                         else (inherited_preset or task.env_preset)
                     )
                     effective_model = payload.model if payload.model is not None else task.model
+                    effective_effort = payload.effort if payload.effort is not None else task.effort
                     agent_env = dict(inherited_env)
-                    if effective_model:
-                        spec = get_spec(effective_agent)
-                        if spec.model_env_key:
-                            agent_env[spec.model_env_key] = effective_model.strip()
+                    if effective_preset:
+                        try:
+                            probe_env = env_preset_resolver.merge_env_with_preset(
+                                preset=effective_preset,
+                                explicit_env=agent_env,
+                            )
+                        except (
+                            env_preset_resolver.EnvPresetNotFoundError,
+                            env_preset_resolver.EnvPresetParseError,
+                        ) as exc:
+                            raise ValueError(str(exc)) from None
+                    else:
+                        probe_env = dict(agent_env)
+                    spec = get_spec(effective_agent)
+                    env_model = (
+                        (probe_env.get(spec.model_env_key) or "").strip()
+                        if spec.model_env_key
+                        else ""
+                    )
+                    env_effort = next(
+                        (
+                            probe_env[key].strip()
+                            for key in spec.effort_env_keys
+                            if (probe_env.get(key) or "").strip()
+                        ),
+                        "",
+                    )
+                    effective_model = effective_model or env_model or None
+                    effective_effort = effective_effort or env_effort or None
+                    if effective_effort and effective_agent in {AgentType.MASO, AgentType.CURSOR}:
+                        if effective_agent == AgentType.MASO:
+                            base_url, catalog, discovered_default = (
+                                await cross_reviewer.discover_priority_maso(env=probe_env)
+                            )
+                            if base_url and "MASO_BASE_URL" not in probe_env:
+                                agent_env.setdefault("MASO_BASE_URL", base_url)
+                                probe_env["MASO_BASE_URL"] = base_url
+                            candidate_model = effective_model or discovered_default
+                        else:
+                            catalog = await native_agent_stream.available_models_for("cursor")
+                            candidate_model = effective_model
+                        resolved_var = cross_reviewer.resolve_candidate_variant(
+                            cross_reviewer.CrossReviewCandidate(
+                                effective_agent.value,
+                                candidate_model,
+                                effective_effort.strip(),
+                                probe_env,
+                            ),
+                            catalog,
+                        )
+                        if resolved_var is None:
+                            raise ValueError(
+                                "The selected model does not advertise that reasoning effort"
+                            )
+                        effective_model = resolved_var.model
+                        effective_effort = resolved_var.effort
+                    if effective_model and spec.model_env_key:
+                        agent_env[spec.model_env_key] = effective_model.strip()
+                    if effective_effort and spec.effort_env_keys:
+                        agent_env[spec.effort_env_keys[0]] = effective_effort.strip()
                     is_remote = workspace.target == ExecutionTarget.REMOTE
                     target_cwd = (
                         None
@@ -359,6 +422,8 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                         base_update["agent_type"] = payload.agent_type
                     if payload.model is not None:
                         base_update["model"] = payload.model
+                    if payload.effort is not None:
+                        base_update["effort"] = payload.effort
                     if payload.env_preset is not None:
                         base_update["env_preset"] = payload.env_preset
                     if payload.cwd is not None:

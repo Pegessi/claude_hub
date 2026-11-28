@@ -202,18 +202,85 @@
           >
             These review and autonomy policies are retained for a future Workspace handoff, but do not run while the initiator controls execution.
           </p>
-          <div class="modal-field">
-            <label for="task-create-agent">Agent</label>
-            <select
-              id="task-create-agent"
-              v-model="form.agent_type"
-            >
-              <option
-                v-for="agentType in availableAgentTypes"
-                :key="agentType"
-                :value="agentType"
+          <div
+            v-if="!isRemoteWorkspace"
+            class="modal-field"
+          >
+            <label>Model routing</label>
+            <div class="segmented-control">
+              <button
+                type="button"
+                :class="['segment-button', { active: form.routing_mode === 'auto' }]"
+                data-testid="task-routing-auto"
+                @click="form.routing_mode = 'auto'; onFormMutation()"
               >
-                {{ agentType }}
+                Global Priority (Auto)
+              </button>
+              <button
+                type="button"
+                :class="['segment-button', { active: form.routing_mode === 'explicit' }]"
+                data-testid="task-routing-explicit"
+                @click="form.routing_mode = 'explicit'; onFormMutation()"
+              >
+                Explicit Provider &amp; Model
+              </button>
+            </div>
+            <p
+              v-if="form.routing_mode === 'auto'"
+              class="modal-hint"
+            >
+              Uses the top healthy provider &amp; model from Global Primary Priority, automatically skipping channels below the quota reserve guard.
+            </p>
+          </div>
+          <template v-if="isRemoteWorkspace || form.routing_mode === 'explicit'">
+            <div class="modal-field">
+              <label for="task-create-agent">Agent</label>
+              <select
+                id="task-create-agent"
+                v-model="form.agent_type"
+              >
+                <option
+                  v-for="agentType in availableAgentTypes"
+                  :key="agentType"
+                  :value="agentType"
+                >
+                  {{ agentType }}
+                </option>
+              </select>
+            </div>
+            <div
+              v-if="!isRemoteWorkspace && isCatalogProvider(form.agent_type)"
+              class="modal-field"
+            >
+              <UnifiedModelSelector
+                :provider="form.agent_type"
+                :model-value="form.model"
+                :effort="form.effort"
+                label="Model & Effort (optional)"
+                mode="embedded"
+                compact
+                test-id-prefix="task-create-model"
+                @select="onTaskModelSelect"
+              />
+            </div>
+          </template>
+          <div class="modal-field">
+            <label for="task-create-env-preset">Environment preset (optional)</label>
+            <select
+              id="task-create-env-preset"
+              v-model="form.env_preset"
+              :disabled="!targetAvailable"
+              data-testid="task-create-env-preset"
+            >
+              <option value="">
+                Default environment
+              </option>
+              <option
+                v-for="preset in envPresets"
+                :key="preset.id"
+                :value="preset.id"
+              >
+                {{ preset.name }}
               </option>
             </select>
           </div>
@@ -409,13 +476,17 @@
 <script setup lang="ts">
 import { nextTick, ref, watch } from 'vue'
 import LoadingButton from '@/components/LoadingButton.vue'
+import UnifiedModelSelector from '@/components/UnifiedModelSelector.vue'
+import { useLaunchEnvPresets } from '@/composables/useLaunchEnvPresets'
 import { formatAttachmentSize } from '@/utils/draftAttachments'
 import { shouldAutoFocusTextInput } from '@/utils/mobileInputFocus'
+import { isCatalogProvider } from '@/utils/modelCatalog'
 import type { TaskCreateFlow } from '@/composables/useTaskCreateFlow'
 
 const props = defineProps<{ flow: TaskCreateFlow }>()
 const modalRef = ref<HTMLDivElement | null>(null)
 const titleInputRef = ref<HTMLInputElement | null>(null)
+const { envPresets } = useLaunchEnvPresets()
 const {
   visible, form, pendingAttempt, reporterRecovery, revealReporterKey,
   capabilities, capabilitiesStatus, capabilitiesError, submitDisabled,
@@ -423,6 +494,13 @@ const {
   discardPendingAttempt, onFormMutation, pasteAttachments, removeAttachment,
   toggleReporterKey, copyReporterCredential, persistReporterCredential, submit,
 } = props.flow
+
+function onTaskModelSelect(payload: { model: string; effort: string; resolvedModel: string }) {
+  form.model = payload.model
+  form.effort = payload.effort
+  form.resolved_model = payload.resolvedModel
+  onFormMutation()
+}
 
 watch(visible, open => {
   if (open) {

@@ -101,6 +101,26 @@
       </div>
 
       <div
+        v-if="draftAgentType && isCatalogProvider(draftAgentType)"
+        class="dot-execution__field"
+      >
+        <UnifiedModelSelector
+          :provider="draftAgentType"
+          :model-value="dotModelSelection.baseModelId"
+          :effort="dotModelSelection.effort"
+          label="Model & reasoning effort"
+          mode="embedded"
+          compact
+          :disabled="saving || refreshingTabs || props.disabled"
+          test-id-prefix="dot-execution-model"
+          @select="selectDotModel"
+        />
+        <small>
+          Overrides the backend's model and reasoning intensity without hand-editing raw preset text.
+        </small>
+      </div>
+
+      <div
         v-if="draftAgentType === 'maso'"
         class="dot-execution__preflight"
         :class="{ 'dot-execution__preflight--error': masoState === 'unavailable' }"
@@ -222,12 +242,14 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import EnvPresetManager from '@/components/EnvPresetManager.vue'
 import LoadingButton from '@/components/LoadingButton.vue'
+import UnifiedModelSelector from '@/components/UnifiedModelSelector.vue'
 import {
   defaultLaunchEnvPresetForAgent,
   parseLaunchEnv,
   useLaunchEnvPresets,
 } from '@/composables/useLaunchEnvPresets'
 import { useMasoPreflight } from '@/composables/useMasoPreflight'
+import { useModelCatalog } from '@/composables/useModelCatalog'
 import { useTerminalStore } from '@/stores/terminalStore'
 import {
   DotRequestError,
@@ -236,6 +258,12 @@ import {
   type DotExecution,
   type DotProvider,
 } from '@/utils/dotApi'
+import {
+  defaultProviderCatalogEntry,
+  isCatalogProvider,
+  materializeProviderEnvUpdates,
+  readModelSelectionFromEnv,
+} from '@/utils/modelCatalog'
 
 const props = withDefaults(defineProps<{
   disabled?: boolean
@@ -249,6 +277,7 @@ const emit = defineEmits<{
 }>()
 
 const terminalStore = useTerminalStore()
+const modelCatalog = useModelCatalog()
 const {
   envPresets,
   getPresetText,
@@ -373,6 +402,35 @@ function selectPreset(presetId: string) {
   if (text === null) return
   draftPreset.value = presetId
   draftEnv.value = envFromText(text)
+  applyError.value = ''
+  applyErrorStatus.value = null
+  successText.value = ''
+}
+
+const dotProviderEntry = computed(() =>
+  draftAgentType.value && isCatalogProvider(draftAgentType.value)
+    ? modelCatalog.providerFor(draftAgentType.value) ?? defaultProviderCatalogEntry(draftAgentType.value)
+    : defaultProviderCatalogEntry('claude'),
+)
+
+const dotModelSelection = computed(() =>
+  readModelSelectionFromEnv(dotProviderEntry.value, draftEnv.value),
+)
+
+function selectDotModel(payload: { model: string; effort: string; resolvedModel: string }) {
+  if (!draftAgentType.value || !isCatalogProvider(draftAgentType.value)) return
+  const updates = materializeProviderEnvUpdates(
+    dotProviderEntry.value,
+    payload.model,
+    payload.effort,
+  )
+  const nextEnv: Record<string, string> = { ...draftEnv.value }
+  for (const [key, value] of Object.entries(updates)) {
+    if (value) nextEnv[key] = value
+    else delete nextEnv[key]
+  }
+  draftEnv.value = nextEnv
+  draftPreset.value = matchingPreset(nextEnv)
   applyError.value = ''
   applyErrorStatus.value = null
   successText.value = ''

@@ -37,8 +37,11 @@ import json
 import logging
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
+from claude_hub.models import AgentType
+
+from ..cross_reviewer import resolve_priority_target
 from ..runtime_isolation import resolve_runtime_home
 from .scouting_core import *  # noqa: F401,F403  (public API governed by core __all__)
 from .scouting_core import (
@@ -46,8 +49,6 @@ from .scouting_core import (
     DEFAULT_STAGE2_MODEL,
     MAX_SPEAK_CANDIDATES,
     STAGE1_MODEL_SETTING,
-    STAGE2_FALLBACK_MODELS,
-    STAGE2_MODEL_PREFERENCE,
     STAGE2_MODEL_SETTING,
     InterestProfile,
     ModelCaller,
@@ -75,23 +76,30 @@ logger = logging.getLogger(__name__)
 # ── default model adapter (read-only ephemeral Workspace Chat) --------------
 
 
-async def default_model_caller(prompt: str, model: str) -> str:
+async def default_model_caller(
+    prompt: str,
+    model: str,
+    *,
+    target: tuple[AgentType, str | None, str | None, dict[str, str]] | None = None,
+) -> str:
     """Run one read-only model turn via an ephemeral Workspace Chat session.
 
     Mirrors ``demand_patrol.feishu_triage.diagnose_message``: provision a
-    solo, ephemeral MASO/Chat session, send the prompt, await the answer and
+    ephemeral provider Chat session, send the prompt, await the answer and
     archive the session. A single fresh-session retry absorbs the transient
     empty-turn/startup flakiness that rapid ephemeral provisioning can hit.
     Imported lazily so the deterministic core stays importable in contexts
     without the full workspace stack.
     """
-    if not model:
+    if not model and target is None:
         raise RuntimeError("a concrete model id is required for the default scouting caller")
 
     last_exc: Optional[BaseException] = None
     for attempt in (1, 2):
         try:
-            return await _ephemeral_model_turn(prompt, model)
+            if target is None:
+                return await _ephemeral_model_turn(prompt, model)
+            return await _ephemeral_model_turn(prompt, model, target=target)
         except (RuntimeError, TimeoutError) as exc:
             last_exc = exc
             logger.warning("scouting model turn failed (attempt %s)", attempt, exc_info=True)
@@ -116,44 +124,12 @@ async def resolve_maso_base_url() -> str:
     return base_url
 
 
-async def advertised_model_ids() -> set[str]:
-    """Discover the live MASO service and return every model id it advertises."""
-    import os
-
-    from ..cross_reviewer import _advertised_model_ids
-    from ..maso_discovery import discover_maso_service
-
-    env = {"MASO_BASE_URL": os.environ["MASO_BASE_URL"]} if os.environ.get("MASO_BASE_URL") else {}
-    try:
-        _base, models, _default = await discover_maso_service(env)
-    except Exception:  # noqa: BLE001 - catalog is best effort; callers fall back
-        logger.debug("scouting: MASO model catalog unavailable", exc_info=True)
-        return set()
-    return set(_advertised_model_ids(models))
-
-
-def _stage2_model_rank(model: str) -> tuple[int, str]:
-    """Prefer high-reasoning verifiers; keep inexpensive models for last."""
-    normalized = model.lower()
-    cheap = "flash" in normalized or "deepseek" in normalized
-    high = "high" in normalized
-    return (2 if cheap else 0 if high else 1, normalized)
-
-
-def resolve_stage2_model(advertised: set[str], configured: str) -> str:
-    """Honor an explicit choice, otherwise choose the strongest ranked catalog entry."""
-    if configured:
-        return configured
-    return next(iter(sorted(advertised, key=_stage2_model_rank)), "")
-
-
-def _stage2_fallback_chain(primary: str, advertised: set[str] | None = None) -> list[str]:
-    """Try the primary, then ranked distinct catalog choices, with a bounded budget."""
-    ordered = sorted(advertised or (), key=_stage2_model_rank)
-    return list(dict.fromkeys(model for model in [primary, *ordered] if model))[:4]
-
-
-async def _ephemeral_model_turn(prompt: str, model: str) -> str:
+async def _ephemeral_model_turn(
+    prompt: str,
+    model: str,
+    *,
+    target: tuple[AgentType, str | None, str | None, dict[str, str]] | None = None,
+) -> str:
     from claude_hub.models import (
         AgentType,
         EnsureWorkspaceAgentRequest,
@@ -163,24 +139,24 @@ async def _ephemeral_model_turn(prompt: str, model: str) -> str:
     from claude_hub.services.agent_stream.providers.spec import all_specs
     from claude_hub.services.workspace_manager import workspace_manager
 
-    maso_spec = all_specs().get(AgentType.MASO)
+    agent_type = AgentType.MASO
     env: dict[str, str] = {}
-    if maso_spec is not None and maso_spec.model_env_key:
-        env[maso_spec.model_env_key] = model
-    # Discover a verified-ready endpoint rather than trusting a default port.
-    try:
+    if target is not None:
+        agent_type, _model, _effort, env = target
+        env = dict(env)
+    else:
+        maso_spec = all_specs().get(AgentType.MASO)
+        if maso_spec is not None and maso_spec.model_env_key:
+            env[maso_spec.model_env_key] = model
+        # Explicit model pins still use a verified-ready MASO endpoint.
         env["MASO_BASE_URL"] = await resolve_maso_base_url()
-    except Exception:  # noqa: BLE001 - leave env unset so the provider self-discovers
-        logger.debug(
-            "scouting: MASO discovery failed; letting provider self-discover", exc_info=True
-        )
 
     request = EnsureWorkspaceAgentRequest(
-        agent_type=AgentType.MASO,
+        agent_type=agent_type,
         session_kind=SessionKind.CHAT,
         role=WorkspaceSessionRole.WORKER,
         title=f"Dot scouting: {model}",
-        solo_mode=True,
+        solo_mode=(agent_type == AgentType.MASO),
         reuse_existing=False,
         ephemeral=True,
         caller_owned_ephemeral=True,
@@ -189,6 +165,11 @@ async def _ephemeral_model_turn(prompt: str, model: str) -> str:
     workspace = _resolve_scout_workspace()
     session = await workspace_manager.ensure_workspace_agent(workspace, request, bootstrap=False)
     try:
+        if agent_type != AgentType.MASO:
+            from claude_hub.api.agent_stream import get_managed_tailer_manager
+            from claude_hub.models import ChatMode
+
+            await get_managed_tailer_manager().set_mode(session, ChatMode.PLAN.value)
         return await _run_ephemeral_turn(session, prompt)
     finally:
         # Shield cleanup: an archive failure must not mask the turn result or
@@ -300,7 +281,7 @@ class ScoutingEngine:
         self._notifier = notifier
         self.stage1_model = stage1_model or _setting(STAGE1_MODEL_SETTING, DEFAULT_STAGE1_MODEL)
         self.stage2_model = stage2_model or _setting(STAGE2_MODEL_SETTING, DEFAULT_STAGE2_MODEL)
-        # Resolved lazily against the live MASO catalog; cached for the run.
+        # The selected Stage 2 model is recorded without pinning future runs.
         self._resolved_stage2_model: Optional[str] = None
 
     # ── local signal collection ───────────────────────────────────────────
@@ -340,52 +321,32 @@ class ScoutingEngine:
 
     # ── callers (injectable, default to the ephemeral Chat adapter) ───────
 
+    async def _call_priority_model(
+        self, prompt: str, tier: Literal["primary", "lightweight"]
+    ) -> str:
+        target = await resolve_priority_target(tier)
+        if target is None:
+            raise RuntimeError(f"No available {tier} scouting provider")
+        _agent_type, model, _effort, _env = target
+        if tier == "primary":
+            self._resolved_stage2_model = model or _agent_type.value
+        return await default_model_caller(prompt, model or "", target=target)
+
     async def _call_stage1(self, prompt: str) -> str:
         if self._stage1_caller is not None:
             return await self._stage1_caller(prompt, self.stage1_model)
-        model = self.stage1_model
-        if not model:
-            advertised = await advertised_model_ids()
-            model = next(iter(sorted(advertised, key=lambda m: ("flash" not in m.lower(), m))), "")
-        self.stage1_model = model
-        return await default_model_caller(prompt, model)
-
-    async def _resolve_stage2_model(self) -> str:
-        """Resolve a real strong Stage 2 model from the live MASO catalog."""
-        if self._resolved_stage2_model is not None:
-            return self._resolved_stage2_model
-        if self._stage2_caller is not None:
-            # Injected/test caller: honour the configured model without discovery.
-            self._resolved_stage2_model = self.stage2_model or self.stage1_model
-            return self._resolved_stage2_model
-        advertised = await advertised_model_ids()
-        if not self.stage2_model and self.stage1_model:
-            from ..cross_reviewer import maso_model_family
-
-            family = maso_model_family({"MASO_MODEL": self.stage1_model})
-            different = {m for m in advertised if maso_model_family({"MASO_MODEL": m}) != family}
-            advertised = different or advertised
-        self._resolved_stage2_model = resolve_stage2_model(advertised, self.stage2_model)
-        return self._resolved_stage2_model
+        if self.stage1_model:
+            return await default_model_caller(prompt, self.stage1_model)
+        return await self._call_priority_model(prompt, "lightweight")
 
     async def _call_stage2(self, prompt: str) -> str:
         if self._stage2_caller is not None:
             return await self._stage2_caller(prompt, self.stage2_model or self.stage1_model)
-        primary = await self._resolve_stage2_model()
-        # Try the strong model first, then a short family-diverse fallback chain
-        # so one unavailable/failing model does not abort verification.
-        chain = _stage2_fallback_chain(primary, await advertised_model_ids())
-        if not chain:
-            raise RuntimeError("No scouting verifier model is configured or advertised")
-        last_exc: Optional[BaseException] = None
-        for model in chain:
-            try:
-                return await default_model_caller(prompt, model)
-            except (RuntimeError, TimeoutError) as exc:
-                last_exc = exc
-                logger.warning("scouting stage2 model %s failed", model, exc_info=True)
-        assert last_exc is not None
-        raise last_exc
+        if self.stage2_model:
+            return await default_model_caller(prompt, self.stage2_model)
+        # Do not append an unfiltered catalog fallback chain: it would bypass
+        # the shared quota reserve policy after a selected model fails.
+        return await self._call_priority_model(prompt, "primary")
 
     async def _notify(self, text: str, title: Optional[str], tone: str) -> str:
         if self._notifier is not None:
