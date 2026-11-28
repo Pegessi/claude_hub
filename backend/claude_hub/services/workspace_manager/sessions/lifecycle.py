@@ -277,6 +277,7 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
             self._restore_report_intake_workspace(workspace_id, snapshot)
             raise
         self._task_activity_cursors.pop(task_id, None)
+        self._notify_dot_task_deleted(task_id)
 
         orphan_session_id = task.session_id
         if orphan_session_id is not None and self._deleted_task_session_is_orphan(

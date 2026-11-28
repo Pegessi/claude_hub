@@ -451,7 +451,9 @@ async def test_dot_rotation_retires_old_not_new_session(remote, tmp_path, trigge
         if trigger == "rotate":
             dot.request_rotation()
         else:
-            dot.prepare_turn("[Dot tidy] go", "old-dot")
+            from claude_hub.services.dot.prompts import TIDY_MESSAGE
+
+            dot.prepare_turn(TIDY_MESSAGE, "old-dot")
         await provider._prepare_turn_context("continue")
         await remote.coordinator.drain()
         assert provider.active_thread_id != "old-dot"

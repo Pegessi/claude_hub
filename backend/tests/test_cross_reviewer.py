@@ -207,16 +207,16 @@ async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
     assert target_for_astra is not None
     assert target_for_astra.env["MASO_MODEL"] == DEFAULT_ARGON_REVIEW_MODEL
 
-    # 3. Claude / Codex / Cursor workers -> paired with MASO Argon without leaking worker secrets
-    for provider in (
-        AgentType.CLAUDE,
-        AgentType.CODEX,
-        AgentType.CURSOR,
-        AgentType.TRAEX,
+    # 3. Claude / Codex / pinned Cursor / Traex workers -> paired with MASO Argon without leaking worker secrets
+    for provider, extra_env in (
+        (AgentType.CLAUDE, {}),
+        (AgentType.CODEX, {}),
+        (AgentType.CURSOR, {"CURSOR_MODEL": "claude-4.6-sonnet"}),
+        (AgentType.TRAEX, {}),
     ):
         target = await resolve_cross_reviewer_target(
             provider,
-            {"ANTHROPIC_API_KEY": "secret-do-not-leak", "OPENAI_API_KEY": "secret-2"},
+            {"ANTHROPIC_API_KEY": "secret-do-not-leak", "OPENAI_API_KEY": "secret-2", **extra_env},
             maso_probe=fake_probe,
         )
         assert target is not None
@@ -227,6 +227,10 @@ async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
         }
         assert "ANTHROPIC_API_KEY" not in target.env
         assert "OPENAI_API_KEY" not in target.env
+        assert "CURSOR_MODEL" not in target.env
+
+    # Unpinned Cursor worker fails closed instead of assuming heterogeneity
+    assert await resolve_cross_reviewer_target(AgentType.CURSOR, {}, maso_probe=fake_probe) is None
 
     # 4. Fallback when Argon is absent from catalog -> picks Astra for Claude worker
     async def astra_only_probe(_env: dict[str, str]):

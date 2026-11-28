@@ -125,6 +125,7 @@ async def test_dot_delegate_to_subagent_p2_pass_and_dot_notification(
     store.ensure()
     store.update_state(tab_id="dot-tab")
     dot = DotService(store)
+    monkeypatch.setattr("claude_hub.services.dot.get_dot_service", lambda: dot)
 
     res = await dot.delegate(
         workspace_id=ws.id,
@@ -197,11 +198,11 @@ async def test_dot_delegate_to_subagent_p2_pass_and_dot_notification(
     lifecycle = manager.task_lifecycles([reviewed_task])[task.id]
     assert lifecycle.phase == TaskPhase.AWAITING_ACCEPTANCE
 
-    # Dot wakes with final review verdict without requiring any ManagedSession reviewer seat
-    assert await dot.check_work() == 1
+    # Dot wakes immediately on post-commit subagent verdict without polling or a reviewer seat
     inbox = dot.store.list_inbox()
     assert len(inbox) == 1
     assert inbox[0]["kind"] == "task_review_passed"
+    assert await dot.check_work() == 0
 
 
 @pytest.mark.asyncio

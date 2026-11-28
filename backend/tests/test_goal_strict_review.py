@@ -683,8 +683,8 @@ async def test_run_subagent_strict_review_falls_back_to_same_model_clean_subagen
     )
     monkeypatch.setattr(ttyd_manager, "get_tab", lambda tab_id: fake_tab)
 
-    # 1. When cross-providers (Codex/MASO) are exhausted/unavailable, falls back to an
-    # independent clean-context same-provider subagent (keep=False).
+    # 1. When all heterogeneous cross-providers (Codex/MASO) are exhausted/unavailable,
+    # strict review does NOT silently accept a same-family reviewer and parks Goal BLOCKED.
     async def cross_exhausted_quota():
         return {
             "codex": ProviderQuota(
@@ -727,57 +727,52 @@ async def test_run_subagent_strict_review_falls_back_to_same_model_clean_subagen
         return goal.pending_step_id
 
     ctrl = GoalRunController(GoalRunStore(tmp_path / "goals.json"), dispatch=dispatch)
-    goal_ok = await ctrl.create_and_start(
+    goal_blocked = await ctrl.create_and_start(
         "tab-no-rev",
         GoalRunCreate(
-            objective="Fallback to independent same-model subagent",
+            objective="Require genuinely heterogeneous reviewer",
             client_request_id="req-same-subagent",
             strict_review=True,
         ),
     )
-    assert goal_ok.current_turn_id is not None
-    settled_ok = await ctrl.on_turn_completed(
-        "tab-no-rev", goal_ok.current_turn_id, "completed", complete_envelope()
+    assert goal_blocked.current_turn_id is not None
+    settled_blocked = await ctrl.on_turn_completed(
+        "tab-no-rev", goal_blocked.current_turn_id, "completed", complete_envelope()
     )
-    assert settled_ok is not None
-    assert settled_ok.status == GoalRunStatus.COMPLETE
-    assert len(spawned) == 1
-    assert spawned[0].agent_type == AgentType.CLAUDE
-    assert spawned[0].keep is False
-    assert spawned[0].env == {"ANTHROPIC_BASE_URL": "https://custom.claude.local"}
+    assert settled_blocked is not None
+    assert settled_blocked.status == GoalRunStatus.BLOCKED
+    assert "No eligible Chat reviewer subagent candidate" in (settled_blocked.status_message or "")
+    assert spawned == []
 
-    # 2. When ALL candidates including same-provider are over quota, parks Goal BLOCKED.
-    async def all_exhausted_quota():
+    # 2. When a heterogeneous reviewer is available, strict review succeeds cleanly.
+    async def heterogeneous_ok_quota():
         return {
             "codex": ProviderQuota(
                 provider="codex",
                 available=True,
-                state="over",
-                limits=[QuotaLimit(scope="5h", label="5h", state="over")],
-            ),
-            "claude": ProviderQuota(
-                provider="claude",
-                available=True,
-                state="over",
+                state="within",
+                limits=[QuotaLimit(scope="5h", label="5h", state="within", remaining_percent=80)],
             ),
         }
 
-    monkeypatch.setattr(sr_mod, "read_cached_quota_map", all_exhausted_quota)
-    goal = await ctrl.create_and_start(
+    monkeypatch.setattr(sr_mod, "read_cached_quota_map", heterogeneous_ok_quota)
+    ctrl_ok = GoalRunController(GoalRunStore(tmp_path / "goals-ok.json"), dispatch=dispatch)
+    goal = await ctrl_ok.create_and_start(
         "tab-no-rev",
         GoalRunCreate(
-            objective="Test no available cross reviewer",
-            client_request_id="req-no-rev",
+            objective="Test available heterogeneous cross reviewer",
+            client_request_id="req-het-rev",
             strict_review=True,
         ),
     )
     assert goal.current_turn_id is not None
-    settled = await ctrl.on_turn_completed(
+    settled = await ctrl_ok.on_turn_completed(
         "tab-no-rev", goal.current_turn_id, "completed", complete_envelope()
     )
     assert settled is not None
-    assert settled.status == GoalRunStatus.BLOCKED
-    assert "No eligible Chat reviewer subagent candidate" in (settled.status_message or "")
+    assert settled.status == GoalRunStatus.COMPLETE
+    assert len(spawned) == 1
+    assert spawned[0].agent_type == AgentType.CODEX
 
 
 @pytest.mark.asyncio
@@ -1525,7 +1520,11 @@ async def test_strict_review_uses_shared_subagent_priority_with_fallback(tmp_pat
     monkeypatch.setattr(
         ttyd_manager,
         "get_tab",
-        lambda _: SimpleNamespace(agent_type=AgentType.CURSOR, env={}, cwd=str(tmp_path)),
+        lambda _: SimpleNamespace(
+            agent_type=AgentType.CURSOR,
+            env={"CURSOR_MODEL": "gemini-4-neon-xhigh"},
+            cwd=str(tmp_path),
+        ),
     )
     monkeypatch.setattr(sr, "read_cached_quota_map", lambda: asyncio.sleep(0, result={}))
     calls = []

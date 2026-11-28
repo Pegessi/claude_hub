@@ -811,20 +811,68 @@ def test_partial_turn_pack_ack_keeps_unshown_events_unread_and_crash_recovers(
         created[2]["id"],
     ]
 
-    # Now prepare & tentatively deliver the remaining 3, then simulate a process crash/restart before _turn_ended!
+    # Now prepare & reserve in-flight the remaining 3, then simulate a process crash/restart before _turn_ended!
     plan2 = service.prepare_turn(WAKE_MESSAGE, None)
     assert len(plan2.delivered_event_ids) == 3
     service.mark_delivered(plan2.delivery_id)
-    assert store.list_inbox(unread_only=True) == []
+    assert service.visible_inbox(unread_only=True) == []
+    assert (
+        len(store.list_inbox(unread_only=True)) == 3
+    ), "SQLite ack_seq/read does NOT advance on mark_delivered!"
+    assert store.events.get_cursor() == 0
 
     restarted_service = DotService(store)
     restored = restarted_service.recover_interrupted_deliveries()
     assert restored == 3
+    assert [item["id"] for item in restarted_service.visible_inbox(unread_only=True)] == [
+        created[0]["id"],
+        created[1]["id"],
+        created[2]["id"],
+    ]
     assert [item["id"] for item in store.list_inbox(unread_only=True)] == [
         created[0]["id"],
         created[1]["id"],
         created[2]["id"],
     ]
+
+    # Verify structured wake metadata + mid-yield crash safety:
+    # 1) Scheduler emits event_wake + target_seq metadata for Dot wake schedule
+    from types import SimpleNamespace
+
+    from claude_hub.services import workspace_manager
+    from claude_hub.services.dot import reset_dot_service
+
+    store.update_state(wake_schedule_id="sched-wake-meta")
+    reset_dot_service(restarted_service)
+    try:
+        run_obj = SimpleNamespace(id="run-w1", scheduled_task_id="sched-wake-meta")
+        task_obj = SimpleNamespace(id="sched-wake-meta", name="Dot wake-up")
+        meta = workspace_manager._scheduled_intent_metadata(run_obj, task_obj)  # type: ignore[arg-type]
+        assert meta["event_wake"] is True
+        assert meta["system_turn_kind"] == "event_wake"
+        assert meta["target_seq"] == int(created[2]["seq"])
+
+        # 2) Prepare + mark_delivered with structured metadata keeps ack_seq == 0,
+        #    and a crash mid-yield (after legacy DB rollback or before state.json write) never drops events!
+        plan3 = restarted_service.prepare_turn(WAKE_MESSAGE, None, turn_metadata=meta)
+        assert len(plan3.delivered_event_ids) == 3
+        restarted_service.mark_delivered(plan3.delivery_id)
+        assert store.events.get_cursor() == 0
+        restarted_service.yield_turn()
+        assert len(restarted_service.visible_inbox(unread_only=True)) == 3
+        assert len(store.list_inbox(unread_only=True)) == 3
+
+        # 3) Clean completion advances ack_seq across all contiguous read events (1..15)
+        plan4 = restarted_service.prepare_turn(WAKE_MESSAGE, None, turn_metadata=dict(meta))
+        restarted_service.mark_delivered(plan4.delivery_id)
+        assert store.events.get_cursor() == 0
+        restarted_service._turn_ended(
+            None, None, restarted_service._utc_now().isoformat(), failed=False, cancelled=False
+        )
+        assert store.events.get_cursor() == 15
+        assert store.list_inbox(unread_only=True) == []
+    finally:
+        reset_dot_service(None)
 
 
 def test_user_turn_with_trusted_web_metadata_cannot_spoof_system_wake(tmp_path: Path) -> None:
@@ -1140,7 +1188,7 @@ async def test_r2_triage_migration_marker_and_schedule_name_safety_and_notice_de
 
     store.mark_inbox_read([ev["id"]])
 
-    # #4: Polling on review_failed_not_resumed must NOT suppress the subsequent lifecycle notice
+    # #4: Post-commit projection on review_failed_not_resumed must NOT suppress the subsequent lifecycle notice
     monkeypatch.setattr("claude_hub.services.dot.get_dot_service", lambda: service)
     now = datetime.now(timezone.utc)
     rev_fail_task = WorkspaceTask(
@@ -1171,7 +1219,7 @@ async def test_r2_triage_migration_marker_and_schedule_name_safety_and_notice_de
     store.upsert_work(
         rev_fail_task.id, workspace_id="ws-1", title=rev_fail_task.title, status="review"
     )
-    assert await service.check_work() == 0
+    assert service.on_workspace_task_committed(rev_fail_task) == 0
     notice_rf = TaskNotice(
         kind="attention",
         phase=TaskPhase.NEEDS_USER,
@@ -1183,7 +1231,7 @@ async def test_r2_triage_migration_marker_and_schedule_name_safety_and_notice_de
     assert len(store.list_inbox(unread_only=True)) == 1
     store.mark_inbox_read([i["id"] for i in store.list_inbox(unread_only=True)])
 
-    # #5a: DIRECT / review_skipped completion emits 1 `task_ready` event even when check_work runs first
+    # #5a: DIRECT / review_skipped completion emits 1 `task_ready` event even when post-commit hook runs first
     direct_task = WorkspaceTask(
         id="task-direct-1",
         workspace_id="ws-1",
@@ -1213,7 +1261,7 @@ async def test_r2_triage_migration_marker_and_schedule_name_safety_and_notice_de
     store.upsert_work(
         direct_task.id, workspace_id="ws-1", title=direct_task.title, status="working"
     )
-    assert await service.check_work() == 1
+    assert service.on_workspace_task_committed(direct_task) == 1
     assert (
         await deliver_task_notice(
             direct_task,
@@ -1257,7 +1305,7 @@ async def test_r2_triage_migration_marker_and_schedule_name_safety_and_notice_de
         lambda _ws, tid: [ask_rep] if tid == ask_task.id else [],
     )
     store.upsert_work(ask_task.id, workspace_id="ws-1", title=ask_task.title, status="working")
-    assert await service.check_work() == 1
+    assert service.on_workspace_task_committed(ask_task) == 1
     assert (
         await deliver_task_notice(
             ask_task,

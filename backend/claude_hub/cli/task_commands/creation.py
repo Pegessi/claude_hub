@@ -55,9 +55,8 @@ def _task_spec_options(func: Callable[..., Any]) -> Callable[..., Any]:
         click.option(
             "--agent-type",
             type=click.Choice(TASK_AGENT_TYPES),
-            default="codex",
-            show_default=True,
-            help="Agent provider.",
+            default=None,
+            help="Agent provider (default: automatic two-tier priority routing).",
         ),
         click.option("--model", default=None, help="Explicit provider model ID."),
         click.option(
@@ -174,7 +173,7 @@ def _build_task_create_body(
     goal: Optional[str],
     done_when: tuple[str, ...],
     out_of_scope: tuple[str, ...],
-    agent_type: str,
+    agent_type: Optional[str],
     model: Optional[str],
     env_preset: Optional[str],
     cwd: Optional[str],
@@ -236,12 +235,17 @@ def _build_task_create_body(
     if cleaned_cwd and effective_auto_wt is True:
         raise click.ClickException("Cannot combine --cwd with --auto-worktree.")
 
+    effective_agent_type = agent_type or (
+        str(raw_payload["agent_type"]).strip() if raw_payload.get("agent_type") else None
+    )
     resolved_preset = env_preset
     if resolved_preset is None and apply_default_preset:
         settings = ctx.obj
-        resolved_preset = settings.env_preset_for_agent_type(agent_type) or getattr(
-            settings, "default_env_preset", None
-        )
+        resolved_preset = (
+            settings.env_preset_for_agent_type(effective_agent_type)
+            if effective_agent_type
+            else None
+        ) or getattr(settings, "default_env_preset", None)
 
     body = merge_payload(
         payload_json,

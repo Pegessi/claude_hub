@@ -297,7 +297,7 @@ class InputMixin(SessionState):
                 is_bg_active = bool(active_meta.get("yields_to_user")) or (
                     active_origin not in {"web", "feishu", "hub_message"}
                     and (
-                        active_origin in {"scheduled_task", "wake", "tidy"}
+                        active_origin in {"scheduled_task", "event_wake", "wake", "tidy", "patrol"}
                         or (active_origin is None and active_id.startswith("scheduled-"))
                     )
                 )

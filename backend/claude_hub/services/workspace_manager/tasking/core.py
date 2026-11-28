@@ -194,6 +194,7 @@ class _TaskCoreMixin(_WorkspaceManagerBase):
         )
         self.tasks[task_id] = task
         self._save_workspace_state(workspace_id)
+        self._notify_dot_task_created(task)
         logger.info(
             "Created workspace task id=%s workspace_id=%s title=%r related_task_id=%s agent_type=%s",
             task.id,

@@ -234,7 +234,6 @@ def test_task_create_body(monkeypatch):
     assert set(body.keys()) == {
         "title",
         "prompt",
-        "agent_type",
         "task_mode",
         "execution_complexity",
         "execution_control",
@@ -242,7 +241,7 @@ def test_task_create_body(monkeypatch):
     }
     assert body["execution_control"] == "workspace"
     assert body["review_profiles"] == ["code", "ui"]
-    assert body["agent_type"] == "codex"
+    assert "agent_type" not in body
     assert body["task_mode"] == "reviewed"
     assert body["execution_complexity"] == "auto"
 

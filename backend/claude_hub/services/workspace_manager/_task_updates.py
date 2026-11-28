@@ -693,6 +693,8 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
                 if current.status == WorkspaceTaskStatus.REVIEW:
                     await self._request_task_review(current, review_report)
             latest_task = self.tasks.get(task.id)
+            if latest_task is not None:
+                self._notify_dot_task_committed(latest_task)
             if (
                 status is not None
                 and latest_task is not None

@@ -216,6 +216,7 @@ class _TaskExecutionMixin(_WorkspaceManagerBase):
             self._restore_report_intake_workspace(task.workspace_id, snapshot)
             raise
         # No managed report bridge, prompt, reviewer, or session cleanup here.
+        self._notify_dot_task_committed(self.tasks.get(task.id))
         return TaskExecutionMutationResult(task=self.tasks[task.id], event=event, replayed=False)
 
     async def record_task_progress(

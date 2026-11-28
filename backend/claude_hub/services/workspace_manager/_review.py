@@ -119,15 +119,20 @@ class _ReviewMixin(_WorkspaceManagerBase):
         expected_kind = worker.session_kind if worker is not None else task.session_kind
         worker_agent_type = worker.agent_type if worker is not None else task.agent_type
         worker_env = sanitize_reviewer_env(worker.env) if worker is not None else {}
-        if (
-            worker is not None
-            and worker.agent_type == AgentType.MASO
-            and not worker_env.get("MASO_MODEL")
-            and worker.tab_id
-        ):
-            active_model = resolve_active_maso_tab_model(worker.tab_id)
-            if active_model:
-                worker_env["MASO_MODEL"] = active_model
+        if worker is not None and worker.tab_id:
+            spec_key = (
+                "MASO_MODEL"
+                if worker.agent_type == AgentType.MASO
+                else ("CURSOR_MODEL" if worker.agent_type == AgentType.CURSOR else "")
+            )
+            if spec_key and (
+                not worker_env.get(spec_key)
+                or worker_env.get(spec_key, "").strip().lower()
+                in {"auto", "default", "recommended"}
+            ):
+                active_model = resolve_active_maso_tab_model(worker.tab_id)
+                if active_model:
+                    worker_env[spec_key] = active_model
         is_local_chat = (
             placement["target"] == ExecutionTarget.LOCAL and expected_kind == SessionKind.CHAT
         )

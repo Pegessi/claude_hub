@@ -414,9 +414,12 @@ def test_stale_wake_ack_cannot_ack_the_next_turn_with_the_same_ids(dot: DotServi
     assert first.delivery_id != retry.delivery_id
     dot.mark_delivered(first.delivery_id)
     assert len(dot.store.list_inbox()) == 1
+    assert len(dot.visible_inbox()) == 1
     dot.mark_delivered(retry.delivery_id)
-    assert dot.store.list_inbox() == []
+    assert dot.visible_inbox() == []
+    assert len(dot.store.list_inbox()) == 1, "not acked in SQLite until uninterrupted completion"
     dot._turn_ended(None, None, dot._utc_now().isoformat(), False, True)
+    assert len(dot.visible_inbox()) == 1
     assert len(dot.store.list_inbox()) == 1
 
 

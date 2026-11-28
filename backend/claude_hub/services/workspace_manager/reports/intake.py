@@ -105,6 +105,8 @@ class _ReportIntakeMixin(_ReportEventsMixin):
             and self._session_still_bound_to_report(committed_session, report)
         ):
             await self._after_report_recorded(committed_task, committed_session, report)
+        if report.task_id:
+            self._notify_dot_task_committed(self.tasks.get(report.task_id))
         return report
 
     async def _create_report_under_lock(

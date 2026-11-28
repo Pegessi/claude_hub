@@ -23,6 +23,7 @@ from claude_hub.services.dot.lessons import (
     same_rule,
     session_rules,
 )
+from claude_hub.services.dot.prompts import TIDY_MESSAGE, WAKE_MESSAGE
 from claude_hub.services.dot.store import utc_now
 
 GOOD: dict[str, Any] = {
@@ -308,27 +309,35 @@ async def test_review_loop_learns_from_brief_misses(
         workspace_manager, "reports_for_task", lambda _ws, tid: reports.get(tid, [])
     )
 
-    def task(status: str) -> SimpleNamespace:
-        return SimpleNamespace(status=SimpleNamespace(value=status), title="t")
+    def task(status: str, task_id: str = "t") -> SimpleNamespace:
+        return SimpleNamespace(id=task_id, status=SimpleNamespace(value=status), title="t")
+
+    def commit_all() -> int:
+        return sum(
+            service.on_workspace_task_committed(
+                SimpleNamespace(id=tid, **t.__dict__) if not hasattr(t, "id") else t
+            )
+            for tid, t in list(tasks.items())
+        )
 
     for task_id in ("task-1", "task-2", "task-3"):
         store.upsert_work(
             task_id, workspace_id="ws", title=task_id, status="working", done_when=GOOD["done_when"]
         )
-        tasks[task_id] = task("working")
+        tasks[task_id] = task("working", task_id)
     store.upsert_work("task-w", workspace_id="ws", title="watched", status="working", watched=True)
-    tasks["task-w"] = task("working")
+    tasks["task-w"] = task("working", "task-w")
 
     with pytest.raises(ValueError, match="not come back"):
         await service.review("task-1", verdict="ok")
 
     # task-1 asks a question, then all four come back.
     reports["task-1"] = [_report("r1", "needs_input", "Which version?")]
-    await service.check_work()
+    commit_all()
     for task_id in tasks:
-        tasks[task_id] = task("review")
+        tasks[task_id] = task("review", task_id)
         reports.setdefault(task_id, []).append(_report(f"{task_id}-r", "completed", "1. ✓ written"))
-    await service.check_work()
+    commit_all()
 
     card = store.get_card(store.get_work("task-2")["result_card"])  # type: ignore[index]
     assert card is not None and "## Done when\n1. notes/fa3.md has 5 bullets" in card.body
@@ -385,20 +394,20 @@ async def test_review_loop_learns_from_brief_misses(
 
     # A second round (sent back, returned again) asks for a new verdict but
     # keeps the first one for the first-pass rate.
-    tasks["task-2"] = task("working")
-    await service.check_work()
-    tasks["task-2"] = task("review")
-    await service.check_work()
+    tasks["task-2"] = task("working", "task-2")
+    commit_all()
+    tasks["task-2"] = task("review", "task-2")
+    commit_all()
     assert [item["task_id"] for item in store.pending_reviews()] == ["task-2"]
     await service.review("task-2", verdict="ok")
     assert store.get_work("task-2")["first_verdict"] == "redo"  # type: ignore[index]
     assert service.review_stats()["first_pass"] == 1
 
     # task-3 was ok, but the user sent it back and it really was wrong: no first pass.
-    tasks["task-3"] = task("working")
-    await service.check_work()
-    tasks["task-3"] = task("review")
-    await service.check_work()
+    tasks["task-3"] = task("working", "task-3")
+    commit_all()
+    tasks["task-3"] = task("review", "task-3")
+    commit_all()
     await service.review("task-3", verdict="redo", cause="worker", note="missed check 2")
     assert store.get_work("task-3")["late_redo"]  # type: ignore[index]
     assert service.review_stats()["first_pass"] == 0
@@ -427,22 +436,25 @@ async def test_watcher_catches_quick_questions_redo_rounds_and_restarts(
         workspace_manager, "reports_for_task", lambda _ws, tid: reports.get(tid, [])
     )
 
-    def task(status: str, **times: Any) -> SimpleNamespace:
-        return SimpleNamespace(status=SimpleNamespace(value=status), title="t", **times)
+    def task(status: str, task_id: str = "t", **times: Any) -> SimpleNamespace:
+        return SimpleNamespace(id=task_id, status=SimpleNamespace(value=status), title="t", **times)
+
+    def commit_all() -> int:
+        return sum(service.on_workspace_task_committed(t) for t in list(tasks.values()))
 
     for task_id in ("task-a", "task-b", "task-c"):
         store.upsert_work(task_id, workspace_id="ws", title=task_id, status="working")
-        tasks[task_id] = task("working")
+        tasks[task_id] = task("working", task_id)
 
-    # task-a asks and is answered between two polls, then comes back.
+    # task-a asks and is answered between two commits, then comes back.
     reports["task-a"] = [_report("a1", "needs_input", "Which?"), _report("a2", "completed", "ok")]
-    tasks["task-a"] = task("review")
+    tasks["task-a"] = task("review", "task-a")
     # task-b fails.
-    tasks["task-b"] = task("failed")
+    tasks["task-b"] = task("failed", "task-b")
     reports["task-b"] = [_report("b1", "failed", "no GPU")]
-    tasks["task-c"] = task("review")
+    tasks["task-c"] = task("review", "task-c")
     reports["task-c"] = [_report("c1", "completed", "done")]
-    await service.check_work()
+    commit_all()
     item_a = store.get_work("task-a")
     assert item_a is not None and item_a["asked"] and item_a["review_due"]
     assert store.get_work("task-b")["closed"]  # type: ignore[index]
@@ -451,41 +463,41 @@ async def test_watcher_catches_quick_questions_redo_rounds_and_restarts(
     await service.review("task-a", verdict="redo", cause="worker", note="skipped check 2")
     reports["task-a"].append(_report("a3", "ready_for_review", "fixed"))
     store.mark_inbox_read([event["id"] for event in store.list_inbox()])
-    await service.check_work()
+    commit_all()
     assert store.get_work("task-a")["review_due"]  # type: ignore[index]
     assert [event["kind"] for event in store.list_inbox()] == ["task_ready"]
 
     # task-b: closed as failed, then restarted and returned.
     await service.review("task-b", verdict="redo", cause="env", note="no GPU")
-    tasks["task-b"] = task("working")
-    await service.check_work()
+    tasks["task-b"] = task("working", "task-b")
+    commit_all()
     assert not store.get_work("task-b")["closed"]  # type: ignore[index]
-    tasks["task-b"] = task("review")
+    tasks["task-b"] = task("review", "task-b")
     reports["task-b"].append(_report("b2", "ready_for_review", "ran"))
-    await service.check_work()
+    commit_all()
     assert store.get_work("task-b")["review_due"]  # type: ignore[index]
 
-    # task-b again: re-run and failed again between two polls; only the end time moved.
+    # task-b again: re-run and failed again; only the end time moved.
     await service.review("task-b", verdict="redo", cause="env", note="no GPU")
-    tasks["task-b"] = task("failed", failed_at=utc_now() - timedelta(minutes=5))
-    await service.check_work()
+    tasks["task-b"] = task("failed", "task-b", failed_at=utc_now() - timedelta(minutes=5))
+    commit_all()
     assert store.get_work("task-b")["ended_at"] and store.get_work("task-b")["closed"]  # type: ignore[index]
     store.mark_inbox_read([event["id"] for event in store.list_inbox()])
     await service.review("task-b", verdict="redo", cause="env", note="no GPU")
-    await service.check_work()
+    commit_all()
     assert store.list_inbox() == [], "same run, no event"
-    tasks["task-b"] = task("failed", failed_at=utc_now())
-    await service.check_work()
+    tasks["task-b"] = task("failed", "task-b", failed_at=utc_now())
+    commit_all()
     assert store.get_work("task-b")["review_due"]  # type: ignore[index]
     assert [event["kind"] for event in store.list_inbox()] == ["task_failed"]
 
-    # task-a again: the worker's report and the Hub reviewer's start land in one poll.
+    # task-a again: the worker's report and the Hub reviewer's start land together.
     await service.review("task-a", verdict="redo", cause="worker", note="still skips check 2")
     reports["task-a"] += [
         _report("a4", "ready_for_review", "fixed check 2 too"),
         _report("a5", "review_started", "Reviewer is checking"),
     ]
-    await service.check_work()
+    commit_all()
     item_a = store.get_work("task-a")
     assert item_a is not None and item_a["review_due"], "a new round, not the reviewer's"
     card = store.get_card(item_a["result_card"])
@@ -494,7 +506,7 @@ async def test_watcher_catches_quick_questions_redo_rounds_and_restarts(
 
     # task-c comes back a second time before any verdict: the card shows the new report.
     reports["task-c"].append(_report("c2", "ready_for_review", "second try, all checks pass"))
-    await service.check_work()
+    commit_all()
     card = store.get_card(store.get_work("task-c")["result_card"])  # type: ignore[index]
     assert card is not None and "second try" in card.body
 
@@ -533,9 +545,9 @@ async def test_watching_again_after_unwatch_tracks_the_task_fully(
     await service.watch("task-x")
     assert not store.get_work("task-x").get("stopped")  # type: ignore[union-attr]
     tasks["task-x"] = task("done")
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["task-x"])
     tasks["task-x"] = task("working")
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["task-x"])
     item = store.get_work("task-x")
     assert item is not None and item["status"] == "working" and not item["closed"]
 
@@ -634,27 +646,28 @@ async def test_hub_review_requests_are_not_results(
         workspace_manager, "reports_for_task", lambda _ws, tid: reports.get(tid, [])
     )
 
-    def task(status: str) -> SimpleNamespace:
-        return SimpleNamespace(status=SimpleNamespace(value=status), title="t")
+    def task(status: str, task_id: str = "t") -> SimpleNamespace:
+        return SimpleNamespace(id=task_id, status=SimpleNamespace(value=status), title="t")
 
     for task_id in ("task-1", "task-2"):
         store.upsert_work(task_id, workspace_id="ws", title=task_id, status="working")
-        tasks[task_id] = task("working")
-    tasks["task-1"] = task("review")
+        tasks[task_id] = task("working", task_id)
+    tasks["task-1"] = task("review", "task-1")
     reports["task-1"] = [_report("w1", "ready_for_review", "1. ✓ table written")]
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["task-1"])
     store.mark_inbox_read()
 
     # The user asks the Hub reviewer to look again: no new round, the card keeps the work.
     reports["task-1"].append(_hub_request("h1", "Human requested reviewer checks."))
+    service.on_workspace_task_committed(tasks["task-1"])
     # task-2 is moved to review by hand; its result is what the worker said last.
-    tasks["task-2"] = task("review")
+    tasks["task-2"] = task("review", "task-2")
     reports["task-2"] = [
         _report("w2", "working", "half the rows done"),
         _hub_request("h2", "Task manually moved to review status.",
                      "Manual status transition to REVIEW."),  # fmt: skip
     ]
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["task-2"])
     events = store.list_inbox()
     assert [(event["kind"], event["task_id"]) for event in events] == [("task_ready", "task-2")]
     assert "half the rows done" in events[0]["text"]
@@ -676,12 +689,15 @@ async def test_one_bad_task_does_not_stop_the_watcher(
             raise RuntimeError("broken report file")
         return [huge] if task_id == "task-big" else []
 
-    review = SimpleNamespace(status=SimpleNamespace(value="review"), title="t")
-    monkeypatch.setattr(workspace_manager, "tasks", {"task-bad": review, "task-big": review})
+    bad = SimpleNamespace(id="task-bad", status=SimpleNamespace(value="review"), title="t")
+    big = SimpleNamespace(id="task-big", status=SimpleNamespace(value="review"), title="t")
+    monkeypatch.setattr(workspace_manager, "tasks", {"task-bad": bad, "task-big": big})
     monkeypatch.setattr(workspace_manager, "reports_for_task", reports)
     for task_id in ("task-bad", "task-big"):
         store.upsert_work(task_id, workspace_id="ws", title=task_id, status="working")
-    assert await service.check_work() == 1
+    with pytest.raises(RuntimeError, match="broken report file"):
+        service.on_workspace_task_committed(bad)
+    assert service.on_workspace_task_committed(big) == 1
     card = store.get_card(store.get_work("task-big")["result_card"])  # type: ignore[index]
     assert card is not None and len(card.body) < 50_000
 
@@ -692,19 +708,19 @@ async def test_a_reviewer_question_is_news_but_not_a_worker_question(
 ) -> None:
     store = service.store
     reports = [_report("q1", "review_needs_input", "Which baseline counts?")]
-    task = SimpleNamespace(status=SimpleNamespace(value="review"), title="t")
+    task = SimpleNamespace(id="task-q", status=SimpleNamespace(value="review"), title="t")
     monkeypatch.setattr(workspace_manager, "tasks", {"task-q": task})
     monkeypatch.setattr(workspace_manager, "reports_for_task", lambda _ws, _tid: reports)
     store.upsert_work("task-q", workspace_id="ws", title="q", status="review", result_card="c",
                       review_due=True, last_report_id="r0")  # fmt: skip
-    await service.check_work()
+    service.on_workspace_task_committed(task)
     assert [event["kind"] for event in store.list_inbox()] == ["task_needs_input"]
     assert not store.get_work("task-q").get("asked")  # type: ignore[union-attr]
 
 
 def test_a_tidy_turn_leaves_events_for_the_wake_up(service: DotService) -> None:
     event = service.store.add_inbox("task_done", "Paper — done", task_id="task-1")
-    plan = service.prepare_turn("[Dot tidy] Nightly memory tidy.", "conv-1")
+    plan = service.prepare_turn(TIDY_MESSAGE, "conv-1")
     assert plan.delivered_event_ids == [] and "Paper — done" not in plan.turn_pack
     plan = service.prepare_turn(service_module.WAKE_MESSAGE, None)
     assert plan.delivered_event_ids == [event["id"]]
@@ -746,15 +762,17 @@ async def test_the_stuck_review_reaper_and_late_hub_requests(
 ) -> None:
     store = service.store
     reports: dict[str, list[Any]] = {}
-    review = SimpleNamespace(status=SimpleNamespace(value="review"), title="t")
-    monkeypatch.setattr(workspace_manager, "tasks", {"task-1": review, "task-2": review})
+    review_1 = SimpleNamespace(id="task-1", status=SimpleNamespace(value="review"), title="t")
+    review_2 = SimpleNamespace(id="task-2", status=SimpleNamespace(value="review"), title="t")
+    monkeypatch.setattr(workspace_manager, "tasks", {"task-1": review_1, "task-2": review_2})
     monkeypatch.setattr(
         workspace_manager, "reports_for_task", lambda _ws, tid: reports.get(tid, [])
     )
     for task_id in ("task-1", "task-2"):
         store.upsert_work(task_id, workspace_id="ws", title=task_id, status="working")
         reports[task_id] = [_report(f"{task_id}-w1", "ready_for_review", "1. ✓ first try")]
-    await service.check_work()
+    service.on_workspace_task_committed(review_1)
+    service.on_workspace_task_committed(review_2)
     store.mark_inbox_read()
 
     # task-1: the reaper re-sends the stuck review, copying a question state.
@@ -766,12 +784,13 @@ async def test_the_stuck_review_reaper_and_late_hub_requests(
     )
     reaper.state = SimpleNamespace(value="needs_input")
     reports["task-1"].append(reaper)
-    # task-2: a second worker return and then a Hub request land in the same poll.
+    service.on_workspace_task_committed(review_1)
+    # task-2: a second worker return and then a Hub request land in the same commit.
     reports["task-2"] += [
         _report("task-2-w2", "ready_for_review", "1. ✓ second try"),
         _hub_request("h2", "Human requested reviewer checks."),
     ]
-    await service.check_work()
+    service.on_workspace_task_committed(review_2)
     events = store.list_inbox()
     assert [(event["kind"], event["task_id"]) for event in events] == [("task_ready", "task-2")]
     assert "second try" in events[0]["text"]
@@ -785,7 +804,7 @@ async def test_a_failed_write_does_not_repeat_the_event(
     service: DotService, monkeypatch: MonkeyPatch
 ) -> None:
     store = service.store
-    review = SimpleNamespace(status=SimpleNamespace(value="review"), title="t")
+    review = SimpleNamespace(id="task-1", status=SimpleNamespace(value="review"), title="t")
     monkeypatch.setattr(workspace_manager, "tasks", {"task-1": review})
     monkeypatch.setattr(
         workspace_manager,
@@ -802,9 +821,11 @@ async def test_a_failed_write_does_not_repeat_the_event(
         return upsert(task_id, **fields)
 
     monkeypatch.setattr(store, "upsert_work", flaky)
-    assert await service.check_work() == 0 and len(store.list_inbox()) == 1
-    assert await service.check_work() == 1
-    assert await service.check_work() == 0
+    with pytest.raises(OSError, match="disk full"):
+        service.on_workspace_task_committed(review)
+    assert len(store.list_inbox()) == 1
+    assert service.on_workspace_task_committed(review) == 1
+    assert service.on_workspace_task_committed(review) == 0
     assert len(store.list_inbox()) == 1
 
     # The other way round: a failed event write leaves the change to be seen again.
@@ -816,7 +837,7 @@ async def test_a_failed_write_does_not_repeat_the_event(
             _report("r2", "needs_input", "Which config?"),
         ],
     )
-    working = SimpleNamespace(status=SimpleNamespace(value="working"), title="t")
+    working = SimpleNamespace(id="task-1", status=SimpleNamespace(value="working"), title="t")
     monkeypatch.setattr(workspace_manager, "tasks", {"task-1": working})
     store.upsert_work("task-1", status="working", closed=False)
     add = store.add_inbox
@@ -828,8 +849,9 @@ async def test_a_failed_write_does_not_repeat_the_event(
         return add(kind, text, **extra)
 
     monkeypatch.setattr(store, "add_inbox", flaky_inbox)
-    assert await service.check_work() == 0
-    assert await service.check_work() == 1
+    with pytest.raises(OSError, match="disk full"):
+        service.on_workspace_task_committed(working)
+    assert service.on_workspace_task_committed(working) == 1
     assert store.list_inbox()[-1]["kind"] == "task_needs_input"
 
 
@@ -884,10 +906,12 @@ async def test_hub_reviewer_steps_are_not_new_results(
     monkeypatch.setattr(workspace_manager, "tasks", tasks)
     monkeypatch.setattr(workspace_manager, "reports_for_task", lambda _ws, _id: reports)
 
-    def poll(status: str, *new: Any, **times: Any) -> Any:
-        tasks["task-r"] = SimpleNamespace(status=SimpleNamespace(value=status), title="t", **times)
+    async def poll(status: str, *new: Any, **times: Any) -> int:
+        tasks["task-r"] = SimpleNamespace(
+            id="task-r", status=SimpleNamespace(value=status), title="t", **times
+        )
         reports.extend(new)
-        return service.check_work()
+        return service.on_workspace_task_committed(tasks["task-r"])
 
     store.upsert_work("task-r", workspace_id="ws", title="Port", status="working")
     await poll("review", _report("r1", "ready_for_review", "ported"))
@@ -916,10 +940,12 @@ async def test_progress_after_a_result_is_not_the_result(
     monkeypatch.setattr(workspace_manager, "tasks", tasks)
     monkeypatch.setattr(workspace_manager, "reports_for_task", lambda _ws, _id: reports)
 
-    def poll(status: str, *new: Any) -> Any:
-        tasks["task-p"] = SimpleNamespace(status=SimpleNamespace(value=status), title="t")
+    async def poll(status: str, *new: Any) -> int:
+        tasks["task-p"] = SimpleNamespace(
+            id="task-p", status=SimpleNamespace(value=status), title="t"
+        )
         reports.extend(new)
-        return service.check_work()
+        return service.on_workspace_task_committed(tasks["task-p"])
 
     def card_body() -> str:
         card = store.get_card(store.get_work("task-p")["result_card"])  # type: ignore[index]
@@ -954,10 +980,12 @@ async def test_what_the_watcher_shows_after_send_backs_and_failures(
         workspace_manager, "reports_for_task", lambda _ws, tid: reports.setdefault(tid, [])
     )
 
-    def poll(task_id: str, status: str, *new: Any, **extra: Any) -> Any:
-        tasks[task_id] = SimpleNamespace(status=SimpleNamespace(value=status), title="t", **extra)
+    async def poll(task_id: str, status: str, *new: Any, **extra: Any) -> int:
+        tasks[task_id] = SimpleNamespace(
+            id=task_id, status=SimpleNamespace(value=status), title="t", **extra
+        )
         reports.setdefault(task_id, []).extend(new)
-        return service.check_work()
+        return service.on_workspace_task_committed(tasks[task_id])
 
     def kinds() -> list[str]:
         return [event["kind"] for event in store.list_inbox()]
@@ -1054,25 +1082,25 @@ async def test_continue_messages_and_late_watches(
     # from the worker: the person's message is not the worker's report.
     store.upsert_work("f", workspace_id="ws", title="F", status="working")
     put("f", "review", _report("f1", "completed", "RESULT A"))
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["f"])
     start = utc_now()
     put("f", "working", continued("f2", "PLEASE FIX X", start), started_at=start)
     audit = _report("f3", "working", "Feedback lessons injected into worker prompt: l-1")
     audit.risk_level = "system_audit"
     reports["f"].append(audit)
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["f"])
     put(
         "f", "review", _hub_request("f4", "Task manually moved to review status."), started_at=start
     )
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["f"])
     assert "PLEASE FIX X" not in card("f") and "Feedback lessons" not in card("f")
     assert "(no report)" in card("f")
     # The session died after the send-back: the reason, not the person's words.
     start = utc_now()
     put("f", "working", continued("f5", "Task continued from review", start), started_at=start)
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["f"])
     put("f", "failed", failed_at=utc_now(), failure_reason="session died", started_at=start)
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["f"])
     events = store.list_inbox()
     assert events[-1]["kind"] == "task_failed" and "session died" in events[-1]["text"]
     assert "Task continued" not in card("f")
@@ -1081,7 +1109,7 @@ async def test_continue_messages_and_late_watches(
     put("g", "working", _report("g1", "working", "halfway"))
     await service.watch("g")
     put("g", "done", completed_at=utc_now())
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["g"])
     assert store.list_inbox()[-1]["kind"] == "task_done"
     # Watched while the Hub reviewer looks at a result, then accepted: no news.
     count = len(store.list_inbox())
@@ -1093,9 +1121,9 @@ async def test_continue_messages_and_late_watches(
     )
     await service.watch("h")
     put("h", "review", _report("h3", "review_passed", "fine"))
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["h"])
     put("h", "done", completed_at=utc_now())
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["h"])
     assert len(store.list_inbox()) == count
 
 
@@ -1123,14 +1151,14 @@ async def test_watching_keeps_old_results_and_unseen_reports_as_they_were(
     put("review", _report("r1", "ready_for_review", "old result"))
     await service.watch("task-w")
     put("working", _report("r2", "review_started", "checking"))
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["task-w"])
     put("review", _report("r3", "review_passed", "fine"))
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["task-w"])
     assert store.list_inbox() == []
-    # Watching it again before the next poll keeps the reports it has not seen.
+    # Watching it again before the next commit keeps the reports it has not seen.
     put("working", _report("r4", "needs_input", "Which branch?"))
     await service.watch("task-w")
-    await service.check_work()
+    service.on_workspace_task_committed(tasks["task-w"])
     assert [event["kind"] for event in store.list_inbox()] == ["task_needs_input"]
 
 
@@ -1169,7 +1197,7 @@ def test_turn_fills_a_cold_index_outside_the_store_lock(
     monkeypatch.setattr(service.index, "search", locked)
     plan = service.prepare_turn("what about the paper notes", "conv-1")
     assert "Port — ported" in plan.turn_pack
-    plan = service.prepare_turn("[Dot wake] what about the paper notes", "conv-1")
+    plan = service.prepare_turn(WAKE_MESSAGE, "conv-1")
     assert "Port — ported" in plan.turn_pack and plan.delivered_event_ids
 
 
