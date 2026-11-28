@@ -89,6 +89,20 @@ class NativeConsumerMixin(SessionState):
                 return
             self._notify_post_persist(event)
 
+    def _native_idle_protected(self, transport: ProviderSession) -> bool:
+        if transport.keep_alive_when_idle:
+            return True
+        bg_check = getattr(transport, "has_pending_background_work", None)
+        if callable(bg_check) and bg_check():
+            return True
+        if self._active_subagent_threads:
+            return True
+        session = self._session_getter()
+        tab_id = session.tab_id if session is not None else ""
+        if tab_id and self._deps.has_running_hub_subagents(tab_id):
+            return True
+        return False
+
     def _native_idle_expired(self) -> bool:
         last_activity = max(self._last_subscriber_at, self._last_native_turn_completed_at)
         return (
@@ -292,8 +306,11 @@ class NativeConsumerMixin(SessionState):
             # tailer. A healthy in-flight turn is NEVER cancelled just because
             # viewers vanished (e.g. mobile backgrounding kills SSE and the
             # long-poll self-expires) — it completes on its own and the next
-            # idle check reaps it.
-            if not transport.keep_alive_when_idle and self._native_idle_expired():
+            # idle check reaps it. Check `_native_idle_expired()` first so
+            # `_native_idle_protected()` only runs when reap is actually due;
+            # if a subagent finishes just before reap, ChatMessageInbox still
+            # cold-starts the parent tailer via ensure_chat_runtime on delivery.
+            if self._native_idle_expired() and not self._native_idle_protected(transport):
                 # A headless background turn (a scheduled chat_turn with no
                 # viewer attached) must survive exactly like a watched one.
                 # Re-check liveness UNDER the send lock: a concurrent send may
@@ -305,7 +322,11 @@ class NativeConsumerMixin(SessionState):
                 # above.
                 async with self._send_lock:
                     turn_active = transport.turn_in_flight or self._active_turn_id is not None
-                    if not turn_active and self._native_idle_expired():
+                    if (
+                        not turn_active
+                        and self._native_idle_expired()
+                        and not self._native_idle_protected(transport)
+                    ):
                         # Stop the native transport so the provider subprocess
                         # (e.g. the Codex app-server) is reaped, not left orphaned.
                         try:
@@ -325,9 +346,20 @@ class NativeConsumerMixin(SessionState):
                 # consuming. Records are still persisted even with zero
                 # subscribers, so nothing is lost while no viewer is attached.
             reap_idle_process = getattr(transport, "reap_idle_process_if_expired", None)
-            if callable(reap_idle_process) and not transport.turn_in_flight:
+            reap_due = getattr(transport, "idle_process_reap_due", None)
+            if (
+                callable(reap_idle_process)
+                and not transport.turn_in_flight
+                and (not callable(reap_due) or reap_due())
+                and not self._native_idle_protected(transport)
+            ):
                 async with self._send_lock:
-                    if not transport.turn_in_flight and self._active_turn_id is None:
+                    if (
+                        not transport.turn_in_flight
+                        and self._active_turn_id is None
+                        and (not callable(reap_due) or reap_due())
+                        and not self._native_idle_protected(transport)
+                    ):
                         try:
                             await reap_idle_process()
                         except Exception:
@@ -380,6 +412,7 @@ class NativeConsumerMixin(SessionState):
                         else:
                             fatal_failure = None
                         self._active_turn_id = None
+                        self._clear_turn_tracking_state()
                         transport.acknowledge_turn_complete()
                     if fatal_failure is not None:
                         self._notify_post_persist(fatal_failure)
@@ -476,6 +509,7 @@ class NativeConsumerMixin(SessionState):
                                     and not self._turn_completed_seen
                                     and not self._assistant_text
                                     and not self._active_tool_call_ids
+                                    and not self._active_subagent_threads
                                     and not self._blocking_approval_call_ids
                                 ):
                                     recovered = bool(await recover_active())
@@ -535,11 +569,7 @@ class NativeConsumerMixin(SessionState):
                                 retryable=truncated_final,
                             )
                         self._active_turn_id = None
-                        self._active_tool_call_ids.clear()
-                        self._active_tool_call_origins.clear()
-                        self._blocking_approval_call_ids.clear()
-                        self._reset_queue_wait_state()
-                        self._goal_terminal_at = None
+                        self._clear_turn_tracking_state()
                         transport.acknowledge_turn_complete()
                         # No provider result reached normalization, so the adapter
                         # never cleared its per-turn accumulators/lifecycle: drop
@@ -569,11 +599,7 @@ class NativeConsumerMixin(SessionState):
                     )
                     async with self._send_lock:
                         self._active_turn_id = None
-                        self._active_tool_call_ids.clear()
-                        self._active_tool_call_origins.clear()
-                        self._blocking_approval_call_ids.clear()
-                        self._reset_queue_wait_state()
-                        self._goal_terminal_at = None
+                        self._clear_turn_tracking_state()
                         transport.acknowledge_turn_complete()
                 if failed is not None:
                     self._notify_post_persist(failed)

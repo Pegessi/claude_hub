@@ -51,6 +51,7 @@
         :key="turn.key"
         :turn="turn"
       />
+      <ChatSubagentWaitingFooter />
     </div>
   </div>
 </template>
@@ -62,6 +63,7 @@ import ThemeChromeIcon from '@/features/app-shell/components/ThemeChromeIcon.vue
 import { goalPlanSignature as goalPlanCardSignature } from '../goal-plan/planCard'
 import type { TimelineTurn } from '../timeline/types'
 import ChatPendingTurn from './ChatPendingTurn.vue'
+import ChatSubagentWaitingFooter from './ChatSubagentWaitingFooter.vue'
 const { latestTurnKey, timelineEl, timelinePhase, timelineLoadingMessage, handleTimelineScroll, timelineContentEl, historyWindowStart, isLoadingEarlier, loadEarlierTurns, turns, visibleTurns, turnFoldSignature, expandedToolGroups } = requireChatOwner(chatTimelineKey)
 const { pendingDirectTurns, pendingTurns, turnInFlight } = requireChatOwner(chatDeliveryKey)
 const { erroredAttachments, erroredAgentImages } = requireChatOwner(chatImagesKey)

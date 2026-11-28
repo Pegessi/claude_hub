@@ -25,6 +25,15 @@ logger = logging.getLogger("claude_hub.services.agent_stream.tailer")
 class WatchdogMixin(SessionState):
     """Watchdog behavior on the sole session owner."""
 
+    def _clear_turn_tracking_state(self) -> None:
+        """Clear per-turn tool/subagent/approval/queue/goal-grace trackers."""
+        self._active_tool_call_ids.clear()
+        self._active_tool_call_origins.clear()
+        self._active_subagent_threads.clear()
+        self._blocking_approval_call_ids.clear()
+        self._reset_queue_wait_state()
+        self._goal_terminal_at = None
+
     def _reset_turn_watchdog_state(self) -> None:
         """Initialize this turn's clocks, output buffers and external-wait tracking."""
         # Idle provider notifications can leave an old activity stamp behind.
@@ -35,11 +44,7 @@ class WatchdogMixin(SessionState):
         self._visible_assistant_text = ""
         self._final_assistant_text = ""
         self._final_text_after_tool = False
-        self._active_tool_call_ids.clear()
-        self._active_tool_call_origins.clear()
-        self._blocking_approval_call_ids.clear()
-        self._reset_queue_wait_state()
-        self._goal_terminal_at = None
+        self._clear_turn_tracking_state()
 
     def _reset_queue_wait_state(self) -> None:
         """Clear the capacity-queue waiting tracking for the active turn.
@@ -78,6 +83,7 @@ class WatchdogMixin(SessionState):
         """
         return bool(
             self._active_tool_call_ids
+            or self._active_subagent_threads
             or self._blocking_approval_call_ids
             or self._waiting_for_model_capacity
         )
@@ -213,11 +219,7 @@ class WatchdogMixin(SessionState):
         self._turn_completed_seen = True
         self._terminalize_native_runtime("completed")
         self._active_turn_id = None
-        self._active_tool_call_ids.clear()
-        self._active_tool_call_origins.clear()
-        self._blocking_approval_call_ids.clear()
-        self._reset_queue_wait_state()
-        self._goal_terminal_at = None
+        self._clear_turn_tracking_state()
         # Retire the one-shot reader generation and terminate the lingering
         # process so stale records/EOF cannot be attributed to the next turn and
         # spawned children do not hold ports indefinitely. The next
@@ -315,11 +317,7 @@ class WatchdogMixin(SessionState):
         self._turn_completed_seen = True
         self._terminalize_native_runtime("completed")
         self._active_turn_id = None
-        self._active_tool_call_ids.clear()
-        self._active_tool_call_origins.clear()
-        self._blocking_approval_call_ids.clear()
-        self._reset_queue_wait_state()
-        self._goal_terminal_at = None
+        self._clear_turn_tracking_state()
         # Retire the cleanly-exited one-shot reader generation and process so
         # any lingering child cannot attribute stale records/EOF to the next
         # turn; the next send_message spawns a fresh process. stop() also
@@ -494,6 +492,19 @@ class WatchdogMixin(SessionState):
         # a later re-queue starts a fresh stretch (and re-persists its marker).
         if event.type in self._deps._GENERATION_ACTIVITY_TYPES:
             self._reset_queue_wait_state()
+        if (
+            event.type == AgentStreamEventType.STATUS
+            and isinstance(event.payload, dict)
+            and event.payload.get("provider_status") == "subagent_lifecycle"
+        ):
+            thread_id = event.payload.get("subagent_thread")
+            sub_status = event.payload.get("subagent_status")
+            if isinstance(thread_id, str) and thread_id.strip():
+                normalized_thread = thread_id.strip()
+                if sub_status == "active":
+                    self._active_subagent_threads.add(normalized_thread)
+                elif sub_status in {"completed", "failed", "cancelled"}:
+                    self._active_subagent_threads.discard(normalized_thread)
         call_id = event.call_id or (
             event.payload.get("tool_call_id") if isinstance(event.payload, dict) else None
         )

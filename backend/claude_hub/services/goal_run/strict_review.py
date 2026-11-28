@@ -1122,6 +1122,7 @@ async def run_subagent_strict_review(
                     prompt=prompt,
                     keep=False,
                     solo_mode=True,
+                    notify_parent="never",
                     timeout_seconds=_DEFAULT_REVIEW_TIMEOUT_SECONDS,
                     call_id=call_id,
                 )

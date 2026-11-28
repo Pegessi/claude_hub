@@ -296,11 +296,7 @@ class RetirementMixin(SessionState):
         # outstanding tool wait; drop stale tracking so it cannot be resolved
         # against a later turn.
         self._pending_approvals.clear()
-        self._active_tool_call_ids.clear()
-        self._active_tool_call_origins.clear()
-        self._blocking_approval_call_ids.clear()
-        self._reset_queue_wait_state()
-        self._goal_terminal_at = None
+        self._clear_turn_tracking_state()
         session = self._session_getter()
         if session is not None:
             self.adapter.clear_turn_state(

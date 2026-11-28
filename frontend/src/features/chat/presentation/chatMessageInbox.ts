@@ -1,6 +1,7 @@
 export interface PendingMessageReceipt {
   message_id: string
   state: 'queued' | 'waiting' | 'dispatching' | 'uncertain'
+  label: string | null
   waiting_reason: string | null
 }
 
@@ -27,6 +28,7 @@ export function pendingMessageReceipts(value: unknown): PendingMessageReceipt[] 
     if (typeof receipt.message_id !== 'string' || !receipt.message_id ||
       (state !== 'queued' && state !== 'waiting' && state !== 'dispatching' && state !== 'uncertain')) return []
     return [{ message_id: receipt.message_id, state,
+      label: typeof receipt.label === 'string' && receipt.label.trim() ? receipt.label.trim() : null,
       waiting_reason: typeof receipt.waiting_reason === 'string' ? receipt.waiting_reason : null }]
   }).slice(0, 100)
 }

@@ -352,6 +352,10 @@ class SessionCore(ABC):
         """Retain a session subscription that can deliver native wake-ups."""
         return False
 
+    def has_pending_background_work(self) -> bool:
+        """True while provider-managed background work needs this transport kept alive."""
+        return False
+
     @property
     def eof_is_fatal(self) -> bool:
         """Whether an EOF on the transport's stdout is a fatal error.

@@ -148,6 +148,7 @@ class SessionState(ABC):
         # routing for late responses.
         self._active_tool_call_ids: Set[str] = set()
         self._active_tool_call_origins: Dict[str, Tuple[Optional[str], Optional[int]]] = {}
+        self._active_subagent_threads: Set[str] = set()
         # Human label per active tool call ("Running pytest -q"), so a status
         # poll can describe the turn without reading the event stream. Labels
         # are pruned to the live call ids; the set above stays the authority
@@ -266,6 +267,10 @@ class SessionState(ABC):
 
     @abstractmethod
     def _reset_turn_watchdog_state(self) -> None:
+        raise NotImplementedError()
+
+    @abstractmethod
+    def _clear_turn_tracking_state(self) -> None:
         raise NotImplementedError()
 
     @abstractmethod
@@ -509,6 +514,10 @@ class SessionState(ABC):
 
     @abstractmethod
     async def _run_poll(self) -> None:
+        raise NotImplementedError()
+
+    @abstractmethod
+    def _native_idle_protected(self, transport: ProviderSession) -> bool:
         raise NotImplementedError()
 
     @abstractmethod

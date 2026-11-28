@@ -492,6 +492,11 @@ class _LegacyRuntimeDependencies(RuntimeDependencies):
     ) -> Callable[[str], Optional[List[Dict[str, Any]]]]:
         return parse_ask_question_response
 
+    def has_running_hub_subagents(self, tab_id: str) -> bool:
+        from ..subagent_parent_notify import has_running_hub_subagents
+
+        return has_running_hub_subagents(tab_id)
+
 
 class SessionTailer(_RuntimeSessionTailer):
     """Legacy construction path with live dependency lookup."""

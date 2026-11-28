@@ -74,7 +74,10 @@ _AGENT_RUN_GUIDANCE = (
     "`claude-hub agent run --provider X --prompt-file -` / `--model Y --effort Z` to override "
     "explicitly) and returns its final answer (see `agent run --help`). Use Workspace Tasks "
     "only for tracked, reviewed work (`task run`). A managed Workspace helper from "
-    "`claude-hub session create` defaults to an isolated Chat session.\n"
+    "`claude-hub session create` defaults to an isolated Chat session. "
+    "For parallel/async subagents across any provider, use `claude-hub agent run --background` "
+    "so Hub automatically wakes this Chat with the result when done; do not wrap "
+    "`agent run` in a background shell and end your turn.\n"
 )
 
 

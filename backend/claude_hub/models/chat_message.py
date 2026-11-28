@@ -37,6 +37,7 @@ class ChatMessageCreate(BaseModel):
 
 
 class ChatMessageReceipt(BaseModel):
+    label: str | None = None
     message_id: str
     call_id: str
     tab_id: str
@@ -63,7 +64,7 @@ class ChatMessageEnvelope(ChatMessageReceipt):
     expired: bool = False
 
     # Trusted internal fields; absent from the strict public create contract.
-    kind: Literal["message", "question_answer"] = "message"
+    kind: Literal["message", "question_answer", "subagent_result"] = "message"
     question_ref: str | None = None
     scheduled_run_id: str | None = None
     scheduled_task_id: str | None = None

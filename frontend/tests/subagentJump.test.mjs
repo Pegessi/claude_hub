@@ -218,3 +218,25 @@ test('subagentDisplayName drops the redundant type prefix', () => {
   assert.equal(subagentDisplayName('codex subagent: analyze parser'), 'analyze parser')
   assert.equal(subagentDisplayName('my helper'), 'my helper')
 })
+
+test('delivery projection defaults and terminal eligibility', async () => {
+  const { subagentWaitingNotice, subagentActivePollIntervalMs } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
+  const running = toSubagentJumpChip(summary(), liveSets())
+  assert.equal(running.notifyParent, 'auto')
+  assert.equal(running.parentNotifyStatus, null)
+  assert.equal(running.canDeliverToParent, false)
+  assert.equal(subagentActivePollIntervalMs(), 2000)
+  for (const status of ['completed', 'failed', 'timeout']) {
+    for (const delivery of [null, 'failed', 'delivered', 'skipped', 'pending', 'queued']) {
+      const chip = toSubagentJumpChip(summary({ last_status: status, parent_notify_status: delivery, closed: true }), liveSets())
+      assert.equal(chip.canDeliverToParent, !['pending', 'queued'].includes(delivery))
+    }
+  }
+  const failed = toSubagentJumpChip(summary({ last_status: 'completed', parent_notify_status: 'failed', parent_notify_error: 'oops' }), liveSets())
+  const pending = toSubagentJumpChip(summary({ last_status: 'completed', parent_notify_status: 'pending' }), liveSets())
+  const notice = subagentWaitingNotice([running, failed, pending])
+  assert.equal(notice.autoResumeExpected, true)
+  assert.deepEqual(notice.failedDeliveries, [failed])
+  assert.deepEqual(notice.pendingDeliveries, [pending])
+  assert.equal(subagentWaitingNotice([{ ...running, notifyParent: 'never' }]).autoResumeExpected, false)
+})

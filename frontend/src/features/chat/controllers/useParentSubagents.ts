@@ -13,6 +13,7 @@ import { useAppStore } from '@/stores/appStore'
 import {
   buildSubagentJumpChips,
   subagentPollIntervalMs,
+  subagentActivePollIntervalMs,
   type SubagentJumpChip,
   type SubagentSummary,
 } from '../presentation/subagentJump'
@@ -31,7 +32,10 @@ export function useParentSubagents(tabId: Ref<string>) {
   const appStore = useAppStore()
   const summaries = ref<SubagentSummary[]>([])
   const failed = ref(false)
-  let timer: ReturnType<typeof setInterval> | null = null
+  const deliveringIds = ref(new Set<string>())
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let polling = false
+  let generation = 0
   let disposed = false
 
   const chips = computed<SubagentJumpChip[]>(() =>
@@ -83,17 +87,60 @@ export function useParentSubagents(tabId: Ref<string>) {
     terminalStore.setActiveTab(chip.tabId)
   }
 
+  async function deliverToParent(chip: SubagentJumpChip): Promise<{ ok: boolean; error?: string }> {
+    if (deliveringIds.value.has(chip.subagentId)) return { ok: false, error: 'Delivery already in progress' }
+    deliveringIds.value = new Set(deliveringIds.value).add(chip.subagentId)
+    try {
+      const query = chip.lastTurnId ? `?turn_id=${encodeURIComponent(chip.lastTurnId)}` : ''
+      const response = await fetch(`${API_BASE}/subagents/${encodeURIComponent(chip.subagentId)}/notify-parent${query}`, {
+        method: 'POST', credentials: 'same-origin',
+      })
+      if (!response.ok) {
+        const body = await response.json().catch(() => null) as { detail?: unknown } | null
+        void refresh()
+        throw new Error(typeof body?.detail === 'string' ? body.detail : `Delivery failed (HTTP ${response.status})`)
+      }
+      await refresh()
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : 'Could not deliver result' }
+    } finally {
+      const next = new Set(deliveringIds.value)
+      next.delete(chip.subagentId)
+      deliveringIds.value = next
+    }
+  }
+
+  function schedulePoll() {
+    if (!polling) return
+    if (timer !== null) clearTimeout(timer)
+    const delay = chips.value.some(chip => chip.state === 'running' || chip.parentNotifyStatus === 'pending')
+      ? subagentActivePollIntervalMs() : subagentPollIntervalMs()
+    const current = generation
+    timer = setTimeout(async () => {
+      timer = null
+      await refresh()
+      if (current === generation) schedulePoll()
+    }, delay)
+  }
+
   function startPolling() {
-    if (timer !== null) return
-    void refresh()
-    timer = setInterval(() => void refresh(), subagentPollIntervalMs())
+    if (polling) return
+    polling = true
+    const current = ++generation
+    void refresh().then(() => { if (current === generation) schedulePoll() })
   }
 
   function stopPolling() {
-    if (timer === null) return
-    clearInterval(timer)
+    polling = false
+    generation++
+    if (timer !== null) clearTimeout(timer)
     timer = null
   }
+
+  watch(() => chips.value.some(chip => chip.state === 'running' || chip.parentNotifyStatus === 'pending'), () => {
+    if (timer !== null) schedulePoll()
+  })
 
   // The owner (TerminalPane) is never deactivated: other app modes hide the
   // terminal shell with v-show. Pause while that shell or the page is hidden,
@@ -132,5 +179,5 @@ export function useParentSubagents(tabId: Ref<string>) {
     }
   })
 
-  return { chips, failed, refresh, jump }
+  return { chips, failed, refresh, jump, deliverToParent, deliveringIds }
 }
