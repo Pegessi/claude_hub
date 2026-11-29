@@ -536,6 +536,7 @@ class NativeConsumerMixin(SessionState):
                             )
                         self._active_turn_id = None
                         self._active_tool_call_ids.clear()
+                        self._active_tool_call_origins.clear()
                         self._blocking_approval_call_ids.clear()
                         self._reset_queue_wait_state()
                         self._goal_terminal_at = None
@@ -569,6 +570,7 @@ class NativeConsumerMixin(SessionState):
                     async with self._send_lock:
                         self._active_turn_id = None
                         self._active_tool_call_ids.clear()
+                        self._active_tool_call_origins.clear()
                         self._blocking_approval_call_ids.clear()
                         self._reset_queue_wait_state()
                         self._goal_terminal_at = None
