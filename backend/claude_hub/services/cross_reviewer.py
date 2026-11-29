@@ -87,14 +87,46 @@ _PROVIDER_MODEL_ENV_KEYS: Mapping[AgentType, tuple[str, ...]] = {
 
 
 _DYNAMIC_MODEL_TOKENS = frozenset({"auto", "default", "recommended"})
+_PROVIDER_PREFIX_RE = re.compile(
+    r"^(?:maso|cursor|claude|codex|traex|antigravity)[:/]\s*",
+    re.IGNORECASE,
+)
+_MODEL_VARIANT_SUFFIX_RE = re.compile(
+    rf"(?:\s*\((?:{_EFFORT_PATTERN})\)"
+    rf"|[_-](?:reasoning|thinking)(?:[_-](?:{_EFFORT_PATTERN}|extra[_-]high))?"
+    rf"|[_-](?:{_EFFORT_PATTERN}|extra[_-]high))+$",
+    re.IGNORECASE,
+)
 
 
 def canonical_model_family(raw_model: str | None) -> str:
-    """Classify any provider's model ID into a provider-agnostic canonical family."""
+    """Normalize any provider's model ID to its concrete base model code without effort suffixes."""
     raw = str(raw_model or "").strip().lower()
     if not raw or raw in _DYNAMIC_MODEL_TOKENS:
         return ""
-    if any(tok in raw for tok in ("argon", "gemini", "carbon", "neon")):
+    raw = _PROVIDER_PREFIX_RE.sub("", raw).strip()
+    if not raw or raw in _DYNAMIC_MODEL_TOKENS:
+        return ""
+    normalized = _MODEL_VARIANT_SUFFIX_RE.sub("", raw).strip(" _-")
+    if not normalized or normalized in _DYNAMIC_MODEL_TOKENS:
+        return ""
+    return normalized
+
+
+def maso_model_family(
+    env: Mapping[str, str] | None,
+    *,
+    default_model: str | None = None,
+) -> str:
+    """Classify a MASO_MODEL string (or service default_model fallback) into a MASO catalog bucket."""
+    raw = canonical_model_family(str((env or {}).get("MASO_MODEL") or default_model or "").strip())
+    if not raw:
+        return ""
+    if "neon" in raw:
+        return "neon"
+    if "carbon" in raw:
+        return "carbon"
+    if "argon" in raw or "gemini" in raw:
         return "argon"
     if "claude" in raw or any(tok in raw for tok in ("anthropic", "opus", "sonnet", "haiku")):
         return "claude"
@@ -115,24 +147,13 @@ def canonical_model_family(raw_model: str | None) -> str:
     return raw.split("_", 1)[0].split("-", 1)[0]
 
 
-def maso_model_family(
-    env: Mapping[str, str] | None,
-    *,
-    default_model: str | None = None,
-) -> str:
-    """Classify a MASO_MODEL string (or service default_model fallback) into a canonical model family."""
-    raw = str((env or {}).get("MASO_MODEL") or default_model or "").strip()
-    return canonical_model_family(raw)
-
-
-def resolve_agent_model_family(
+def _explicit_agent_model(
     agent_type: AgentType,
     env: Mapping[str, str] | None = None,
     *,
     model: str | None = None,
     default_maso_model: str | None = None,
 ) -> str:
-    """Resolve a provider-agnostic canonical model family from explicit model, env, or single-vendor defaults."""
     explicit = str(model or "").strip()
     if not explicit and env:
         for key in _PROVIDER_MODEL_ENV_KEYS.get(agent_type, ()):
@@ -142,6 +163,23 @@ def resolve_agent_model_family(
                 break
     if not explicit and agent_type == AgentType.MASO and default_maso_model:
         explicit = default_maso_model.strip()
+    return explicit
+
+
+def resolve_agent_model_family(
+    agent_type: AgentType,
+    env: Mapping[str, str] | None = None,
+    *,
+    model: str | None = None,
+    default_maso_model: str | None = None,
+) -> str:
+    """Resolve a provider-agnostic canonical model code from explicit model, env, or single-vendor defaults."""
+    explicit = _explicit_agent_model(
+        agent_type,
+        env,
+        model=model,
+        default_maso_model=default_maso_model,
+    )
     if explicit:
         return canonical_model_family(explicit)
     if agent_type == AgentType.CLAUDE:
@@ -151,6 +189,36 @@ def resolve_agent_model_family(
     if agent_type == AgentType.ANTIGRAVITY:
         return "argon"
     return ""
+
+
+def _unpinned_default_matches_model(default_family: str, model_code: str) -> bool:
+    if default_family == "claude":
+        return "claude" in model_code or any(
+            tok in model_code for tok in ("anthropic", "opus", "sonnet", "haiku")
+        )
+    if default_family == "gpt":
+        return "astra" not in model_code and (
+            "gpt" in model_code or bool(re.match(r"^o[134](?:[-_]|$)", model_code))
+        )
+    if default_family == "argon":
+        return "argon" in model_code
+    return False
+
+
+def _are_model_codes_distinct(
+    fam_a: str,
+    *,
+    explicit_a: bool,
+    fam_b: str,
+    explicit_b: bool,
+) -> bool:
+    if not fam_a or not fam_b or fam_a == fam_b:
+        return False
+    if not explicit_a and _unpinned_default_matches_model(fam_a, fam_b):
+        return False
+    if not explicit_b and _unpinned_default_matches_model(fam_b, fam_a):
+        return False
+    return True
 
 
 def _candidate_review_env(candidate: CrossReviewCandidate) -> dict[str, str]:
@@ -179,7 +247,23 @@ def is_heterogeneous_reviewer(
     worker_model: str | None = None,
     reviewer_model: str | None = None,
 ) -> bool:
-    """Return True iff the reviewer uses a demonstrably distinct canonical model family from the worker."""
+    """Return True iff the reviewer uses a demonstrably distinct normalized model code from the worker."""
+    worker_explicit = bool(
+        _explicit_agent_model(
+            worker_agent_type,
+            worker_env,
+            model=worker_model,
+            default_maso_model=default_maso_model,
+        )
+    )
+    reviewer_explicit = bool(
+        _explicit_agent_model(
+            reviewer_agent_type,
+            reviewer_env,
+            model=reviewer_model,
+            default_maso_model=default_maso_model,
+        )
+    )
     worker_family = resolve_agent_model_family(
         worker_agent_type,
         worker_env,
@@ -192,11 +276,12 @@ def is_heterogeneous_reviewer(
         model=reviewer_model,
         default_maso_model=default_maso_model,
     )
-    if not worker_family or not reviewer_family:
-        # Both worker and reviewer MUST have identifiable concrete model families
-        # (never unpinned 'auto' or blank multi-vendor defaults that could match either side).
-        return False
-    return worker_family != reviewer_family
+    return _are_model_codes_distinct(
+        worker_family,
+        explicit_a=worker_explicit,
+        fam_b=reviewer_family,
+        explicit_b=reviewer_explicit,
+    )
 
 
 def canonical_maso_base_model(model: str) -> str:
@@ -789,10 +874,15 @@ def select_cross_reviewer_candidates(
         )
         if not picked:
             return
-        if parent_agent_type == AgentType.MASO and parent_family:
-            picked_family = maso_model_family({"MASO_MODEL": picked})
-            if picked_family == parent_family:
-                return
+        if parent_agent_type == AgentType.MASO and not is_heterogeneous_reviewer(
+            parent_agent_type,
+            env,
+            AgentType.MASO,
+            {"MASO_MODEL": picked},
+            default_maso_model=default_maso_model,
+            reviewer_model=picked,
+        ):
+            return
         if any(c.provider == AgentType.MASO.value and c.model == picked for c in candidates):
             return
         candidates.append(
@@ -894,15 +984,43 @@ def select_cross_reviewer_candidates(
             candidate_env = {"MASO_BASE_URL": maso_base_url}
         else:
             candidate_env = {}
-        candidate = resolve_candidate_variant(
-            CrossReviewCandidate(
-                preference.provider,
-                preference.model,
-                preference.effort,
-                candidate_env or None,
-            ),
-            cursor_models if preference.provider == "cursor" else model_seq,
+        raw_pref_candidate = CrossReviewCandidate(
+            preference.provider,
+            preference.model,
+            preference.effort,
+            candidate_env or None,
         )
+        catalog = cursor_models if preference.provider == "cursor" else model_seq
+        candidate = resolve_candidate_variant(raw_pref_candidate, catalog)
+        if (
+            candidate is None
+            and preference.model
+            and preference.effort
+            and (
+                preference.provider == "cursor" or (preference.provider == "maso" and not model_seq)
+            )
+        ):
+            base = (
+                _MASO_VARIANT_SUFFIX_RE.sub("", preference.model)
+                if preference.provider == "maso"
+                else re.sub(
+                    rf"-(?:{_EFFORT_PATTERN}|extra-high)$",
+                    "",
+                    preference.model,
+                    flags=re.IGNORECASE,
+                )
+            )
+            suffix = (
+                f"_reasoning_{preference.effort}"
+                if preference.provider == "maso"
+                else f"-{preference.effort}"
+            )
+            candidate = CrossReviewCandidate(
+                preference.provider,
+                base + suffix,
+                None,
+                candidate_env or None,
+            )
         if candidate is None:
             continue
         if candidate.provider == "maso" and not candidate.model and default_maso_model:
@@ -980,15 +1098,20 @@ def select_cross_reviewer_candidates(
 
 
 def are_candidates_distinct_families(a: CrossReviewCandidate, b: CrossReviewCandidate) -> bool:
-    fam_a = resolve_agent_model_family(
-        AgentType(a.provider), _candidate_review_env(a), model=a.model
+    type_a = AgentType(a.provider)
+    type_b = AgentType(b.provider)
+    env_a = _candidate_review_env(a)
+    env_b = _candidate_review_env(b)
+    explicit_a = bool(_explicit_agent_model(type_a, env_a, model=a.model))
+    explicit_b = bool(_explicit_agent_model(type_b, env_b, model=b.model))
+    fam_a = resolve_agent_model_family(type_a, env_a, model=a.model)
+    fam_b = resolve_agent_model_family(type_b, env_b, model=b.model)
+    return _are_model_codes_distinct(
+        fam_a,
+        explicit_a=explicit_a,
+        fam_b=fam_b,
+        explicit_b=explicit_b,
     )
-    fam_b = resolve_agent_model_family(
-        AgentType(b.provider), _candidate_review_env(b), model=b.model
-    )
-    if not fam_a or not fam_b:
-        return False
-    return fam_a != fam_b
 
 
 class CrossReviewerUnavailableError(RuntimeError):
@@ -1064,8 +1187,14 @@ async def resolve_cross_reviewer_targets(
             return None
         for opt in cursor_models:
             opt_id = str(getattr(opt, "id", opt) or "").strip()
-            fam = canonical_model_family(opt_id)
-            if fam and fam != worker_fam:
+            if is_heterogeneous_reviewer(
+                worker_agent_type,
+                env,
+                AgentType.CURSOR,
+                {"CURSOR_MODEL": opt_id},
+                default_maso_model=default_model,
+                reviewer_model=opt_id,
+            ):
                 return opt_id
         for fallback_id in (
             "sonnet-4.6",
@@ -1073,8 +1202,14 @@ async def resolve_cross_reviewer_targets(
             "gemini-2.5-pro",
             "gpt-5.4",
         ):
-            fam = canonical_model_family(fallback_id)
-            if fam and fam != worker_fam:
+            if is_heterogeneous_reviewer(
+                worker_agent_type,
+                env,
+                AgentType.CURSOR,
+                {"CURSOR_MODEL": fallback_id},
+                default_maso_model=default_model,
+                reviewer_model=fallback_id,
+            ):
                 return fallback_id
         return None
 

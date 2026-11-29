@@ -460,6 +460,29 @@ async def test_cross_review_reserve_across_cli_fallbacks_and_strict_unknown_mode
         )
         == []
     )
+    # Distinct concrete model codes (argon vs neon vs carbon) are heterogeneous and distinct,
+    # whereas same normalized base code across providers (maso argon_reasoning_high vs cursor argon-high) is not.
+    assert (
+        cross_reviewer.canonical_model_family("gemini-4-argon_reasoning_high") == "gemini-4-argon"
+    )
+    assert cross_reviewer.canonical_model_family("gemini-4-neon-xhigh") == "gemini-4-neon"
+    assert cross_reviewer.canonical_model_family("gemini-4-carbon-high") == "gemini-4-carbon"
+    assert not cross_reviewer.are_candidates_distinct_families(
+        cross_reviewer.CrossReviewCandidate("maso", model="gemini-4-argon_reasoning_high"),
+        cross_reviewer.CrossReviewCandidate("cursor", model="gemini-4-argon-high"),
+    )
+    assert cross_reviewer.are_candidates_distinct_families(
+        cross_reviewer.CrossReviewCandidate("maso", model="gemini-4-argon_reasoning_high"),
+        cross_reviewer.CrossReviewCandidate("cursor", model="gemini-4-neon-xhigh"),
+    )
+    assert cross_reviewer.are_candidates_distinct_families(
+        cross_reviewer.CrossReviewCandidate("maso", model="gemini-4-argon_reasoning_high"),
+        cross_reviewer.CrossReviewCandidate("cursor", model="gemini-4-carbon-high"),
+    )
+    assert cross_reviewer.are_candidates_distinct_families(
+        cross_reviewer.CrossReviewCandidate("maso", model="gemini-4-argon_reasoning_high"),
+        cross_reviewer.CrossReviewCandidate("maso", model="gemini-4-carbon_reasoning_high"),
+    )
 
 
 def test_legacy_interrupted_delivery_recovery_and_out_of_order_completion_ack(

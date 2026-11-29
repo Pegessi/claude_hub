@@ -954,7 +954,9 @@ async def test_near_state_respects_measured_reserve_and_terminal_filtering(monke
 
 
 def test_cross_reviewer_provider_agnostic_family_heterogeneity_and_intra_tier_reserve() -> None:
-    # 1. Cross-provider same model family (e.g. Codex gpt-5.4 vs Cursor gpt-5.4) is NOT heterogeneous.
+    # 1. Cross-provider same normalized model code (e.g. Codex gpt-5.4 vs Cursor gpt-5.4,
+    # or MASO gemini-4-argon_reasoning_high vs Cursor gemini-4-argon-high) is NOT heterogeneous,
+    # while distinct model codes (e.g. gemini-4-argon vs gemini-4-neon / gemini-4-carbon) ARE heterogeneous.
     assert (
         routing.is_heterogeneous_reviewer(
             AgentType.CODEX,
@@ -966,12 +968,57 @@ def test_cross_reviewer_provider_agnostic_family_heterogeneity_and_intra_tier_re
     )
     assert (
         routing.is_heterogeneous_reviewer(
+            AgentType.MASO,
+            {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+            AgentType.CURSOR,
+            {"CURSOR_MODEL": "gemini-4-argon-high"},
+        )
+        is False
+    )
+    assert (
+        routing.is_heterogeneous_reviewer(
+            AgentType.CLAUDE,
+            {"ANTHROPIC_MODEL": "claude-opus-4-6"},
+            AgentType.CURSOR,
+            {"CURSOR_MODEL": "claude-opus-4-6-high"},
+        )
+        is False
+    )
+    assert (
+        routing.is_heterogeneous_reviewer(
             AgentType.CLAUDE,
             {"ANTHROPIC_MODEL": "claude-opus-4-6"},
             AgentType.CURSOR,
             {"CURSOR_MODEL": "claude-sonnet-4-5"},
         )
-        is False
+        is True
+    )
+    assert (
+        routing.is_heterogeneous_reviewer(
+            AgentType.MASO,
+            {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+            AgentType.CURSOR,
+            {"CURSOR_MODEL": "gemini-4-neon-xhigh"},
+        )
+        is True
+    )
+    assert (
+        routing.is_heterogeneous_reviewer(
+            AgentType.MASO,
+            {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+            AgentType.CURSOR,
+            {"CURSOR_MODEL": "gemini-4-carbon-high"},
+        )
+        is True
+    )
+    assert (
+        routing.is_heterogeneous_reviewer(
+            AgentType.MASO,
+            {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+            AgentType.MASO,
+            {"MASO_MODEL": "gemini-4-carbon_reasoning_high"},
+        )
+        is True
     )
     assert (
         routing.is_heterogeneous_reviewer(
@@ -982,6 +1029,29 @@ def test_cross_reviewer_provider_agnostic_family_heterogeneity_and_intra_tier_re
         )
         is True
     )
+
+    priority_for_argon = routing.select_cross_reviewer_candidates(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        maso_base_url="http://127.0.0.1:11004",
+        maso_models=[
+            StreamModelOption(id="gemini-4-argon_reasoning_high", label="Argon High"),
+            StreamModelOption(id="gpt-6-astra_reasoning_high", label="Astra High"),
+        ],
+        default_maso_model="gemini-4-argon_reasoning_high",
+        allow_same_model_fallback=False,
+        preferred_candidates=[
+            preference("maso", "gemini-4-argon", "high"),
+            preference("cursor", "gemini-4-argon", "high"),
+            preference("cursor", "gemini-4-neon", "xhigh"),
+            preference("cursor", "gemini-4-carbon", "high"),
+        ],
+    )
+    assert [(c.provider, c.model) for c in priority_for_argon[:3]] == [
+        ("cursor", "gemini-4-neon-xhigh"),
+        ("cursor", "gemini-4-carbon-high"),
+        ("maso", "gpt-6-astra_reasoning_high"),
+    ]
 
     # 2. Global reserve sorting must NEVER promote a same-family candidate above a low-reserve
     # heterogeneous candidate (e.g., Gemini worker @ 80% remaining vs Astra @ 10% remaining).
