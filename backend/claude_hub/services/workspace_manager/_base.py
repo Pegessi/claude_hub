@@ -884,6 +884,9 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
         worker_env: dict[str, str] | None = None,
         default_maso_model: str | None = None,
         require_heterogeneous: bool = False,
+        quota_by_provider: dict[str, Any] | None = None,
+        quota_reserve_percent: int = 15,
+        exclude_below_reserve: bool = False,
     ) -> Optional[ManagedSession]: ...
 
     @abstractmethod

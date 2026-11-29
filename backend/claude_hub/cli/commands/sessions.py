@@ -556,6 +556,11 @@ def session_delete(ctx: click.Context, session_id: str) -> None:
 @click.option("--risks", default=None, help="Known risks.")
 @click.option("--review-decision", default=None, help="Review decision: auto/request/skip.")
 @click.option("--review-reason", default=None, help="Reason for the review decision.")
+@click.option(
+    "--verified-review-subagent-id",
+    default=None,
+    help="Subagent ID (sa-...) of a verified heterogeneous blind review to reuse on completion.",
+)
 @click.option("--risk-level", default=None, help="Risk level label.")
 @click.option(
     "--call-id",
@@ -587,6 +592,7 @@ def session_report(
     risks: Optional[str],
     review_decision: Optional[str],
     review_reason: Optional[str],
+    verified_review_subagent_id: Optional[str],
     risk_level: Optional[str],
     call_id: Optional[str],
     changed_files: tuple,
@@ -625,6 +631,8 @@ def session_report(
         body["review_decision"] = review_decision
     if review_reason is not None:
         body["review_reason"] = review_reason
+    if verified_review_subagent_id is not None:
+        body["verified_review_subagent_id"] = verified_review_subagent_id
     if risk_level is not None:
         body["risk_level"] = risk_level
     if call_id is not None:

@@ -540,6 +540,8 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
                     )
                     cross_settings = {
                         "preferred_candidates": put_payload.get("preferred_candidates", []),
+                        "lightweight_candidates": put_payload.get("lightweight_candidates", []),
+                        "quota_reserve_percent": put_payload.get("quota_reserve_percent", 15),
                         "push_remote_branch": push,
                         "default_preset": "cross_review_slim" if push else raw_preset,
                     }
@@ -622,6 +624,8 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
             elif path == "/api/dot/identity" and request.method == "GET":
                 # The Dot launcher in the tab bar reads Dot's name and avatar.
                 body = {"name": "Dot", "avatar": "", "avatar_image": None}
+            elif request.method == "GET" and path == "/api/models/catalog":
+                body = {"quota_reserve_percent": 15, "providers": []}
             elif request.method == "GET" and path == "/api/subagents":
                 # Every Chat polls Hub sub-agent links; this fixture has none.
                 body = []

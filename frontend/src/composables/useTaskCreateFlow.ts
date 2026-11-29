@@ -80,7 +80,7 @@ export function useTaskCreateFlow() {
   const taskForm = reactive({
     execution_control: 'workspace' as WorkspaceTaskExecutionControl,
     session_kind: (isRemoteWorkspace.value ? 'terminal' : 'chat') as SessionKind,
-    routing_mode: 'explicit' as 'auto' | 'explicit',
+    routing_mode: (isRemoteWorkspace.value ? 'explicit' : 'auto') as 'auto' | 'explicit',
     agent_type: 'codex' as AgentType,
     model: '',
     effort: '',
@@ -445,7 +445,7 @@ export function useTaskCreateFlow() {
   function resetTaskForm() {
     taskForm.execution_control = 'workspace'
     taskForm.session_kind = isRemoteWorkspace.value ? 'terminal' : 'chat'
-    taskForm.routing_mode = 'explicit'
+    taskForm.routing_mode = isRemoteWorkspace.value ? 'explicit' : 'auto'
     taskForm.agent_type = 'codex'
     taskForm.model = ''
     taskForm.effort = ''

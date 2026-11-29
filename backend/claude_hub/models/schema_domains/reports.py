@@ -50,6 +50,7 @@ class AgentReportCreate(BaseModel):
     requires_human_judgment: bool = False
     review_decision: ReviewDecision = ReviewDecision.AUTO
     review_reason: Optional[str] = None
+    verified_review_subagent_id: Optional[str] = None
     risk_level: Optional[str] = None
     # Call-specific ACK: the call_ids this report acknowledges as **processed**
     # by the worker. Only call_ids currently in the task/session
@@ -110,6 +111,7 @@ class AgentReport(BaseModel):
     requires_human_judgment: bool = False
     review_decision: ReviewDecision = ReviewDecision.AUTO
     review_reason: Optional[str] = None
+    verified_review_subagent_id: Optional[str] = None
     risk_level: Optional[str] = None
     # Call-specific ACK: the call_ids this report acknowledges as processed
     # by the worker. Mirrors AgentReportCreate.acked_call_ids.

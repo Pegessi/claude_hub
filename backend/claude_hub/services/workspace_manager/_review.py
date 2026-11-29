@@ -106,10 +106,18 @@ class _ReviewMixin(_WorkspaceManagerBase):
         workspace: Workspace,
         task: WorkspaceTask,
     ) -> ManagedSession:
+        from claude_hub.services.cross_review_settings import read_subagent_settings
         from claude_hub.services.cross_reviewer import (
+            CrossReviewCandidate,
             CrossReviewerTarget,
+            CrossReviewerUnavailableError,
+            discover_priority_maso,
+            is_candidate_below_reserve,
+            is_candidate_ineligible,
+            is_heterogeneous_reviewer,
+            read_cached_quota_map,
             resolve_active_maso_tab_model,
-            resolve_cross_reviewer_target,
+            resolve_cross_reviewer_targets,
             sanitize_reviewer_env,
         )
 
@@ -136,10 +144,25 @@ class _ReviewMixin(_WorkspaceManagerBase):
         is_local_chat = (
             placement["target"] == ExecutionTarget.LOCAL and expected_kind == SessionKind.CHAT
         )
+        prio_settings = None
+        quota_map: dict[str, Any] = {}
+        cross_targets: list[CrossReviewerTarget] = []
+        default_maso_model: str | None = None
+        if is_local_chat:
+            prio_settings = await asyncio.to_thread(read_subagent_settings)
+            quota_map = dict(await read_cached_quota_map())
+            cross_targets = await resolve_cross_reviewer_targets(
+                worker_agent_type,
+                worker_env,
+                quota_by_provider=quota_map,
+            )
+            default_maso_model = cross_targets[0].default_maso_model if cross_targets else None
+            if default_maso_model is None:
+                _, _, default_maso_model = await discover_priority_maso(env=worker_env)
 
         if task.review_session_id:
             reviewer = self.sessions.get(task.review_session_id)
-            if (
+            retained_ok = bool(
                 reviewer
                 and reviewer.workspace_id == workspace.id
                 and reviewer.role == WorkspaceSessionRole.REVIEWER
@@ -147,7 +170,79 @@ class _ReviewMixin(_WorkspaceManagerBase):
                 and not reviewer.chat_paused
                 and not self._reviewer_is_busy_with_other_task(reviewer, task.id)
                 and self._reviewer_matches_placement(reviewer, workspace, task)
+            )
+            if (
+                retained_ok
+                and reviewer is not None
+                and reviewer.ephemeral
+                and is_local_chat
+                and prio_settings is not None
             ):
+                ret_env = dict(reviewer.env or {})
+                ret_model = (
+                    ret_env.get("MASO_MODEL")
+                    or ret_env.get("CODEX_MODEL")
+                    or ret_env.get("CURSOR_MODEL")
+                    or ret_env.get("CLAUDE_MODEL")
+                    or ret_env.get("ANTIGRAVITY_MODEL")
+                )
+                if reviewer.agent_type == AgentType.MASO and not ret_model and default_maso_model:
+                    ret_model = default_maso_model
+                ret_cand = CrossReviewCandidate(
+                    provider=reviewer.agent_type.value,
+                    model=ret_model,
+                    env=ret_env or None,
+                )
+                if not is_heterogeneous_reviewer(
+                    worker_agent_type,
+                    worker_env,
+                    reviewer.agent_type,
+                    ret_env,
+                    default_maso_model=default_maso_model,
+                    reviewer_model=ret_model,
+                ) or is_candidate_ineligible(ret_cand, quota_map):
+                    retained_ok = False
+                elif is_candidate_below_reserve(
+                    ret_cand, quota_map, prio_settings.quota_reserve_percent
+                ):
+                    has_healthy_alt = (
+                        self._first_available_reviewer(
+                            workspace.id,
+                            target=placement["target"],
+                            cwd=placement["cwd"],
+                            remote_profile_id=placement["remote_profile_id"],
+                            remote_cwd=placement["remote_cwd"],
+                            session_kind=expected_kind,
+                            worker_agent_type=worker_agent_type,
+                            worker_env=worker_env,
+                            default_maso_model=default_maso_model,
+                            require_heterogeneous=True,
+                            quota_by_provider=dict(quota_map),
+                            quota_reserve_percent=prio_settings.quota_reserve_percent,
+                            exclude_below_reserve=True,
+                        )
+                        is not None
+                    ) or any(
+                        not is_candidate_below_reserve(
+                            CrossReviewCandidate(
+                                provider=t.agent_type.value,
+                                model=(
+                                    t.env.get("MASO_MODEL")
+                                    or t.env.get("CODEX_MODEL")
+                                    or t.env.get("CURSOR_MODEL")
+                                    or t.env.get("CLAUDE_MODEL")
+                                    or t.env.get("ANTIGRAVITY_MODEL")
+                                ),
+                                env=dict(t.env) or None,
+                            ),
+                            quota_map,
+                            prio_settings.quota_reserve_percent,
+                        )
+                        for t in cross_targets
+                    )
+                    if has_healthy_alt:
+                        retained_ok = False
+            if retained_ok and reviewer is not None:
                 return reviewer
             if reviewer and reviewer.status != ManagedSessionStatus.STOPPED:
                 logger.info(
@@ -157,15 +252,119 @@ class _ReviewMixin(_WorkspaceManagerBase):
                     task.id,
                 )
 
-        cross_target: CrossReviewerTarget | None = None
-        default_maso_model: str | None = None
-        if is_local_chat:
-            cross_target = await resolve_cross_reviewer_target(
-                worker_agent_type,
-                worker_env,
+        if is_local_chat and prio_settings is not None:
+
+            healthy_idle = self._first_available_reviewer(
+                workspace.id,
+                target=placement["target"],
+                cwd=placement["cwd"],
+                remote_profile_id=placement["remote_profile_id"],
+                remote_cwd=placement["remote_cwd"],
+                session_kind=expected_kind,
+                worker_agent_type=worker_agent_type,
+                worker_env=worker_env,
+                default_maso_model=default_maso_model,
+                require_heterogeneous=True,
+                quota_by_provider=dict(quota_map),
+                quota_reserve_percent=prio_settings.quota_reserve_percent,
+                exclude_below_reserve=True,
             )
-            if cross_target is not None:
-                default_maso_model = cross_target.default_maso_model
+            if healthy_idle is not None:
+                return healthy_idle
+
+            def _target_is_below_reserve(target: CrossReviewerTarget) -> bool:
+                model_val = (
+                    target.env.get("MASO_MODEL")
+                    or target.env.get("CODEX_MODEL")
+                    or target.env.get("CURSOR_MODEL")
+                    or target.env.get("CLAUDE_MODEL")
+                    or target.env.get("ANTIGRAVITY_MODEL")
+                )
+                return is_candidate_below_reserve(
+                    CrossReviewCandidate(
+                        provider=target.agent_type.value,
+                        model=model_val,
+                        env=dict(target.env) or None,
+                    ),
+                    quota_map,
+                    prio_settings.quota_reserve_percent,
+                )
+
+            healthy_targets = [t for t in cross_targets if not _target_is_below_reserve(t)]
+            below_reserve_targets = [t for t in cross_targets if _target_is_below_reserve(t)]
+
+            spawn_errors: list[str] = []
+
+            async def _try_spawn_targets(
+                targets_to_try: list[CrossReviewerTarget],
+            ) -> ManagedSession | None:
+                for candidate_target in targets_to_try:
+                    try:
+                        return await self.ensure_workspace_agent(
+                            workspace.id,
+                            EnsureWorkspaceAgentRequest(
+                                agent_type=candidate_target.agent_type,
+                                session_kind=candidate_target.session_kind,
+                                env=dict(candidate_target.env),
+                                title=f"{workspace.name} Temporary Reviewer",
+                                role=WorkspaceSessionRole.REVIEWER,
+                                reuse_existing=False,
+                                cwd=placement["cwd"],
+                                target=placement["target"],
+                                remote_profile_id=placement["remote_profile_id"],
+                                remote_cwd=placement["remote_cwd"],
+                                remote_reconnect=None,
+                                ephemeral=True,
+                                caller_owned_ephemeral=False,
+                                env_preset=None,
+                            ),
+                        )
+                    except Exception as exc:
+                        spawn_errors.append(f"{candidate_target.agent_type.value}: {exc}")
+                        logger.warning(
+                            "Failed to spawn heterogeneous cross-reviewer (%s) for task_id=%s; "
+                            "trying next heterogeneous candidate",
+                            candidate_target.agent_type.value,
+                            task.id,
+                            exc_info=True,
+                        )
+                return None
+
+            spawned_healthy = await _try_spawn_targets(healthy_targets)
+            if spawned_healthy is not None:
+                return spawned_healthy
+
+            any_idle = self._first_available_reviewer(
+                workspace.id,
+                target=placement["target"],
+                cwd=placement["cwd"],
+                remote_profile_id=placement["remote_profile_id"],
+                remote_cwd=placement["remote_cwd"],
+                session_kind=expected_kind,
+                worker_agent_type=worker_agent_type,
+                worker_env=worker_env,
+                default_maso_model=default_maso_model,
+                require_heterogeneous=True,
+                quota_by_provider=dict(quota_map),
+                quota_reserve_percent=prio_settings.quota_reserve_percent,
+                exclude_below_reserve=False,
+            )
+            if any_idle is not None:
+                return any_idle
+
+            spawned_below_reserve = await _try_spawn_targets(below_reserve_targets)
+            if spawned_below_reserve is not None:
+                return spawned_below_reserve
+
+            detail = (
+                "; ".join(spawn_errors)
+                if spawn_errors
+                else "no eligible different-family reviewer provider/model is available"
+            )
+            raise CrossReviewerUnavailableError(
+                f"No heterogeneous reviewer available for task {task.id} "
+                f"(worker={worker_agent_type.value}): {detail}"
+            )
 
         reviewer = self._first_available_reviewer(
             workspace.id,
@@ -174,60 +373,12 @@ class _ReviewMixin(_WorkspaceManagerBase):
             remote_profile_id=placement["remote_profile_id"],
             remote_cwd=placement["remote_cwd"],
             session_kind=expected_kind,
-            worker_agent_type=worker_agent_type if is_local_chat else None,
-            worker_env=worker_env,
-            default_maso_model=default_maso_model,
-            require_heterogeneous=False,
         )
         if reviewer:
             return reviewer
 
-        if is_local_chat and cross_target is not None:
-            try:
-                return await self.ensure_workspace_agent(
-                    workspace.id,
-                    EnsureWorkspaceAgentRequest(
-                        agent_type=cross_target.agent_type,
-                        session_kind=cross_target.session_kind,
-                        env=dict(cross_target.env),
-                        title=f"{workspace.name} Temporary Reviewer",
-                        role=WorkspaceSessionRole.REVIEWER,
-                        reuse_existing=False,
-                        cwd=placement["cwd"],
-                        target=placement["target"],
-                        remote_profile_id=placement["remote_profile_id"],
-                        remote_cwd=placement["remote_cwd"],
-                        remote_reconnect=None,
-                        ephemeral=True,
-                        caller_owned_ephemeral=False,
-                        env_preset=None,
-                    ),
-                )
-            except Exception:
-                logger.warning(
-                    "Failed to spawn heterogeneous cross-reviewer for task_id=%s; "
-                    "falling back to clean-context same-model reviewer",
-                    task.id,
-                    exc_info=True,
-                )
-                fallback_idle = self._first_available_reviewer(
-                    workspace.id,
-                    target=placement["target"],
-                    cwd=placement["cwd"],
-                    remote_profile_id=placement["remote_profile_id"],
-                    remote_cwd=placement["remote_cwd"],
-                    session_kind=expected_kind,
-                )
-                if fallback_idle is not None:
-                    return fallback_idle
-
-        # Inherit the worker's env preset so an auto-created reviewer launches
-        # with the same (working) provider env as the session that produced the
-        # task. Without this the reviewer starts on the default env, which for
-        # preset-only credentials (e.g. a custom ANTHROPIC_BASE_URL/API key)
-        # fails at 401 and can never file a review. A worker with no preset
-        # yields None, which correctly keeps the reviewer on the default env;
-        # reused reviewers (_first_available_reviewer above) are untouched.
+        # Inherit the worker's env preset on Terminal / Remote fallback so an
+        # auto-created terminal reviewer launches with working credentials.
         worker = self.sessions.get(task.session_id) if task.session_id else None
         worker_env_preset = worker.env_preset if worker is not None else None
         fallback_session_env = (

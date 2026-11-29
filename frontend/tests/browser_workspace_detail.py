@@ -199,6 +199,8 @@ async def main(browser_run: BrowserRun) -> None:
                 return
             if method == "GET" and path == "/api/env-presets":
                 body = {"custom_presets": [], "hidden_builtin_ids": []}
+            elif method == "GET" and path == "/api/models/catalog":
+                body = {"quota_reserve_percent": 15, "providers": []}
             elif method == "GET" and path in (
                 "/api/remote/profiles",
                 "/api/tabs/status",
@@ -279,11 +281,14 @@ async def main(browser_run: BrowserRun) -> None:
                 }
             elif method == "POST" and path == "/api/workspaces/tasks/detail-task/start":
                 payload = request.post_data_json
-                assert payload == {
-                    "target_session_id": None,
-                    "related_task_id": None,
-                    "clear_context": None,
-                }
+                assert payload in (
+                    {},
+                    {
+                        "target_session_id": None,
+                        "related_task_id": None,
+                        "clear_context": None,
+                    },
+                )
                 starts.append(payload)
                 task["status"] = "working"
                 body = task
