@@ -372,27 +372,32 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
     )
 
 
-def _turn_local_date(
-    turn: _TurnUsageRecord, meta: Dict[str, Any], target_tz: tzinfo, fallback_date: date
-) -> date:
-    for raw_ts in (turn.created_at, meta.get("created_at")):
-        dt = _parse_iso_dt(str(raw_ts) if raw_ts else None)
-        if dt is not None:
-            return dt.astimezone(target_tz).date()
-    return fallback_date
+def _turn_local_date(turn: _TurnUsageRecord, target_tz: tzinfo) -> Optional[date]:
+    dt = _parse_iso_dt(turn.created_at)
+    return dt.astimezone(target_tz).date() if dt is not None else None
 
 
 def _session_backfill_date(
-    turns: List[_TurnUsageRecord], meta: Dict[str, Any], target_tz: tzinfo, fallback_date: date
-) -> date:
+    maso_tot_dict: Dict[str, Any],
+    turns: List[_TurnUsageRecord],
+    target_tz: tzinfo,
+) -> Optional[date]:
+    """Return a date for MASO session backfill only when explicitly timestamped on a 0-turn session.
+
+    Cumulative MASO ``/api/token-usage`` ``by_session`` counters are lifetime lump sums without
+    per-turn or per-day timestamps. When a session has recorded turns (or no explicit single-day
+    timestamp on the MASO reading itself), the residual delta is unallocated (``None``) so adding
+    a new metered turn today never migrates historical lump-sum backfill into Today or daily buckets.
+    """
     if turns:
-        dt = _parse_iso_dt(turns[-1].created_at)
-        if dt is not None:
-            return dt.astimezone(target_tz).date()
-    dt_meta = _parse_iso_dt(str(meta.get("created_at")) if meta.get("created_at") else None)
-    if dt_meta is not None:
-        return dt_meta.astimezone(target_tz).date()
-    return fallback_date
+        return None
+    for ts_key in ("date", "day", "timestamp", "updated_at"):
+        raw_ts = maso_tot_dict.get(ts_key)
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            dt = _parse_iso_dt(raw_ts)
+            if dt is not None:
+                return dt.astimezone(target_tz).date()
+    return None
 
 
 def _task_end_dt(

@@ -218,18 +218,89 @@ test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend 
   })
 
   try {
+    let activeEl = null
+    const rootDoc = {
+      get activeElement() {
+        return activeEl
+      },
+      set activeElement(v) {
+        activeEl = v
+      },
+    }
     const createNode = tag => ({
       tag,
+      tagName: String(tag).toUpperCase(),
       props: {},
       children: [],
       parent: null,
       text: '',
-      focus() {},
-      closest() { return null },
-      querySelectorAll() { return [] },
+      focus() {
+        activeEl = vue.toRaw(this)
+      },
+      hasAttribute(attr) {
+        return Boolean(this.props?.[attr] !== undefined && this.props?.[attr] !== false)
+      },
+      getAttribute(attr) {
+        const val = this.props?.[attr]
+        return val === undefined || val === null ? null : String(val)
+      },
+      contains(target) {
+        let cur = target
+        while (cur) {
+          if (cur === this) return true
+          cur = cur.parent
+        }
+        return false
+      },
+      closest(selector) {
+        if (selector === 'details:not([open])') {
+          let cur = this
+          while (cur) {
+            if (cur.tag === 'details' && !cur.props?.open) return cur
+            cur = cur.parent
+          }
+        }
+        return null
+      },
+      querySelector(selector) {
+        if (selector === 'summary') {
+          let found = null
+          const search = node => {
+            for (const ch of node.children || []) {
+              if (ch.tag === 'summary') {
+                found = ch
+                return
+              }
+              search(ch)
+              if (found) return
+            }
+          }
+          search(this)
+          return found
+        }
+        return null
+      },
+      querySelectorAll() {
+        const results = []
+        const visit = node => {
+          for (const ch of node.children || []) {
+            if (
+              (ch.tag === 'button' && !ch.props?.disabled) ||
+              (ch.tag === 'input' && !ch.props?.disabled) ||
+              ch.tag === 'summary' ||
+              (ch.props?.tabindex !== undefined && String(ch.props?.tabindex) !== '-1')
+            ) {
+              results.push(ch)
+            }
+            visit(ch)
+          }
+        }
+        visit(this)
+        return results
+      },
       addEventListener() {},
       removeEventListener() {},
-      getRootNode() { return globalThis.document ?? { activeElement: null } },
+      getRootNode() { return rootDoc },
     })
     const renderer = vue.createRenderer({
       createElement: tag => createNode(tag),
@@ -262,7 +333,8 @@ test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend 
         else el.props[key] = next
       },
       insertStaticContent: (content, parent) => {
-        const node = createNode('#static')
+        const node = createNode(content.includes('<summary') ? 'summary' : '#static')
+        node.parent = parent
         node.text = content
         parent.children.push(node)
         return [node, node]
@@ -316,6 +388,64 @@ test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend 
     btnAll.props.onClick()
     await flush()
     assert.equal(textOf(kpiTotal).trim(), '14.8B')
+
+    // Verify focus trap includes native <summary> elements in By Chat / By Task
+    // so pressing Tab on Filter does NOT prematurely wrap to Refresh
+    const backdrop = walk(root, n => n.props?.class === 'token-usage-backdrop')[0]
+    const dialog = walk(root, n => n.props?.class === 'token-usage-modal')[0]
+    const filterInput = walk(dialog, n => n.props?.class === 'token-usage-filter')[0]
+    const summaries = walk(dialog, n => n.tag === 'summary')
+    assert.ok(backdrop, 'Modal backdrop exists')
+    assert.ok(filterInput, 'Filter input exists')
+    assert.ok(summaries.length >= 1, 'Chat <summary> row exists')
+
+    const invokeTabKeydown = eventObj => {
+      const kd = backdrop.props.onKeydown
+      const fn = Array.isArray(kd) ? kd[kd.length - 1] : kd
+      if (typeof fn === 'function') {
+        fn(eventObj)
+      } else {
+        throw new Error('Missing onKeydown handler on backdrop')
+      }
+    }
+
+    // When activeElement is filterInput, pressing Tab must NOT be prevented by trapFocus
+    filterInput.focus()
+    let preventedFromFilter = false
+    invokeTabKeydown({
+      key: 'Tab',
+      shiftKey: false,
+      defaultPrevented: false,
+      preventDefault() { preventedFromFilter = true },
+      stopPropagation() {},
+    })
+    assert.equal(preventedFromFilter, false, 'Tab on Filter input must not wrap prematurely')
+
+    // When activeElement is the last <summary>, pressing Tab wraps to the first button (Refresh)
+    const lastSummary = summaries[summaries.length - 1]
+    lastSummary.focus()
+    let preventedOnLastSummary = false
+    invokeTabKeydown({
+      key: 'Tab',
+      shiftKey: false,
+      defaultPrevented: false,
+      preventDefault() { preventedOnLastSummary = true },
+      stopPropagation() {},
+    })
+    assert.equal(preventedOnLastSummary, true, 'Tab on last summary wraps to first control')
+    assert.equal(activeEl?.tag, 'button')
+
+    // And Shift+Tab on the first button wraps back to the last <summary>
+    let preventedOnFirstButton = false
+    invokeTabKeydown({
+      key: 'Tab',
+      shiftKey: true,
+      defaultPrevented: false,
+      preventDefault() { preventedOnFirstButton = true },
+      stopPropagation() {},
+    })
+    assert.equal(preventedOnFirstButton, true, 'Shift+Tab on first control wraps to last summary')
+    assert.equal(activeEl, lastSummary)
 
     app.unmount()
   } finally {

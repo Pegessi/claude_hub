@@ -479,7 +479,7 @@ def _compute_window_snapshot_sync(
     today_date: date,
     session_meta: Dict[str, Dict[str, Any]],
     streams_by_session: Dict[str, _StreamUsageData],
-    maso_backfill_by_sid: Dict[str, Tuple[_CountersAccum, str, date, bool]],
+    maso_backfill_by_sid: Dict[str, Tuple[_CountersAccum, str, Optional[date], bool]],
     subagents_by_parent_tab: Dict[str, List[Dict[str, Any]]],
     ws_states: Dict[str, Dict[str, Any]],
     tabs_ws_names: Dict[str, str],
@@ -490,7 +490,9 @@ def _compute_window_snapshot_sync(
     _opt_s = lambda v: str(v) if v else None
     is_bounded = start_date is not None and end_date is not None
 
-    def _in_date_window(d: date) -> bool:
+    def _in_date_window(d: Optional[date]) -> bool:
+        if d is None:
+            return False
         if start_date is not None and d < start_date:
             return False
         if end_date is not None and d > end_date:
@@ -508,11 +510,7 @@ def _compute_window_snapshot_sync(
         )
         raw_turns = list(stream_data.turns) if stream_data else []
         turns = (
-            [
-                tr
-                for tr in raw_turns
-                if _in_date_window(_turn_local_date(tr, meta, target_tz, today_date))
-            ]
+            [tr for tr in raw_turns if _in_date_window(_turn_local_date(tr, target_tz))]
             if is_bounded
             else raw_turns
         )
@@ -700,7 +698,9 @@ def _compute_window_snapshot_sync(
             if collect_daily_map is not None:
                 default_mod = comp.effective_model
                 for tr in comp.turns:
-                    d_key = _turn_local_date(tr, meta, target_tz, today_date)
+                    d_key = _turn_local_date(tr, target_tz)
+                    if d_key is None:
+                        continue
                     dbuck = collect_daily_map.setdefault(d_key, _DailyBucketAccum(d_key))
                     dbuck.turns += 1
                     dbuck.chat_ids.add(meta["chat_id"])
@@ -731,27 +731,28 @@ def _compute_window_snapshot_sync(
                         dbuck.unmetered_turns += 1
                 if sid in maso_backfill_by_sid:
                     delta_acc, eff_m, bf_date, had_zero_recorded = maso_backfill_by_sid[sid]
-                    dbuck = collect_daily_map.setdefault(bf_date, _DailyBucketAccum(bf_date))
-                    dbuck.chat_ids.add(meta["chat_id"])
-                    if had_zero_recorded:
-                        dbuck.turns += 1
-                        dbuck.metered_turns += 1
-                    if is_child_session:
-                        dbuck.child_usage.add_accum(delta_acc)
-                    else:
-                        dbuck.main_usage.add_accum(delta_acc)
-                    dmb = dbuck.model_buckets.setdefault(
-                        (provider, eff_m), _ModelBucket(eff_m, provider)
-                    )
-                    if is_child_session:
-                        dmb.add(
-                            _CountersAccum(),
-                            delta_acc,
-                            is_turn=had_zero_recorded,
-                            child_call_count=1,
+                    if bf_date is not None:
+                        dbuck = collect_daily_map.setdefault(bf_date, _DailyBucketAccum(bf_date))
+                        dbuck.chat_ids.add(meta["chat_id"])
+                        if had_zero_recorded:
+                            dbuck.turns += 1
+                            dbuck.metered_turns += 1
+                        if is_child_session:
+                            dbuck.child_usage.add_accum(delta_acc)
+                        else:
+                            dbuck.main_usage.add_accum(delta_acc)
+                        dmb = dbuck.model_buckets.setdefault(
+                            (provider, eff_m), _ModelBucket(eff_m, provider)
                         )
-                    else:
-                        dmb.add(delta_acc, _CountersAccum(), is_turn=had_zero_recorded)
+                        if is_child_session:
+                            dmb.add(
+                                _CountersAccum(),
+                                delta_acc,
+                                is_turn=had_zero_recorded,
+                                child_call_count=1,
+                            )
+                        else:
+                            dmb.add(delta_acc, _CountersAccum(), is_turn=had_zero_recorded)
 
         chat_children: List[_tu.ChildAgentUsageItem] = list(comp.native_children)
         chat_models: Dict[Tuple[str, str], _ModelBucket] = {}
@@ -920,7 +921,9 @@ def _compute_window_snapshot_sync(
                     mb = task_models.setdefault((prov, eff_m), _ModelBucket(eff_m, prov))
                     mb.turns += t_cnt
                     if target_sid in maso_backfill_by_sid:
-                        matched_task_dates.add(maso_backfill_by_sid[target_sid][2])
+                        bf_d = maso_backfill_by_sid[target_sid][2]
+                        if bf_d is not None:
+                            matched_task_dates.add(bf_d)
                     if role == "reviewer":
                         for a in (reviewer_accum, child_accum, mb.child_usage):
                             a.add_accum(comp.main_usage)
@@ -946,7 +949,9 @@ def _compute_window_snapshot_sync(
                 rev_turns_cnt = rev_metered_cnt = 0
                 for tr in matched_turns:
                     task_turns += 1
-                    matched_task_dates.add(_turn_local_date(tr, comp.meta, target_tz, today_date))
+                    tr_d = _turn_local_date(tr, target_tz)
+                    if tr_d is not None:
+                        matched_task_dates.add(tr_d)
                     if not tr.metered:
                         task_unmetered += 1
                         rev_turns_cnt += 1 if role == "reviewer" else 0
@@ -1280,7 +1285,7 @@ def _build_token_usage_response_sync(
             session_meta[sid] = _smeta(a1, a2)
 
     # Precompute full-session MASO backfill delta once against all recorded turns
-    maso_backfill_by_sid: Dict[str, Tuple[_CountersAccum, str, date, bool]] = {}
+    maso_backfill_by_sid: Dict[str, Tuple[_CountersAccum, str, Optional[date], bool]] = {}
     for sid, meta in session_meta.items():
         agent_sid = meta.get("agent_session_id")
         if (
@@ -1311,7 +1316,7 @@ def _build_token_usage_response_sync(
                     or maso_session_models.get(agent_sid)
                     or str(maso_tot_dict.get("model") or "maso (session total)")
                 )
-                bf_date = _session_backfill_date(raw_turns, meta, target_tz, resolved_today)
+                bf_date = _session_backfill_date(maso_tot_dict, raw_turns, target_tz)
                 maso_backfill_by_sid[sid] = (
                     delta_acc,
                     resolved_mod,

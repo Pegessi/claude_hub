@@ -1689,3 +1689,156 @@ async def test_daily_time_series_and_time_range_filtering_today_7d_30d_all(
     assert res_7d.by_task[0].task_id == "task-recent-7d"
     # Old archive chat (45d ago) must not appear in 7d by_chat
     assert {c.chat_id for c in res_7d.by_chat} == {"tab-daily-chat", "tab-worker-daily"}
+
+
+@pytest.mark.asyncio
+async def test_maso_cumulative_backfill_does_not_migrate_to_today_or_daily_buckets_on_new_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test: when a MASO session has historical un-timestamped cumulative backfill
+    in MASO /api/token-usage and receives a new metered turn today, the historical backfill
+    must remain in 'all' without migrating into 'today', bounded windows ('7d', '30d'), or
+    daily_series buckets."""
+    import importlib
+
+    import httpx
+
+    runtime_home = tmp_path / "runtime_maso_crossday"
+    state_root = runtime_home / "workspaces"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    monkeypatch.setattr(
+        "claude_hub.services.token_usage.local_maso_candidates",
+        lambda: ["http://127.0.0.1:18999"],
+    )
+
+    class _FakeMasoCrossDayClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeMasoCrossDayClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def get(self, url: str) -> httpx.Response:
+            if url.endswith("/api/token-usage"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "by_session": {
+                            # Cumulative lifetime total: 50,000 effective (40,000 uncached + 10,000 output)
+                            # Recorded turns below sum to 3,000 (2,000 10d ago + 1,000 today),
+                            # leaving 47,000 of un-timestamped historical backfill.
+                            "maso-crossday-sid": {
+                                "prompt_tokens": 100000,
+                                "cached_tokens": 60000,
+                                "completion_tokens": 10000,
+                                "total_tokens": 50000,
+                            }
+                        }
+                    },
+                )
+            if url.endswith("/api/sessions"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "sessions": [{"session_id": "maso-crossday-sid", "model": "maso:kimi-k2.5"}]
+                    },
+                )
+            return httpx.Response(404)
+
+    monkeypatch.setattr(
+        "claude_hub.services.token_usage.httpx.AsyncClient", _FakeMasoCrossDayClient
+    )
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-maso-crossday",
+                    "name": "Cross-Day MASO Session",
+                    "agent_type": "maso",
+                    "session_kind": "chat",
+                    "agent_session_id": "maso-crossday-sid",
+                    "created_at": "2026-10-01T00:00:00Z",
+                }
+            ]
+        },
+    )
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+
+    maso_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-maso-crossday")
+    # 1. Recorded turn 10 days ago (2026-11-19 UTC -> in 30d and all, NOT in 7d or today): 2,000 effective
+    await maso_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-maso-crossday",
+            tab_id="tab-maso-crossday",
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-10d-ago",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 4000,
+                    "cached": 2500,
+                    "output": 500,
+                    "total": 2000,
+                    "source": "maso",
+                    "model": "maso:kimi-k2.5",
+                },
+            },
+            created_at=datetime(2026, 11, 19, 10, 0, tzinfo=timezone.utc),
+        )
+    )
+    # 2. New metered turn today (2026-11-29 UTC): 1,000 effective
+    await maso_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-maso-crossday",
+            tab_id="tab-maso-crossday",
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-today",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 2000,
+                    "cached": 1200,
+                    "output": 200,
+                    "total": 1000,
+                    "source": "maso",
+                    "model": "maso:kimi-k2.5",
+                },
+            },
+            created_at=datetime(2026, 11, 29, 8, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+
+    # All-time totals preserve the full 50,000 cumulative MASO total (3,000 metered + 47,000 backfill)
+    assert res.windows["all"].totals.total == 50000
+    assert res.totals.total == 50000
+
+    # Today and bounded windows MUST NOT absorb the 47,000 un-timestamped historical backfill!
+    assert res.today_totals.total == 1000
+    assert res.windows["today"].totals.total == 1000
+    assert res.windows["7d"].totals.total == 1000
+    assert res.windows["30d"].totals.total == 3000
+
+    # Daily trend buckets only reflect dated turns (1,000 on 2026-11-29, 2,000 on 2026-11-19)
+    today_bucket = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-29")
+    assert today_bucket.usage.total == 1000
+    assert sum(pt.usage.total for pt in res.windows["7d"].daily_series) == 1000
+    assert sum(pt.usage.total for pt in res.windows["30d"].daily_series) == 3000
+    assert sum(pt.usage.total for pt in res.windows["all"].daily_series) == 3000
