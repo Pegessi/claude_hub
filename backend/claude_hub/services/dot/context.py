@@ -35,7 +35,9 @@ from .store import DEFAULT_NAME, Card, resolve_dot_home, utc_now
 logger = logging.getLogger(__name__)
 
 SESSION_PACK_CHARS = 12000
+SESSION_PACK_MAX_BYTES = 12000
 TURN_PACK_CHARS = 5000
+TURN_PACK_MAX_BYTES = 5500
 TURN_PACK_DIFF_MAX_AGE = timedelta(minutes=30)
 TURN_PACK_DIFF_MAX_TURNS = 12
 _LESSONS_CHARS = 1800
@@ -49,6 +51,8 @@ _LINE_CHARS = 240
 _WORKER_ALWAYS_CHARS = 1200
 _WORKER_CONTEXTUAL_CHARS = 600
 _WORKER_PREF_TOTAL_CHARS = 1800
+_WORKER_PREF_MAX_BYTES = 1900
+_SNAPSHOT_OMITTED = object()
 
 
 def _clip(text: str, limit: int = _LINE_CHARS) -> str:
@@ -91,16 +95,27 @@ def _card_line(card: Card) -> str:
     return f"- [{_clip(card.id, 120)}] {_clip(card.title, 120)}{summary}"
 
 
-def _take_lines(lines: Iterable[str], budget: int, *, newest_last: bool = False) -> list[str]:
-    """Lines from the front that fit ``budget``; from the back when the newest are last."""
+def _take_lines(
+    lines: Iterable[str],
+    budget: int,
+    *,
+    newest_last: bool = False,
+    byte_budget: Optional[int] = None,
+) -> list[str]:
+    """Lines from the front that fit ``budget`` (and optional UTF-8 ``byte_budget``); from the back when the newest are last."""
     ordered = list(lines)
     taken: list[str] = []
     used = 0
+    used_bytes = 0
     for line in reversed(ordered) if newest_last else ordered:
+        line_bytes = len(line.encode("utf-8"))
         if used + len(line) + 1 > budget:
+            break
+        if byte_budget is not None and used_bytes + line_bytes + 1 > byte_budget:
             break
         taken.append(line)
         used += len(line) + 1
+        used_bytes += line_bytes + 1
     return taken[::-1] if newest_last else taken
 
 
@@ -138,6 +153,7 @@ def _assemble_session_pack(
     """Assemble the session pack by whole lines and record any sections that were cut."""
     store = _coerce_store(store_or_home)
     budget = SESSION_PACK_CHARS
+    byte_budget = SESSION_PACK_MAX_BYTES
     parts: list[str] = []
     cuts: list[str] = []
 
@@ -158,7 +174,11 @@ def _assemble_session_pack(
             continue
         lines = raw_block.splitlines()
         sep = 2 if parts else 0
-        kept = _take_lines(lines, max(budget - sep, 0))
+        kept = _take_lines(
+            lines,
+            max(budget - sep, 0),
+            byte_budget=max(byte_budget - sep, 0),
+        )
         if len(kept) < len(lines) and section_name not in cuts:
             cuts.append(section_name)
         if not kept:
@@ -166,6 +186,7 @@ def _assemble_session_pack(
         rendered = "\n".join(kept)
         parts.append(rendered)
         budget -= sep + len(rendered)
+        byte_budget -= sep + len(rendered.encode("utf-8"))
 
     rules = session_rules(store.list_lessons(), utc_now())
     lesson_lines = [f"- {_clip(rule.get('rule', ''))} [{rule.get('id')}]" for rule in rules]
@@ -205,7 +226,8 @@ def _assemble_session_pack(
             continue
         sep = 2 if parts else 0
         line_budget = min(section_cap, max(budget - sep - len(title), 0))
-        kept = _take_lines(lines, line_budget)
+        line_byte_budget = max(byte_budget - sep - len(title.encode("utf-8")), 0)
+        kept = _take_lines(lines, line_budget, byte_budget=line_byte_budget)
         if len(kept) < len(lines) and section_name not in cuts:
             cuts.append(section_name)
         if not kept:
@@ -213,6 +235,7 @@ def _assemble_session_pack(
         block = title + "\n" + "\n".join(kept)
         parts.append(block)
         budget -= sep + len(block)
+        byte_budget -= sep + len(block.encode("utf-8"))
 
     return "\n\n".join(parts), cuts
 
@@ -653,7 +676,7 @@ def build_turn_pack(
     wake: bool = True,
     reach: str = "",
     exclude_event_ids: Optional[set[str]] = None,
-    previous_snapshot: Optional[dict[str, Any]] = None,
+    previous_snapshot: Any = _SNAPSHOT_OMITTED,
     obligations: Optional[Any] = None,
     force_baseline: bool = False,
 ) -> TurnPack:
@@ -666,18 +689,23 @@ def build_turn_pack(
     when the previous turn is older than ``TURN_PACK_DIFF_MAX_AGE``.
     """
     moment = (now or datetime.now()).astimezone()
-    resolved_prev = previous_snapshot
-    if resolved_prev is None and not first_turn and session_turn > 1:
-        cached_snap = getattr(store, "_turn_pack_snapshot", None)
-        if isinstance(cached_snap, dict):
-            resolved_prev = cached_snap
-        elif store.home.exists() and (store.home / "state.json").exists():
-            try:
-                state_snap = store._read_json("state.json", {}).get("turn_pack_snapshot")
-                if isinstance(state_snap, dict):
-                    resolved_prev = state_snap
-            except Exception:
-                resolved_prev = None
+    if previous_snapshot is _SNAPSHOT_OMITTED:
+        resolved_prev: Optional[dict[str, Any]] = None
+        if not first_turn and session_turn > 1:
+            cached_snap = getattr(store, "_turn_pack_snapshot", None)
+            if isinstance(cached_snap, dict):
+                resolved_prev = cached_snap
+            elif store.home.exists() and (store.home / "state.json").exists():
+                try:
+                    state_snap = store._read_json("state.json", {}).get("turn_pack_snapshot")
+                    if isinstance(state_snap, dict):
+                        resolved_prev = state_snap
+                except Exception:
+                    resolved_prev = None
+    elif isinstance(previous_snapshot, dict):
+        resolved_prev = previous_snapshot
+    else:
+        resolved_prev = None
 
     is_incremental = _should_use_incremental_diff(
         resolved_prev,
@@ -782,17 +810,20 @@ def build_turn_pack(
             section_specs.append(("recent", _RECENT_TITLE, recent_entries))
 
     budget = TURN_PACK_CHARS - len(header)
+    byte_budget = TURN_PACK_MAX_BYTES - len(header.encode("utf-8"))
     blocks = [header]
     shown_events = 0
     kept_by_section: dict[str, list[tuple[str, str, Any]]] = {}
 
     for sec_key, title, entries in section_specs:
         raw_lines = [entry[0] for entry in entries]
+        title_bytes = len(title.encode("utf-8"))
         # The recent talk is oldest first: a cut keeps the latest exchanges.
         kept = _take_lines(
             raw_lines,
             max(budget - len(title) - 2, 0),
             newest_last=title == _RECENT_TITLE,
+            byte_budget=max(byte_budget - title_bytes - 2, 0),
         )
         if not kept:
             continue
@@ -804,6 +835,7 @@ def build_turn_pack(
         block = title + "\n" + "\n".join(kept)
         blocks.append(block)
         budget -= len(block) + 2
+        byte_budget -= len(block.encode("utf-8")) + 2
 
     injected_focus = _resolve_injected_items(
         curr_focus,
@@ -995,7 +1027,12 @@ def recall_worker_preferences(
 
     if not lines:
         return ""
-    kept = _take_lines(lines, total_body_budget)
+    header_bytes = len(header.encode("utf-8"))
+    kept = _take_lines(
+        lines,
+        total_body_budget,
+        byte_budget=max(_WORKER_PREF_MAX_BYTES - header_bytes - 4, 0),
+    )
     if not kept:
         return ""
     return header + "\n" + "\n".join(kept) + "\n\n"

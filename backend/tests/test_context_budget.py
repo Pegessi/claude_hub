@@ -38,11 +38,14 @@ from claude_hub.services.agent_stream.providers.guidance import (
 )
 from claude_hub.services.dot import Card, DotService, DotStore
 from claude_hub.services.dot.context import (
+    _WORKER_PREF_MAX_BYTES,
     _WORKER_PREF_TOTAL_CHARS,
     SESSION_PACK_CHARS,
+    SESSION_PACK_MAX_BYTES,
     TURN_PACK_CHARS,
     TURN_PACK_DIFF_MAX_AGE,
     TURN_PACK_DIFF_MAX_TURNS,
+    TURN_PACK_MAX_BYTES,
     build_session_pack,
     build_turn_pack,
     recall_worker_preferences,
@@ -215,7 +218,35 @@ def test_dot_session_pack_and_static_prompt_byte_budgets(tmp_path: Path) -> None
         )
     crowded_pack = build_session_pack(store)
     assert len(crowded_pack) <= SESSION_PACK_CHARS
+    assert utf8_byte_len(crowded_pack) <= SESSION_PACK_MAX_BYTES
     assert utf8_byte_len(crowded_pack) <= int(budgets["dot_session_pack_max_bytes"])
+
+    # Heavy multi-byte Chinese fixture to verify UTF-8 byte cap enforcement
+    cjk_store = DotStore(tmp_path / "dot-cjk-session")
+    cjk_store.ensure()
+    cjk_store.role_path.write_text(
+        "# 角色定位\n" + ("保持专注、简洁、准确地协助用户推进工程与架构任务。\n" * 60),
+        encoding="utf-8",
+    )
+    for idx in range(25):
+        cjk_store.add_lesson(
+            f"在委派复杂任务 #{idx:02d} 时，必须附带可执行的验证命令与明确的边界约束。"
+            + ("检" * 60)
+        )
+        cjk_store.save_card(
+            Card(
+                id=f"u-cjk-pref-{idx:02d}",
+                kind="user",
+                title=f"长期工程偏好规范 #{idx:02d}：" + ("稳" * 40),
+                summary="输出需给出文件路径与行号证据，严禁冗余防御性代码：" + ("证" * 90),
+                importance=5,
+                scope="always",
+            )
+        )
+    cjk_session_pack = build_session_pack(cjk_store)
+    assert len(cjk_session_pack) <= SESSION_PACK_CHARS
+    assert utf8_byte_len(cjk_session_pack) <= SESSION_PACK_MAX_BYTES
+    assert utf8_byte_len(cjk_session_pack) <= int(budgets["dot_session_pack_max_bytes"])
 
 
 def test_worker_reviewer_and_cli_guidance_byte_budgets(tmp_path: Path) -> None:
@@ -266,7 +297,32 @@ def test_worker_reviewer_and_cli_guidance_byte_budgets(tmp_path: Path) -> None:
         store=store,
     )
     assert len(pref_block) <= _WORKER_PREF_TOTAL_CHARS
+    assert utf8_byte_len(pref_block) <= _WORKER_PREF_MAX_BYTES
     assert utf8_byte_len(pref_block) <= int(budgets["worker_preferences_max_bytes"])
+
+    # Multi-byte Chinese worker preferences fixture also respects worker_preferences_max_bytes
+    for idx in range(10):
+        store.save_card(
+            Card(
+                id=f"u-cjk-guard-{idx:02d}",
+                kind="user",
+                title=f"工程铁律 #{idx:02d}：" + ("严" * 40),
+                summary="所有功能分支必须在独立工作树中通过完整门禁检查：" + ("守" * 80),
+                scope="always",
+                shared_with_workers=True,
+                importance=5,
+            )
+        )
+    cjk_pref_block = recall_worker_preferences(
+        "ws-1",
+        "claude_hub",
+        "SQLite migration rule on storage.sqlite3",
+        writable=True,
+        store=store,
+    )
+    assert len(cjk_pref_block) <= _WORKER_PREF_TOTAL_CHARS
+    assert utf8_byte_len(cjk_pref_block) <= _WORKER_PREF_MAX_BYTES
+    assert utf8_byte_len(cjk_pref_block) <= int(budgets["worker_preferences_max_bytes"])
 
     # Worker and Blind Reviewer prompt builders
     wm = WorkspaceManager.__new__(WorkspaceManager)
@@ -550,6 +606,78 @@ def test_turn_pack_incremental_diff_and_multi_turn_savings(tmp_path: Path) -> No
     savings_ratio = 1.0 - (incremental_10_turns_bytes / full_10_turns_bytes)
     assert savings_ratio >= float(budgets["dot_turn_pack_min_multi_turn_savings_ratio"])
 
+    # Heavy multi-byte Chinese TurnPack fixture: enforce dot_turn_pack_max_bytes (5500 UTF-8 bytes)
+    cjk_store = DotStore(tmp_path / "dot-cjk-turn")
+    cjk_store.ensure()
+    for idx in range(7):
+        cjk_store.add_focus(
+            f"核心工程重点事项 #{idx:02d}：" + ("推进上下文增量构建与缓存命中率优化" * 4),
+            why="避免每轮重复注入相同状态列表导致上下文窗口膨胀：" + ("省" * 60),
+            priority=1,
+            steps=[
+                {"label": "梳理状态指纹算法与快照结构", "status": "done"},
+                {"label": "落地连续轮次增量差异渲染", "status": "active"},
+                {"label": "补齐多字节预算门禁单测", "status": "todo"},
+            ],
+            waiting_on="agent",
+        )
+    for idx in range(12):
+        cjk_store.upsert_work(
+            f"cjk-task-{idx:02d}",
+            workspace_id="ws-cjk",
+            title=f"子系统深度优化任务 #{idx:02d}："
+            + ("验证高密度中文长文本下字节上限裁剪与快照一致性" * 4),
+            status="working",
+            watched=True,
+        )
+        cjk_store.save_card(
+            Card(
+                id=f"k-cjk-mem-{idx:02d}",
+                kind="knowledge",
+                title=f"架构知识卡片 #{idx:02d}：" + ("上下文预算与增量协议说明" * 4),
+                summary="多字节字符在 UTF-8 下占 3 字节，必须同时受字符与字节双重预算约束："
+                + ("记" * 70),
+                body="详细说明：" + ("确保长中文段落不会突破单轮五千五百字节上限" * 6),
+                scope="contextual",
+            )
+        )
+        cjk_store.add_inbox("task_ready", f"任务通知 #{idx:02d}：" + ("评审已完成并等待确认" * 6))
+        cjk_store.append_journal(
+            "you", f"历史对话提问 #{idx:02d}：" + ("请检查当前进度与上下文预算状态" * 5)
+        )
+        cjk_store.append_journal(
+            "dot", f"历史对话回复 #{idx:02d}：" + ("已完成增量快照与字节门禁校验" * 5)
+        )
+    cjk_index = DotIndex(cjk_store)
+    cjk_obligations = {
+        "awaiting_acceptance": [
+            {
+                "task_id": f"cjk-obl-{idx:02d}",
+                "workspace_id": "ws-cjk",
+                "title": f"待验收高优先级任务 #{idx:02d}：" + ("核对多轮增量体积与回滚安全性" * 4),
+                "status": "review",
+                "reason": "awaiting_acceptance",
+            }
+            for idx in range(8)
+        ],
+        "needs_input": [],
+        "failed": [],
+        "focus_waiting_on_user": [],
+    }
+    cjk_pack = build_turn_pack(
+        cjk_store,
+        cjk_index,
+        "架构知识卡片 上下文预算 增量协议",
+        first_turn=True,
+        session_turn=1,
+        now=t0,
+        wake=True,
+        obligations=cjk_obligations,
+    )
+    assert len(cjk_pack.text) <= TURN_PACK_CHARS
+    assert utf8_byte_len(cjk_pack.text) <= TURN_PACK_MAX_BYTES
+    assert utf8_byte_len(cjk_pack.text) <= int(budgets["dot_turn_pack_max_bytes"])
+
 
 def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     tmp_path: Path,
@@ -579,14 +707,29 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     )
     assert p2.is_incremental
 
+    # Explicit previous_snapshot=None must force a clean baseline and NEVER fall back to cached/state snapshot
+    p_explicit_none = build_turn_pack(
+        store,
+        index,
+        "prompt cache",
+        first_turn=False,
+        session_turn=3,
+        now=t0 + timedelta(minutes=6),
+        wake=False,
+        previous_snapshot=None,
+    )
+    assert not p_explicit_none.is_incremental
+    assert "incremental diff (+/~/-)" not in p_explicit_none.text
+    assert f"- [{focus_ids['f1']}]" in p_explicit_none.text
+
     # 1. Time gap > TURN_PACK_DIFF_MAX_AGE automatically triggers full baseline
     p_after_gap = build_turn_pack(
         store,
         index,
         "prompt cache",
         first_turn=False,
-        session_turn=3,
-        now=t0 + TURN_PACK_DIFF_MAX_AGE + timedelta(minutes=6),
+        session_turn=4,
+        now=t0 + TURN_PACK_DIFF_MAX_AGE + timedelta(minutes=7),
         wake=False,
     )
     assert not p_after_gap.is_incremental
@@ -598,27 +741,80 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
         index,
         "prompt cache",
         first_turn=False,
-        session_turn=3 + TURN_PACK_DIFF_MAX_TURNS,
+        session_turn=4 + TURN_PACK_DIFF_MAX_TURNS,
         now=t0 + TURN_PACK_DIFF_MAX_AGE + timedelta(minutes=10),
         wake=False,
     )
     assert not p_span_refresh.is_incremental
 
-    # 3. DotService session rotation and yield/failed turn rollback
+    # 3. DotService session rotation, first-turn unconfirmed retry, crash recovery, and yield/failed turn rollback
     reset_turn_pack_snapshot(store)
     service = DotService(store)
-    store.update_state(tab_id="tab-dot-diff")
+    store.update_state(tab_id="tab-dot-diff", turn_pack_snapshot=None, sent_turns=None)
 
+    # 3a. First-turn unconfirmed retry: turn1 is prepared and associated, then cleared on rotation/launch failure
+    turn1_aborted = service.prepare_turn("prompt cache", None)
+    assert "incremental diff (+/~/-)" not in turn1_aborted.turn_pack
+    assert f"- [{focus_ids['f1']}]" in turn1_aborted.turn_pack
+    assert service.associate_conversation(
+        "conv-aborted-1",
+        prepared_generation=turn1_aborted.prepared_generation,
+        tab_id="tab-dot-diff",
+    )
+    assert service.clear_conversation_association(
+        "conv-aborted-1",
+        prepared_generation=turn1_aborted.prepared_generation,
+        tab_id="tab-dot-diff",
+    )
+    assert store.read_state().get("turn_pack_snapshot") is None
+
+    # Subsequent retry must still emit the full baseline, never an unchanged marker!
     turn1 = service.prepare_turn("prompt cache", None)
     assert "incremental diff (+/~/-)" not in turn1.turn_pack
+    assert f"- [{focus_ids['f1']}]" in turn1.turn_pack
+    assert "- (unchanged" not in turn1.turn_pack
     assert service.associate_conversation(
         "conv-diff-1",
         prepared_generation=turn1.prepared_generation,
         tab_id="tab-dot-diff",
     )
 
-    # Modify focus, prepare wake turn, then yield_turn() -> snapshot rolls back so next turn still sees the change!
+    # 3b. Crash recovery (`recover_interrupted_deliveries`) when turn 1 was prepared in `sent_turns` but never completed:
+    # must restore `prev_turn_pack_snapshot` (None for turn 1) so the next turn on `"conv-diff-1"` re-sends full bodies!
+    service.recover_interrupted_deliveries()
+    assert store.read_state().get("turn_pack_snapshot") is None
+    turn_after_crash = service.prepare_turn("prompt cache after crash", "conv-diff-1")
+    assert "incremental diff (+/~/-)" not in turn_after_crash.turn_pack
+    assert f"- [{focus_ids['f1']}]" in turn_after_crash.turn_pack
+    assert "- (unchanged" not in turn_after_crash.turn_pack
+    # Complete this turn normally so its baseline snapshot is committed
+    service._turn_ended(
+        None,
+        None,
+        service._utc_now().isoformat(),
+        failed=False,
+        cancelled=False,
+    )
+    assert isinstance(store.read_state().get("turn_pack_snapshot"), dict)
+
+    # 3c. Crash recovery mid-session: if turn N prepared a delta (`f3` updated) and crashed before `_turn_ended`,
+    # `recover_interrupted_deliveries()` rolls `turn_pack_snapshot` back to the prior committed snapshot!
     store.update_focus(focus_ids["f3"], title="Updated cache target >95%")
+    interrupted_delta = service.prepare_turn("mid-session turn before crash", "conv-diff-1")
+    assert f"~ [{focus_ids['f3']}]" in interrupted_delta.turn_pack
+    service.recover_interrupted_deliveries()
+    after_mid_crash = service.prepare_turn("retry after mid-session crash", "conv-diff-1")
+    assert f"~ [{focus_ids['f3']}]" in after_mid_crash.turn_pack
+    service._turn_ended(
+        None,
+        None,
+        service._utc_now().isoformat(),
+        failed=False,
+        cancelled=False,
+    )
+
+    # 3d. Modify focus again, prepare wake turn, then yield_turn() -> snapshot rolls back so next turn still sees the change!
+    store.update_focus(focus_ids["f3"], title="Updated cache target >97%")
     store.add_inbox("task_ready", "Task ready")
     wake_plan = service.prepare_turn(WAKE_MESSAGE, "conv-diff-1")
     assert f"~ [{focus_ids['f3']}]" in wake_plan.turn_pack
@@ -628,6 +824,13 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     # After yield_turn rollback, the next turn still reports f3 as `~` changed!
     user_after_yield = service.prepare_turn("status?", "conv-diff-1")
     assert f"~ [{focus_ids['f3']}]" in user_after_yield.turn_pack
+    service._turn_ended(
+        None,
+        None,
+        service._utc_now().isoformat(),
+        failed=False,
+        cancelled=False,
+    )
 
     # 4. Failed _turn_ended rolls back snapshot so retry turn still sees the delta
     store.update_focus(focus_ids["f5"], title="Updated attribution check")
