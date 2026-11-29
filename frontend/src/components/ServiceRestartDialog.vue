@@ -91,6 +91,7 @@ const continueChats = ref(true)
 let pending: PendingRestart | null = null
 let disposed = false
 const recoveryTimeoutMs = 300_000
+const recoveryPollIntervalMs = 300
 
 function savePending(value: PendingRestart | null) {
   pending = value
@@ -114,7 +115,7 @@ async function waitForRecovery() {
         serviceReturned = true
         if (current.operation?.continuation?.pending) {
           message.value = 'The service is back online. Continuing interrupted Chats…'
-          await new Promise(resolve => window.setTimeout(resolve, 1000))
+          await new Promise(resolve => window.setTimeout(resolve, recoveryPollIntervalMs))
           continue
         }
       }
@@ -127,7 +128,7 @@ async function waitForRecovery() {
     } catch {
       message.value = 'The connection is temporarily unavailable. Waiting for the service to return…'
     }
-    await new Promise(resolve => window.setTimeout(resolve, 1000))
+    await new Promise(resolve => window.setTimeout(resolve, recoveryPollIntervalMs))
   }
   if (!disposed) {
     if (serviceReturned) {

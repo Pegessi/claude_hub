@@ -226,6 +226,11 @@ async def wait_stream_events_for(
                 bindings.raise_structured_unavailable(session.id, manager)
             if manager.hard_failed(session.id):
                 bindings.raise_structured_unavailable(session.id, manager)
+            from ....services import service_restart as _sr_mod
+            from ... import agent_stream as _as_mod
+
+            if _as_mod._native_input_shutting_down or _sr_mod.is_restarting():
+                return AgentStreamEventPage(events=[], next_sequence=since, has_more=False)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 return AgentStreamEventPage(events=[], next_sequence=since, has_more=False)
@@ -381,6 +386,11 @@ async def stream_live_for(
                         {"message": bindings.structured_failure_message(session.id, manager)},
                     )
                     return
+                from ....services import service_restart as _sr_mod
+                from ... import agent_stream as _as_mod
+
+                if _as_mod._native_input_shutting_down or _sr_mod.is_restarting():
+                    return
                 try:
                     event: AgentStreamEvent = await asyncio.wait_for(
                         queue.get(), timeout=_SSE_HEALTH_POLL_S
@@ -388,6 +398,8 @@ async def stream_live_for(
                 except asyncio.TimeoutError:
                     if not session_exists():
                         yield bindings.sse("error", {"message": missing_message})
+                        return
+                    if _as_mod._native_input_shutting_down or _sr_mod.is_restarting():
                         return
                     if loop.time() - last_heartbeat >= _SSE_HEARTBEAT_S:
                         yield ": ping\n\n"

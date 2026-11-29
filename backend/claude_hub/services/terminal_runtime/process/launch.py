@@ -199,7 +199,7 @@ class ProcessLaunchMixin(ProcessHost):
             raise RuntimeError(error or f"tmux new-session failed with code {proc.returncode}")
         return True
 
-    async def start(self) -> None:
+    async def start(self, *, session_exists: Optional[bool] = None) -> None:
         """Start the ttyd process with tmux for session persistence."""
         if self.is_managed_chat:
             self.process = None
@@ -209,8 +209,9 @@ class ProcessLaunchMixin(ProcessHost):
             logger.warning(f"Process for tab {self.tab_id} already running")
             return
 
-        # Check if tmux session already exists
-        session_exists = await self._runtime._tmux_session_exists_async(self.tmux_session)
+        # Check if tmux session already exists when not pre-resolved by the caller.
+        if session_exists is None:
+            session_exists = await self._runtime._tmux_session_exists_async(self.tmux_session)
         if session_exists:
             logger.info(f"tmux session {self.tmux_session} exists, will reattach")
         else:

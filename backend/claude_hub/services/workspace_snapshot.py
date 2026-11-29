@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from typing import Any
 
@@ -55,14 +56,32 @@ def _next_step(task: WorkspaceTask, blockers: list[str]) -> str:
 
 
 def render_workspace_snapshot(
-    workspace: dict[str, Any], state_text: str, generated_at: datetime
+    workspace: dict[str, Any],
+    state_text: str,
+    generated_at: datetime,
+    *,
+    parsed_tasks: dict[str, WorkspaceTask] | None = None,
+    parsed_reports: dict[str, AgentReport] | None = None,
+    sessions_raw: list[dict[str, Any]] | None = None,
+    task_events_raw: list[dict[str, Any]] | None = None,
 ) -> str:
     """Project the committed SQLite workspace document, omitting all session secrets."""
-    payload = json.loads(state_text)
-    tasks = {item["id"]: WorkspaceTask.model_validate(item) for item in payload.get("tasks", [])}
+    payload: dict[str, Any] | None = None
+    if parsed_tasks is not None:
+        tasks = parsed_tasks
+    else:
+        payload = json.loads(state_text)
+        tasks = {
+            item["id"]: WorkspaceTask.model_validate(item) for item in payload.get("tasks", [])
+        }
     reports: dict[str, AgentReport] = {}
-    for item in payload.get("reports", []):
-        report = AgentReport.model_validate(item)
+    if parsed_reports is not None:
+        report_iter: Iterable[AgentReport] = parsed_reports.values()
+    else:
+        if payload is None:
+            payload = json.loads(state_text)
+        report_iter = (AgentReport.model_validate(item) for item in payload.get("reports", []))
+    for report in report_iter:
         if not report.task_id:
             continue
         previous = reports.get(report.task_id)
@@ -71,7 +90,18 @@ def render_workspace_snapshot(
             previous.id,
         ):
             reports[report.task_id] = report
-    sessions = payload.get("sessions", [])
+    if sessions_raw is not None:
+        sessions = sessions_raw
+    else:
+        if payload is None:
+            payload = json.loads(state_text)
+        sessions = payload.get("sessions", [])
+    if task_events_raw is not None:
+        task_events = task_events_raw
+    else:
+        if payload is None:
+            payload = json.loads(state_text)
+        task_events = payload.get("task_events") or []
     ordered_tasks = sorted(
         tasks.values(),
         key=lambda item: (_time_key(item.updated_at), item.id),
@@ -105,7 +135,7 @@ def render_workspace_snapshot(
         f"Default branch: {_excerpt(workspace.get('default_branch'), 100)}",
         f"Task counts: {json.dumps(dict(sorted(status_counts.items())))}",
         f"Tasks shown: {len(visible_tasks)}/{len(tasks)}; omitted: {len(tasks) - len(visible_tasks)} (active first, newest first)",
-        f"TaskMailbox latest sequence: {max((item.get('sequence', 0) for item in payload.get('task_events', [])), default=0)}",
+        f"TaskMailbox latest sequence: {max((item.get('sequence', 0) for item in task_events), default=0)}",
         "",
         "## Agents",
         f"Agents shown: {min(len(sessions), MAX_SNAPSHOT_SESSIONS)}/{len(sessions)}; omitted: {max(0, len(sessions) - MAX_SNAPSHOT_SESSIONS)}",

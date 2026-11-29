@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Awaitable, Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -44,20 +45,57 @@ class WebPositionReplay:
     def __init__(self, path: Path, *, guard: Callable[[], Any] | None = None) -> None:
         self.path = path
         self._guard = guard or nullcontext
+        self._lock = threading.RLock()
+        self._cached_state: dict[str, Any] | None = None
+
+    @contextmanager
+    def _state_guard(self) -> Any:
+        with self._guard(), self._lock:
+            yield
+
+    @staticmethod
+    def _clone_state(state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "version": state.get("version", 1),
+            "initialized": bool(state.get("initialized", False)),
+            "chats": dict(state.get("chats", {})),
+            "topics": {
+                tid: dict(topic) if isinstance(topic, dict) else topic
+                for tid, topic in state.get("topics", {}).items()
+            },
+        }
 
     def _load(self) -> dict[str, Any]:
-        try:
-            value = read_document(self.path)
-        except FileNotFoundError:
-            return {"version": 1, "initialized": False, "chats": {}, "topics": {}}
-        if not isinstance(value, dict) or value.get("version") != 1:
-            raise ValueError("invalid Feishu Web replay state")
-        if not isinstance(value.get("chats"), dict):
-            raise ValueError("invalid Feishu Web chat checkpoints")
-        if not isinstance(value.get("topics", {}), dict):
-            raise ValueError("invalid Feishu Web topic checkpoints")
-        value.setdefault("topics", {})
-        return value
+        with self._state_guard():
+            try:
+                value = read_document(self.path)
+            except FileNotFoundError:
+                self._cached_state = None
+                return {"version": 1, "initialized": False, "chats": {}, "topics": {}}
+            if not isinstance(value, dict) or value.get("version") != 1:
+                raise ValueError("invalid Feishu Web replay state")
+            if not isinstance(value.get("chats"), dict):
+                raise ValueError("invalid Feishu Web chat checkpoints")
+            if not isinstance(value.get("topics", {}), dict):
+                raise ValueError("invalid Feishu Web topic checkpoints")
+            value.setdefault("topics", {})
+            self._cached_state = self._clone_state(value)
+            return self._clone_state(self._cached_state)
+
+    def _load_cached(self) -> dict[str, Any]:
+        with self._state_guard():
+            if self._cached_state is not None:
+                return self._clone_state(self._cached_state)
+            return self._load()
+
+    def _save_state(self, state: dict[str, Any]) -> None:
+        with self._state_guard():
+            try:
+                write_document(self.path, state)
+            except BaseException:
+                self._cached_state = None
+                raise
+            self._cached_state = self._clone_state(state)
 
     def remember_topic(
         self, topic_id: str, chat_id: str, position: int, chat_type: int = 0
@@ -65,8 +103,8 @@ class WebPositionReplay:
         """Register an observed topic without skipping older pending positions."""
         if not topic_id or not chat_id or position < -1:
             return False
-        with self._guard():
-            state = self._load()
+        with self._state_guard():
+            state = self._load_cached()
             topics = state["topics"]
             if topic_id not in topics:
                 topics[topic_id] = {
@@ -74,14 +112,14 @@ class WebPositionReplay:
                     "position": position,
                     "chat_type": chat_type,
                 }
-                write_document(self.path, state)
+                self._save_state(state)
                 return True
             return False
 
     def mark_handled(self, message: Any) -> None:
         """Advance only the next contiguous live position after successful intake."""
-        with self._guard():
-            state = self._load()
+        with self._state_guard():
+            state = self._load_cached()
             if not state["initialized"]:
                 return
             changed = False
@@ -101,7 +139,7 @@ class WebPositionReplay:
                 topic["position"] = pos
                 changed = True
             if changed:
-                write_document(self.path, state)
+                self._save_state(state)
 
     async def catch_up(
         self,
@@ -168,8 +206,8 @@ class WebPositionReplay:
                             "position": topic.last,
                             "chat_type": chat.type,
                         }
-            with self._guard():
-                latest = self._load()
+            with self._state_guard():
+                latest = self._load_cached()
                 for tid, topic in state["topics"].items():
                     latest["topics"][tid] = topic
                 latest["chats"].update(
@@ -183,7 +221,7 @@ class WebPositionReplay:
                     }
                 )
                 latest["initialized"] = True
-                write_document(self.path, latest)
+                self._save_state(latest)
             return
         for cid, chat in chats.items():
             old = checkpoints.get(cid, -1)
@@ -206,36 +244,55 @@ class WebPositionReplay:
             for positions, messages, by_position in reversed(chunks):
                 ids = [m.id for m in messages if m.id]
                 topics = await web.topics(ids) if ids else {}
-                with self._guard():
-                    state = self._load()
+                with self._state_guard():
+                    state = self._load_cached()
+                    topics_added = False
                     for tid, topic in topics.items():
-                        state["topics"].setdefault(
-                            tid,
-                            {
+                        if tid not in state["topics"]:
+                            state["topics"][tid] = {
                                 "chat_id": topic.chat or cid,
                                 "position": topic.start - 1,
                                 "chat_type": chat.type,
-                            },
-                        )
-                    write_document(self.path, state)
+                            }
+                            topics_added = True
+                    if topics_added:
+                        self._save_state(state)
+                high_water: int | None = None
                 for pos in positions:
                     if pos in by_position:
+                        if high_water is not None:
+                            with self._state_guard():
+                                state = self._load_cached()
+                                if high_water > state["chats"].get(cid, -1):
+                                    state["chats"][cid] = high_water
+                                    self._save_state(state)
+                            high_water = None
                         result = await deliver(
                             PushedMessage(message=by_position[pos], chat_type=chat.type)
                         )
                         deferred = deferred or result is False
+                        if not deferred:
+                            with self._state_guard():
+                                state = self._load_cached()
+                                if pos > state["chats"].get(cid, -1):
+                                    state["chats"][cid] = pos
+                                    self._save_state(state)
+                        continue
                     # The durable queue owns deferred delivery; don't checkpoint past a gap.
                     if deferred:
                         continue
-                    with self._guard():
-                        state = self._load()
-                        state["chats"][cid] = max(state["chats"].get(cid, -1), pos)
-                        write_document(self.path, state)
+                    high_water = pos
+                if not deferred and high_water is not None:
+                    with self._state_guard():
+                        state = self._load_cached()
+                        if high_water > state["chats"].get(cid, -1):
+                            state["chats"][cid] = high_water
+                            self._save_state(state)
 
     async def catch_up_topics(
         self, web: Any, deliver: Callable[[PushedMessage], Awaitable[bool | None]]
     ) -> None:
-        state = self._load()
+        state = self._load_cached()
         checkpoints: dict[str, dict[str, Any]] = state["topics"]
         topic_ids = list(checkpoints)
         for start in range(0, len(topic_ids), 50):
@@ -271,17 +328,33 @@ class WebPositionReplay:
                     chunks.append((positions, by_position))
                 deferred = False
                 for positions, by_position in reversed(chunks):
+                    high_water = None
                     for pos in positions:
                         if pos in by_position:
+                            if high_water is not None:
+                                with self._state_guard():
+                                    state = self._load_cached()
+                                    if high_water > state["topics"][tid]["position"]:
+                                        state["topics"][tid]["position"] = high_water
+                                        self._save_state(state)
+                                high_water = None
                             result = await deliver(
                                 PushedMessage(message=by_position[pos], chat_type=chat_type)
                             )
                             deferred = deferred or result is False
+                            if not deferred:
+                                with self._state_guard():
+                                    state = self._load_cached()
+                                    if pos > state["topics"][tid]["position"]:
+                                        state["topics"][tid]["position"] = pos
+                                        self._save_state(state)
+                            continue
                         if deferred:
                             continue
-                        with self._guard():
-                            state = self._load()
-                            state["topics"][tid]["position"] = max(
-                                state["topics"][tid]["position"], pos
-                            )
-                            write_document(self.path, state)
+                        high_water = pos
+                    if not deferred and high_water is not None:
+                        with self._state_guard():
+                            state = self._load_cached()
+                            if high_water > state["topics"][tid]["position"]:
+                                state["topics"][tid]["position"] = high_water
+                                self._save_state(state)

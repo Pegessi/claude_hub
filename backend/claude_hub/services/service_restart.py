@@ -87,6 +87,12 @@ def get_store() -> RestartStore:
     return RestartStore(resolve_runtime_home())
 
 
+def is_restarting() -> bool:
+    """Return True when the launcher has entered the 'restarting' stop/start phase."""
+    operation = get_store().read().get("operation")
+    return isinstance(operation, dict) and operation.get("status") == "restarting"
+
+
 def is_available(state: dict[str, Any]) -> bool:
     launcher_id = os.environ.get("CLAUDE_HUB_LAUNCHER_ID")
     if not launcher_id or state.get("launcher_id") != launcher_id:

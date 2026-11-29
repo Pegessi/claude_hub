@@ -133,18 +133,46 @@ class _PersistenceMixin(_WorkspaceManagerBase):
         """
         if workspace_id not in self.workspaces:
             raise KeyError(workspace_id)
+        self._loaded_workspace_raw_payloads.pop(workspace_id, None)
+        ws_tasks = {
+            item.id: item for item in self.tasks.values() if item.workspace_id == workspace_id
+        }
+        ws_reports = {
+            item.id: item for item in self.reports.values() if item.workspace_id == workspace_id
+        }
         payload = self._workspace_state_payload(workspace_id)
         state_text = json.dumps(payload, indent=2)
         self._atomic_save_state_text(self._workspace_state_file(workspace_id), state_text)
         if self._maso_archive_source is not None:
             self._maso_archive_source.committed(scope=workspace_id)
-        self._refresh_snapshot_best_effort(workspace_id, state_text=state_text)
+        self._refresh_snapshot_best_effort(
+            workspace_id,
+            state_text=state_text,
+            parsed_tasks=ws_tasks,
+            parsed_reports=ws_reports,
+            sessions_raw=payload.get("sessions", []),
+            task_events_raw=payload.get("task_events") or [],
+        )
 
     def _refresh_snapshot_best_effort(
-        self, workspace_id: str, *, state_text: str | None = None
+        self,
+        workspace_id: str,
+        *,
+        state_text: str | None = None,
+        parsed_tasks: dict[str, WorkspaceTask] | None = None,
+        parsed_reports: dict[str, AgentReport] | None = None,
+        sessions_raw: list[dict[str, Any]] | None = None,
+        task_events_raw: list[dict[str, Any]] | None = None,
     ) -> None:
         try:
-            self._write_snapshot(workspace_id, state_text=state_text)
+            self._write_snapshot(
+                workspace_id,
+                state_text=state_text,
+                parsed_tasks=parsed_tasks,
+                parsed_reports=parsed_reports,
+                sessions_raw=sessions_raw,
+                task_events_raw=task_events_raw,
+            )
         except Exception:
             logger.exception(
                 "Committed SQLite state is authoritative; failed to refresh derived snapshot "
@@ -188,7 +216,16 @@ class _PersistenceMixin(_WorkspaceManagerBase):
         except Exception:
             logger.debug("Dot task-committed projection failed task_id=%s", task.id, exc_info=True)
 
-    def _write_snapshot(self, workspace_id: str, *, state_text: str | None = None) -> None:
+    def _write_snapshot(
+        self,
+        workspace_id: str,
+        *,
+        state_text: str | None = None,
+        parsed_tasks: dict[str, WorkspaceTask] | None = None,
+        parsed_reports: dict[str, AgentReport] | None = None,
+        sessions_raw: list[dict[str, Any]] | None = None,
+        task_events_raw: list[dict[str, Any]] | None = None,
+    ) -> None:
         """Render a committed payload; direct/cold-start calls read the authoritative file."""
         workspace = self.workspaces.get(workspace_id)
         if not workspace:
@@ -198,7 +235,13 @@ class _PersistenceMixin(_WorkspaceManagerBase):
                 read_document(self._workspace_state_file(workspace_id)), indent=2
             )
         snapshot = render_workspace_snapshot(
-            workspace.model_dump(mode="json"), state_text, self._runtime_now()
+            workspace.model_dump(mode="json"),
+            state_text,
+            self._runtime_now(),
+            parsed_tasks=parsed_tasks,
+            parsed_reports=parsed_reports,
+            sessions_raw=sessions_raw,
+            task_events_raw=task_events_raw,
         )
         self._atomic_write_text(self.snapshot_path(workspace_id), snapshot)
 

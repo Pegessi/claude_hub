@@ -46,7 +46,10 @@ class _MessageRecoveryMixin(_WorkspaceManagerBase):
                     ]
                 }
             )
-        self._save_state()
+        if session.workspace_id in self.workspaces:
+            self._save_workspace_state(session.workspace_id)
+        else:
+            self._save_state()
 
     def _expire_processing_leases(self, session_id: str, max_age_seconds: float = 300.0) -> int:
         """Move stale ``processing_call_ids`` to ``uncertain_call_ids``.
@@ -250,7 +253,10 @@ class _MessageRecoveryMixin(_WorkspaceManagerBase):
                 }
             )
 
-        self._save_state()
+        if session.workspace_id in self.workspaces:
+            self._save_workspace_state(session.workspace_id)
+        else:
+            self._save_state()
 
         # Emit delivery:uncertain on TaskMailbox when the session is assigned to
         # a Task; standalone sessions keep fail-closed state on the session only.
