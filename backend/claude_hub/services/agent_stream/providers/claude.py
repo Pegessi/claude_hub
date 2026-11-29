@@ -85,6 +85,7 @@ class ClaudeSession(ProcessSession):
         self._active_turn_result_seen: bool = False
         self._active_turn_eof_recovered: bool = False
         self._eof_recovery_task: Optional[asyncio.Task[bool]] = None
+        self._eof_recovery_generation: Optional[int] = None
         self._eof_recovery_replayed_uuid: Optional[str] = None
 
     def accepts_notification(self, record: Dict[str, Any]) -> bool:
@@ -532,7 +533,11 @@ class ClaudeSession(ProcessSession):
         self._started = True
         self._reader_task = asyncio.create_task(self._drain_oneshot_stdout(generation))
         self._stderr_task = asyncio.create_task(self._drain_stderr())
-        await self._write_stdin_line(stdin_text)
+        try:
+            await self._write_stdin_line(stdin_text)
+        except BaseException:
+            await self._terminate_process()
+            raise
 
     async def _send_text(self, text: str) -> None:
         self._cancel_idle_reap_timer()
@@ -675,7 +680,14 @@ class ClaudeSession(ProcessSession):
         """
         existing = self._eof_recovery_task
         current = asyncio.current_task()
-        if existing is not None and not existing.done() and existing is not current:
+        if (
+            existing is not None
+            and not existing.done()
+            and existing is not current
+            and (
+                expected_generation is None or expected_generation == self._eof_recovery_generation
+            )
+        ):
             try:
                 return await asyncio.shield(existing)
             except (asyncio.CancelledError, Exception):
@@ -693,13 +705,11 @@ class ClaudeSession(ProcessSession):
             self._conversation_id_verified or self._persistent_stream_initialized
         ):
             return False
-        task = asyncio.create_task(
-            self._run_eof_recovery(
-                expected_generation=(
-                    self._stdout_generation if expected_generation is None else expected_generation
-                )
-            )
+        target_generation = (
+            self._stdout_generation if expected_generation is None else expected_generation
         )
+        self._eof_recovery_generation = target_generation
+        task = asyncio.create_task(self._run_eof_recovery(expected_generation=target_generation))
         self._eof_recovery_task = task
         try:
             return await asyncio.shield(task)
@@ -708,6 +718,7 @@ class ClaudeSession(ProcessSession):
         finally:
             if self._eof_recovery_task is task and task.done():
                 self._eof_recovery_task = None
+                self._eof_recovery_generation = None
 
     async def _run_eof_recovery(self, *, expected_generation: int) -> bool:
         if not self._turn_in_flight or self._active_turn_result_seen:
@@ -716,20 +727,25 @@ class ClaudeSession(ProcessSession):
             return False
         self._active_turn_eof_recovered = True
         self._exit_error = None
-        provider_env = await self._build_provider_env()
-        if not self._turn_in_flight or self._stdout_generation != expected_generation:
-            return False
-        settings_path = self._write_selected_settings(provider_env)
-        cmd = self._build_command(settings_path)
-        generation = expected_generation + 1
-        if settings_path is not None:
-            self._network_settings_by_gen[generation] = settings_path
-        if self._reader_task is not None and self._stdout_generation == expected_generation:
-            # Detach the reader task that triggered this recovery before
-            # _terminate_process runs so we do not cancel the caller awaiting us.
-            self._reader_task = None
+        owned_generation = expected_generation
+        recovery_error: Optional[str] = None
+        recovered = False
+        cancelled = False
         try:
+            provider_env = await self._build_provider_env()
+            if not self._turn_in_flight or self._stdout_generation != expected_generation:
+                return False
+            settings_path = self._write_selected_settings(provider_env)
+            cmd = self._build_command(settings_path)
+            generation = expected_generation + 1
+            if settings_path is not None:
+                self._network_settings_by_gen[generation] = settings_path
+            if self._reader_task is not None and self._stdout_generation == expected_generation:
+                # Detach the reader task that triggered this recovery before
+                # _terminate_process runs so we do not cancel the caller awaiting us.
+                self._reader_task = None
             await self._terminate_process()
+            owned_generation = generation
             if (
                 not self._turn_in_flight
                 or self._stdout_generation != generation
@@ -764,6 +780,7 @@ class ClaudeSession(ProcessSession):
             try:
                 self.check_delivery_admission()
             except BaseException:
+                owned_generation = self._stdout_generation + 1
                 await self._terminate_process()
                 raise
             self._started = True
@@ -778,19 +795,62 @@ class ClaudeSession(ProcessSession):
             self._eof_recovery_replayed_uuid = replay_uuid
             await self._write_stdin_line(replay_payload)
             self._launch_fingerprint = self._configuration_fingerprint(provider_env)
+            recovered = True
             return True
-        except (Exception, asyncio.CancelledError):
+        except asyncio.CancelledError:
+            cancelled = True
             self._launch_fingerprint = None
             self._eof_recovery_replayed_uuid = None
-            if self._process is not None and self._stdout_generation == generation:
+            self._persistent_eof_seen = True
+            self._persistent_stream_initialized = False
+            if self._process is not None and self._stdout_generation == owned_generation:
+                owned_generation = self._stdout_generation + 1
                 await self._terminate_process()
-            path = self._network_settings_by_gen.pop(generation, None)
+            path = self._network_settings_by_gen.pop(expected_generation + 1, None)
             if path is not None:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
             return False
+        except Exception as exc:
+            self._launch_fingerprint = None
+            self._eof_recovery_replayed_uuid = None
+            self._persistent_eof_seen = True
+            self._persistent_stream_initialized = False
+            detail = self._runtime.redact_diagnostic(str(exc).strip())
+            recovery_error = (
+                f"provider active-turn EOF recovery failed: {detail}"
+                if detail
+                else "provider active-turn EOF recovery failed"
+            )
+            self._exit_error = recovery_error
+            if self._process is not None and self._stdout_generation == owned_generation:
+                owned_generation = self._stdout_generation + 1
+                await self._terminate_process()
+            path = self._network_settings_by_gen.pop(expected_generation + 1, None)
+            if path is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
+        finally:
+            if (
+                not recovered
+                and not cancelled
+                and owned_generation != expected_generation
+                and self._turn_in_flight
+                and self._stdout_generation == owned_generation
+                and self._reader_task is None
+                and self._process is None
+            ):
+                self._persistent_eof_seen = True
+                self._persistent_stream_initialized = False
+                self._exit_error = (
+                    recovery_error or self._exit_error or "provider active-turn EOF recovery failed"
+                )
+                await self._stdout_queue.put((owned_generation, None))
 
     async def _drain_oneshot_stdout(self, generation: int) -> None:
         proc = self._process
@@ -841,6 +901,11 @@ class ClaudeSession(ProcessSession):
                     self._launch_fingerprint = None
                     self._persistent_stream_initialized = False
                     if await self.recover_active_turn_after_eof(expected_generation=generation):
+                        return
+                    if self._stdout_generation != generation:
+                        # Active-turn EOF recovery already terminated proc and
+                        # advanced _stdout_generation (and on failure published
+                        # the terminal sentinel for the current generation).
                         return
                 try:
                     returncode = await proc.wait()

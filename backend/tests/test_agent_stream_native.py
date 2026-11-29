@@ -7278,6 +7278,29 @@ async def test_codex_steer_active_turn_uses_turn_steer_and_falls_back_on_error()
     assert native._last_error is None
     assert native._inflight_images == []
 
+    # When turn/steer was already written to the pipe and awaiting its ACK times
+    # out, steer_active_turn must NOT return False (which would trigger
+    # turn/interrupt + turn/start duplicate submission). Instead it retains
+    # in-flight image ownership, marks submission delivery uncertain, and raises.
+    orig_send_req = CodexNativeSession._send_request
+    native._send_request = orig_send_req.__get__(native, CodexNativeSession)  # type: ignore[method-assign]
+    monkeypatch_runtime = native._runtime
+    orig_grace = monkeypatch_runtime.startup_grace_s
+    object.__setattr__(monkeypatch_runtime, "startup_grace_s", lambda: 0.02)
+    try:
+        with pytest.raises(RuntimeError, match="codex turn/steer timed out"):
+            await native.steer_active_turn("written but ack timed out", [_VALID_PNG])
+        assert native._delivery_uncertain is True
+        assert native._submission_delivery_uncertain is True
+        assert native._native_stop_requires_confirmation is True
+        assert native._last_error is None
+        assert len(native._inflight_images) == 1
+        assert native._inflight_images[0].exists()
+    finally:
+        object.__setattr__(monkeypatch_runtime, "startup_grace_s", orig_grace)
+        native._cleanup_images(native._inflight_images)
+        native._inflight_images = []
+
 
 @pytest.mark.asyncio
 async def test_tailer_send_message_steer_uses_native_active_steering_and_falls_back(
@@ -7367,6 +7390,52 @@ async def test_tailer_send_message_steer_uses_native_active_steering_and_falls_b
         ]
         assert tailer._active_turn_id == "c-turn-3"
         assert native.turn_in_flight is True
+        ev_cancel_2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert ev_cancel_2.type == AgentStreamEventType.TURN_COMPLETED
+        assert ev_cancel_2.turn_id == "c-turn-2"
+        ev3 = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert ev3.type == AgentStreamEventType.TURN_STARTED
+        assert ev3.turn_id == "c-turn-3"
+
+        # When turn/steer has already been written to the pipe and its ACK times
+        # out, send_message(delivery="steer") must surface the timeout under
+        # submission delivery uncertainty and NEVER call turn/interrupt + turn/start
+        # to auto-replay the same input.
+        async def timeout_after_write_rpc(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+            rpc_calls.append((method, params))
+            if method == "turn/steer":
+                native._last_request_written = True
+                raise RuntimeError("codex turn/steer timed out")
+            if method == "turn/interrupt":
+                native._notification_queue.put_nowait(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "th-tailer-steer",
+                            "turn": {"id": params.get("turnId"), "status": "interrupted"},
+                        },
+                    }
+                )
+            return {}
+
+        native._send_request = timeout_after_write_rpc  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="codex turn/steer timed out"):
+            await tailer.send_message(
+                "steer 3 uncertain timeout", [], client_turn_id="c-turn-4", delivery="steer"
+            )
+        # Only a single turn/steer was issued; NO turn/interrupt or duplicate turn/start!
+        assert [m for m, _ in rpc_calls] == [
+            "turn/start",
+            "turn/steer",
+            "turn/steer",
+            "turn/interrupt",
+            "turn/start",
+            "turn/steer",
+        ]
+        assert native._delivery_uncertain is True
+        assert native.turn_in_flight is True
+        assert tailer._active_turn_id == "c-turn-4"
     finally:
         await tailer.stop()
 
@@ -7721,6 +7790,88 @@ async def test_claude_active_turn_eof_auto_recovers_once_and_respects_delivery_u
             assert ev_fail.payload["status"] == "failed"
             assert len(spawn_cmds) == 2
             assert native._delivery_uncertain is True
+
+            # Turn 3: if active-turn EOF recovery fails when spawning the
+            # replacement process (after _stdout_generation has already advanced),
+            # read_line() must still receive the terminal EOF sentinel on the
+            # current generation so the turn fails promptly with a single
+            # TURN_COMPLETED(status="failed") instead of hanging with
+            # turn_in_flight=True.
+            async def fail_on_replacement_spawn(*args: Any, **kwargs: Any) -> _FakeProcess:
+                spawn_cmds.append(list(args))
+                if len(spawn_cmds) == 3:
+                    return proc_3
+                raise OSError("replacement claude binary spawn failed")
+
+            with patch("asyncio.create_subprocess_exec", side_effect=fail_on_replacement_spawn):
+                await tailer.send_message("turn spawn fail on eof", [], client_turn_id="turn-eof-3")
+                ev_start_3 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev_start_3.type == AgentStreamEventType.TURN_STARTED
+                proc_3.stdout.push(
+                    json.dumps(
+                        {"type": "system", "subtype": "init", "session_id": "conv-active-eof"}
+                    ).encode()
+                    + b"\n"
+                )
+                await asyncio.sleep(0.02)
+                proc_3.stdout.push(b"")
+
+                ev_err_3 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev_err_3.type == AgentStreamEventType.ERROR
+                assert "replacement claude binary spawn failed" in ev_err_3.payload["message"]
+                ev_fail_3 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev_fail_3.type == AgentStreamEventType.TURN_COMPLETED
+                assert ev_fail_3.turn_id == "turn-eof-3"
+                assert ev_fail_3.payload["status"] == "failed"
+                assert native.turn_in_flight is False
+                assert native._process is None
+                assert native._reader_task is None
+
+            # Turn 4: if active-turn EOF recovery spawns the replacement process
+            # but writing the replayed stdin envelope fails (so the replacement
+            # is terminated and _stdout_generation advances again), read_line()
+            # must likewise receive a single terminal EOF on the latest
+            # generation and fail the turn cleanly without hanging.
+            proc_4 = _FakeProcess(stdout_lines=[])
+            proc_5 = _FakeProcess(stdout_lines=[])
+
+            async def fail_on_replacement_write(*args: Any, **kwargs: Any) -> _FakeProcess:
+                spawn_cmds.append(list(args))
+                if len(spawn_cmds) == 5:
+                    return proc_4
+                return proc_5
+
+            def broken_write(_data: bytes) -> None:
+                raise BrokenPipeError("replacement stdin closed during replay")
+
+            monkeypatch.setattr(proc_5.stdin, "write", broken_write)
+
+            with patch("asyncio.create_subprocess_exec", side_effect=fail_on_replacement_write):
+                await tailer.send_message(
+                    "turn replay write fail on eof", [], client_turn_id="turn-eof-4"
+                )
+                ev_start_4 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev_start_4.type == AgentStreamEventType.TURN_STARTED
+                proc_4.stdout.push(
+                    json.dumps(
+                        {"type": "system", "subtype": "init", "session_id": "conv-active-eof"}
+                    ).encode()
+                    + b"\n"
+                )
+                await asyncio.sleep(0.02)
+                proc_4.stdout.push(b"")
+
+                ev_err_4 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev_err_4.type == AgentStreamEventType.ERROR
+                assert "replacement stdin closed during replay" in ev_err_4.payload["message"]
+                ev_fail_4 = await asyncio.wait_for(queue.get(), timeout=1.0)
+                assert ev_fail_4.type == AgentStreamEventType.TURN_COMPLETED
+                assert ev_fail_4.turn_id == "turn-eof-4"
+                assert ev_fail_4.payload["status"] == "failed"
+                assert native.turn_in_flight is False
+                assert native._process is None
+                assert native._reader_task is None
+                assert proc_5._terminated is True
         finally:
             await tailer.stop()
 

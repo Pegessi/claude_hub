@@ -314,8 +314,12 @@ class CodexProtocolSession(CodexConfiguredSession):
         """Attempt native ``turn/steer`` on the active Codex turn.
 
         Returns ``True`` when the app-server accepts the steer request in place,
-        or ``False`` when active steering is unavailable or rejected so the
-        caller can smoothly fall back to ``turn/interrupt`` + ``turn/start``.
+        or ``False`` when active steering is unavailable or explicitly rejected
+        (or not yet written to the pipe) so the caller can smoothly fall back to
+        ``turn/interrupt`` + ``turn/start``. If ``turn/steer`` was already
+        written to the underlying pipe and awaiting the ACK times out, marks
+        submission delivery uncertain and raises so the runtime never
+        auto-interrupts and re-submits the same input a second time.
         """
         if (
             not self._started
@@ -326,6 +330,7 @@ class CodexProtocolSession(CodexConfiguredSession):
             or self._pending_questions
         ):
             return False
+        self.check_delivery_admission()
         input_items: List[Dict[str, Any]] = [{"type": "text", "text": text}]
         image_paths = self._staged_images
         self._staged_images = []
@@ -337,11 +342,11 @@ class CodexProtocolSession(CodexConfiguredSession):
             "input": input_items,
         }
         prior_last_error = self._last_error
+        self._last_request_written = False
         # Track steered images with the in-flight turn before sending so an
         # immediate turn/completed notification cleans them up too.
         self._inflight_images.extend(image_paths)
         try:
-            self.check_delivery_admission()
             response = await self._send_request("turn/steer", params)
             if isinstance(response, dict):
                 steered_turn_id = response.get("turnId")
@@ -356,14 +361,53 @@ class CodexProtocolSession(CodexConfiguredSession):
                     and steered_turn_id != self._discard_turn_id
                 ):
                     self._provider_turn_id = steered_turn_id
+            self._delivery_uncertain = False
+            self._submission_delivery_uncertain = False
             return True
-        except Exception:
+        except ProviderRpcError:
             self._last_error = prior_last_error
             if image_paths:
                 remaining = [p for p in self._inflight_images if p not in set(image_paths)]
                 self._inflight_images = remaining
                 self._cleanup_images(image_paths)
             return False
+        except (Exception, asyncio.CancelledError) as exc:
+            request_written = (
+                self._last_request_written
+                or isinstance(exc, asyncio.TimeoutError)
+                or "timed out" in str(exc).lower()
+            )
+            if not request_written and not isinstance(exc, asyncio.CancelledError):
+                self._last_error = prior_last_error
+                if image_paths:
+                    remaining = [p for p in self._inflight_images if p not in set(image_paths)]
+                    self._inflight_images = remaining
+                    self._cleanup_images(image_paths)
+                return False
+            self._native_stop_requires_confirmation = True
+            self._delivery_uncertain = True
+            self._submission_delivery_uncertain = True
+            self._last_error = None
+            raise
+
+    def _apply_late_steer_response(self, record: Dict[str, Any]) -> None:
+        if "error" in record:
+            return
+        result = record.get("result")
+        if isinstance(result, dict):
+            steered_turn_id = result.get("turnId")
+            if not isinstance(steered_turn_id, str) or not steered_turn_id:
+                turn_obj = result.get("turn")
+                if isinstance(turn_obj, dict):
+                    steered_turn_id = turn_obj.get("id")
+            if (
+                isinstance(steered_turn_id, str)
+                and steered_turn_id
+                and steered_turn_id not in self._retired_provider_turn_ids
+                and steered_turn_id != self._discard_turn_id
+            ):
+                self._provider_turn_id = steered_turn_id
+        self._delivery_uncertain = False
 
     def _stage_images(self, images: List[bytes]) -> None:
         """Stage images to temp files for the next turn/start as localImage.
@@ -448,6 +492,7 @@ class CodexProtocolSession(CodexConfiguredSession):
         """
         if method == "turn/start":
             self.check_delivery_admission()
+        self._last_request_written = False
         proc = self._process
         if proc is None or proc.stdin is None:
             raise RuntimeError("codex app-server is not running")
@@ -466,16 +511,24 @@ class CodexProtocolSession(CodexConfiguredSession):
         try:
             proc.stdin.write(payload)
             await proc.stdin.drain()
-        except (BrokenPipeError, ConnectionResetError) as exc:
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
             self._pending_requests.pop(req_id, None)
             self._last_error = f"codex {method} write failed: {exc}"
             raise RuntimeError(self._last_error) from exc
+        self._last_request_written = True
         try:
             response = await asyncio.wait_for(future, timeout=self._runtime.startup_grace_s())
         except asyncio.TimeoutError:
             self._pending_requests.pop(req_id, None)
+            if method == "turn/steer":
+                self._uncertain_steer_req_ids.add(req_id)
             self._last_error = f"codex {method} timed out"
             raise RuntimeError(self._last_error)
+        except asyncio.CancelledError:
+            self._pending_requests.pop(req_id, None)
+            if method == "turn/steer":
+                self._uncertain_steer_req_ids.add(req_id)
+            raise
         if "error" in response:
             error = response["error"]
             self._last_error = f"codex {method} error: {error}"
@@ -775,6 +828,9 @@ class CodexProtocolSession(CodexConfiguredSession):
                                 future = self._pending_requests.pop(req_id, None)
                                 if future is not None and not future.done():
                                     future.set_result(record)
+                                elif req_id in self._uncertain_steer_req_ids:
+                                    self._uncertain_steer_req_ids.discard(req_id)
+                                    self._apply_late_steer_response(record)
                     else:
                         await self._handle_notification(record)
             # Process any trailing data without a newline.
@@ -795,6 +851,9 @@ class CodexProtocolSession(CodexConfiguredSession):
                                     future = self._pending_requests.pop(req_id, None)
                                     if future is not None and not future.done():
                                         future.set_result(record)
+                                    elif req_id in self._uncertain_steer_req_ids:
+                                        self._uncertain_steer_req_ids.discard(req_id)
+                                        self._apply_late_steer_response(record)
                         else:
                             await self._handle_notification(record)
         except asyncio.CancelledError:
