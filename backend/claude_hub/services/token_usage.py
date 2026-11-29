@@ -21,6 +21,11 @@ from .agent_stream.maso_http import maso_base_url
 from .local_storage import connection, read_document, storage_location, unpack
 from .maso_discovery import local_maso_candidates
 from .runtime_isolation import resolve_runtime_home, resolve_state_root
+from .token_usage_enrichment import (
+    compute_local_enrichment_fingerprint,
+    enrich_session_streams_and_backfill,
+    recover_retired_workspace_sessions,
+)
 from .token_usage_helpers import (
     _LOCAL_TZ,
     _PROVIDER_SEMANTICS,
@@ -53,7 +58,9 @@ from .token_usage_helpers import (
 _STREAM_USAGE_CACHE: Dict[Tuple[str, str], Tuple[int, int, _StreamUsageData]] = {}
 _WS_STATE_ROW_CACHE: Dict[Tuple[str, str], Tuple[str, List[Any], List[Any], Dict[str, Any]]] = {}
 _MASO_HTTP_CACHE: Dict[Tuple[str, ...], Tuple[float, Dict[str, Any], Dict[str, str], str]] = {}
+_MASO_DEAD_URL_CACHE: Dict[str, float] = {}
 _MASO_HTTP_TTL_SECONDS = 5.0
+_MASO_DEAD_TTL_SECONDS = 30.0
 _RESPONSE_SNAPSHOT_CACHE: Dict[Tuple[Any, ...], Tuple[str, _tu.TokenUsageResponse]] = {}
 
 
@@ -204,12 +211,19 @@ async def _fetch_maso_session_usage(
     session_models: Dict[str, str] = {}
 
     async def _probe_one(base_url: str) -> None:
+        dead_ts = _MASO_DEAD_URL_CACHE.get(base_url)
+        if dead_ts is not None and (now_mono - dead_ts) < _MASO_DEAD_TTL_SECONDS:
+            return
         try:
-            async with httpx.AsyncClient(timeout=1.5, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=0.4, trust_env=False) as client:
                 u1, u2 = f"{base_url}/api/token-usage", f"{base_url}/api/sessions"
                 tu_resp, sess_resp = await asyncio.gather(
                     client.get(u1), client.get(u2), return_exceptions=True
                 )
+                if isinstance(tu_resp, Exception) and isinstance(sess_resp, Exception):
+                    _MASO_DEAD_URL_CACHE[base_url] = now_mono
+                    return
+                _MASO_DEAD_URL_CACHE.pop(base_url, None)
                 if isinstance(tu_resp, httpx.Response) and tu_resp.status_code == 200:
                     b = tu_resp.json()
                     d = (
@@ -237,14 +251,19 @@ async def _fetch_maso_session_usage(
                         x for x in (sl if isinstance(sl, list) else []) if isinstance(x, dict)
                     ):
                         msid, mmod = it.get("session_id"), it.get("model")
-                        if (
-                            isinstance(msid, str)
-                            and msid
-                            and isinstance(mmod, str)
-                            and mmod.strip()
-                        ):
-                            session_models[msid] = mmod.strip()
+                        if isinstance(msid, str) and msid:
+                            if isinstance(mmod, str) and mmod.strip():
+                                session_models[msid] = mmod.strip()
+                            raw_ts = it.get("updated_at") or it.get("created_at")
+                            if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                                ts_iso = datetime.fromtimestamp(raw_ts, tz=timezone.utc).isoformat()
+                                if msid in merged_usage and "updated_at" not in merged_usage[msid]:
+                                    merged_usage[msid]["updated_at"] = ts_iso
+                            elif isinstance(raw_ts, str) and raw_ts.strip():
+                                if msid in merged_usage and "updated_at" not in merged_usage[msid]:
+                                    merged_usage[msid]["updated_at"] = raw_ts.strip()
         except Exception:
+            _MASO_DEAD_URL_CACHE[base_url] = now_mono
             return
 
     await asyncio.gather(*(_probe_one(u) for u in url_tuple))
@@ -403,9 +422,12 @@ async def read_token_usage(
     today_date = resolve_reference_today(target_tz, as_of_date)
     norm_range = normalize_time_range(time_range)
 
-    (db_key, db_fp), (maso_session_usage, maso_session_models, maso_sig) = await asyncio.gather(
-        asyncio.to_thread(_compute_runtime_fingerprint_sync),
-        _fetch_maso_session_usage(maso_urls),
+    (db_key, db_fp), (maso_session_usage, maso_session_models, maso_sig), local_fp = (
+        await asyncio.gather(
+            asyncio.to_thread(_compute_runtime_fingerprint_sync),
+            _fetch_maso_session_usage(maso_urls),
+            asyncio.to_thread(compute_local_enrichment_fingerprint),
+        )
     )
     snap_key = (
         db_key,
@@ -417,7 +439,7 @@ async def read_token_usage(
         tz_label,
         today_date.isoformat(),
     )
-    combined_sig = f"{db_fp}:{maso_sig}"
+    combined_sig = f"{db_fp}:{maso_sig}:{local_fp}"
     cached_snap = _RESPONSE_SNAPSHOT_CACHE.get(snap_key)
     if cached_snap is not None and cached_snap[0] == combined_sig:
         return cached_snap[1]
@@ -435,7 +457,7 @@ async def read_token_usage(
                 maso_session_usage, maso_session_models, maso_sig = await _fetch_maso_session_usage(
                     maso_urls
                 )
-                combined_sig = f"{db_fp}:{maso_sig}"
+                combined_sig = f"{db_fp}:{maso_sig}:{local_fp}"
         except ValueError:
             pass
 
@@ -520,7 +542,16 @@ def _compute_window_snapshot_sync(
             if turns
             else ((stream_data.last_created_at if stream_data else None) or meta.get("created_at"))
         )
-        comp = _SessionComputed(meta, turns, len(turns), 0, 0, False, default_model, u_at)
+        comp = _SessionComputed(
+            meta,
+            turns,
+            len(turns),
+            0,
+            0,
+            bool(meta.get("supplemented_maso")),
+            default_model,
+            u_at,
+        )
         native_thread_acc: Dict[str, Tuple[_CountersAccum, Optional[str], Optional[str], int]] = {}
 
         for turn in turns:
@@ -804,7 +835,7 @@ def _compute_window_snapshot_sync(
         chat_summaries.append(_tu.ChatTokenUsageSummary(**cd))
 
     chat_summaries.sort(
-        key=lambda c: (c.usage.total, c.usage.gross_total, c.updated_at or ""), reverse=True
+        key=lambda c: (c.usage.gross_total, c.usage.total, c.updated_at or ""), reverse=True
     )
 
     task_summaries: List[_tu.TaskTokenUsageSummary] = []
@@ -912,6 +943,7 @@ def _compute_window_snapshot_sync(
                     and role in ("worker", "reviewer")
                     and shared_count == 1
                     and comp.meta["surface"] == "workspace_session"
+                    and not any(tr.metered for tr in matched_turns)
                 ):
                     t_cnt, eff_m = (
                         max(1, len(matched_turns) or comp.turns_count),
@@ -1107,16 +1139,16 @@ def _compute_window_snapshot_sync(
                 )
 
     task_summaries.sort(
-        key=lambda t: (t.usage.total, t.usage.gross_total, t.updated_at or ""), reverse=True
+        key=lambda t: (t.usage.gross_total, t.usage.total, t.updated_at or ""), reverse=True
     )
     provider_list: List[_tu.ProviderCoverageSummary] = []
     for prov, p_sum in provider_stats.items():
         p_sum.usage = provider_accum.get(prov, _CountersAccum()).to_model()
         p_sum.coverage = _coverage_for_counts(p_sum.turns, p_sum.metered_turns)
         provider_list.append(p_sum)
-    provider_list.sort(key=lambda p: (p.usage.total, p.turns), reverse=True)
+    provider_list.sort(key=lambda p: (p.usage.gross_total, p.usage.total, p.turns), reverse=True)
     model_list = _sort_models(global_model_buckets)
-    all_child_items.sort(key=lambda c: (c.usage.total, c.usage.gross_total, c.turns), reverse=True)
+    all_child_items.sort(key=lambda c: (c.usage.gross_total, c.usage.total, c.turns), reverse=True)
     g_tot = _sum_acc(global_main_accum, global_child_accum).to_model()
     g_cov = _coverage_for_counts(global_turns, global_metered_turns)
 
@@ -1284,45 +1316,15 @@ def _build_token_usage_response_sync(
             a2 = (ws_id, ws_name, arch, pc, asid, ca)
             session_meta[sid] = _smeta(a1, a2)
 
-    # Precompute full-session MASO backfill delta once against all recorded turns
-    maso_backfill_by_sid: Dict[str, Tuple[_CountersAccum, str, Optional[date], bool]] = {}
-    for sid, meta in session_meta.items():
-        agent_sid = meta.get("agent_session_id")
-        if (
-            meta["provider"] == "maso"
-            and isinstance(agent_sid, str)
-            and agent_sid in maso_session_usage
-        ):
-            stream_data = streams_by_session.get(sid) or streams_by_session.get(
-                f"terminal-tab-{meta['chat_id']}"
-            )
-            raw_turns = list(stream_data.turns) if stream_data else []
-            rec_main, rec_child = _CountersAccum(), _CountersAccum()
-            eff_model = meta["model"]
-            for tr in raw_turns:
-                if tr.model and eff_model is None:
-                    eff_model = tr.model
-                if tr.metered:
-                    rec_main.add_accum(tr.main_usage)
-                    rec_child.add_accum(tr.child_usage)
-            maso_tot_dict = maso_session_usage[agent_sid]
-            maso_tot_acc = _CountersAccum()
-            maso_tot_acc.add_dict(maso_tot_dict, source="maso")
-            recorded_tot = _sum_acc(rec_main, rec_child)
-            delta_acc = maso_tot_acc.subtract_accum(recorded_tot)
-            if delta_acc.is_nonzero():
-                resolved_mod = (
-                    eff_model
-                    or maso_session_models.get(agent_sid)
-                    or str(maso_tot_dict.get("model") or "maso (session total)")
-                )
-                bf_date = _session_backfill_date(maso_tot_dict, raw_turns, target_tz)
-                maso_backfill_by_sid[sid] = (
-                    delta_acc,
-                    resolved_mod,
-                    bf_date,
-                    recorded_tot.total == 0,
-                )
+    recover_retired_workspace_sessions(session_meta, ws_states, streams_by_session, tabs_ws_names)
+    streams_by_session, maso_backfill_by_sid = enrich_session_streams_and_backfill(
+        session_meta,
+        streams_by_session,
+        maso_session_usage,
+        maso_session_models,
+        {},
+        target_tz,
+    )
 
     daily_map: Dict[date, _DailyBucketAccum] = {}
     common_kw: Dict[str, Any] = dict(

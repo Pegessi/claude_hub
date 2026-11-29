@@ -167,8 +167,14 @@
     <template v-else>
       <div class="fact-grid">
         <div>
+          <span>Total tokens</span>
+          <strong :title="`Total (all in + out): ${formatExactTokens(taskUsage.usage.gross_total)} tokens | Effective (uncached in + out): ${formatExactTokens(taskUsage.usage.total)} tokens`">
+            {{ formatTokenCount(taskUsage.usage.gross_total || taskUsage.usage.total) }}
+          </strong>
+        </div>
+        <div>
           <span>Effective total</span>
-          <strong :title="`Gross total: ${formatExactTokens(taskUsage.usage.gross_total)} tokens`">
+          <strong :title="`Effective (uncached in + out): ${formatExactTokens(taskUsage.usage.total)} tokens`">
             {{ formatTokenCount(taskUsage.usage.total) }}
           </strong>
         </div>
@@ -196,13 +202,13 @@
             </template>
           </strong>
         </div>
-        <div v-if="taskUsage.worker_usage.total > 0">
+        <div v-if="(taskUsage.worker_usage.gross_total || taskUsage.worker_usage.total) > 0">
           <span>Worker session</span>
-          <strong>{{ formatTokenCount(taskUsage.worker_usage.total) }}</strong>
+          <strong>{{ formatTokenCount(taskUsage.worker_usage.gross_total || taskUsage.worker_usage.total) }}</strong>
         </div>
-        <div v-if="taskUsage.child_count > 0 || taskUsage.reviewer_usage.total > 0">
+        <div v-if="taskUsage.child_count > 0 || (taskUsage.reviewer_usage.gross_total || taskUsage.reviewer_usage.total) > 0">
           <span>Child &amp; reviewer ({{ taskUsage.child_count }})</span>
-          <strong>{{ formatTokenCount(taskUsage.child_usage.total) }}</strong>
+          <strong>{{ formatTokenCount(taskUsage.child_usage.gross_total || taskUsage.child_usage.total) }}</strong>
         </div>
       </div>
       <div
@@ -215,7 +221,7 @@
           class="task-usage-model-chip"
         >
           <strong>{{ m.model }}</strong>
-          <span>{{ formatTokenCount(m.usage.total) }} (In {{ formatTokenCount(m.usage.input) }} · Cache {{ formatTokenCount(m.usage.cached) }} · Out {{ formatTokenCount(m.usage.output) }})</span>
+          <span>{{ formatTokenCount(m.usage.gross_total || m.usage.total) }} (Eff {{ formatTokenCount(m.usage.total) }} · In {{ formatTokenCount(m.usage.input) }} · Cache {{ formatTokenCount(m.usage.cached) }} · Out {{ formatTokenCount(m.usage.output) }})</span>
         </div>
       </div>
     </template>

@@ -7,6 +7,11 @@
 
 ## Released
 
+### fix(usage): attribute multi-provider daily token usage accurately and lead with Total Tokens (Gross)
+
+- Add `services/token_usage_enrichment.py` and update `services/token_usage.py`, `services/token_usage_helpers.py`, and `services/agent_stream/claude_jsonl.py` to: (1) unify Claude JSONL main and standalone `subagents/*.jsonl` parsing under one canonical `(thread_id, message.id)` merger that retains the latest/final valid usage and per-message timestamps across multi-day subagents (recovering all ~95.3M gross across the 41 local subagent transcripts); (2) reconcile Hub turns with Claude JSONL turns by first matching/excluding already-metered Hub turns and anchoring remaining JSONL usage to date-aligned unmetered completed turns; (3) distribute MASO session backfill and rotated/retired MASO segments (`~/.maso/sessions/<id>/index.json`) per segment against date-aligned turns; (4) conserve measured Cursor ACP `latestRootBlobId` `token_details.used_tokens` minus already-metered turns across unmetered completed turns; and (5) cache parsed historical enrichment by `(path, mtime_ns, size)` plus cached ISO timestamp parsing for `<40ms` warm `/api/token-usage` queries.
+- Make Total Tokens (`gross_total` = all input including cached + output) the primary headline metric across the top-bar `Today` trigger badge, modal primary KPI card, 7d daily trend chart, provider summary badges strip, breakdown tables (`By Chat`, `By Task`, `By Provider`, `By Model`, `Child Agents`), `TaskOverview.vue`, and backend sorting while displaying `Effective` (`uncached_input + output`) and `Cache Hit %` alongside.
+
 ### feat(usage): upgrade Token Usage dashboard with Today B-unit badge, 7d daily trend chart, time-range filtering, and 390px mobile sheet
 
 - Add `formatCompactTokens` (`>= 1e9` formatted with `'B'` units such as `1.2B` / `1.92B`) in `frontend/src/utils/tokenUsageDisplay.ts`, and update the top-bar `TokenUsageMenu` trigger badge to display Today's effective token usage (`Today <count>`) in the resolved local/`Asia/Shanghai` day boundary.

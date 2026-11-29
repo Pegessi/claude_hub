@@ -68,9 +68,9 @@
                   <span
                     v-if="data"
                     class="today-live-pill"
-                    :title="`Today (${todaySummary.date || 'local'}): ${formatExactTokens(todaySummary.totals.total)} effective tokens`"
+                    :title="`Today (${todaySummary.date || 'local'}): ${formatExactTokens(resolveGrossTokens(todaySummary.totals))} total tokens (${formatExactTokens(todaySummary.totals.total)} effective)`"
                   >
-                    Today {{ formatCompactTokens(todaySummary.totals.total) }}
+                    Today {{ formatCompactTokens(resolveGrossTokens(todaySummary.totals)) }}
                   </span>
                 </div>
                 <span class="token-usage-subtitle">
@@ -158,18 +158,18 @@
             <div class="token-usage-kpis">
               <div class="kpi-card kpi-card--primary">
                 <div class="kpi-head">
-                  <span class="kpi-label">Effective Total</span>
+                  <span class="kpi-label">Total Tokens</span>
                   <span class="kpi-range-tag">{{ selectedRangeLabel }}</span>
                 </div>
                 <strong
                   class="kpi-value"
                   data-testid="kpi-effective-total"
-                  :title="`${formatExactTokens(activeWindow.totals.total)} effective tokens`"
-                >{{ formatCompactTokens(activeWindow.totals.total) }}</strong>
+                  :title="`${formatExactTokens(resolveGrossTokens(activeWindow.totals))} total tokens (${formatExactTokens(activeWindow.totals.total)} effective)`"
+                >{{ formatCompactTokens(resolveGrossTokens(activeWindow.totals)) }}</strong>
                 <small class="kpi-sub">
-                  <span>Gross {{ formatCompactTokens(activeWindow.totals.gross_total) }}</span>
+                  <span>Effective {{ formatCompactTokens(activeWindow.totals.total) }}</span>
                   <span>·</span>
-                  <span>Today {{ formatCompactTokens(todaySummary.totals.total) }}</span>
+                  <span>Today {{ formatCompactTokens(resolveGrossTokens(todaySummary.totals)) }}</span>
                 </small>
               </div>
 
@@ -183,7 +183,7 @@
                 </div>
                 <strong
                   class="kpi-value"
-                  :title="`Total Input: ${formatExactTokens(activeWindow.totals.input)} | Cached: ${formatExactTokens(activeWindow.totals.cached)}`"
+                  :title="`Total Input: ${formatExactTokens(activeWindow.totals.input)} | Uncached: ${formatExactTokens(activeWindow.totals.uncached_input)} | Cached: ${formatExactTokens(activeWindow.totals.cached)}`"
                 >{{ formatCompactTokens(activeWindow.totals.input) }}</strong>
                 <div
                   v-if="cacheHitPercent(activeWindow.totals) !== null"
@@ -194,6 +194,7 @@
                 </div>
                 <small class="kpi-sub">
                   <span>Cached {{ formatCompactTokens(activeWindow.totals.cached) }}</span>
+                  <span>· Uncached {{ formatCompactTokens(activeWindow.totals.uncached_input) }}</span>
                   <template v-if="activeWindow.totals.cache_write > 0">
                     <span>· Write {{ formatCompactTokens(activeWindow.totals.cache_write) }}</span>
                   </template>
@@ -224,11 +225,11 @@
                 </div>
                 <strong
                   class="kpi-value"
-                  :title="`Child-Agent Effective Total: ${formatExactTokens(activeWindow.child_totals.total)}`"
-                >{{ formatCompactTokens(activeWindow.child_totals.total) }}</strong>
+                  :title="`Child-Agent Total: ${formatExactTokens(resolveGrossTokens(activeWindow.child_totals))} (${formatExactTokens(activeWindow.child_totals.total)} effective)`"
+                >{{ formatCompactTokens(resolveGrossTokens(activeWindow.child_totals)) }}</strong>
                 <small class="kpi-sub">
-                  <span>{{ activeWindow.metered_turns }}/{{ activeWindow.total_turns }} turns</span>
-                  <span>· {{ activeWindow.total_chats }} chats</span>
+                  <span>Eff {{ formatCompactTokens(activeWindow.child_totals.total) }}</span>
+                  <span>· {{ activeWindow.metered_turns }}/{{ activeWindow.total_turns }} turns</span>
                 </small>
               </div>
             </div>
@@ -254,7 +255,7 @@
                 <div class="chart-legend">
                   <span class="legend-item">
                     <i class="legend-swatch legend-swatch--total" />
-                    Effective
+                    Total tokens
                   </span>
                   <span class="legend-item">
                     <i class="legend-swatch legend-swatch--main" />
@@ -376,7 +377,7 @@
                         },
                       ]"
                     >
-                      <title>{{ pt.date }}: {{ formatCompactTokens(pt.point.usage.total) }} ({{ formatExactTokens(pt.point.usage.total) }} effective tokens, {{ pt.point.turns }} turns)</title>
+                      <title>{{ pt.date }}: {{ formatCompactTokens(resolveGrossTokens(pt.point.usage)) }} total ({{ formatCompactTokens(pt.point.usage.total) }} effective, {{ pt.point.turns }} turns)</title>
                     </circle>
                     <circle
                       :cx="pt.x"
@@ -403,6 +404,10 @@
                   >Today</span>
                 </div>
                 <div class="inspector-metrics">
+                  <span>
+                    <small>Total</small>
+                    <strong>{{ formatCompactTokens(resolveGrossTokens(inspectedCoordinate.point.usage)) }}</strong>
+                  </span>
                   <span>
                     <small>Effective</small>
                     <strong>{{ formatCompactTokens(inspectedCoordinate.point.usage.total) }}</strong>
@@ -434,6 +439,27 @@
               </div>
             </section>
 
+            <!-- Provider Summary Badges Strip -->
+            <div
+              v-if="activeWindow.by_provider.length > 0"
+              class="token-usage-provider-strip"
+              data-testid="token-usage-provider-strip"
+              aria-label="Provider usage summary"
+            >
+              <button
+                v-for="prov in activeWindow.by_provider"
+                :key="prov.provider"
+                type="button"
+                class="provider-summary-badge"
+                :title="`${prov.provider}: ${formatExactTokens(resolveGrossTokens(prov.usage))} total (${formatExactTokens(prov.usage.total)} effective) · ${prov.metered_turns}/${prov.turns} turns`"
+                @click="activeTab = 'providers'"
+              >
+                <span class="provider-summary-name">{{ prov.provider }}</span>
+                <strong class="provider-summary-total">{{ formatCompactTokens(resolveGrossTokens(prov.usage)) }}</strong>
+                <small class="provider-summary-eff">Eff {{ formatCompactTokens(prov.usage.total) }}</small>
+              </button>
+            </div>
+
             <!-- Sticky Breakdown Tabs & Filter -->
             <div class="token-usage-toolbar">
               <div
@@ -458,6 +484,15 @@
                   @click="activeTab = 'tasks'"
                 >
                   By Task ({{ activeWindow.by_task.length }})
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  :aria-selected="activeTab === 'providers'"
+                  :class="['token-tab-btn', { active: activeTab === 'providers' }]"
+                  @click="activeTab = 'providers'"
+                >
+                  By Provider ({{ activeWindow.by_provider.length }})
                 </button>
                 <button
                   type="button"
@@ -528,22 +563,19 @@
                         </div>
                         <div class="usage-item-sub">
                           <span>{{ chat.metered_turns }}/{{ chat.turns }} turns metered</span>
-                          <span v-if="chat.child_count > 0">· {{ chat.child_count }} child agent(s) ({{ formatCompactTokens(chat.child_usage.total) }})</span>
+                          <span v-if="cacheHitPercent(chat.usage) !== null">· {{ cacheHitPercent(chat.usage) }}% cache hit</span>
+                          <span v-if="chat.child_count > 0">· {{ chat.child_count }} child agent(s) ({{ formatCompactTokens(resolveGrossTokens(chat.child_usage)) }})</span>
                           <span v-if="chat.unmetered_turns > 0">· {{ chat.unmetered_turns }} unmetered</span>
                         </div>
                         <div
-                          v-if="usageSharePercent(chat.usage.total, activeWindow.totals.total) > 0"
+                          v-if="usageSharePercent(resolveGrossTokens(chat.usage), resolveGrossTokens(activeWindow.totals)) > 0"
                           class="usage-share-bar"
                           aria-hidden="true"
                         >
-                          <span :style="{ width: `${usageSharePercent(chat.usage.total, activeWindow.totals.total)}%` }" />
+                          <span :style="{ width: `${usageSharePercent(resolveGrossTokens(chat.usage), resolveGrossTokens(activeWindow.totals))}%` }" />
                         </div>
                       </div>
                       <div class="usage-item-metrics">
-                        <div class="metric-col">
-                          <small>Input</small>
-                          <strong :title="formatExactTokens(chat.usage.input)">{{ formatCompactTokens(chat.usage.input) }}</strong>
-                        </div>
                         <div class="metric-col">
                           <small>Cached</small>
                           <strong :title="formatExactTokens(chat.usage.cached)">
@@ -554,10 +586,14 @@
                           <small>Output</small>
                           <strong :title="formatExactTokens(chat.usage.output)">{{ formatCompactTokens(chat.usage.output) }}</strong>
                         </div>
-                        <div class="metric-col metric-col--total">
+                        <div class="metric-col">
                           <small>Effective</small>
-                          <strong :title="`Effective: ${formatExactTokens(chat.usage.total)} | Gross: ${formatExactTokens(chat.usage.gross_total)}`">
-                            {{ formatCompactTokens(chat.usage.total) }}
+                          <strong :title="`Effective (uncached in + out): ${formatExactTokens(chat.usage.total)}`">{{ formatCompactTokens(chat.usage.total) }}</strong>
+                        </div>
+                        <div class="metric-col metric-col--total">
+                          <small>Total</small>
+                          <strong :title="`Total (all in + out): ${formatExactTokens(resolveGrossTokens(chat.usage))} | Effective: ${formatExactTokens(chat.usage.total)}`">
+                            {{ formatCompactTokens(resolveGrossTokens(chat.usage)) }}
                           </strong>
                         </div>
                       </div>
@@ -579,7 +615,7 @@
                             <template v-if="chat.main_usage.reasoning > 0">
                               (Reasoning {{ formatCompactTokens(chat.main_usage.reasoning) }})
                             </template> ·
-                            Total {{ formatCompactTokens(chat.main_usage.total) }}
+                            Total {{ formatCompactTokens(resolveGrossTokens(chat.main_usage)) }} (Eff {{ formatCompactTokens(chat.main_usage.total) }})
                           </strong>
                         </div>
                         <div v-if="chat.child_count > 0">
@@ -588,7 +624,7 @@
                             In {{ formatCompactTokens(chat.child_usage.input) }} ·
                             Cache {{ formatCompactTokens(chat.child_usage.cached) }} ·
                             Out {{ formatCompactTokens(chat.child_usage.output) }} ·
-                            Total {{ formatCompactTokens(chat.child_usage.total) }}
+                            Total {{ formatCompactTokens(resolveGrossTokens(chat.child_usage)) }} (Eff {{ formatCompactTokens(chat.child_usage.total) }})
                           </strong>
                         </div>
                       </div>
@@ -612,7 +648,8 @@
                             In {{ formatCompactTokens(m.usage.input) }} ·
                             Cache {{ formatCompactTokens(m.usage.cached) }} ·
                             Out {{ formatCompactTokens(m.usage.output) }} ·
-                            <strong>{{ formatCompactTokens(m.usage.total) }}</strong>
+                            Eff {{ formatCompactTokens(m.usage.total) }} ·
+                            <strong>{{ formatCompactTokens(resolveGrossTokens(m.usage)) }}</strong>
                           </span>
                         </div>
                       </div>
@@ -636,7 +673,8 @@
                             In {{ formatCompactTokens(child.usage.input) }} ·
                             Cache {{ formatCompactTokens(child.usage.cached) }} ·
                             Out {{ formatCompactTokens(child.usage.output) }} ·
-                            <strong>{{ formatCompactTokens(child.usage.total) }}</strong>
+                            Eff {{ formatCompactTokens(child.usage.total) }} ·
+                            <strong>{{ formatCompactTokens(resolveGrossTokens(child.usage)) }}</strong>
                           </span>
                         </div>
                       </div>
@@ -677,22 +715,19 @@
                         </div>
                         <div class="usage-item-sub">
                           <span>{{ task.metered_turns }}/{{ task.turns }} turns metered</span>
-                          <span v-if="task.child_count > 0">· {{ task.child_count }} child/reviewer agent(s) ({{ formatCompactTokens(task.child_usage.total) }})</span>
+                          <span v-if="cacheHitPercent(task.usage) !== null">· {{ cacheHitPercent(task.usage) }}% cache hit</span>
+                          <span v-if="task.child_count > 0">· {{ task.child_count }} child/reviewer agent(s) ({{ formatCompactTokens(resolveGrossTokens(task.child_usage)) }})</span>
                           <span v-if="task.unmetered_turns > 0">· {{ task.unmetered_turns }} unmetered</span>
                         </div>
                         <div
-                          v-if="usageSharePercent(task.usage.total, activeWindow.totals.total) > 0"
+                          v-if="usageSharePercent(resolveGrossTokens(task.usage), resolveGrossTokens(activeWindow.totals)) > 0"
                           class="usage-share-bar"
                           aria-hidden="true"
                         >
-                          <span :style="{ width: `${usageSharePercent(task.usage.total, activeWindow.totals.total)}%` }" />
+                          <span :style="{ width: `${usageSharePercent(resolveGrossTokens(task.usage), resolveGrossTokens(activeWindow.totals))}%` }" />
                         </div>
                       </div>
                       <div class="usage-item-metrics">
-                        <div class="metric-col">
-                          <small>Input</small>
-                          <strong :title="formatExactTokens(task.usage.input)">{{ formatCompactTokens(task.usage.input) }}</strong>
-                        </div>
                         <div class="metric-col">
                           <small>Cached</small>
                           <strong :title="formatExactTokens(task.usage.cached)">{{ formatCompactTokens(task.usage.cached) }}</strong>
@@ -701,10 +736,14 @@
                           <small>Output</small>
                           <strong :title="formatExactTokens(task.usage.output)">{{ formatCompactTokens(task.usage.output) }}</strong>
                         </div>
-                        <div class="metric-col metric-col--total">
+                        <div class="metric-col">
                           <small>Effective</small>
-                          <strong :title="`Effective: ${formatExactTokens(task.usage.total)} | Gross: ${formatExactTokens(task.usage.gross_total)}`">
-                            {{ formatCompactTokens(task.usage.total) }}
+                          <strong :title="`Effective (uncached in + out): ${formatExactTokens(task.usage.total)}`">{{ formatCompactTokens(task.usage.total) }}</strong>
+                        </div>
+                        <div class="metric-col metric-col--total">
+                          <small>Total</small>
+                          <strong :title="`Total (all in + out): ${formatExactTokens(resolveGrossTokens(task.usage))} | Effective: ${formatExactTokens(task.usage.total)}`">
+                            {{ formatCompactTokens(resolveGrossTokens(task.usage)) }}
                           </strong>
                         </div>
                       </div>
@@ -720,7 +759,7 @@
                             In {{ formatCompactTokens(task.worker_usage.input) }} ·
                             Cache {{ formatCompactTokens(task.worker_usage.cached) }} ·
                             Out {{ formatCompactTokens(task.worker_usage.output) }} ·
-                            Total {{ formatCompactTokens(task.worker_usage.total) }}
+                            Total {{ formatCompactTokens(resolveGrossTokens(task.worker_usage)) }} (Eff {{ formatCompactTokens(task.worker_usage.total) }})
                           </strong>
                         </div>
                         <div v-if="task.reviewer_usage.total > 0 || task.review_session_id">
@@ -729,7 +768,7 @@
                             In {{ formatCompactTokens(task.reviewer_usage.input) }} ·
                             Cache {{ formatCompactTokens(task.reviewer_usage.cached) }} ·
                             Out {{ formatCompactTokens(task.reviewer_usage.output) }} ·
-                            Total {{ formatCompactTokens(task.reviewer_usage.total) }}
+                            Total {{ formatCompactTokens(resolveGrossTokens(task.reviewer_usage)) }} (Eff {{ formatCompactTokens(task.reviewer_usage.total) }})
                           </strong>
                         </div>
                         <div v-if="task.child_count > 0">
@@ -738,7 +777,7 @@
                             In {{ formatCompactTokens(task.child_usage.input) }} ·
                             Cache {{ formatCompactTokens(task.child_usage.cached) }} ·
                             Out {{ formatCompactTokens(task.child_usage.output) }} ·
-                            Total {{ formatCompactTokens(task.child_usage.total) }}
+                            Total {{ formatCompactTokens(resolveGrossTokens(task.child_usage)) }} (Eff {{ formatCompactTokens(task.child_usage.total) }})
                           </strong>
                         </div>
                       </div>
@@ -762,7 +801,8 @@
                             In {{ formatCompactTokens(m.usage.input) }} ·
                             Cache {{ formatCompactTokens(m.usage.cached) }} ·
                             Out {{ formatCompactTokens(m.usage.output) }} ·
-                            <strong>{{ formatCompactTokens(m.usage.total) }}</strong>
+                            Eff {{ formatCompactTokens(m.usage.total) }} ·
+                            <strong>{{ formatCompactTokens(resolveGrossTokens(m.usage)) }}</strong>
                           </span>
                         </div>
                       </div>
@@ -786,12 +826,86 @@
                             In {{ formatCompactTokens(child.usage.input) }} ·
                             Cache {{ formatCompactTokens(child.usage.cached) }} ·
                             Out {{ formatCompactTokens(child.usage.output) }} ·
-                            <strong>{{ formatCompactTokens(child.usage.total) }}</strong>
+                            Eff {{ formatCompactTokens(child.usage.total) }} ·
+                            <strong>{{ formatCompactTokens(resolveGrossTokens(child.usage)) }}</strong>
                           </span>
                         </div>
                       </div>
                     </div>
                   </details>
+                </div>
+              </template>
+
+              <!-- BY PROVIDER -->
+              <template v-else-if="activeTab === 'providers'">
+                <div
+                  v-if="filteredProviders.length === 0"
+                  class="token-usage-empty"
+                >
+                  No provider usage recorded in {{ selectedRangeLabel }}.
+                </div>
+                <div
+                  v-else
+                  class="usage-list"
+                >
+                  <div
+                    v-for="provRow in filteredProviders"
+                    :key="provRow.provider"
+                    class="usage-item usage-item--static"
+                  >
+                    <div class="usage-item-summary">
+                      <div class="usage-item-main">
+                        <div class="usage-item-title-row">
+                          <strong class="usage-item-title">{{ provRow.provider }}</strong>
+                          <span class="ws-tag">{{ provRow.chats }} chat(s)/session(s)</span>
+                          <span
+                            class="coverage-pill"
+                            :class="`coverage-pill--${provRow.coverage}`"
+                          >{{ coverageBadgeLabel(provRow.coverage) }}</span>
+                        </div>
+                        <div class="usage-item-sub">
+                          <span>{{ provRow.metered_turns }}/{{ provRow.turns }} turns metered</span>
+                          <span v-if="cacheHitPercent(provRow.usage) !== null">· {{ cacheHitPercent(provRow.usage) }}% cache hit</span>
+                          <span v-if="provRow.unmetered_turns > 0">· {{ provRow.unmetered_turns }} unmetered</span>
+                        </div>
+                        <div
+                          v-if="provRow.semantics_note"
+                          class="usage-item-sub"
+                        >
+                          <span>{{ provRow.semantics_note }}</span>
+                        </div>
+                        <div
+                          v-if="usageSharePercent(resolveGrossTokens(provRow.usage), resolveGrossTokens(activeWindow.totals)) > 0"
+                          class="usage-share-bar"
+                          aria-hidden="true"
+                        >
+                          <span :style="{ width: `${usageSharePercent(resolveGrossTokens(provRow.usage), resolveGrossTokens(activeWindow.totals))}%` }" />
+                        </div>
+                      </div>
+                      <div class="usage-item-metrics">
+                        <div class="metric-col">
+                          <small>Cached</small>
+                          <strong :title="formatExactTokens(provRow.usage.cached)">
+                            {{ formatCompactTokens(provRow.usage.cached) }}
+                          </strong>
+                        </div>
+                        <div class="metric-col">
+                          <small>Output</small>
+                          <strong :title="formatExactTokens(provRow.usage.output)">{{ formatCompactTokens(provRow.usage.output) }}</strong>
+                        </div>
+                        <div class="metric-col">
+                          <small>Effective</small>
+                          <strong :title="`Effective (uncached in + out): ${formatExactTokens(provRow.usage.total)}`">{{ formatCompactTokens(provRow.usage.total) }}</strong>
+                        </div>
+                        <div class="metric-col metric-col--total">
+                          <small>Total</small>
+                          <strong :title="`Total (all in + out): ${formatExactTokens(resolveGrossTokens(provRow.usage))} | Effective: ${formatExactTokens(provRow.usage.total)}`">
+                            {{ formatCompactTokens(resolveGrossTokens(provRow.usage)) }}
+                          </strong>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </template>
 
@@ -820,23 +934,20 @@
                         </div>
                         <div class="usage-item-sub">
                           <span>{{ modelRow.turns }} metered turn(s)</span>
-                          <span v-if="modelRow.child_calls > 0">· {{ modelRow.child_calls }} child-agent call(s) ({{ formatCompactTokens(modelRow.child_usage.total) }})</span>
+                          <span v-if="cacheHitPercent(modelRow.usage) !== null">· {{ cacheHitPercent(modelRow.usage) }}% cache hit</span>
+                          <span v-if="modelRow.child_calls > 0">· {{ modelRow.child_calls }} child-agent call(s) ({{ formatCompactTokens(resolveGrossTokens(modelRow.child_usage)) }})</span>
                           <span v-if="modelRow.usage.cache_write > 0">· Cache write {{ formatCompactTokens(modelRow.usage.cache_write) }}</span>
                           <span v-if="modelRow.usage.reasoning > 0">· Reasoning {{ formatCompactTokens(modelRow.usage.reasoning) }}</span>
                         </div>
                         <div
-                          v-if="usageSharePercent(modelRow.usage.total, activeWindow.totals.total) > 0"
+                          v-if="usageSharePercent(resolveGrossTokens(modelRow.usage), resolveGrossTokens(activeWindow.totals)) > 0"
                           class="usage-share-bar"
                           aria-hidden="true"
                         >
-                          <span :style="{ width: `${usageSharePercent(modelRow.usage.total, activeWindow.totals.total)}%` }" />
+                          <span :style="{ width: `${usageSharePercent(resolveGrossTokens(modelRow.usage), resolveGrossTokens(activeWindow.totals))}%` }" />
                         </div>
                       </div>
                       <div class="usage-item-metrics">
-                        <div class="metric-col">
-                          <small>Input</small>
-                          <strong :title="formatExactTokens(modelRow.usage.input)">{{ formatCompactTokens(modelRow.usage.input) }}</strong>
-                        </div>
                         <div class="metric-col">
                           <small>Cached</small>
                           <strong :title="formatExactTokens(modelRow.usage.cached)">
@@ -847,10 +958,14 @@
                           <small>Output</small>
                           <strong :title="formatExactTokens(modelRow.usage.output)">{{ formatCompactTokens(modelRow.usage.output) }}</strong>
                         </div>
-                        <div class="metric-col metric-col--total">
+                        <div class="metric-col">
                           <small>Effective</small>
-                          <strong :title="`Effective: ${formatExactTokens(modelRow.usage.total)} | Gross: ${formatExactTokens(modelRow.usage.gross_total)}`">
-                            {{ formatCompactTokens(modelRow.usage.total) }}
+                          <strong :title="`Effective (uncached in + out): ${formatExactTokens(modelRow.usage.total)}`">{{ formatCompactTokens(modelRow.usage.total) }}</strong>
+                        </div>
+                        <div class="metric-col metric-col--total">
+                          <small>Total</small>
+                          <strong :title="`Total (all in + out): ${formatExactTokens(resolveGrossTokens(modelRow.usage))} | Effective: ${formatExactTokens(modelRow.usage.total)}`">
+                            {{ formatCompactTokens(resolveGrossTokens(modelRow.usage)) }}
                           </strong>
                         </div>
                       </div>
@@ -877,7 +992,7 @@
                         class="coverage-pill"
                         :class="`coverage-pill--${p.coverage}`"
                       >{{ p.metered_turns }}/{{ p.turns }} turns ({{ coverageBadgeLabel(p.coverage) }})</span>
-                      <span class="provider-semantics-total">Effective {{ formatCompactTokens(p.usage.total) }}</span>
+                      <span class="provider-semantics-total">Total {{ formatCompactTokens(resolveGrossTokens(p.usage)) }} · Eff {{ formatCompactTokens(p.usage.total) }}</span>
                     </div>
                     <small v-if="p.semantics_note">{{ p.semantics_note }}</small>
                   </div>
@@ -918,22 +1033,19 @@
                         </div>
                         <div class="usage-item-sub">
                           <span>{{ child.metered_turns }}/{{ child.turns }} turn(s) metered</span>
+                          <span v-if="cacheHitPercent(child.usage) !== null">· {{ cacheHitPercent(child.usage) }}% cache hit</span>
                           <span v-if="child.parent_chat_id">· Parent Chat {{ child.parent_chat_id.slice(0, 8) }}</span>
                           <span v-if="child.parent_task_id">· Task {{ child.parent_task_id.slice(0, 8) }}</span>
                         </div>
                         <div
-                          v-if="usageSharePercent(child.usage.total, activeWindow.totals.total) > 0"
+                          v-if="usageSharePercent(resolveGrossTokens(child.usage), resolveGrossTokens(activeWindow.totals)) > 0"
                           class="usage-share-bar"
                           aria-hidden="true"
                         >
-                          <span :style="{ width: `${usageSharePercent(child.usage.total, activeWindow.totals.total)}%` }" />
+                          <span :style="{ width: `${usageSharePercent(resolveGrossTokens(child.usage), resolveGrossTokens(activeWindow.totals))}%` }" />
                         </div>
                       </div>
                       <div class="usage-item-metrics">
-                        <div class="metric-col">
-                          <small>Input</small>
-                          <strong :title="formatExactTokens(child.usage.input)">{{ formatCompactTokens(child.usage.input) }}</strong>
-                        </div>
                         <div class="metric-col">
                           <small>Cached</small>
                           <strong :title="formatExactTokens(child.usage.cached)">{{ formatCompactTokens(child.usage.cached) }}</strong>
@@ -942,10 +1054,14 @@
                           <small>Output</small>
                           <strong :title="formatExactTokens(child.usage.output)">{{ formatCompactTokens(child.usage.output) }}</strong>
                         </div>
-                        <div class="metric-col metric-col--total">
+                        <div class="metric-col">
                           <small>Effective</small>
-                          <strong :title="`Effective: ${formatExactTokens(child.usage.total)} | Gross: ${formatExactTokens(child.usage.gross_total)}`">
-                            {{ formatCompactTokens(child.usage.total) }}
+                          <strong :title="`Effective (uncached in + out): ${formatExactTokens(child.usage.total)}`">{{ formatCompactTokens(child.usage.total) }}</strong>
+                        </div>
+                        <div class="metric-col metric-col--total">
+                          <small>Total</small>
+                          <strong :title="`Total (all in + out): ${formatExactTokens(resolveGrossTokens(child.usage))} | Effective: ${formatExactTokens(child.usage.total)}`">
+                            {{ formatCompactTokens(resolveGrossTokens(child.usage)) }}
                           </strong>
                         </div>
                       </div>
@@ -981,6 +1097,7 @@ import {
   formatTriggerBadgeText,
   formatTriggerTooltip,
   resolveChartSeries,
+  resolveGrossTokens,
   resolveRangeWindow,
   resolveTodayUsage,
   TIME_RANGE_OPTIONS,
@@ -1001,7 +1118,7 @@ const error = ref<string | null>(null)
 const data = ref<TokenUsageResponse | null>(null)
 const selectedRange = ref<TokenUsageTimeRange>('7d')
 const selectedDayIndex = ref<number | null>(null)
-const activeTab = ref<'chats' | 'tasks' | 'models' | 'children'>('chats')
+const activeTab = ref<'chats' | 'tasks' | 'providers' | 'models' | 'children'>('chats')
 const filterQuery = ref('')
 let returnFocusEl: HTMLElement | null = null
 
@@ -1082,6 +1199,17 @@ const filteredModels = computed(() => {
     item =>
       item.model.toLowerCase().includes(q) ||
       item.provider.toLowerCase().includes(q),
+  )
+})
+
+const filteredProviders = computed(() => {
+  const list = activeWindow.value?.by_provider ?? []
+  const q = normalizedFilter.value
+  if (!q) return list
+  return list.filter(
+    item =>
+      item.provider.toLowerCase().includes(q) ||
+      item.semantics_note.toLowerCase().includes(q),
   )
 })
 
@@ -1523,7 +1651,7 @@ onMounted(() => {
 
 /* Daily Trend Chart Card */
 .token-usage-chart-card {
-  margin: 2px 18px 12px;
+  margin: 2px 18px 10px;
   padding: 12px 14px;
   border: 1px solid var(--ch-color-border-muted);
   border-radius: var(--ch-radius-md, 10px);
@@ -1531,6 +1659,49 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.token-usage-provider-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0 18px 10px;
+}
+
+.provider-summary-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: 999px;
+  background: var(--ch-color-canvas);
+  color: var(--ch-color-text);
+  font: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.provider-summary-badge:hover {
+  border-color: var(--ch-color-accent, #3b82f6);
+  background: color-mix(in srgb, var(--ch-color-accent, #3b82f6) 8%, var(--ch-color-canvas));
+}
+
+.provider-summary-name {
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--ch-color-accent, #3b82f6);
+}
+
+.provider-summary-total {
+  font-weight: 700;
+}
+
+.provider-summary-eff {
+  color: var(--ch-color-text-muted);
+  font-size: 10px;
 }
 
 .chart-card-header {
