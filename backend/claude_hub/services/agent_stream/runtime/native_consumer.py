@@ -466,6 +466,40 @@ class NativeConsumerMixin(SessionState):
                 # breaking the exactly-one-terminal invariant and misrouting the
                 # Feishu FIFO. Mirrors the fatal-EOF locked path above.
                 if not self._turn_completed_seen:
+                    recover_active = getattr(transport, "recover_active_turn_after_eof", None)
+                    if callable(recover_active) and not truncated_final:
+                        recovered = False
+                        try:
+                            async with self._send_lock:
+                                if (
+                                    self._active_turn_id is not None
+                                    and not self._turn_completed_seen
+                                    and not self._assistant_text
+                                    and not self._active_tool_call_ids
+                                    and not self._blocking_approval_call_ids
+                                ):
+                                    recovered = bool(await recover_active())
+                                    if recovered:
+                                        self._last_event_at = time.monotonic()
+                                        ended_session = self._session_getter()
+                                        if ended_session is not None:
+                                            self.adapter.clear_turn_state(
+                                                NormalizeContext(
+                                                    session_id=self.session_id,
+                                                    tab_id=ended_session.tab_id,
+                                                    agent_type=ended_session.agent_type,
+                                                    run_epoch=self._run_epoch,
+                                                    turn_id=self._active_turn_id,
+                                                )
+                                            )
+                        except Exception:
+                            recovered = False
+                            logger.exception(
+                                "native active-turn EOF recovery failed for session %s",
+                                self.session_id,
+                            )
+                        if recovered:
+                            continue
                     if truncated_final:
                         logger.warning(
                             "clean EOF cut off the final assistant message for "

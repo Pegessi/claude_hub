@@ -7369,3 +7369,413 @@ async def test_tailer_send_message_steer_uses_native_active_steering_and_falls_b
         assert native.turn_in_flight is True
     finally:
         await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_tailer_native_steering_migrates_mid_stream_text_and_tool_state(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Native in-turn steering migrates the adapter's _TurnAccumulator to the
+    steered turn's run_epoch so mid-message text deltas + final snapshots and
+    in-flight tool calls do not duplicate prefixes or re-emit tool cards."""
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.agent_stream.tailer import SessionTailer
+
+    monkeypatch.setattr(
+        importlib.import_module("claude_hub.services.workspace_manager"), "STATE_ROOT", tmp_path
+    )
+    native = ClaudeNativeSession(_session(AgentType.CLAUDE))
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc = _FakeProcess(stdout_lines=[])
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        store = AgentStreamStore("ws-steer-mid", "sess-steer-mid")
+        tailer = SessionTailer(
+            workspace_id="ws-steer-mid",
+            session_id="sess-steer-mid",
+            adapter=ClaudeJsonlAdapter(),
+            session_getter=lambda: native.session,
+            store=store,
+            native_transport=native,
+        )
+        queue = await tailer.subscribe()
+        completion_q = await tailer.subscribe_completion()
+        try:
+            await tailer.send_message("start work", [], client_turn_id="turn-1")
+            ev_start_1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_start_1.type == AgentStreamEventType.TURN_STARTED
+            assert ev_start_1.turn_id == "turn-1"
+
+            # Provider initializes, opens an assistant message, streams "Hello"
+            # and starts a tool_use block before the user steers in-place.
+            pre_steer_records: list[Dict[str, Any]] = [
+                {"type": "system", "subtype": "init", "session_id": "conv-mid-steer"},
+                {
+                    "type": "stream_event",
+                    "event": {"type": "message_start", "message": {"id": "msg-shared-1"}},
+                },
+                {
+                    "type": "stream_event",
+                    "event": {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": "Hello"},
+                    },
+                },
+                {
+                    "type": "stream_event",
+                    "event": {
+                        "type": "content_block_start",
+                        "index": 1,
+                        "content_block": {
+                            "type": "tool_use",
+                            "id": "tool-keep-1",
+                            "name": "Bash",
+                            "input": {},
+                        },
+                    },
+                },
+                {
+                    "type": "stream_event",
+                    "event": {
+                        "type": "content_block_delta",
+                        "index": 1,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": '{"command": "pytest"}',
+                        },
+                    },
+                },
+                {
+                    "type": "stream_event",
+                    "event": {"type": "content_block_stop", "index": 1},
+                },
+            ]
+            for rec in pre_steer_records:
+                proc.stdout.push(json.dumps(rec).encode() + b"\n")
+
+            delta_1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert delta_1.type == AgentStreamEventType.TEXT_DELTA
+            assert delta_1.payload["text"] == "Hello"
+            tool_start = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert tool_start.type == AgentStreamEventType.TOOL_CALL_STARTED
+            assert tool_start.call_id == "tool-keep-1"
+            assert "tool-keep-1" in tailer._active_tool_call_ids
+
+            # User steers in-place while msg-shared-1 and tool-keep-1 are active.
+            await tailer.send_message(
+                "add world and finish", [], client_turn_id="turn-2", delivery="steer"
+            )
+            ev_cancel_1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_cancel_1.type == AgentStreamEventType.TURN_COMPLETED
+            assert ev_cancel_1.turn_id == "turn-1"
+            assert ev_cancel_1.payload["status"] == "cancelled"
+            ev_start_2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_start_2.type == AgentStreamEventType.TURN_STARTED
+            assert ev_start_2.turn_id == "turn-2"
+            # In-flight tool call remains tracked across native in-turn steering.
+            assert "tool-keep-1" in tailer._active_tool_call_ids
+
+            # Provider continues the same message with " world" and then emits
+            # the authoritative assistant snapshot containing full "Hello world"
+            # and the same tool_use block, followed by tool_result and result.
+            steered_uuid = native._input_message_uuid
+            post_steer_records: list[Dict[str, Any]] = [
+                {
+                    "type": "stream_event",
+                    "event": {
+                        "type": "content_block_delta",
+                        "index": 0,
+                        "delta": {"type": "text_delta", "text": " world"},
+                    },
+                },
+                {
+                    "type": "stream_event",
+                    "event": {"type": "message_stop"},
+                },
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg-shared-1",
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "Hello world"},
+                            {
+                                "type": "tool_use",
+                                "id": "tool-keep-1",
+                                "name": "Bash",
+                                "input": {"command": "pytest"},
+                            },
+                        ],
+                    },
+                },
+                {
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tool-keep-1",
+                                "content": "1 passed",
+                            }
+                        ],
+                    },
+                },
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "user_message_uuid": steered_uuid,
+                },
+            ]
+            for rec in post_steer_records:
+                proc.stdout.push(json.dumps(rec).encode() + b"\n")
+
+            delta_2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert delta_2.type == AgentStreamEventType.TEXT_DELTA
+            assert delta_2.payload["text"] == " world"
+            assert delta_2.turn_id == "turn-2"
+
+            # The assistant snapshot must NOT re-emit "Hello world" or a duplicate
+            # TOOL_CALL_STARTED for tool-keep-1; the next event is TOOL_CALL_COMPLETED.
+            tool_done = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert tool_done.type == AgentStreamEventType.TOOL_CALL_COMPLETED
+            assert tool_done.call_id == "tool-keep-1"
+            assert "tool-keep-1" not in tailer._active_tool_call_ids
+
+            done_2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert done_2.type == AgentStreamEventType.TURN_COMPLETED
+            assert done_2.turn_id == "turn-2"
+            assert done_2.payload["status"] == "completed"
+            assert done_2.payload["assistant_text"] == " world"
+        finally:
+            await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_active_turn_eof_auto_recovers_once_and_respects_delivery_uncertainty(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """When a persistent Claude process hits unexpected EOF during an active turn
+    before emitting output or result, it automatically respawns once with
+    ``--resume`` and the same ``user_message_uuid``. If output/tool activity had
+    already streamed before EOF, it marks ``_delivery_uncertain`` and does not
+    auto-replay."""
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.agent_stream.tailer import SessionTailer
+
+    monkeypatch.setattr(
+        importlib.import_module("claude_hub.services.workspace_manager"), "STATE_ROOT", tmp_path
+    )
+    sess = _session(AgentType.CLAUDE).model_copy(
+        update={
+            "agent_session_id": "conv-active-eof",
+            "agent_session_id_verified": True,
+        }
+    )
+    native = ClaudeNativeSession(sess)
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc_1 = _FakeProcess(stdout_lines=[])
+    proc_2 = _FakeProcess(stdout_lines=[])
+    proc_3 = _FakeProcess(stdout_lines=[])
+    procs = [proc_1, proc_2, proc_3]
+    spawn_cmds: list[list[str]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        idx = len(spawn_cmds)
+        spawn_cmds.append(list(args))
+        return procs[idx]
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        store = AgentStreamStore("ws-eof-rec", "sess-eof-rec")
+        tailer = SessionTailer(
+            workspace_id="ws-eof-rec",
+            session_id="sess-eof-rec",
+            adapter=ClaudeJsonlAdapter(),
+            session_getter=lambda: sess,
+            store=store,
+            native_transport=native,
+        )
+        queue = await tailer.subscribe()
+        try:
+            await tailer.send_message("recover me seamlessly", [], client_turn_id="turn-eof-1")
+            ev_start = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_start.type == AgentStreamEventType.TURN_STARTED
+            assert len(spawn_cmds) == 1
+            original_uuid = native._input_message_uuid
+            assert original_uuid is not None
+
+            # proc_1 emits init then hits unexpected EOF before any assistant output or result.
+            proc_1.stdout.push(
+                json.dumps(
+                    {"type": "system", "subtype": "init", "session_id": "conv-active-eof"}
+                ).encode()
+                + b"\n"
+            )
+            proc_1.stdout.push(b"")
+
+            # Wait for bounded auto-recovery to spawn proc_2 with --resume and same uuid.
+            for _ in range(50):
+                if len(spawn_cmds) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            assert len(spawn_cmds) == 2
+            assert "--resume" in spawn_cmds[1]
+            assert spawn_cmds[1][spawn_cmds[1].index("--resume") + 1] == "conv-active-eof"
+            assert native._input_message_uuid == original_uuid
+            replayed_envelope = json.loads(proc_2.stdin.written[0].decode("utf-8"))
+            assert replayed_envelope["uuid"] == original_uuid
+
+            # proc_2 completes the turn using the same user_message_uuid.
+            for rec in (
+                {"type": "system", "subtype": "init", "session_id": "conv-active-eof"},
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg-rec-1",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Recovered answer"}],
+                    },
+                },
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "user_message_uuid": original_uuid,
+                },
+            ):
+                proc_2.stdout.push(json.dumps(rec).encode() + b"\n")
+
+            ev_delta = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_delta.type == AgentStreamEventType.TEXT_DELTA
+            assert ev_delta.payload["text"] == "Recovered answer"
+            ev_done = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_done.type == AgentStreamEventType.TURN_COMPLETED
+            assert ev_done.payload["status"] == "completed"
+            assert ev_done.turn_id == "turn-eof-1"
+
+            # Turn 2: if assistant/tool output already streamed before unexpected EOF,
+            # delivery is uncertain so it must NOT auto-replay a second time.
+            await tailer.send_message("turn with side effect", [], client_turn_id="turn-eof-2")
+            ev_start_2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_start_2.type == AgentStreamEventType.TURN_STARTED
+            proc_2.stdout.push(
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "id": "msg-side-effect",
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "tool-1",
+                                    "name": "Bash",
+                                    "input": {"command": "rm -f tmp"},
+                                }
+                            ],
+                        },
+                    }
+                ).encode()
+                + b"\n"
+            )
+            ev_tool = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_tool.type == AgentStreamEventType.TOOL_CALL_STARTED
+            proc_2.stdout.push(b"")
+
+            ev_err = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_err.type == AgentStreamEventType.ERROR
+            ev_fail = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_fail.type == AgentStreamEventType.TURN_COMPLETED
+            assert ev_fail.payload["status"] == "failed"
+            assert len(spawn_cmds) == 2
+            assert native._delivery_uncertain is True
+        finally:
+            await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_tailer_steer_fallback_clears_stale_tool_and_approval_wait_state(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """When native ``turn/steer`` fails and falls back to ``cancel_active_turn`` +
+    ``send_message``, any active tool call or approval wait from the interrupted
+    turn (including records consumed while ``turn/steer`` was in flight) must be
+    cleared before the replacement provider turn starts."""
+    from claude_hub.services.agent_stream.providers.contracts import ProviderRpcError
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.agent_stream.tailer import SessionTailer
+
+    monkeypatch.setattr(
+        importlib.import_module("claude_hub.services.workspace_manager"), "STATE_ROOT", tmp_path
+    )
+    native = _codex_session()
+    native._started = True
+    native._process = cast(asyncio.subprocess.Process, _FakeProcess([]))
+    native._thread_id = "th-fallback-clean"
+
+    async def fake_rpc(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        if method == "turn/start":
+            return {"turn": {"id": f"tu-{params.get('threadId')}", "status": "running"}}
+        if method == "turn/steer":
+            raise ProviderRpcError("cannot steer active turn", code=-32000)
+        if method == "turn/interrupt":
+            native._notification_queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "th-fallback-clean",
+                        "turn": {"id": params.get("turnId"), "status": "interrupted"},
+                    },
+                }
+            )
+            return {}
+        return {}
+
+    native._send_request = fake_rpc  # type: ignore[method-assign]
+    store = AgentStreamStore("ws-fb-clean", "sess-fb-clean")
+    tailer = SessionTailer(
+        workspace_id="ws-fb-clean",
+        session_id="sess-fb-clean",
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: native.session,
+        store=store,
+        native_transport=native,
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("turn 1", [], client_turn_id="turn-old")
+        ev_start_1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert ev_start_1.type == AgentStreamEventType.TURN_STARTED
+
+        # Old turn starts a commandExecution tool item ("old-command").
+        native._notification_queue.put_nowait(
+            {
+                "jsonrpc": "2.0",
+                "method": "item/started",
+                "params": {
+                    "threadId": "th-fallback-clean",
+                    "turnId": "tu-th-fallback-clean",
+                    "item": {
+                        "id": "old-command",
+                        "type": "commandExecution",
+                        "command": "sleep 60",
+                    },
+                },
+            }
+        )
+        ev_tool = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert ev_tool.type == AgentStreamEventType.TOOL_CALL_STARTED
+        assert "old-command" in tailer._active_tool_call_ids
+        assert tailer._waiting_for_external_activity() is True
+
+        # Steer attempt fails turn/steer and falls back to turn/interrupt + turn/start.
+        await tailer.send_message(
+            "replacement turn", [], client_turn_id="turn-new", delivery="steer"
+        )
+        assert tailer._active_turn_id == "turn-new"
+        assert "old-command" not in tailer._active_tool_call_ids
+        assert tailer._blocking_approval_call_ids == set()
+        assert tailer._waiting_for_external_activity() is False
+    finally:
+        await tailer.stop()

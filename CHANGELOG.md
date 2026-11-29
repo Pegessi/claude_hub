@@ -9,8 +9,8 @@
 
 ### feat(agent_stream): persistent Claude bidirectional stream-json with idle reaping and native active steering for Codex & Claude
 
-- Upgrade `ClaudeSession` (`AgentType.CLAUDE` in `ProviderSpec`) from per-turn `CLI_ONESHOT` to a persistent bidirectional `stream-json` subprocess that keeps `stdin` open across turns, reaps idle processes after `idle_process_ttl_s` (4 minutes) with seamless `--resume` on the next user turn, and transparently rebuilds on unexpected EOF while isolating turn completion via `user_message_uuid`.
-- Add `supports_active_steering` to `ProviderSpec` / `SessionCore`, wire native `turn/steer` RPC (with smooth fallback to `turn/interrupt`) in `CodexProtocolSession` and in-turn `SDKUserMessage` `stdin` steering in `ClaudeSession`, and route `delivery="steer"` through a unified native active-steering branch in `runtime/input.py`.
+- Upgrade `ClaudeSession` (`AgentType.CLAUDE` in `ProviderSpec`) from per-turn `CLI_ONESHOT` to a persistent bidirectional `stream-json` subprocess that keeps `stdin` open across turns, reaps idle processes after `idle_process_ttl_s` (4 minutes) with seamless `--resume` on the next user turn, and transparently rebuilds on unexpected EOF (including bounded active-turn auto-recovery before output/side effects while preserving the same `user_message_uuid`).
+- Add `supports_active_steering` to `ProviderSpec` / `SessionCore`, wire native `turn/steer` RPC (with smooth fallback to `turn/interrupt` and old-turn wait-state cleanup) in `CodexProtocolSession` and in-turn `SDKUserMessage` `stdin` steering in `ClaudeSession`, and route `delivery="steer"` through a unified native active-steering branch in `runtime/input.py` with `migrate_turn_state` accumulator/tool attribution migration across epochs.
 
 ### feat(usage): upgrade Token Usage dashboard with Today B-unit badge, 7d daily trend chart, time-range filtering, and 390px mobile sheet
 
