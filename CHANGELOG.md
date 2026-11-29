@@ -7,6 +7,11 @@
 
 ## Released
 
+### fix(ops): distinguish default DNS and revalidate service repairs
+
+- Classify default, domain, scoped and service-specific resolvers separately and refuse unknown output.
+- Revalidate prior route ownership, remote entry, service shape and concurrent changes before each DNS repair; record action monotonic timestamps. Candidates require explicit operational deployment.
+
 ### fix(ops): bound ZeroTier guard probes and refresh owned route IFA
 
 - Check the current DHCP address against owned split-route IFA, keep VPN/remote-entry safety gates, and bound network probes with descendant cleanup.
