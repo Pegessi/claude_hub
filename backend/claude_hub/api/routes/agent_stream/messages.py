@@ -225,8 +225,6 @@ async def start_inbox() -> None:
     global _inbox
     from ... import agent_stream as stream
 
-    # Import persisted legacy occurrences before the coordinator can submit.
-    stream.workspace_manager._admit_scheduled_intents()
     if _inbox is None:
         _inbox = await asyncio.to_thread(
             ChatMessageInbox,
@@ -235,6 +233,8 @@ async def start_inbox() -> None:
             _submit,
             _evidence,
         )
+    # Import persisted legacy occurrences before the coordinator can submit.
+    stream.workspace_manager._admit_scheduled_intents()
     await get_inbox().start()
     stream.workspace_manager._scheduled_chat_recovery_pending = False
 

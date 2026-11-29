@@ -394,7 +394,7 @@ class _MessageDeliveryMixin(_WorkspaceManagerBase):
 
         if call_id in session.pending_call_ids:
             logger.debug(
-                "resume_existing_call call_id=%s pending; pumping stored " "envelope",
+                "resume_existing_call call_id=%s pending; pumping stored envelope",
                 call_id,
             )
             await self._pump_session_messages_locked(session_id)
@@ -568,7 +568,10 @@ class _MessageDeliveryMixin(_WorkspaceManagerBase):
                             "uncertain_call_ids": task_uncertain,
                         }
                     )
-                self._save_state()
+                if session.workspace_id in self.workspaces:
+                    self._save_workspace_state(session.workspace_id)
+                else:
+                    self._save_state()
                 self._emit_delivery_uncertain(session.workspace_id, session_id, call_id)
                 continue
 
@@ -605,7 +608,10 @@ class _MessageDeliveryMixin(_WorkspaceManagerBase):
             if task is not None and task_update:
                 self.tasks[task.id] = task.model_copy(update=task_update)
             try:
-                self._save_state()
+                if session.workspace_id in self.workspaces:
+                    self._save_workspace_state(session.workspace_id)
+                else:
+                    self._save_state()
             except BaseException:
                 if session.session_kind == SessionKind.CHAT:
                     # No provider side effect has started. Restore only this
@@ -666,7 +672,10 @@ class _MessageDeliveryMixin(_WorkspaceManagerBase):
                     guard = self._liveness_native_guard(session_id, call_id)
                     if guard is None:
                         await managed_chat.send_message(
-                            self.sessions[session_id], full_message, native_attachments, call_id
+                            self.sessions[session_id],
+                            full_message,
+                            native_attachments,
+                            call_id,
                         )
                     else:
                         await managed_chat.send_message(

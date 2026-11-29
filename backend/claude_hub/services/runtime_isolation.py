@@ -32,6 +32,7 @@ _ALLOW_LIVE_ENV = "CLAUDE_HUB_ALLOW_LIVE_RUNTIME"
 _DEFAULT_HOME = Path.home() / ".claude_hub"
 _LIVE_WORKSPACES = _DEFAULT_HOME / "workspaces"
 _SOCKET_SAFE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_PACKAGE_REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _resolved(path: Path) -> Path:
@@ -54,7 +55,7 @@ def detect_linked_worktree_slug(repo_root: Path) -> str | None:
 def infer_package_repo_root() -> Path:
     """Repo root that contains this installed/checked-out ``backend/`` package."""
 
-    return Path(__file__).resolve().parents[3]
+    return _PACKAGE_REPO_ROOT
 
 
 def _refuse_live_path(
