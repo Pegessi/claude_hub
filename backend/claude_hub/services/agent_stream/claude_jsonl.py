@@ -141,6 +141,8 @@ class _ClaudeTurnUsage:
     epoch: Optional[int] = None
     turn_id: Optional[str] = None
     seen_message_ids: Set[str] = field(default_factory=set)
+    messages_by_key: Dict[str, Tuple[Optional[str], Dict[str, Any]]] = field(default_factory=dict)
+    unkeyed_messages: List[Tuple[Optional[str], Dict[str, Any]]] = field(default_factory=list)
     main: Optional[Dict[str, Any]] = None
     children: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     by_model: Dict[str, Dict[str, Any]] = field(default_factory=dict)
@@ -189,30 +191,41 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
             else None
         )
         if msg_key is not None:
-            if msg_key in state.seen_message_ids:
-                return
             state.seen_message_ids.add(msg_key)
-        resolved_model = usage.get("model")
-        if isinstance(resolved_model, str) and resolved_model:
-            if not ctx.sub_thread_id:
-                state.last_model = resolved_model
-            elif state.last_model is None:
-                state.last_model = resolved_model
-            state.by_model[resolved_model] = (
-                accumulate_provider_usage(
-                    state.by_model.get(resolved_model), usage, source="claude"
-                )
-                or usage
-            )
-        if ctx.sub_thread_id:
-            state.children[ctx.sub_thread_id] = (
-                accumulate_provider_usage(
-                    state.children.get(ctx.sub_thread_id), usage, source="claude"
-                )
-                or usage
-            )
+            prev_entry = state.messages_by_key.get(msg_key)
+            if prev_entry is not None:
+                prev_u = prev_entry[1]
+                prev_gross = int(prev_u.get("input", 0)) + int(prev_u.get("output", 0))
+                new_gross = int(usage.get("input", 0)) + int(usage.get("output", 0))
+                if new_gross < prev_gross:
+                    return
+            state.messages_by_key[msg_key] = (ctx.sub_thread_id, usage)
         else:
-            state.main = accumulate_provider_usage(state.main, usage, source="claude")
+            state.unkeyed_messages.append((ctx.sub_thread_id, usage))
+        # Recompute turn aggregates from deduplicated latest message entries
+        state.main = None
+        state.children.clear()
+        state.by_model.clear()
+        for sub_tid, u_item in [*state.messages_by_key.values(), *state.unkeyed_messages]:
+            resolved_model = u_item.get("model")
+            if isinstance(resolved_model, str) and resolved_model:
+                if not sub_tid:
+                    state.last_model = resolved_model
+                elif state.last_model is None:
+                    state.last_model = resolved_model
+                state.by_model[resolved_model] = (
+                    accumulate_provider_usage(
+                        state.by_model.get(resolved_model), u_item, source="claude"
+                    )
+                    or u_item
+                )
+            if sub_tid:
+                state.children[sub_tid] = (
+                    accumulate_provider_usage(state.children.get(sub_tid), u_item, source="claude")
+                    or u_item
+                )
+            else:
+                state.main = accumulate_provider_usage(state.main, u_item, source="claude")
 
     def _finalize_claude_turn_usage(
         self, raw_result: Dict[str, Any], ctx: NormalizeContext
@@ -236,7 +249,21 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
                     if primary_model is None:
                         primary_model = model_name.strip()
         by_model = result_by_model or (state.by_model if state else {})
-        children = state.children if state else {}
+        children = dict(state.children) if state else {}
+        if state and children:
+            child_mids: Dict[str, List[str]] = {}
+            for mkey, (sub_tid, _u_val) in state.messages_by_key.items():
+                if sub_tid and sub_tid in children:
+                    raw_mid = mkey.split(":", 1)[1] if ":" in mkey else mkey
+                    if raw_mid:
+                        child_mids.setdefault(sub_tid, []).append(raw_mid)
+            for skey in state.seen_message_ids:
+                if ":" in skey:
+                    s_tid, s_mid = skey.split(":", 1)
+                    if s_tid in children and s_mid and s_mid not in child_mids.get(s_tid, []):
+                        child_mids.setdefault(s_tid, []).append(s_mid)
+            for sub_tid, mids in child_mids.items():
+                children[sub_tid] = {**children[sub_tid], "message_ids": mids}
         main = state.main if state else None
         if main is None and result_usage is not None and not children:
             main = result_usage
@@ -395,6 +422,25 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
         if top_type == "assistant":
             events.extend(self._normalize_assistant(msg, ctx))
         elif top_type == "user":
+            tur = raw.get("toolUseResult")
+            if (
+                isinstance(tur, dict)
+                and isinstance(tur.get("agentId"), str)
+                and tur["agentId"].strip()
+            ):
+                aid = tur["agentId"].strip()
+                raw_c = msg.get("content")
+                c_list: List[Any] = raw_c if isinstance(raw_c, list) else []
+                for blk in c_list:
+                    if (
+                        isinstance(blk, dict)
+                        and isinstance(blk.get("tool_use_id"), str)
+                        and blk["tool_use_id"].strip()
+                    ):
+                        t_uid = blk["tool_use_id"].strip()
+                        st = self._get_claude_turn_usage(ctx)
+                        st.seen_message_ids.add(f"{t_uid}:agent-{aid}")
+                        st.seen_message_ids.add(f"{t_uid}:{aid}")
             events.extend(self._normalize_user(msg, ctx))
         return events
 

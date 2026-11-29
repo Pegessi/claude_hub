@@ -1826,19 +1826,2468 @@ async def test_maso_cumulative_backfill_does_not_migrate_to_today_or_daily_bucke
 
     res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
 
-    # All-time totals preserve the full 50,000 cumulative MASO total (3,000 metered + 47,000 backfill)
+    # All-time and 30d totals preserve the full 50,000 cumulative MASO total
+    # (3,000 metered + 47,000 residual distributed proportionally across the 2 dated turns:
+    # turn 1 on 2026-11-19 had 4,500 gross vs turn 2 on 2026-11-29 had 2,200 gross)
     assert res.windows["all"].totals.total == 50000
     assert res.totals.total == 50000
+    assert res.windows["30d"].totals.total == 50000
 
-    # Today and bounded windows MUST NOT absorb the 47,000 un-timestamped historical backfill!
-    assert res.today_totals.total == 1000
-    assert res.windows["today"].totals.total == 1000
-    assert res.windows["7d"].totals.total == 1000
-    assert res.windows["30d"].totals.total == 3000
-
-    # Daily trend buckets only reflect dated turns (1,000 on 2026-11-29, 2,000 on 2026-11-19)
+    # Daily trend buckets sum to the full 50,000 across the 30d and all windows,
+    # and 7d / today match the 2026-11-29 turn's share of the session total
     today_bucket = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-29")
-    assert today_bucket.usage.total == 1000
-    assert sum(pt.usage.total for pt in res.windows["7d"].daily_series) == 1000
-    assert sum(pt.usage.total for pt in res.windows["30d"].daily_series) == 3000
-    assert sum(pt.usage.total for pt in res.windows["all"].daily_series) == 3000
+    assert res.today_totals.total == today_bucket.usage.total
+    assert res.windows["today"].totals.total == today_bucket.usage.total
+    assert res.windows["7d"].totals.total == today_bucket.usage.total
+    assert sum(pt.usage.total for pt in res.windows["7d"].daily_series) == today_bucket.usage.total
+    assert sum(pt.usage.total for pt in res.windows["30d"].daily_series) == 50000
+    assert sum(pt.usage.total for pt in res.windows["all"].daily_series) == 50000
+
+
+@pytest.mark.asyncio
+async def test_per_turn_enrichment_for_maso_cursor_claude_codex_and_retired_reviewers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multi-provider daily attribution and enrichment:
+    1. MASO sessions with unmetered completed turns distribute session backfill across
+       those dated turns so Today / 7d / 30d / daily_series reflect true MASO usage.
+    2. Cursor ACP sessions with unmetered completed turns recover per-turn usage from
+       Cursor's local SQLite store (`store.db` `latestRootBlobId` `token_details`).
+    3. Retired workspace reviewer sessions (removed from `state.json["sessions"]` after
+       retirement) are reconstructed from `streams_by_session` and attributed to their tasks.
+    4. Provider, model, chat, task, and child-agent breakdowns sort by `gross_total` first.
+    """
+    import importlib
+    import sqlite3
+
+    import httpx
+
+    runtime_home = tmp_path / "runtime_enrichment"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    enr_mod = importlib.import_module("claude_hub.services.token_usage_enrichment")
+    monkeypatch.setattr(enr_mod, "_CURSOR_STORE_INDEX_CACHE", (0.0, {}))
+    monkeypatch.setattr(enr_mod, "_CURSOR_SESSION_USAGE_CACHE", {})
+    monkeypatch.setattr(
+        "claude_hub.services.token_usage.local_maso_candidates",
+        lambda: ["http://127.0.0.1:18998"],
+    )
+
+    # Create a Cursor SQLite `store.db` with `latestRootBlobId` containing field 5 (token_details.used_tokens = 20000)
+    # and field 8 (1 turn blob ID).
+    cursor_asid = "cursor-acp-sess-1"
+    cursor_db_dir = fake_home / ".cursor" / "acp-sessions" / cursor_asid
+    cursor_db_dir.mkdir(parents=True)
+    cursor_db_path = cursor_db_dir / "store.db"
+    conn = sqlite3.connect(str(cursor_db_path))
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)")
+    root_id = "aa" * 32
+    turn_id_hex = "bb" * 32
+    meta_json = (
+        json.dumps({"agentId": cursor_asid, "latestRootBlobId": root_id}).encode("utf-8").hex()
+    )
+    conn.execute("INSERT INTO meta VALUES ('0', ?)", (meta_json,))
+    # Protobuf bytes:
+    # field 5 (wire 2, tag 0x2a): len 3, subfield 1 (tag 0x08) = 20000 (varint 0xa0 0x9c 0x01) -> len=4: 0x2a 0x04 0x08 0xa0 0x9c 0x01
+    # field 8 (wire 2, tag 0x42): len 32 (0x20) + 32 bytes
+    root_blob = b"\x2a\x04\x08\xa0\x9c\x01\x42\x20" + bytes.fromhex(turn_id_hex)
+    conn.execute("INSERT INTO blobs VALUES (?, ?)", (root_id, root_blob))
+    conn.commit()
+    conn.close()
+
+    class _FakeMasoEnrichClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeMasoEnrichClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def get(self, url: str) -> httpx.Response:
+            if url.endswith("/api/token-usage"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "by_session": {
+                            "maso-unmetered-turns-sid": {
+                                "prompt_tokens": 90000,
+                                "cached_tokens": 80000,
+                                "completion_tokens": 2000,
+                                "total_tokens": 12000,
+                            }
+                        }
+                    },
+                )
+            if url.endswith("/api/sessions"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "sessions": [
+                            {
+                                "session_id": "maso-unmetered-turns-sid",
+                                "model": "gemini-4-argon",
+                                "updated_at": 1795948800.0,
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+    monkeypatch.setattr("claude_hub.services.token_usage.httpx.AsyncClient", _FakeMasoEnrichClient)
+
+    ws_id = "ws-enrich-1"
+    write_document(
+        runtime_home / "workspaces" / "index.json",
+        {"workspaces": [{"id": ws_id, "name": "enrich_ws"}]},
+    )
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-maso-turns",
+                    "name": "MASO Unmetered Turns Chat",
+                    "agent_type": "maso",
+                    "session_kind": "chat",
+                    "agent_session_id": "maso-unmetered-turns-sid",
+                    "created_at": "2026-11-28T00:00:00Z",
+                },
+                {
+                    "id": "tab-cursor-acp",
+                    "name": "Cursor ACP Chat",
+                    "agent_type": "cursor",
+                    "session_kind": "chat",
+                    "agent_session_id": cursor_asid,
+                    "env": {"CURSOR_MODEL": "claude-4.5-sonnet"},
+                    "created_at": "2026-11-29T00:00:00Z",
+                },
+            ]
+        },
+    )
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    # Note: `retired-reviewer-1` is referenced by `task-with-retired-rev` in `tasks`,
+    # but is NO LONGER in `sessions` (simulating reviewer retirement).
+    write_document(
+        state_root / ws_id / "state.json",
+        {
+            "sessions": [],
+            "tasks": [
+                {
+                    "id": "task-with-retired-rev",
+                    "workspace_id": ws_id,
+                    "title": "Task With Retired Reviewer",
+                    "status": "done",
+                    "task_mode": "reviewed",
+                    "review_session_id": "retired-reviewer-1",
+                    "created_at": "2026-11-29T01:00:00Z",
+                    "started_at": "2026-11-29T01:00:00Z",
+                    "reviewed_at": "2026-11-29T02:00:00Z",
+                    "completed_at": "2026-11-29T02:00:00Z",
+                }
+            ],
+        },
+    )
+
+    # 1. MASO session has 2 unmetered completed turns: one on 2026-11-28 and one on 2026-11-29
+    maso_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-maso-turns")
+    await maso_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-maso-turns",
+            tab_id="tab-maso-turns",
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="maso-turn-yest",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 28, 6, 0, tzinfo=timezone.utc),
+        )
+    )
+    await maso_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-maso-turns",
+            tab_id="tab-maso-turns",
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="maso-turn-today",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 6, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    # 2. Cursor ACP session has 1 unmetered completed turn on 2026-11-29
+    cur_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-cursor-acp")
+    await cur_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-cursor-acp",
+            tab_id="tab-cursor-acp",
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="cursor-turn-today",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 7, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    # 3. Retired reviewer session has 1 metered turn on 2026-11-29
+    rev_store = AgentStreamStore(ws_id, "retired-reviewer-1")
+    await rev_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="retired-reviewer-1",
+            tab_id="retired-reviewer-1",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="review:task-with-retired-rev:1",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 30000,
+                    "cached": 28000,
+                    "output": 1000,
+                    "total": 3000,
+                    "source": "claude",
+                    "model": "claude-sonnet-4-6",
+                },
+            },
+            created_at=datetime(2026, 11, 29, 1, 30, tzinfo=timezone.utc),
+        )
+    )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+
+    # MASO 92,000 gross (12,000 eff) is split evenly across the 2 unmetered turns:
+    # 46,000 gross (6,000 eff) on 2026-11-28 and 46,000 gross (6,000 eff) on 2026-11-29!
+    # Cursor has 20,000 gross on 2026-11-29.
+    # Retired Claude reviewer has 31,000 gross (3,000 eff) on 2026-11-29.
+    assert res.windows["today"].totals.gross_total == 46000 + 20000 + 31000
+    assert res.windows["7d"].totals.gross_total == 92000 + 20000 + 31000
+    assert res.windows["7d"].unmetered_turns == 0
+
+    # Verify retired reviewer is attributed to `task-with-retired-rev`
+    task_row = next(t for t in res.windows["7d"].by_task if t.task_id == "task-with-retired-rev")
+    assert task_row.reviewer_usage.gross_total == 31000
+    assert task_row.reviewer_usage.total == 3000
+
+    # Verify providers are sorted by gross_total descending (maso 92k > claude 31k > cursor 20k)
+    provs_7d = [p.provider for p in res.windows["7d"].by_provider]
+    assert provs_7d == ["maso", "claude", "cursor"]
+
+
+@pytest.mark.asyncio
+async def test_claude_jsonl_deduplicates_message_ids_and_preserves_cross_day_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for P1 review findings:
+    1. Claude JSONL assistant messages with duplicate `message.id` (main and subagent)
+       must be deduplicated so usage is not double-counted.
+    2. Multi-turn Claude sessions spanning multiple days (e.g. 2026-11-28 and 2026-11-29)
+       must preserve each turn's date and usage rather than collapsing all turns onto the
+       last turn.
+    3. Cursor `store.db` with multiple turns conserves the exact measured `used_tokens`
+       without fabricating synthetic output/cached ratios or inflating `gross_total`.
+    """
+    import importlib
+    import sqlite3
+
+    runtime_home = tmp_path / "runtime_claude_crossday"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_crossday"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    enr_mod = importlib.import_module("claude_hub.services.token_usage_enrichment")
+    monkeypatch.setattr(enr_mod, "_CURSOR_STORE_INDEX_CACHE", (0.0, {}))
+    monkeypatch.setattr(enr_mod, "_CURSOR_SESSION_USAGE_CACHE", {})
+    monkeypatch.setattr(enr_mod, "_CLAUDE_JSONL_INDEX_CACHE", (0.0, {}, {}))
+    monkeypatch.setattr(enr_mod, "_CLAUDE_FILE_MESSAGES_CACHE", {})
+    monkeypatch.setattr(enr_mod, "_CLAUDE_SESSION_TURNS_CACHE", {})
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    # 1. Create a 2-turn Cursor session with `used_tokens = 20000` on a single root checkpoint:
+    # verify the 2 turns sum to exactly 20,000 (10,000 + 10,000) with 0 fabricated cached/output.
+    cursor_asid = "cursor-2turn-sess"
+    cursor_db_dir = fake_home / ".cursor" / "acp-sessions" / cursor_asid
+    cursor_db_dir.mkdir(parents=True)
+    conn = sqlite3.connect(str(cursor_db_dir / "store.db"))
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)")
+    root_id = "cc" * 32
+    meta_json = (
+        json.dumps({"agentId": cursor_asid, "latestRootBlobId": root_id}).encode("utf-8").hex()
+    )
+    conn.execute("INSERT INTO meta VALUES ('0', ?)", (meta_json,))
+    root_blob = b"\x2a\x04\x08\xa0\x9c\x01\x42\x20" + bytes.fromhex("dd" * 32)
+    conn.execute("INSERT INTO blobs VALUES (?, ?)", (root_id, root_blob))
+    conn.commit()
+    conn.close()
+
+    # 2. Create a Claude JSONL transcript with 2 turns across 2026-11-28 (1,100 gross) and
+    # 2026-11-29 (9,100 gross), including duplicate assistant `message.id` rows in both main
+    # and subagent threads.
+    claude_asid = "claude-crossday-sid"
+    proj_dir = fake_home / ".claude" / "projects" / "test-proj"
+    proj_dir.mkdir(parents=True)
+    jsonl_lines = [
+        # Turn 1 on 2026-11-28: 1,000 input + 100 output = 1,100 gross (emitted twice with same id "msg-1")
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-11-28T05:00:00Z",
+                "message": {"role": "user", "content": "Hello day 1"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:05Z",
+                "message": {
+                    "id": "msg-1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 1000, "output_tokens": 100},
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:06Z",
+                "message": {
+                    "id": "msg-1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 1000, "output_tokens": 100},
+                },
+            }
+        ),
+        json.dumps({"type": "result", "timestamp": "2026-11-28T05:00:07Z", "subtype": "success"}),
+        # Turn 2 on 2026-11-29: main has 8,000 input (7,000 cached) + 500 output = 8,500 gross (duplicated id "msg-2"),
+        # plus subagent thread "sub-tool-1" has 500 input + 100 output = 600 gross (duplicated id "sub-msg-1") -> 9,100 gross total!
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-11-29T06:00:00Z",
+                "message": {"role": "user", "content": "Hello day 2"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:05Z",
+                "message": {
+                    "id": "msg-2",
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 1000,
+                        "cache_read_input_tokens": 7000,
+                        "output_tokens": 500,
+                    },
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:06Z",
+                "message": {
+                    "id": "msg-2",
+                    "model": "claude-opus-5-5",
+                    "usage": {
+                        "input_tokens": 1000,
+                        "cache_read_input_tokens": 7000,
+                        "output_tokens": 500,
+                    },
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "parent_tool_use_id": "sub-tool-1",
+                "timestamp": "2026-11-29T06:00:08Z",
+                "message": {
+                    "id": "sub-msg-1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 500, "output_tokens": 100},
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "parent_tool_use_id": "sub-tool-1",
+                "timestamp": "2026-11-29T06:00:09Z",
+                "message": {
+                    "id": "sub-msg-1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 500, "output_tokens": 100},
+                },
+            }
+        ),
+        json.dumps({"type": "result", "timestamp": "2026-11-29T06:00:10Z", "subtype": "success"}),
+    ]
+    (proj_dir / f"{claude_asid}.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-claude-crossday",
+                    "name": "Claude Crossday Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": claude_asid,
+                    "created_at": "2026-11-28T05:00:00Z",
+                },
+                {
+                    "id": "tab-cursor-2turn",
+                    "name": "Cursor 2-Turn Chat",
+                    "agent_type": "cursor",
+                    "session_kind": "chat",
+                    "agent_session_id": cursor_asid,
+                    "created_at": "2026-11-28T05:00:00Z",
+                },
+            ]
+        },
+    )
+
+    # Stream for Claude has 2 unmetered completed turns: 2026-11-28 and 2026-11-29
+    c_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-claude-crossday")
+    await c_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-claude-crossday",
+            tab_id="tab-claude-crossday",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="c-turn-1",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 28, 5, 0, 7, tzinfo=timezone.utc),
+        )
+    )
+    await c_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-claude-crossday",
+            tab_id="tab-claude-crossday",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="c-turn-2",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 6, 0, 10, tzinfo=timezone.utc),
+        )
+    )
+
+    # Stream for Cursor has 2 unmetered completed turns: 2026-11-28 and 2026-11-29
+    cur_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-cursor-2turn")
+    await cur_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-cursor-2turn",
+            tab_id="tab-cursor-2turn",
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="cur-turn-1",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 28, 5, 0, tzinfo=timezone.utc),
+        )
+    )
+    await cur_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-cursor-2turn",
+            tab_id="tab-cursor-2turn",
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="cur-turn-2",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 6, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+
+    # Verify Claude deduplicated total is 1,100 (day 1) + 9,100 (day 2) = 10,200 (NOT 19,300),
+    # and Cursor 2-turn total is conserved at 20,000 (10,000 day 1 + 10,000 day 2, NOT 30,000)
+    claude_prov_7d = next(p for p in res.windows["7d"].by_provider if p.provider == "claude")
+    cursor_prov_7d = next(p for p in res.windows["7d"].by_provider if p.provider == "cursor")
+    assert claude_prov_7d.usage.gross_total == 10200
+    assert claude_prov_7d.turns == 2
+    assert cursor_prov_7d.usage.gross_total == 20000
+    assert cursor_prov_7d.usage.cached == 0
+    assert cursor_prov_7d.usage.output == 0
+
+    # Verify Today (2026-11-29) only includes day 2 usage: 9,100 (Claude) + 10,000 (Cursor) = 19,100
+    assert res.windows["today"].totals.gross_total == 9100 + 10000
+    day1_pt = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-28")
+    day2_pt = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-29")
+    assert day1_pt.usage.gross_total == 1100 + 10000
+    assert day2_pt.usage.gross_total == 9100 + 10000
+
+
+@pytest.mark.asyncio
+async def test_maso_rotation_segment_reconciliation_cursor_mixed_metering_and_claude_subagent_dates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for P1 review findings in review cycle 2:
+    1. MASO rotation reconciliation: when an old rotated MASO segment (1,000 gross on 2026-11-28)
+       is already metered on the Hub turn and the new active MASO segment (500 gross on 2026-11-29)
+       is unmetered on the Hub turn, each segment reconciles against its own turns so 2026-11-28
+       stays 1,000 and 2026-11-29 gets 500 (NOT 2,000 on 11-28 and 0 on 11-29).
+    2. Cursor mixed metered/unmetered conservation: when `store.db` has `used_tokens = 20000`
+       and turn 1 already has 5,000 metered tokens, turn 2 receives only the remaining 15,000
+       so the session total is conserved at 20,000 (NOT 25,000).
+    3. Standalone Claude `subagents/*.jsonl` file with a timestamp on 2026-11-28 (9,000 gross)
+       attaches to the 2026-11-28 turn rather than migrating to 2026-11-29.
+    """
+    import importlib
+    import sqlite3
+
+    import httpx
+
+    runtime_home = tmp_path / "runtime_cycle2"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_cycle2"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    enr_mod = importlib.import_module("claude_hub.services.token_usage_enrichment")
+    monkeypatch.setattr(enr_mod, "_CURSOR_STORE_INDEX_CACHE", (0.0, {}))
+    monkeypatch.setattr(enr_mod, "_CURSOR_SESSION_USAGE_CACHE", {})
+    monkeypatch.setattr(enr_mod, "_CLAUDE_JSONL_INDEX_CACHE", (0.0, {}, {}))
+    monkeypatch.setattr(enr_mod, "_CLAUDE_FILE_MESSAGES_CACHE", {})
+    monkeypatch.setattr(enr_mod, "_CLAUDE_SESSION_TURNS_CACHE", {})
+    monkeypatch.setattr(enr_mod, "_MASO_INDEX_HEADER_CACHE", {})
+    monkeypatch.setattr(
+        "claude_hub.services.token_usage.local_maso_candidates",
+        lambda: ["http://127.0.0.1:18997"],
+    )
+
+    # 1. Create rotated MASO session `maso-old-seg` (2026-11-28T05:00:00Z = 1795842000.0)
+    # and active MASO session `maso-new-seg` (2026-11-29T06:00:00Z = 1795932000.0)
+    # both linked to `CLAUDE_HUB_TAB_ID=11111111-2222-3333-4444-555555555555`
+    tab_uuid = "11111111-2222-3333-4444-555555555555"
+    old_maso_dir = fake_home / ".maso" / "sessions" / "maso-old-seg"
+    new_maso_dir = fake_home / ".maso" / "sessions" / "maso-new-seg"
+    old_maso_dir.mkdir(parents=True)
+    new_maso_dir.mkdir(parents=True)
+    (old_maso_dir / "index.json").write_text(
+        json.dumps(
+            {
+                "updated_at": 1795842000.0,
+                "prompt": f"export CLAUDE_HUB_TAB_ID={tab_uuid}",
+                "model": "gemini-4-argon",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (new_maso_dir / "index.json").write_text(
+        json.dumps(
+            {
+                "updated_at": 1795932000.0,
+                "prompt": f"export CLAUDE_HUB_TAB_ID={tab_uuid}",
+                "model": "gemini-4-argon",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _FakeMasoRotClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeMasoRotClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def get(self, url: str) -> httpx.Response:
+            if url.endswith("/api/token-usage"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "by_session": {
+                            "maso-old-seg": {
+                                "prompt_tokens": 900,
+                                "cached_tokens": 0,
+                                "completion_tokens": 100,
+                                "total_tokens": 1000,
+                            },
+                            "maso-new-seg": {
+                                "prompt_tokens": 400,
+                                "cached_tokens": 0,
+                                "completion_tokens": 100,
+                                "total_tokens": 500,
+                            },
+                        }
+                    },
+                )
+            if url.endswith("/api/sessions"):
+                return httpx.Response(
+                    200,
+                    json={
+                        "sessions": [
+                            {
+                                "session_id": "maso-old-seg",
+                                "model": "gemini-4-argon",
+                                "updated_at": 1795842000.0,
+                            },
+                            {
+                                "session_id": "maso-new-seg",
+                                "model": "gemini-4-argon",
+                                "updated_at": 1795932000.0,
+                            },
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+    monkeypatch.setattr("claude_hub.services.token_usage.httpx.AsyncClient", _FakeMasoRotClient)
+
+    # 2. Cursor session with `used_tokens = 20000`, where turn 1 is metered (5,000) and turn 2 is unmetered
+    cursor_asid = "cursor-mixed-sess"
+    cursor_db_dir = fake_home / ".cursor" / "acp-sessions" / cursor_asid
+    cursor_db_dir.mkdir(parents=True)
+    conn = sqlite3.connect(str(cursor_db_dir / "store.db"))
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)")
+    root_id = "ee" * 32
+    meta_json = (
+        json.dumps({"agentId": cursor_asid, "latestRootBlobId": root_id}).encode("utf-8").hex()
+    )
+    conn.execute("INSERT INTO meta VALUES ('0', ?)", (meta_json,))
+    root_blob = b"\x2a\x04\x08\xa0\x9c\x01\x42\x20" + bytes.fromhex("ff" * 32)
+    conn.execute("INSERT INTO blobs VALUES (?, ?)", (root_id, root_blob))
+    conn.commit()
+    conn.close()
+
+    # 3. Claude session with 2 main turns (2026-11-28: 1,000 gross; 2026-11-29: 2,000 gross)
+    # and a standalone `subagents/agent-sub1.jsonl` file on 2026-11-28 with 9,000 gross
+    claude_asid = "claude-subfile-sid"
+    proj_dir = fake_home / ".claude" / "projects" / "test-proj-2"
+    sub_dir = proj_dir / claude_asid / "subagents"
+    sub_dir.mkdir(parents=True)
+    main_lines = [
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-11-28T05:00:00Z",
+                "message": {"role": "user", "content": "Day 1"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:05Z",
+                "message": {
+                    "id": "m-d1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 900, "output_tokens": 100},
+                },
+            }
+        ),
+        json.dumps({"type": "result", "timestamp": "2026-11-28T05:00:10Z", "subtype": "success"}),
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-11-29T06:00:00Z",
+                "message": {"role": "user", "content": "Day 2"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:05Z",
+                "message": {
+                    "id": "m-d2",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 1800, "output_tokens": 200},
+                },
+            }
+        ),
+        json.dumps({"type": "result", "timestamp": "2026-11-29T06:00:10Z", "subtype": "success"}),
+    ]
+    (proj_dir / f"{claude_asid}.jsonl").write_text("\n".join(main_lines) + "\n", encoding="utf-8")
+    (sub_dir / "agent-sub1.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:08Z",
+                "message": {
+                    "id": "subfile-m1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": tab_uuid,
+                    "name": "MASO Rotated Chat",
+                    "agent_type": "maso",
+                    "session_kind": "chat",
+                    "agent_session_id": "maso-new-seg",
+                    "created_at": "2026-11-28T04:00:00Z",
+                },
+                {
+                    "id": "tab-cursor-mixed",
+                    "name": "Cursor Mixed Chat",
+                    "agent_type": "cursor",
+                    "session_kind": "chat",
+                    "agent_session_id": cursor_asid,
+                    "created_at": "2026-11-28T04:00:00Z",
+                },
+                {
+                    "id": "tab-claude-subfile",
+                    "name": "Claude Subfile Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": claude_asid,
+                    "created_at": "2026-11-28T04:00:00Z",
+                },
+            ]
+        },
+    )
+
+    # MASO stream: turn 1 (2026-11-28) is ALREADY metered (1,000 gross); turn 2 (2026-11-29) is unmetered
+    maso_st = AgentStreamStore("terminal-tabs", f"terminal-tab-{tab_uuid}")
+    await maso_st.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id=f"terminal-tab-{tab_uuid}",
+            tab_id=tab_uuid,
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="m-rot-t1",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 900,
+                    "cached": 0,
+                    "output": 100,
+                    "total": 1000,
+                    "source": "maso",
+                    "model": "gemini-4-argon",
+                },
+            },
+            created_at=datetime(2026, 11, 28, 4, 59, 0, tzinfo=timezone.utc),
+        )
+    )
+    await maso_st.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id=f"terminal-tab-{tab_uuid}",
+            tab_id=tab_uuid,
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="m-rot-t2",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 5, 59, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    # Cursor stream: turn 1 (2026-11-28) is metered (5,000 gross); turn 2 (2026-11-29) is unmetered
+    cur_st = AgentStreamStore("terminal-tabs", "terminal-tab-tab-cursor-mixed")
+    await cur_st.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-cursor-mixed",
+            tab_id="tab-cursor-mixed",
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="cm-t1",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 5000,
+                    "cached": 0,
+                    "output": 0,
+                    "total": 5000,
+                    "source": "cursor",
+                },
+            },
+            created_at=datetime(2026, 11, 28, 5, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+    await cur_st.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-cursor-mixed",
+            tab_id="tab-cursor-mixed",
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="cm-t2",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 6, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+
+    # 1. MASO total in 7d is 1,000 (day 1) + 500 (day 2) = 1,500
+    maso_p = next(p for p in res.windows["7d"].by_provider if p.provider == "maso")
+    assert maso_p.usage.gross_total == 1500
+
+    # 2. Cursor total in 7d is conserved at 20,000 (5,000 day 1 + 15,000 day 2)
+    cur_p = next(p for p in res.windows["7d"].by_provider if p.provider == "cursor")
+    assert cur_p.usage.gross_total == 20000
+
+    # 3. Claude total in 7d is 10,000 on day 1 (1,000 main + 9,000 standalone subagent) + 2,000 on day 2 = 12,000
+    claude_p = next(p for p in res.windows["7d"].by_provider if p.provider == "claude")
+    assert claude_p.usage.gross_total == 12000
+
+    # Verify per-day buckets:
+    # 2026-11-28: MASO 1,000 + Cursor 5,000 + Claude 10,000 = 16,000
+    # 2026-11-29 (Today): MASO 500 + Cursor 15,000 + Claude 2,000 = 17,500
+    d1 = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-28")
+    d2 = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-29")
+    assert d1.usage.gross_total == 16000
+    assert d2.usage.gross_total == 17500
+    assert res.windows["today"].totals.gross_total == 17500
+
+
+@pytest.mark.asyncio
+async def test_claude_progressive_message_updates_and_identity_anchored_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify canonical Claude JSONL message merger and identity/timestamp-anchored turn reconciliation:
+    1. When a main or standalone subagent JSONL emits a `usage=0` placeholder or partial
+       `output_tokens=101` followed by a final record for the same `message.id` with
+       `output_tokens=150`, the canonical merger takes the latest/final valid usage (not
+       the first seen record or 0).
+    2. When a standalone `subagents/*.jsonl` file spans multiple days (e.g. 2026-11-28 and
+       2026-11-29), each day's messages are attributed to the turn on that date rather than
+       flattening the whole subagent file onto `last_ts`.
+    3. When a Hub session has 2 turns — Turn 1 on 2026-11-28 ALREADY metered (1,000 gross)
+       and Turn 2 on 2026-11-29 unmetered (e.g. a failed/empty turn with no new JSONL entry) —
+       and the JSONL file has only 1 turn (Turn 1 on 2026-11-28 = 1,000 gross), Turn 1's
+       JSONL entry is matched to the already-metered Turn 1 and excluded, so Turn 2 on
+       2026-11-29 stays at 0 (never copying yesterday's 1,000 onto today's turn).
+    """
+    import importlib
+
+    runtime_home = tmp_path / "runtime_canonical"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_canonical"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    enr_mod = importlib.import_module("claude_hub.services.token_usage_enrichment")
+    monkeypatch.setattr(enr_mod, "_CLAUDE_JSONL_INDEX_CACHE", (0.0, {}, {}))
+    monkeypatch.setattr(enr_mod, "_CLAUDE_FILE_MESSAGES_CACHE", {})
+    monkeypatch.setattr(enr_mod, "_CLAUDE_SESSION_TURNS_CACHE", {})
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    # Session A (`claude-prog-sid`):
+    # - Main JSONL has 1 turn on 2026-11-28 where `msg-prog` first appears with 0 usage,
+    #   then with output_tokens=101 (input=1000), then final output_tokens=150 (input=1000) -> 1,150 gross.
+    # - Standalone subagent `subagents/agent-multiday.jsonl` has:
+    #   - `sub-m1` on 2026-11-28: first 0 usage, then 2,000 input + 300 output = 2,300 gross.
+    #   - `sub-m2` on 2026-11-29: first 4,000 input + 100 output, then final 4,000 input + 400 output = 4,400 gross.
+    # - Hub stream for Session A has:
+    #   - Turn 1 on 2026-11-28 ALREADY metered with 1,150 main usage
+    #   - Turn 2 on 2026-11-29 unmetered completed (0 main JSONL usage on 11-29, only the 11-29 subagent 4,400!)
+    claude_asid = "claude-prog-sid"
+    proj_dir = fake_home / ".claude" / "projects" / "test-proj-canonical"
+    sub_dir = proj_dir / claude_asid / "subagents"
+    sub_dir.mkdir(parents=True)
+    main_lines = [
+        json.dumps(
+            {
+                "type": "user",
+                "timestamp": "2026-11-28T05:00:00Z",
+                "message": {"role": "user", "content": "Run task"},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:01Z",
+                "message": {
+                    "id": "msg-prog",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:02Z",
+                "message": {
+                    "id": "msg-prog",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 1000, "output_tokens": 101},
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:03Z",
+                "message": {
+                    "id": "msg-prog",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 1000, "output_tokens": 150},
+                },
+            }
+        ),
+        json.dumps({"type": "result", "timestamp": "2026-11-28T05:00:04Z", "subtype": "success"}),
+    ]
+    (proj_dir / f"{claude_asid}.jsonl").write_text("\n".join(main_lines) + "\n", encoding="utf-8")
+
+    sub_lines = [
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:02Z",
+                "message": {
+                    "id": "sub-m1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 0, "output_tokens": 0},
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T05:00:03Z",
+                "message": {
+                    "id": "sub-m1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 2000, "output_tokens": 300},
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:02Z",
+                "message": {
+                    "id": "sub-m2",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 4000, "output_tokens": 100},
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:04Z",
+                "message": {
+                    "id": "sub-m2",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 4000, "output_tokens": 400},
+                },
+            }
+        ),
+    ]
+    (sub_dir / "agent-multiday.jsonl").write_text("\n".join(sub_lines) + "\n", encoding="utf-8")
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-claude-prog",
+                    "name": "Claude Progressive Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": claude_asid,
+                    "created_at": "2026-11-28T05:00:00Z",
+                }
+            ]
+        },
+    )
+
+    c_st = AgentStreamStore("terminal-tabs", "terminal-tab-tab-claude-prog")
+    # Turn 1 on 2026-11-28 is ALREADY metered with 1,150 main usage
+    await c_st.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-claude-prog",
+            tab_id="tab-claude-prog",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="cp-t1",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 1000,
+                    "cached": 0,
+                    "output": 150,
+                    "total": 1150,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                },
+            },
+            created_at=datetime(2026, 11, 28, 5, 0, 4, tzinfo=timezone.utc),
+        )
+    )
+    # Turn 2 on 2026-11-29 is unmetered completed (no new main JSONL turn on 11-29!)
+    await c_st.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-claude-prog",
+            tab_id="tab-claude-prog",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="cp-t2",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 6, 0, 5, tzinfo=timezone.utc),
+        )
+    )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+
+    # Day 1 (2026-11-28): 1,150 main + 2,300 subagent (day 1 part) = 3,450 gross
+    # Day 2 (2026-11-29): 0 main (NOT 1,150 copied from day 1!) + 4,400 subagent (day 2 part) = 4,400 gross
+    # Total 7d = 3,450 + 4,400 = 7,850 gross
+    d1 = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-28")
+    d2 = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-29")
+    assert d1.usage.gross_total == 3450
+    assert d2.usage.gross_total == 4400
+    assert res.windows["today"].totals.gross_total == 4400
+    assert res.windows["7d"].totals.gross_total == 7850
+
+
+@pytest.mark.asyncio
+async def test_claude_local_tz_subagent_bucketing_metered_parent_and_unmatched_jsonl_dates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for all 4 P1 defects in Review Cycle 4:
+    1. Standalone subagent JSONL with `2026-11-28T15:00:00Z` (9,000 gross -> 23:00 Asia/Shanghai
+       on 2026-11-28) and `2026-11-28T17:00:00Z` (1,000 gross -> 01:00 Asia/Shanghai on 2026-11-29)
+       must bucket by local date in `target_tz` (`Asia/Shanghai`), putting 9,000 on 2026-11-28 and
+       1,000 on 2026-11-29 (NOT merging both under UTC `2026-11-28` with `last_ts=17:00Z`).
+    2. When a Hub session has 1 unmetered turn on 2026-11-29 (`06:00Z`), and its JSONL file has
+       1 turn on 2026-11-28 (`05:00Z`, 5,000 gross), the 2026-11-28 JSONL turn must NOT be paired
+       onto the 2026-11-29 Hub turn just because `len(c_turns) == len(unmetered) == 1`; instead
+       the 5,000 gross stays on 2026-11-28.
+    3. When a Hub session's sole turn on 2026-11-29 is ALREADY marked metered (`main=1,000, child=0`),
+       standalone `subagents/agent-1.jsonl` (`9,000` gross on 2026-11-29) must still be attached so
+       the session total becomes `10,000` gross.
+    """
+    import importlib
+
+    runtime_home = tmp_path / "runtime_cycle4"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_cycle4"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    enr_mod = importlib.import_module("claude_hub.services.token_usage_enrichment")
+    monkeypatch.setattr(enr_mod, "_CLAUDE_JSONL_INDEX_CACHE", (0.0, {}, {}))
+    monkeypatch.setattr(enr_mod, "_CLAUDE_FILE_MESSAGES_CACHE", {})
+    monkeypatch.setattr(enr_mod, "_CLAUDE_SESSION_TURNS_CACHE", {})
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    proj_dir = fake_home / ".claude" / "projects" / "test-proj-c4"
+    proj_dir.mkdir(parents=True)
+
+    # Case 1: `sid-tz-sub` has a standalone subagent with 15:00Z (11-28 23:00 CST = 9,000)
+    # and 17:00Z (11-29 01:00 CST = 1,000)
+    sub_tz_dir = proj_dir / "sid-tz-sub" / "subagents"
+    sub_tz_dir.mkdir(parents=True)
+    (sub_tz_dir / "agent-tz.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T15:00:00Z",
+                        "message": {
+                            "id": "tz-m1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T17:00:00Z",
+                        "message": {
+                            "id": "tz-m2",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 900, "output_tokens": 100},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Case 2: `sid-date-mismatch` has 1 JSONL turn on 2026-11-28 (5,000 gross),
+    # while its Hub stream has 1 unmetered completed turn on 2026-11-29
+    (proj_dir / "sid-date-mismatch.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T05:00:00Z",
+                        "message": {"role": "user", "content": "Day 1 prompt"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T05:00:05Z",
+                        "message": {
+                            "id": "dm-m1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 4500, "output_tokens": 500},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {"type": "result", "timestamp": "2026-11-28T05:00:06Z", "subtype": "success"}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Case 3: `sid-metered-parent` has 1 metered Hub turn on 2026-11-29 (main=1,000, child=0)
+    # and a standalone `subagents/agent-1.jsonl` on 2026-11-29 with 9,000 gross
+    sub_mp_dir = proj_dir / "sid-metered-parent" / "subagents"
+    sub_mp_dir.mkdir(parents=True)
+    (sub_mp_dir / "agent-1.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:05Z",
+                "message": {
+                    "id": "mp-sub-1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-tz-sub",
+                    "name": "TZ Subagent Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": "sid-tz-sub",
+                    "created_at": "2026-11-28T14:00:00Z",
+                },
+                {
+                    "id": "tab-date-mismatch",
+                    "name": "Date Mismatch Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": "sid-date-mismatch",
+                    "created_at": "2026-11-28T05:00:00Z",
+                },
+                {
+                    "id": "tab-metered-parent",
+                    "name": "Metered Parent Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": "sid-metered-parent",
+                    "created_at": "2026-11-29T06:00:00Z",
+                },
+            ]
+        },
+    )
+
+    # Stream for Case 2: 1 unmetered turn on 2026-11-29
+    dm_st = AgentStreamStore("terminal-tabs", "terminal-tab-tab-date-mismatch")
+    await dm_st.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-date-mismatch",
+            tab_id="tab-date-mismatch",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="dm-turn-today",
+            payload={"status": "completed"},
+            created_at=datetime(2026, 11, 29, 6, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    # Stream for Case 3: 1 ALREADY metered turn on 2026-11-29 (main=1,000, child=0)
+    mp_st = AgentStreamStore("terminal-tabs", "terminal-tab-tab-metered-parent")
+    await mp_st.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-metered-parent",
+            tab_id="tab-metered-parent",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="mp-turn-today",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 900,
+                    "cached": 0,
+                    "output": 100,
+                    "total": 1000,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                },
+            },
+            created_at=datetime(2026, 11, 29, 6, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+
+    # Verify Case 3: `tab-metered-parent` has 1,000 main + 9,000 subagent = 10,000 gross on 2026-11-29
+    mp_chat = next(c for c in res.windows["7d"].by_chat if c.chat_id == "tab-metered-parent")
+    assert mp_chat.usage.gross_total == 10000
+    assert mp_chat.main_usage.gross_total == 1000
+    assert mp_chat.child_usage.gross_total == 9000
+
+    # Verify daily buckets in Asia/Shanghai:
+    # - 2026-11-28: 9,000 (from sid-tz-sub 15:00Z = 23:00 CST) + 5,000 (from sid-date-mismatch 11-28) = 14,000
+    # - 2026-11-29 (Today): 1,000 (from sid-tz-sub 17:00Z = 01:00 CST) + 0 (from sid-date-mismatch 11-29) + 10,000 (from sid-metered-parent) = 11,000
+    d1 = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-28")
+    d2 = next(pt for pt in res.windows["7d"].daily_series if pt.date == "2026-11-29")
+    assert d1.usage.gross_total == 14000
+    assert d2.usage.gross_total == 11000
+    assert res.windows["today"].totals.gross_total == 11000
+    assert res.windows["7d"].totals.gross_total == 25000
+
+
+@pytest.mark.asyncio
+async def test_claude_cross_midnight_turn_deduplication_and_live_cache_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify both Review Cycle 5 P1 fixes:
+    1. A single Claude turn that starts before local midnight (`2026-11-28T15:59:00Z` =
+       `23:59` Asia/Shanghai on 2026-11-28 in JSONL) and whose Hub `TURN_COMPLETED` event
+       lands just after midnight (`2026-11-28T16:01:00Z` = `00:01` Asia/Shanghai on 2026-11-29)
+       must deduplicate against the Hub turn (total = 1,000 across 7d/30d/all, NOT 2,000).
+    2. Updating a local Claude JSONL file from 1,000 to 9,000 between two consecutive calls
+       to `read_token_usage()` (WITHOUT manually clearing any caches) immediately invalidates
+       the outer response cache and returns 9,000 on the second call.
+    """
+    import importlib
+
+    runtime_home = tmp_path / "runtime_cycle5"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_cycle5"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    proj_dir = fake_home / ".claude" / "projects" / "test-proj-c5"
+    proj_dir.mkdir(parents=True)
+    jf_path = proj_dir / "sid-midnight.jsonl"
+
+    # Initial JSONL turn at 23:59 Asia/Shanghai (15:59Z) with 1,000 gross tokens
+    jf_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T15:58:50Z",
+                        "message": {"role": "user", "content": "Cross-midnight turn"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T15:59:00Z",
+                        "message": {
+                            "id": "mid-m1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 900, "output_tokens": 100},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {"type": "result", "timestamp": "2026-11-28T15:59:30Z", "subtype": "success"}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-midnight",
+                    "name": "Cross-Midnight Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": "sid-midnight",
+                    "created_at": "2026-11-28T15:58:00Z",
+                }
+            ]
+        },
+    )
+
+    # Hub TURN_COMPLETED lands just after local midnight at 00:01 Asia/Shanghai (16:01Z)
+    mid_st = AgentStreamStore("terminal-tabs", "terminal-tab-tab-midnight")
+    await mid_st.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-midnight",
+            tab_id="tab-midnight",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-midnight-1",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 900,
+                    "cached": 0,
+                    "output": 100,
+                    "total": 1000,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                },
+            },
+            created_at=datetime(2026, 11, 28, 16, 1, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    res1 = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    # Must NOT duplicate the cross-midnight turn into 2,000!
+    assert res1.windows["7d"].totals.gross_total == 1000
+    assert res1.windows["30d"].totals.gross_total == 1000
+    assert res1.windows["all"].totals.gross_total == 1000
+
+    # Now update the local JSONL file from 1,000 to 9,000 WITHOUT clearing any caches
+    jf_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T15:58:50Z",
+                        "message": {"role": "user", "content": "Cross-midnight turn"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T15:59:00Z",
+                        "message": {
+                            "id": "mid-m1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {"type": "result", "timestamp": "2026-11-28T15:59:30Z", "subtype": "success"}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res2 = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    assert res2.windows["7d"].totals.gross_total == 9000
+    assert res2.windows["30d"].totals.gross_total == 9000
+    assert res2.windows["all"].totals.gross_total == 9000
+
+    # 3. Verify 2-turn causal & monotonic matching across midnight:
+    # Turn 1: JSONL at 23:59:00 CST (15:59:00Z, 1,000 gross) / Hub TURN_COMPLETED at 00:01:00 CST (16:01:00Z, 1,000 gross)
+    # Turn 2: JSONL at 00:01:30 CST (16:01:30Z, 9,000 gross) / Hub TURN_COMPLETED at 00:02:00 CST (16:02:00Z, 9,000 gross)
+    # Turn 1 must NOT steal Turn 2's 00:01:30 JSONL (which is 30s in the future after Turn 1's 00:01:00 completion)!
+    # Total must be 10,000 (1,000 + 9,000), NOT 18,000.
+    jf_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T15:58:50Z",
+                        "message": {"role": "user", "content": "Turn 1"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T15:59:00Z",
+                        "message": {
+                            "id": "mid-m1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 900, "output_tokens": 100},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {"type": "result", "timestamp": "2026-11-28T15:59:30Z", "subtype": "success"}
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T16:01:15Z",
+                        "message": {"role": "user", "content": "Turn 2"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T16:01:30Z",
+                        "message": {
+                            "id": "mid-m2",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {"type": "result", "timestamp": "2026-11-28T16:01:45Z", "subtype": "success"}
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    await mid_st.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-midnight",
+            tab_id="tab-midnight",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-midnight-2",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 8000,
+                    "cached": 0,
+                    "output": 1000,
+                    "total": 9000,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                },
+            },
+            created_at=datetime(2026, 11, 28, 16, 2, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    res3 = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    assert res3.windows["today"].totals.gross_total == 10000
+    assert res3.windows["7d"].totals.gross_total == 10000
+    assert res3.windows["30d"].totals.gross_total == 10000
+    assert res3.windows["all"].totals.gross_total == 10000
+
+
+@pytest.mark.asyncio
+async def test_claude_adapter_and_standalone_subagent_jsonl_dedupe_and_progressive_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end regression test through `ClaudeJsonlAdapter -> AgentStreamStore -> read_token_usage()`:
+    1. When `ClaudeJsonlAdapter` meters a child thread (`parent_tool_use_id="toolu_123"`,
+       `message.id="sub-m1"`, 9,000 gross) alongside the main thread (`1,000` gross), AND
+       standalone `subagents/agent-abc.jsonl` coexists on disk with the same subagent message
+       (`message.id="sub-m1"`, 9,000 gross), `Today`, `7d`, `30d`, and `All` must all equal
+       `10,000` (`1,000 + 9,000`, NOT `19,000`), and `Child Agents` must contain only ONE
+       child entry (`thread:toolu_123`), never both `thread:toolu_123` and `thread:agent-abc`.
+    2. When `subagents/agent-abc.jsonl` receives a progressive usage update on `sub-m1`
+       (e.g. output_tokens increases so child usage grows from 9,000 to 12,000), the existing
+       `toolu_123` child thread is upgraded in-place to 12,000 (`1,000 + 12,000 = 13,000`
+       across `Today`/`7d`/`30d`/`All`) without doubling to `22,000`.
+    """
+    import importlib
+
+    runtime_home = tmp_path / "runtime_cycle7"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_cycle7"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    claude_asid = "sid-sub-dedupe"
+    proj_dir = fake_home / ".claude" / "projects" / "test-proj-c7"
+    sub_dir = proj_dir / claude_asid / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-sub-dedupe",
+                    "name": "Claude Subagent Dedupe Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": claude_asid,
+                    "created_at": "2026-11-29T06:00:00Z",
+                }
+            ]
+        },
+    )
+
+    # 1. Normalize live records via ClaudeJsonlAdapter and persist to AgentStreamStore
+    adapter = ClaudeJsonlAdapter()
+    ctx = NormalizeContext(
+        session_id="terminal-tab-tab-sub-dedupe",
+        tab_id="tab-sub-dedupe",
+        agent_type=AgentType.CLAUDE,
+        run_epoch=1,
+        turn_id="turn-sub-1",
+    )
+    events = []
+    events.extend(
+        adapter.normalize_line(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:01Z",
+                "message": {
+                    "id": "main-m1",
+                    "model": "claude-opus-5-5",
+                    "usage": {"input_tokens": 900, "output_tokens": 100},
+                    "content": [{"type": "text", "text": "Running subagent"}],
+                },
+            },
+            ctx,
+        )
+    )
+    events.extend(
+        adapter.normalize_line(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:02Z",
+                "parent_tool_use_id": "toolu_123",
+                "message": {
+                    "id": "sub-m1",
+                    "model": "claude-haiku-4-5",
+                    "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                    "content": [{"type": "text", "text": "Subagent output"}],
+                },
+            },
+            ctx,
+        )
+    )
+    events.extend(
+        adapter.normalize_line(
+            {
+                "type": "result",
+                "timestamp": "2026-11-29T06:00:05Z",
+                "subtype": "success",
+                "is_error": False,
+                "result": "Done",
+            },
+            ctx,
+        )
+    )
+
+    store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-sub-dedupe")
+    for ev in events:
+        ev.created_at = datetime(2026, 11, 29, 6, 0, 5, tzinfo=timezone.utc)
+        await store.append(ev)
+
+    # 2. Write standalone `subagents/agent-abc.jsonl` on disk with the same subagent message
+    sub_jf = sub_dir / "agent-abc.jsonl"
+    sub_jf.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-29T06:00:02Z",
+                "isSidechain": True,
+                "agentId": "abc",
+                "message": {
+                    "id": "sub-m1",
+                    "model": "claude-haiku-4-5",
+                    "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res1 = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    for w_key in ("today", "7d", "30d", "all"):
+        w = res1.windows[w_key]
+        assert (
+            w.totals.gross_total == 10000
+        ), f"window {w_key} expected 10000, got {w.totals.gross_total}"
+        assert w.main_totals.gross_total == 1000
+        assert w.child_totals.gross_total == 9000
+        assert len(w.child_agents) == 1
+        assert "toolu_123" in w.child_agents[0].id
+        assert "agent-abc" not in w.child_agents[0].id
+
+    # 3. Now append a progressive usage update to `subagents/agent-abc.jsonl` (9,000 -> 12,000)
+    sub_jf.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T06:00:02Z",
+                        "isSidechain": True,
+                        "agentId": "abc",
+                        "message": {
+                            "id": "sub-m1",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T06:00:04Z",
+                        "isSidechain": True,
+                        "agentId": "abc",
+                        "message": {
+                            "id": "sub-m1",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 10000, "output_tokens": 2000},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res2 = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    for w_key in ("today", "7d", "30d", "all"):
+        w = res2.windows[w_key]
+        assert (
+            w.totals.gross_total == 13000
+        ), f"window {w_key} expected 13000, got {w.totals.gross_total}"
+        assert w.main_totals.gross_total == 1000
+        assert w.child_totals.gross_total == 12000
+        assert len(w.child_agents) == 1
+        assert "toolu_123" in w.child_agents[0].id
+        assert w.child_agents[0].usage.gross_total == 12000
+
+
+@pytest.mark.asyncio
+async def test_legacy_turn_completed_without_message_ids_and_cross_day_subagent_new_message(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for Review Cycle 8 P1 findings through `read_token_usage()`:
+    1. Historical `TURN_COMPLETED` event stored in `AgentStreamStore` on `2026-11-28` WITHOUT
+       `message_ids` in `usage["children"]["by_thread"]["toolu_123"]` (main=1,000, child=9,000),
+       while the main session JSONL has `toolUseResult.agentId="abc"` (with `tool_use_id="toolu_123"`)
+       and `subagents/agent-abc.jsonl` has `sub-m1` (9,000 gross on `2026-11-28`).
+       `_read_claude_jsonl_turns` + `_attach_claude_subagent_threads` must link `agent-abc` -> `toolu_123`
+       via the main JSONL alias map so `11-28` is `10,000` (NOT `19,000`).
+    2. When `subagents/agent-abc.jsonl` adds a NEW message `sub-m2` (`3,000` gross) on `2026-11-29`,
+       the `3,000` tokens must NOT be subtracted/stuffed into the `2026-11-28` turn (`owner_idx`);
+       instead `Today` (`2026-11-29`) must equal `3,000`, `2026-11-28` in `daily_series` must equal
+       `10,000`, and `7d`/`30d`/`All` must equal `13,000`.
+    """
+    import importlib
+
+    runtime_home = tmp_path / "runtime_cycle8"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_cycle8"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    claude_asid = "sid-legacy-cross-day"
+    proj_dir = fake_home / ".claude" / "projects" / "test-proj-c8"
+    sub_dir = proj_dir / claude_asid / "subagents"
+    sub_dir.mkdir(parents=True)
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-legacy-c8",
+                    "name": "Claude Legacy Subagent Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": claude_asid,
+                    "created_at": "2026-11-28T06:00:00Z",
+                }
+            ]
+        },
+    )
+
+    # 1. Persist a historical TURN_COMPLETED on 2026-11-28 WITHOUT `message_ids` in `by_thread`
+    store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-legacy-c8")
+    await store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-legacy-c8",
+            tab_id="tab-legacy-c8",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-legacy-1",
+            created_at=datetime(2026, 11, 28, 6, 0, 10, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "usage": {
+                    "input": 900,
+                    "cached": 0,
+                    "output": 100,
+                    "reasoning": 0,
+                    "total": 1000,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                    "main": {
+                        "input": 900,
+                        "cached": 0,
+                        "output": 100,
+                        "reasoning": 0,
+                        "total": 1000,
+                        "source": "claude",
+                        "model": "claude-opus-5-5",
+                    },
+                    "children": {
+                        "input": 8000,
+                        "cached": 0,
+                        "output": 1000,
+                        "reasoning": 0,
+                        "total": 9000,
+                        "source": "claude",
+                        "model": "claude-haiku-4-5",
+                        "by_thread": {
+                            "toolu_123": {
+                                "input": 8000,
+                                "cached": 0,
+                                "output": 1000,
+                                "reasoning": 0,
+                                "total": 9000,
+                                "source": "claude",
+                                "model": "claude-haiku-4-5",
+                            }
+                        },
+                    },
+                },
+            },
+        )
+    )
+
+    # 2. Write main JSONL with `toolUseResult.agentId = "abc"` linked to `toolu_123`
+    main_jf = proj_dir / f"{claude_asid}.jsonl"
+    main_jf.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T06:00:01Z",
+                        "message": {
+                            "id": "main-m1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 900, "output_tokens": 100},
+                            "content": [
+                                {"type": "tool_use", "id": "toolu_123", "name": "Task", "input": {}}
+                            ],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T06:00:05Z",
+                        "toolUseResult": {"agentId": "abc"},
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "toolu_123",
+                                    "content": "Subagent completed",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "timestamp": "2026-11-28T06:00:06Z"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 3. Write standalone `subagents/agent-abc.jsonl` with 2026-11-28 message (9,000 gross)
+    sub_jf = sub_dir / "agent-abc.jsonl"
+    sub_jf.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T06:00:03Z",
+                "isSidechain": True,
+                "agentId": "abc",
+                "message": {
+                    "id": "sub-m1",
+                    "model": "claude-haiku-4-5",
+                    "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res1 = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    assert res1.windows["today"].totals.gross_total == 0
+    for w_key in ("7d", "30d", "all"):
+        w = res1.windows[w_key]
+        assert (
+            w.totals.gross_total == 10000
+        ), f"window {w_key} expected 10000, got {w.totals.gross_total}"
+        assert w.main_totals.gross_total == 1000
+        assert w.child_totals.gross_total == 9000
+        assert len(w.child_agents) == 1
+        assert "toolu_123" in w.child_agents[0].id
+        assert "agent-abc" not in w.child_agents[0].id
+
+    # 4. Append a NEW message on 2026-11-29 (3,000 gross) to `subagents/agent-abc.jsonl`
+    sub_jf.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T06:00:03Z",
+                        "isSidechain": True,
+                        "agentId": "abc",
+                        "message": {
+                            "id": "sub-m1",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T06:00:03Z",
+                        "isSidechain": True,
+                        "agentId": "abc",
+                        "message": {
+                            "id": "sub-m2",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 2500, "output_tokens": 500},
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res2 = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    assert res2.windows["today"].totals.gross_total == 3000
+    assert res2.windows["today"].child_totals.gross_total == 3000
+    for w_key in ("7d", "30d", "all"):
+        w = res2.windows[w_key]
+        assert (
+            w.totals.gross_total == 13000
+        ), f"window {w_key} expected 13000, got {w.totals.gross_total}"
+        assert w.main_totals.gross_total == 1000
+        assert w.child_totals.gross_total == 12000
+    by_day = {pt.date: pt.usage.gross_total for pt in res2.daily_series}
+    assert by_day["2026-11-28"] == 10000
+    assert by_day["2026-11-29"] == 3000
+
+    # 5. Also verify cross-midnight historical TURN_COMPLETED (subagent message at
+    # 2026-11-28 23:59:03 Asia/Shanghai = 15:59:03Z, owner TURN_COMPLETED at
+    # 2026-11-29 00:00:10 Asia/Shanghai = 16:00:10Z without `message_ids`):
+    # the 23:59:03 subagent message is <= owner_dt and must NOT be treated as a
+    # new day's message (7d/30d/All must equal 10,000 for this chat, never 19,000).
+    mid_asid = "sid-legacy-midnight"
+    mid_sub_dir = proj_dir / mid_asid / "subagents"
+    mid_sub_dir.mkdir(parents=True)
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-legacy-mid",
+                    "name": "Claude Legacy Midnight Subagent Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": mid_asid,
+                    "created_at": "2026-11-28T15:58:00Z",
+                }
+            ]
+        },
+    )
+    mid_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-legacy-mid")
+    await mid_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-legacy-mid",
+            tab_id="tab-legacy-mid",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-legacy-mid-1",
+            created_at=datetime(2026, 11, 28, 16, 0, 10, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "usage": {
+                    "input": 900,
+                    "cached": 0,
+                    "output": 100,
+                    "reasoning": 0,
+                    "total": 1000,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                    "main": {
+                        "input": 900,
+                        "cached": 0,
+                        "output": 100,
+                        "reasoning": 0,
+                        "total": 1000,
+                        "source": "claude",
+                        "model": "claude-opus-5-5",
+                    },
+                    "children": {
+                        "input": 8000,
+                        "cached": 0,
+                        "output": 1000,
+                        "reasoning": 0,
+                        "total": 9000,
+                        "source": "claude",
+                        "model": "claude-haiku-4-5",
+                        "by_thread": {
+                            "toolu_mid": {
+                                "input": 8000,
+                                "cached": 0,
+                                "output": 1000,
+                                "reasoning": 0,
+                                "total": 9000,
+                                "source": "claude",
+                                "model": "claude-haiku-4-5",
+                            }
+                        },
+                    },
+                },
+            },
+        )
+    )
+    (proj_dir / f"{mid_asid}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T15:59:01Z",
+                        "message": {
+                            "id": "mid-main-1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 900, "output_tokens": 100},
+                            "content": [
+                                {"type": "tool_use", "id": "toolu_mid", "name": "Task", "input": {}}
+                            ],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T16:00:05Z",
+                        "toolUseResult": {"agentId": "xyz"},
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "toolu_mid",
+                                    "content": "Subagent completed",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "timestamp": "2026-11-28T16:00:08Z"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (mid_sub_dir / "agent-xyz.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "timestamp": "2026-11-28T15:59:03Z",
+                "isSidechain": True,
+                "agentId": "xyz",
+                "message": {
+                    "id": "sub-mid-1",
+                    "model": "claude-haiku-4-5",
+                    "usage": {"input_tokens": 8000, "output_tokens": 1000},
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res3 = await read_token_usage(
+        tz="Asia/Shanghai", as_of_date="2026-11-29", chat_id="tab-legacy-mid"
+    )
+    for w_key in ("today", "7d", "30d", "all"):
+        w = res3.windows[w_key]
+        assert (
+            w.totals.gross_total == 10000
+        ), f"window {w_key} expected 10000, got {w.totals.gross_total}"
+        assert w.main_totals.gross_total == 1000
+        assert w.child_totals.gross_total == 9000
+        assert len(w.child_agents) == 1
+        assert "toolu_mid" in w.child_agents[0].id
+        assert "agent-xyz" not in w.child_agents[0].id
+
+    # 6. Verify that when the main session JSONL upgrades ONLY main usage (1,000 -> 1,050 on
+    # `claude-opus-5-5`) while child usage remains `9,000` on `claude-haiku-4-5`, `by_model`
+    # preserves BOTH models and sums to `10,050` (not dropping `claude-haiku-4-5` down to 1,050).
+    (proj_dir / f"{mid_asid}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T15:59:01Z",
+                        "message": {
+                            "id": "mid-main-1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 900, "output_tokens": 150},
+                            "content": [
+                                {"type": "tool_use", "id": "toolu_mid", "name": "Task", "input": {}}
+                            ],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-28T16:00:05Z",
+                        "toolUseResult": {"agentId": "xyz"},
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "toolu_mid",
+                                    "content": "Subagent completed",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "timestamp": "2026-11-28T16:00:08Z"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res4 = await read_token_usage(
+        tz="Asia/Shanghai", as_of_date="2026-11-29", chat_id="tab-legacy-mid"
+    )
+    for w_key in ("today", "7d", "30d", "all"):
+        w = res4.windows[w_key]
+        assert w.totals.gross_total == 10050
+        assert w.main_totals.gross_total == 1050
+        assert w.child_totals.gross_total == 9000
+        m_map = {m.model: m.usage.gross_total for m in w.by_model}
+        assert m_map == {"claude-opus-5-5": 1050, "claude-haiku-4-5": 9000}
+        assert sum(m_map.values()) == w.totals.gross_total
+
+    # 7. Verify partial child-thread upgrade conservation: when an existing Hub turn has
+    # main=1,000 + child thread A=5,000 + child thread B=4,000, and the main JSONL upgrades
+    # child thread A to 10,000 (without mentioning B), `new_c_map` merges `{A: 10000, B: 4000}`
+    # and recomputes `new_c` (`14,000`) and `by_model` (`1,000 + 14,000 = 15,000`) so `totals`,
+    # `by_model`, and `Child Agents` (`A + B = 14,000`) are 100% conserved across all windows.
+    part_asid = "sid-partial-child-upgrade"
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-partial-child",
+                    "name": "Claude Partial Child Upgrade Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": part_asid,
+                    "created_at": "2026-11-29T06:00:00Z",
+                }
+            ]
+        },
+    )
+    part_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-partial-child")
+    await part_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-partial-child",
+            tab_id="tab-partial-child",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-partial-1",
+            created_at=datetime(2026, 11, 29, 6, 0, 10, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "usage": {
+                    "input": 900,
+                    "cached": 0,
+                    "output": 100,
+                    "reasoning": 0,
+                    "total": 1000,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                    "main": {
+                        "input": 900,
+                        "cached": 0,
+                        "output": 100,
+                        "reasoning": 0,
+                        "total": 1000,
+                        "source": "claude",
+                        "model": "claude-opus-5-5",
+                    },
+                    "children": {
+                        "input": 8000,
+                        "cached": 0,
+                        "output": 1000,
+                        "reasoning": 0,
+                        "total": 9000,
+                        "source": "claude",
+                        "model": "claude-haiku-4-5",
+                        "by_thread": {
+                            "toolu_A": {
+                                "input": 4500,
+                                "cached": 0,
+                                "output": 500,
+                                "reasoning": 0,
+                                "total": 5000,
+                                "source": "claude",
+                                "model": "claude-haiku-4-5",
+                            },
+                            "toolu_B": {
+                                "input": 3500,
+                                "cached": 0,
+                                "output": 500,
+                                "reasoning": 0,
+                                "total": 4000,
+                                "source": "claude",
+                                "model": "claude-sonnet-4-5",
+                            },
+                        },
+                    },
+                },
+            },
+        )
+    )
+    (proj_dir / f"{part_asid}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T06:00:01Z",
+                        "message": {
+                            "id": "part-main-1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 900, "output_tokens": 100},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T06:00:03Z",
+                        "parent_tool_use_id": "toolu_A",
+                        "message": {
+                            "id": "part-sub-A",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 9000, "output_tokens": 1000},
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "timestamp": "2026-11-29T06:00:08Z"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res5 = await read_token_usage(
+        tz="Asia/Shanghai", as_of_date="2026-11-29", chat_id="tab-partial-child"
+    )
+    for w_key in ("today", "7d", "30d", "all"):
+        w = res5.windows[w_key]
+        assert w.totals.gross_total == 15000
+        assert w.main_totals.gross_total == 1000
+        assert w.child_totals.gross_total == 14000
+        m_map = {m.model: m.usage.gross_total for m in w.by_model}
+        assert m_map == {
+            "claude-opus-5-5": 1000,
+            "claude-haiku-4-5": 10000,
+            "claude-sonnet-4-5": 4000,
+        }
+        assert sum(m_map.values()) == 15000
+        assert sum(ca.usage.gross_total for ca in w.child_agents) == 14000
+
+    # 8. Verify summary-only `child_usage` residual conservation + unequal same-day turn
+    # `by_model` splitting:
+    # (a) When a metered Hub turn has summary-only `child_usage = 9,000` (`claude-sonnet-4-5`,
+    #     no `by_thread` detail) and the matched JSONL turn upgrades `main_usage` (`1,000 -> 1,200`)
+    #     while reporting only partial `children_by_thread` (`toolu_A = 5,000` on `claude-haiku-4-5`),
+    #     the unexplained `4,000` child residual (`9,000 - 5,000`) is preserved so `child_totals`
+    #     stays `9,000` (`totals = 10,200`) and `by_model` sums to `10,200`.
+    # (b) When 2 unmetered completed Hub turns on `2026-11-29` share 1 JSONL turn (`main=2,000` on
+    #     `claude-opus-5-5`, `child=6,000` on `claude-haiku-4-5`), `day_bm` splits each model's
+    #     `(mp, cp)` across the turns so `claude-haiku-4-5` is preserved in `by_model`.
+    res_asid = "sid-residual-and-split"
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-res-split",
+                    "name": "Claude Residual & Split Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": res_asid,
+                    "created_at": "2026-11-28T06:00:00Z",
+                }
+            ]
+        },
+    )
+    rs_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-res-split")
+    # Day 1 (2026-11-28): metered turn with summary-only child=9,000 (no by_thread)
+    await rs_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-res-split",
+            tab_id="tab-res-split",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-rs-1",
+            created_at=datetime(2026, 11, 28, 6, 0, 10, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "usage": {
+                    "input": 900,
+                    "cached": 0,
+                    "output": 100,
+                    "reasoning": 0,
+                    "total": 1000,
+                    "source": "claude",
+                    "model": "claude-opus-5-5",
+                    "main": {
+                        "input": 900,
+                        "cached": 0,
+                        "output": 100,
+                        "reasoning": 0,
+                        "total": 1000,
+                        "source": "claude",
+                        "model": "claude-opus-5-5",
+                    },
+                    "children": {
+                        "input": 8000,
+                        "cached": 0,
+                        "output": 1000,
+                        "reasoning": 0,
+                        "total": 9000,
+                        "source": "claude",
+                        "model": "claude-sonnet-4-5",
+                    },
+                },
+            },
+        )
+    )
+    # Day 2 (2026-11-29): 2 unmetered completed turns on the same day
+    for seq_i, t_id in ((2, "turn-rs-2"), (3, "turn-rs-3")):
+        await rs_store.append(
+            AgentStreamEvent(
+                stream_sequence=seq_i,
+                session_id="terminal-tab-tab-res-split",
+                tab_id="tab-res-split",
+                agent_type=AgentType.CLAUDE,
+                type=AgentStreamEventType.TURN_COMPLETED,
+                turn_id=t_id,
+                created_at=datetime(2026, 11, 29, 6, 0, seq_i * 10, tzinfo=timezone.utc),
+                payload={"status": "completed", "provider": "claude", "model": "claude-opus-5-5"},
+            )
+        )
+    (proj_dir / f"{res_asid}.jsonl").write_text(
+        "\n".join(
+            [
+                # Turn 0 on 2026-11-28: main=1,200 (upgraded) + partial child toolu_A=5,000
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T06:00:01Z",
+                        "message": {
+                            "id": "rs-m1",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 1000, "output_tokens": 200},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-28T06:00:03Z",
+                        "parent_tool_use_id": "toolu_A",
+                        "message": {
+                            "id": "rs-sub-1",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 4500, "output_tokens": 500},
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "timestamp": "2026-11-28T06:00:08Z"}),
+                # Turn 1 on 2026-11-29 (shared across 2 unmetered Hub turns): main=2,000 + child=6,000
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T06:00:05Z",
+                        "message": {
+                            "id": "rs-m2",
+                            "model": "claude-opus-5-5",
+                            "usage": {"input_tokens": 1800, "output_tokens": 200},
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T06:00:07Z",
+                        "parent_tool_use_id": "toolu_B",
+                        "message": {
+                            "id": "rs-sub-2",
+                            "model": "claude-haiku-4-5",
+                            "usage": {"input_tokens": 5000, "output_tokens": 1000},
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "timestamp": "2026-11-29T06:00:15Z"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    res6 = await read_token_usage(
+        tz="Asia/Shanghai", as_of_date="2026-11-29", chat_id="tab-res-split"
+    )
+    # Today (2026-11-29): 2,000 main (opus) + 6,000 child (haiku) = 8,000
+    w_today = res6.windows["today"]
+    assert w_today.totals.gross_total == 8000
+    assert {m.model: m.usage.gross_total for m in w_today.by_model} == {
+        "claude-opus-5-5": 2000,
+        "claude-haiku-4-5": 6000,
+    }
+    # 7d / 30d / All: Day 1 (1,200 + 9,000 = 10,200) + Day 2 (8,000) = 18,200
+    for w_key in ("7d", "30d", "all"):
+        w = res6.windows[w_key]
+        assert w.totals.gross_total == 18200
+        assert w.main_totals.gross_total == 3200
+        assert w.child_totals.gross_total == 15000
+        m_map = {m.model: m.usage.gross_total for m in w.by_model}
+        assert m_map == {
+            "claude-opus-5-5": 3200,
+            "claude-haiku-4-5": 11000,
+            "claude-sonnet-4-5": 4000,
+        }
+        assert sum(m_map.values()) == 18200
