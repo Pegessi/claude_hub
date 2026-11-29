@@ -163,6 +163,27 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
         if not ctx.sub_thread_id:
             self._turn_usage.pop(ctx.session_id, None)
 
+    def migrate_turn_state(
+        self,
+        session_id: str,
+        *,
+        from_epoch: int,
+        to_epoch: int,
+        from_turn_id: Optional[str] = None,
+        to_turn_id: Optional[str] = None,
+    ) -> None:
+        super().migrate_turn_state(
+            session_id,
+            from_epoch=from_epoch,
+            to_epoch=to_epoch,
+            from_turn_id=from_turn_id,
+            to_turn_id=to_turn_id,
+        )
+        usage_state = self._turn_usage.get(session_id)
+        if usage_state is not None and usage_state.epoch == from_epoch:
+            usage_state.epoch = to_epoch
+            usage_state.turn_id = to_turn_id
+
     def _get_claude_turn_usage(self, ctx: NormalizeContext) -> _ClaudeTurnUsage:
         state = self._turn_usage.get(ctx.session_id)
         if state is None or state.epoch != ctx.run_epoch or state.turn_id != ctx.turn_id:

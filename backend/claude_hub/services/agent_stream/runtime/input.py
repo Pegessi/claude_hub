@@ -435,6 +435,8 @@ class InputMixin(SessionState):
             # 5. Authoritative turn start: publish the user's message before
             #    the provider does anything. This guarantees the turn exists in
             #    the store and is fanned out to subscribers.
+            superseded_turn_id: Optional[str] = None
+            superseded_epoch = self._run_epoch
             if use_active_steering and self._active_turn_id is not None:
                 # Close the superseded Hub turn edge in the durable timeline
                 # without interrupting the provider's running tool/turn context.
@@ -442,7 +444,7 @@ class InputMixin(SessionState):
                 try:
                     superseded_completed = await self._publish_turn_completion(
                         turn_id=superseded_turn_id,
-                        run_epoch=self._run_epoch,
+                        run_epoch=superseded_epoch,
                         status="cancelled",
                     )
                     self._notify_post_persist(superseded_completed)
@@ -474,6 +476,16 @@ class InputMixin(SessionState):
                 self._deps._GoalProtocolSanitizer() if self._goal_protocol_turn else None
             )
             self._run_epoch += 1
+            if use_active_steering:
+                migrate = getattr(self.adapter, "migrate_turn_state", None)
+                if callable(migrate):
+                    migrate(
+                        self.session_id,
+                        from_epoch=superseded_epoch,
+                        to_epoch=self._run_epoch,
+                        from_turn_id=superseded_turn_id,
+                        to_turn_id=client_turn_id,
+                    )
             self._turn_completed_seen = False
             ctx = NormalizeContext(
                 session_id=self.session_id,
@@ -598,8 +610,21 @@ class InputMixin(SessionState):
                         return
                     # Native active steering was unsupported or rejected at
                     # runtime: smoothly fall back to interrupting the provider
-                    # turn and submitting as a new turn.
+                    # turn, clearing any tool/approval/adapter state carried
+                    # over from the interrupted turn, and submitting as a new
+                    # provider turn.
                     await transport.cancel_active_turn()
+                    self._pending_approvals.clear()
+                    self._reset_turn_watchdog_state()
+                    self.adapter.clear_turn_state(
+                        NormalizeContext(
+                            session_id=self.session_id,
+                            tab_id=session.tab_id,
+                            agent_type=session.agent_type,
+                            run_epoch=self._run_epoch,
+                            turn_id=client_turn_id,
+                        )
+                    )
                 if not uses_provider_prepare:
                     mark_before_delivery()
                 if delivery_guard is None and not uses_provider_prepare:
