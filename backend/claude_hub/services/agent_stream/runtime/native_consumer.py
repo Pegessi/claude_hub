@@ -324,6 +324,17 @@ class NativeConsumerMixin(SessionState):
                 # Active (possibly viewer-less) turn: fall through and keep
                 # consuming. Records are still persisted even with zero
                 # subscribers, so nothing is lost while no viewer is attached.
+            reap_idle_process = getattr(transport, "reap_idle_process_if_expired", None)
+            if callable(reap_idle_process) and not transport.turn_in_flight:
+                async with self._send_lock:
+                    if not transport.turn_in_flight and self._active_turn_id is None:
+                        try:
+                            await reap_idle_process()
+                        except Exception:
+                            logger.exception(
+                                "idle process reap failed for session %s",
+                                self.session_id,
+                            )
             try:
                 record = await asyncio.wait_for(
                     transport.read_line(), timeout=self._deps.POLL_INTERVAL_S

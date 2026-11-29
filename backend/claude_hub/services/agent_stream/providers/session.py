@@ -74,6 +74,10 @@ class SessionCore(ABC):
         return self._spec.tool_timeline
 
     @property
+    def supports_active_steering(self) -> bool:
+        return self._spec.supports_active_steering
+
+    @property
     def supports_images(self) -> bool:
         return self._spec.images is not ImageTransport.NONE
 
@@ -450,6 +454,52 @@ class SessionCore(ABC):
                     self._clear_staged_images()
                     self._end_turn()
                 raise
+
+    async def steer_active_turn(self, text: str, images: List[bytes]) -> bool:
+        """Attempt native in-turn steering without cancelling the active turn.
+
+        Called while the caller (or this method) holds ``_send_lock`` and a turn
+        is already in flight. Returns ``True`` when the provider accepted the
+        steering input in place (keeping the current turn guard active), or
+        ``False`` when native steering is unavailable or failed so the caller
+        can smoothly fall back to ``cancel_active_turn`` + ``send_message``.
+        """
+        if not self.supports_active_steering or not self._turn_in_flight:
+            return False
+        self._submission_delivery_uncertain = False
+        self._submission_outcome_uncertain = False
+        try:
+            self.check_delivery_admission()
+            if images:
+                self._stage_images(images)
+            try:
+                prompt, seed_included = await self._with_first_turn_prefixes(text)
+            except asyncio.CancelledError:
+                self._clear_staged_images()
+                raise
+            steered = await self._steer_text(prompt)
+            if not steered:
+                self._clear_staged_images()
+                return False
+            await self._on_turn_sent()
+            if seed_included:
+                await self._mark_seed_delivered()
+            return True
+        except asyncio.CancelledError:
+            self._clear_staged_images()
+            raise
+        except Exception:
+            self._clear_staged_images()
+            return False
+
+    async def _steer_text(self, text: str) -> bool:
+        """Provider-specific native in-turn steering (lock-free).
+
+        Returns ``True`` when the provider accepted the steered input and
+        consumed any staged images, or ``False`` to fall back to turn
+        interruption.
+        """
+        return False
 
     async def _with_first_turn_prefixes(self, text: str) -> Tuple[str, bool]:
         """Composes the first turn's prompt with its one-shot prefix blocks.

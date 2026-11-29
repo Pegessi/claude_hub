@@ -290,6 +290,7 @@ class InputMixin(SessionState):
             # 1. Busy check BEFORE any state mutation. If a turn is already in
             #    flight, fail fast so the in-flight turn's _active_turn_id and
             #    _run_epoch are never overwritten — unless the caller steers.
+            use_active_steering = False
             if transport.turn_in_flight:
                 active_meta = self._active_turn_metadata or {}
                 active_origin = active_meta.get("origin")
@@ -303,10 +304,24 @@ class InputMixin(SessionState):
                 )
                 incoming_origin = (turn_metadata or {}).get("origin")
                 if delivery == "steer" or (is_bg_active and incoming_origin == "feishu"):
-                    # Steer or user Feishu preemption of a background turn
-                    # immediately re-sends on the same transport, so its cancel
-                    # must finish tearing down the old provider turn before delivery.
-                    await self._cancel_active_turn_locked(transport, await_teardown=True)
+                    # Providers with supports_active_steering (Codex turn/steer,
+                    # Claude persistent stream-json stdin) steer the active turn
+                    # in place when possible, smoothly falling back to
+                    # cancel_active_turn + send_message if unavailable/rejected.
+                    can_native_steer = (
+                        delivery == "steer"
+                        and not is_bg_active
+                        and bool(getattr(transport, "supports_active_steering", False))
+                        and callable(getattr(transport, "steer_active_turn", None))
+                    )
+                    if can_native_steer:
+                        use_active_steering = True
+                    else:
+                        # Fallback steer or user Feishu preemption of a background
+                        # turn immediately re-sends on the same transport, so its
+                        # cancel must finish tearing down the old provider turn
+                        # before delivery.
+                        await self._cancel_active_turn_locked(transport, await_teardown=True)
                 else:
                     raise RuntimeError(
                         "a turn is already in flight; wait for it to complete before "
@@ -420,12 +435,36 @@ class InputMixin(SessionState):
             # 5. Authoritative turn start: publish the user's message before
             #    the provider does anything. This guarantees the turn exists in
             #    the store and is fanned out to subscribers.
+            if use_active_steering and self._active_turn_id is not None:
+                # Close the superseded Hub turn edge in the durable timeline
+                # without interrupting the provider's running tool/turn context.
+                superseded_turn_id = self._active_turn_id
+                try:
+                    superseded_completed = await self._publish_turn_completion(
+                        turn_id=superseded_turn_id,
+                        run_epoch=self._run_epoch,
+                        status="cancelled",
+                    )
+                    self._notify_post_persist(superseded_completed)
+                except Exception:
+                    logger.exception(
+                        "agent_stream store append failed for steered turn session %s",
+                        self.session_id,
+                    )
             self._active_turn_id = client_turn_id
             self._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
             if hasattr(transport, "_active_turn_metadata"):
                 transport._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
             self._active_turn_summary = text if visible_text is None else visible_text
-            self._reset_turn_watchdog_state()
+            if use_active_steering:
+                self._last_event_at = asyncio.get_running_loop().time()
+                self._assistant_text = ""
+                self._visible_assistant_text = ""
+                self._final_assistant_text = ""
+                self._final_text_after_tool = False
+                self._goal_terminal_at = None
+            else:
+                self._reset_turn_watchdog_state()
             self._goal_protocol_turn = bool(
                 turn_metadata and turn_metadata.get("protocol") == "goal-continuation-v1"
             )
@@ -540,6 +579,27 @@ class InputMixin(SessionState):
                     raise NativeInputNotSubmittedError(
                         "service is shutting down; try again after it reconnects"
                     )
+                if use_active_steering and transport.turn_in_flight:
+
+                    def steer_admission() -> None:
+                        if delivery_guard is not None:
+                            delivery_guard()
+                        mark_before_delivery()
+
+                    if hasattr(transport, "delivery_admission"):
+                        with transport.delivery_admission(steer_admission):
+                            if delivery_guard is not None:
+                                delivery_guard()
+                            steered = await transport.steer_active_turn(text, images)
+                    else:
+                        steer_admission()
+                        steered = await transport.steer_active_turn(text, images)
+                    if steered:
+                        return
+                    # Native active steering was unsupported or rejected at
+                    # runtime: smoothly fall back to interrupting the provider
+                    # turn and submitting as a new turn.
+                    await transport.cancel_active_turn()
                 if not uses_provider_prepare:
                     mark_before_delivery()
                 if delivery_guard is None and not uses_provider_prepare:

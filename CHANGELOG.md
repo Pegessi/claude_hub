@@ -7,6 +7,11 @@
 
 ## Released
 
+### feat(agent_stream): persistent Claude bidirectional stream-json with idle reaping and native active steering for Codex & Claude
+
+- Upgrade `ClaudeSession` (`AgentType.CLAUDE` in `ProviderSpec`) from per-turn `CLI_ONESHOT` to a persistent bidirectional `stream-json` subprocess that keeps `stdin` open across turns, reaps idle processes after `idle_process_ttl_s` (4 minutes) with seamless `--resume` on the next user turn, and transparently rebuilds on unexpected EOF while isolating turn completion via `user_message_uuid`.
+- Add `supports_active_steering` to `ProviderSpec` / `SessionCore`, wire native `turn/steer` RPC (with smooth fallback to `turn/interrupt`) in `CodexProtocolSession` and in-turn `SDKUserMessage` `stdin` steering in `ClaudeSession`, and route `delivery="steer"` through a unified native active-steering branch in `runtime/input.py`.
+
 ### feat(usage): upgrade Token Usage dashboard with Today B-unit badge, 7d daily trend chart, time-range filtering, and 390px mobile sheet
 
 - Add `formatCompactTokens` (`>= 1e9` formatted with `'B'` units such as `1.2B` / `1.92B`) in `frontend/src/utils/tokenUsageDisplay.ts`, and update the top-bar `TokenUsageMenu` trigger badge to display Today's effective token usage (`Today <count>`) in the resolved local/`Asia/Shanghai` day boundary.
