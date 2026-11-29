@@ -7874,3 +7874,146 @@ async def test_claude_idle_reap_serialized_with_concurrent_send_message(
             assert native.turn_in_flight is True
         finally:
             await native.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_steer_mid_drain_eof_replays_steered_uuid_on_replacement(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """If ``proc_1.stdin.drain()`` suspends under pipe backpressure during an
+    active steer and ``proc_1`` hits unexpected EOF concurrently, active-turn
+    EOF recovery respawns ``proc_2`` with ``--resume`` and replays the new
+    steered envelope (carrying the steered UUID) so the turn completes cleanly."""
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.agent_stream.tailer import SessionTailer
+
+    monkeypatch.setattr(
+        importlib.import_module("claude_hub.services.workspace_manager"), "STATE_ROOT", tmp_path
+    )
+    sess = _session(AgentType.CLAUDE).model_copy(
+        update={
+            "agent_session_id": "conv-steer-drain-eof",
+            "agent_session_id_verified": True,
+        }
+    )
+    native = ClaudeNativeSession(sess)
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc_1 = _FakeProcess(stdout_lines=[])
+    proc_2 = _FakeProcess(stdout_lines=[])
+    spawn_cmds: list[list[str]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        spawn_cmds.append(list(args))
+        return proc_1 if len(spawn_cmds) == 1 else proc_2
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        store = AgentStreamStore("ws-steer-drain", "sess-steer-drain")
+        tailer = SessionTailer(
+            workspace_id="ws-steer-drain",
+            session_id="sess-steer-drain",
+            adapter=ClaudeJsonlAdapter(),
+            session_getter=lambda: sess,
+            store=store,
+            native_transport=native,
+        )
+        queue = await tailer.subscribe()
+        try:
+            await tailer.send_message("initial prompt", [], client_turn_id="turn-1")
+            ev_start_1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_start_1.type == AgentStreamEventType.TURN_STARTED
+            first_uuid = native._input_message_uuid
+            assert first_uuid is not None
+
+            # proc_1 emits init so persistent stream is initialized.
+            proc_1.stdout.push(
+                json.dumps(
+                    {"type": "system", "subtype": "init", "session_id": "conv-steer-drain-eof"}
+                ).encode()
+                + b"\n"
+            )
+            await asyncio.sleep(0.02)
+
+            # Simulate pipe backpressure on proc_1.stdin.drain() during steer,
+            # while proc_1 concurrently hits unexpected EOF on stdout.
+            drain_entered = asyncio.Event()
+            release_drain = asyncio.Event()
+
+            async def backpressured_drain() -> None:
+                drain_entered.set()
+                await release_drain.wait()
+                raise BrokenPipeError("pipe closed during steer drain")
+
+            monkeypatch.setattr(proc_1.stdin, "drain", backpressured_drain)
+
+            steer_task = asyncio.create_task(
+                tailer.send_message(
+                    "steered under backpressure",
+                    [],
+                    client_turn_id="turn-2",
+                    delivery="steer",
+                )
+            )
+            await asyncio.wait_for(drain_entered.wait(), timeout=1.0)
+            steered_uuid = native._input_message_uuid
+            assert steered_uuid is not None and steered_uuid != first_uuid
+
+            # Concurrent unexpected EOF on proc_1 while proc_1.stdin.drain() is suspended!
+            proc_1.stdout.push(b"")
+            for _ in range(50):
+                if len(spawn_cmds) >= 2:
+                    break
+                await asyncio.sleep(0.01)
+            release_drain.set()
+            await asyncio.wait_for(steer_task, timeout=1.0)
+
+            assert len(spawn_cmds) == 2
+            assert "--resume" in spawn_cmds[1]
+            assert spawn_cmds[1][spawn_cmds[1].index("--resume") + 1] == "conv-steer-drain-eof"
+            assert native._process is proc_2
+            assert native._input_message_uuid == steered_uuid
+
+            # Replacement proc_2 must have received the STEERED envelope with steered_uuid!
+            assert len(proc_2.stdin.written) == 1
+            replayed_envelope = json.loads(proc_2.stdin.written[0].decode("utf-8"))
+            assert replayed_envelope["uuid"] == steered_uuid
+            assert (
+                replayed_envelope["message"]["content"][-1]["text"] == "steered under backpressure"
+            )
+
+            ev_cancel_1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_cancel_1.type == AgentStreamEventType.TURN_COMPLETED
+            assert ev_cancel_1.turn_id == "turn-1"
+            ev_start_2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_start_2.type == AgentStreamEventType.TURN_STARTED
+            assert ev_start_2.turn_id == "turn-2"
+
+            # proc_2 emits the response and result for steered_uuid; turn-2 completes cleanly.
+            for rec in (
+                {"type": "system", "subtype": "init", "session_id": "conv-steer-drain-eof"},
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "msg-steered-eof",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Steered recovery response"}],
+                    },
+                },
+                {
+                    "type": "result",
+                    "subtype": "success",
+                    "user_message_uuid": steered_uuid,
+                },
+            ):
+                proc_2.stdout.push(json.dumps(rec).encode() + b"\n")
+
+            ev_delta = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_delta.type == AgentStreamEventType.TEXT_DELTA
+            assert ev_delta.payload["text"] == "Steered recovery response"
+            ev_done = await asyncio.wait_for(queue.get(), timeout=1.0)
+            assert ev_done.type == AgentStreamEventType.TURN_COMPLETED
+            assert ev_done.turn_id == "turn-2"
+            assert ev_done.payload["status"] == "completed"
+            assert native.turn_in_flight is False
+        finally:
+            release_drain.set()
+            await tailer.stop()

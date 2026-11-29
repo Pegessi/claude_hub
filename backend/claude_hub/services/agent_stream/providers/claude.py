@@ -569,13 +569,30 @@ class ClaudeSession(ProcessSession):
         prior_superseded = set(self._superseded_input_uuids)
         prior_payload = self._active_stdin_payload
         stdin_text = self._build_stdin(text, preserve_prior_uuid=True)
+        steered_uuid = self._input_message_uuid
         self._staged_images = []
+        target_proc = self._process
         try:
             self.check_delivery_admission()
-            await self._write_stdin_line(stdin_text)
+            # Atomically update the active replay payload together with
+            # _input_message_uuid BEFORE awaiting stdin.drain() so that a
+            # concurrent unexpected EOF recovery while drain() is suspended
+            # under pipe backpressure replays the steered envelope with the
+            # matching UUID.
             self._active_stdin_payload = stdin_text
+            await self._write_stdin_line(stdin_text)
             return True
         except Exception:
+            if (
+                self._active_turn_eof_recovered
+                and self._process is not None
+                and self._process is not target_proc
+                and self._input_message_uuid == steered_uuid
+            ):
+                # Concurrent active-turn EOF recovery already respawned with
+                # --resume and replayed this steered envelope on the replacement
+                # process while the old stdin.drain() failed on the dying pipe.
+                return True
             self._input_message_uuid = prior_uuid
             self._superseded_input_uuids = prior_superseded
             self._active_stdin_payload = prior_payload
