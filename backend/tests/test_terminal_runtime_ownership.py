@@ -88,6 +88,27 @@ def test_existing_process_observes_new_launch_path_and_writer_patch(
     assert writer.call_args.args[0] == result
 
 
+def test_corrupt_non_utf8_launch_settings_file_is_overwritten_during_tab_recovery(
+    runtime_paths: Path,
+) -> None:
+    launch_dir = runtime_paths / "launch"
+    launch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    corrupt_settings = launch_dir / "corrupt-tab.settings.json"
+    corrupt_settings.write_bytes(b"\xff\xfe\xfd\x80invalid-utf8")
+    corrupt_settings.chmod(0o600)
+
+    proc = TM.TTYDProcess(
+        "corrupt-tab",
+        8015,
+        "Corrupt Settings Tab",
+        agent_type=AgentType.CLAUDE,
+        env={"ANTHROPIC_MODEL": "claude-sonnet-4-6"},
+    )
+    rebuilt_text = corrupt_settings.read_text(encoding="utf-8")
+    assert "claude-sonnet-4-6" in rebuilt_text
+    assert proc.tab_id == "corrupt-tab"
+
+
 async def test_existing_process_observes_tmux_patch_and_subprocess_module_patch(
     runtime_paths: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

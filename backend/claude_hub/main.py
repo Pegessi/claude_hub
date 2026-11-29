@@ -299,6 +299,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                                 await stop_feishu_websockets(drain_timeout_seconds=0)
                             except Exception:
                                 logger.exception("Failed to stop Feishu Bot WebSockets")
+                            finally:
+                                _reset_tailer_manager()
             else:
                 logger.info("Shutting down Claude Hub SAFE_PREVIEW Backend")
 
