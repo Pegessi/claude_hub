@@ -670,19 +670,41 @@ def test_persisted_chat_surface_and_pause_are_preserved(manager: WorkspaceManage
 async def test_auto_reviewer_inherits_chat_provider_and_environment(
     manager: WorkspaceManager, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from claude_hub.services import cross_reviewer
+
     worker = manager.sessions["chat-worker"].model_copy(
         update={
             "agent_type": AgentType.MASO,
-            "env": {"MASO_BASE_URL": "http://127.0.0.1:19001", "MASO_MODEL": "test-model"},
+            "env": {"MASO_BASE_URL": "http://127.0.0.1:19001", "MASO_MODEL": "gemini-example"},
         }
     )
     manager.sessions[worker.id] = worker
     created: list[EnsureWorkspaceAgentRequest] = []
 
+    async def fake_targets(worker_type, worker_env, **_kwargs):
+        return [
+            cross_reviewer.CrossReviewerTarget(
+                agent_type=AgentType.MASO,
+                session_kind=SessionKind.CHAT,
+                env={
+                    "MASO_BASE_URL": worker_env["MASO_BASE_URL"],
+                    "MASO_MODEL": "astra-example_reasoning_high",
+                },
+                default_maso_model="gemini-example",
+            )
+        ]
+
     async def create(workspace_id, payload):
         created.append(payload)
-        return worker.model_copy(update={"id": "reviewer", "role": WorkspaceSessionRole.REVIEWER})
+        return worker.model_copy(
+            update={
+                "id": "reviewer",
+                "role": WorkspaceSessionRole.REVIEWER,
+                "env": dict(payload.env or {}),
+            }
+        )
 
+    monkeypatch.setattr(cross_reviewer, "resolve_cross_reviewer_targets", fake_targets)
     monkeypatch.setattr(manager, "ensure_workspace_agent", create)
     reviewer = await manager._select_or_create_reviewer(
         manager.workspaces[worker.workspace_id], manager.tasks["chat-task"]
@@ -690,7 +712,10 @@ async def test_auto_reviewer_inherits_chat_provider_and_environment(
     assert reviewer.id != worker.id
     assert created[0].session_kind == SessionKind.CHAT
     assert created[0].agent_type == AgentType.MASO
-    assert created[0].env == worker.env
+    assert created[0].env == {
+        "MASO_BASE_URL": "http://127.0.0.1:19001",
+        "MASO_MODEL": "astra-example_reasoning_high",
+    }
     assert created[0].ephemeral
 
 
@@ -720,6 +745,9 @@ async def test_stopped_chat_reviewer_is_not_reused_after_worker_continues(
             "id": "replacement-reviewer",
             "tab_id": "replacement-reviewer-tab",
             "role": WorkspaceSessionRole.REVIEWER,
+            "agent_type": (
+                AgentType.CODEX if worker.agent_type != AgentType.CODEX else AgentType.CLAUDE
+            ),
         }
     )
     manager.sessions[previous.id] = previous

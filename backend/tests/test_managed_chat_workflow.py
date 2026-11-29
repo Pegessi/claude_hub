@@ -267,8 +267,7 @@ async def test_chat_worker_review_fix_re_review_and_human_acceptance(workflow):
     reviewer = manager.sessions[reviewer_id]
     assert reviewer.role == WorkspaceSessionRole.REVIEWER
     assert reviewer.session_kind == SessionKind.CHAT
-    assert reviewer.agent_type == manager.sessions[workflow.worker_id].agent_type
-    assert reviewer.env == manager.sessions[workflow.worker_id].env
+    assert reviewer.agent_type != manager.sessions[workflow.worker_id].agent_type
     assert reviewer.workspace_path == manager.sessions[workflow.worker_id].workspace_path
     assert reviewer.tmux_session == ""
     review_call = native.last_call(reviewer_id)

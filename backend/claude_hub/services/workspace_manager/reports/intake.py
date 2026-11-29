@@ -157,6 +157,18 @@ class _ReportIntakeMixin(_ReportEventsMixin):
             # Title already matches after the outer pre-snapshot rename, so
             # this is a synchronous no-op and does not yield the event loop.
             session = await self._rename_session_for_task(session, task, updated_at=now)
+        if (
+            session.role == WorkspaceSessionRole.REVIEWER
+            and payload.state == AgentReportState.REVIEW_FAILED
+            and not (
+                task is not None
+                and task.task_mode == WorkspaceTaskMode.REVIEWED
+                and task.goal_packet is not None
+                and task.goal_packet.status == GoalPacketStatus.PENDING_REVIEW
+            )
+            and self._reviewer_report_is_non_blocking_only(payload)
+        ):
+            payload = payload.model_copy(update={"state": AgentReportState.REVIEW_PASSED})
         goal_packet_for_task = payload.goal_packet
         if self._should_route_goal_packet_for_approval(task, session, payload):
             # _should_route_goal_packet_for_approval only returns True when the
@@ -198,6 +210,7 @@ class _ReportIntakeMixin(_ReportEventsMixin):
             requires_human_judgment=payload.requires_human_judgment,
             review_decision=payload.review_decision,
             review_reason=payload.review_reason,
+            verified_review_subagent_id=payload.verified_review_subagent_id,
             risk_level=payload.risk_level,
             acked_call_ids=payload.acked_call_ids,
             review_cycle=task.review_cycle if task else 0,

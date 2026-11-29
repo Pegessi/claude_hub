@@ -131,6 +131,9 @@ class _ReviewResourcesMixin(_WorkspaceManagerBase):
         worker_env: dict[str, str] | None = None,
         default_maso_model: str | None = None,
         require_heterogeneous: bool = False,
+        quota_by_provider: dict[str, object] | None = None,
+        quota_reserve_percent: int = 15,
+        exclude_below_reserve: bool = False,
     ) -> Optional[ManagedSession]:
         """Internal review dispatch only — not CLI agent-create reuse.
 
@@ -170,6 +173,40 @@ class _ReviewResourcesMixin(_WorkspaceManagerBase):
                 )
             )
         ]
+
+        def _session_candidate(session: ManagedSession) -> cross_reviewer.CrossReviewCandidate:
+            env = dict(session.env or {})
+            model: str | None = None
+            for key in cross_reviewer._PROVIDER_MODEL_ENV_KEYS.get(session.agent_type, ()):
+                val = str(env.get(key) or "").strip()
+                if val:
+                    model = val
+                    break
+            if session.agent_type == AgentType.MASO and not model and default_maso_model:
+                model = default_maso_model
+            return cross_reviewer.CrossReviewCandidate(
+                provider=session.agent_type.value,
+                model=model,
+                env=env or None,
+            )
+
+        if quota_by_provider is not None:
+            reviewers = [
+                session
+                for session in reviewers
+                if not cross_reviewer.is_candidate_ineligible(
+                    _session_candidate(session),
+                    quota_by_provider,  # type: ignore[arg-type]
+                )
+                and (
+                    not exclude_below_reserve
+                    or not cross_reviewer.is_candidate_below_reserve(
+                        _session_candidate(session),
+                        quota_by_provider,  # type: ignore[arg-type]
+                        quota_reserve_percent,
+                    )
+                )
+            ]
         if require_heterogeneous and worker_agent_type is not None:
             reviewers = [
                 session
@@ -198,6 +235,15 @@ class _ReviewResourcesMixin(_WorkspaceManagerBase):
                         )
                     )
                     if worker_agent_type is not None
+                    else False
+                ),
+                (
+                    cross_reviewer.is_candidate_below_reserve(
+                        _session_candidate(session),
+                        quota_by_provider,  # type: ignore[arg-type]
+                        quota_reserve_percent,
+                    )
+                    if quota_by_provider is not None
                     else False
                 ),
                 session.ephemeral,

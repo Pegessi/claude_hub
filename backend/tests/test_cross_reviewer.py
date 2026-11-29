@@ -605,8 +605,9 @@ async def test_reviewer_selection_reuses_independent_same_model_reviewer_and_fal
             auto_push_remote=False,
         ),
     )
-    # 2. Existing explicit or idle independent REVIEWER session on the checkout is reused
-    # even when it runs the same model family as the worker.
+    # 2. Existing explicit REVIEWER session on the checkout is reused even when it runs
+    # the same model family, while AUTOMATIC selection skips same-family idle reviewers
+    # and spawns the heterogeneous Astra cross-reviewer instead.
     manager.tasks[task.id] = task.model_copy(
         update={"session_id": worker.id, "review_session_id": idle_argon_reviewer.id}
     )
@@ -614,21 +615,46 @@ async def test_reviewer_selection_reuses_independent_same_model_reviewer_and_fal
     assert reused_explicit.id == idle_argon_reviewer.id
 
     manager.tasks[task.id] = task.model_copy(update={"session_id": worker.id})
-    reused_idle = await manager._select_or_create_reviewer(workspace, manager.tasks[task.id])
-    assert reused_idle.id == idle_argon_reviewer.id
+    spawned_over_same_idle = await manager._select_or_create_reviewer(
+        workspace, manager.tasks[task.id]
+    )
+    assert spawned_over_same_idle.id != idle_argon_reviewer.id
+    assert spawned_over_same_idle.id != worker.id
+    assert spawned_over_same_idle.role == WorkspaceSessionRole.REVIEWER
+    assert spawned_over_same_idle.ephemeral is True
+    assert spawned_over_same_idle.env["MASO_MODEL"] == DEFAULT_ASTRA_REVIEW_MODEL
+    manager.sessions.pop(spawned_over_same_idle.id, None)
 
-    # 3. When no idle reviewer exists on the checkout and heterogeneous Astra is available,
-    # auto-spawning prefers the heterogeneous Astra cross-reviewer.
+    # 3. When a heterogeneous idle reviewer exists on the checkout, automatic selection
+    # reuses it cleanly.
+    idle_astra_reviewer = await manager.ensure_workspace_agent(
+        workspace.id,
+        EnsureWorkspaceAgentRequest(
+            agent_type=AgentType.MASO,
+            session_kind=SessionKind.CHAT,
+            role=WorkspaceSessionRole.REVIEWER,
+            cwd=str(repo),
+            env={
+                "MASO_BASE_URL": "http://127.0.0.1:11004",
+                "MASO_MODEL": DEFAULT_ASTRA_REVIEW_MODEL,
+            },
+            reuse_existing=False,
+        ),
+    )
+    manager.sessions[idle_astra_reviewer.id] = manager.sessions[idle_astra_reviewer.id].model_copy(
+        update={
+            "status": ManagedSessionStatus.IDLE,
+            "runtime_status": AgentRuntimeStatus.IDLE,
+        }
+    )
+    reused_hetero_idle = await manager._select_or_create_reviewer(workspace, manager.tasks[task.id])
+    assert reused_hetero_idle.id == idle_astra_reviewer.id
+    manager.sessions.pop(idle_astra_reviewer.id, None)
     manager.sessions.pop(idle_argon_reviewer.id, None)
-    spawned_cross = await manager._select_or_create_reviewer(workspace, manager.tasks[task.id])
-    assert spawned_cross.id != worker.id
-    assert spawned_cross.role == WorkspaceSessionRole.REVIEWER
-    assert spawned_cross.ephemeral is True
-    assert spawned_cross.env["MASO_MODEL"] == DEFAULT_ASTRA_REVIEW_MODEL
-    manager.sessions.pop(spawned_cross.id, None)
 
-    # 4. When heterogeneous models are unavailable (e.g., MASO catalog only serves Argon),
-    # auto-spawning seamlessly creates a clean-context independent same-model REVIEWER session.
+    # 4. When heterogeneous models are unavailable (e.g., MASO catalog only serves Argon
+    # and no CLI providers exist), automatic selection raises CrossReviewerUnavailableError
+    # rather than silently downgrading to a same-family reviewer.
     async def argon_only_discover(_env: dict[str, str]):
         return (
             "http://127.0.0.1:11004",
@@ -639,13 +665,8 @@ async def test_reviewer_selection_reuses_independent_same_model_reviewer_and_fal
     monkeypatch.setattr(maso_discovery, "discover_maso_service", argon_only_discover)
     monkeypatch.setattr(cross_reviewer, "discover_maso_service", argon_only_discover)
 
-    spawned_same_model = await manager._select_or_create_reviewer(workspace, manager.tasks[task.id])
-    assert spawned_same_model.id != worker.id
-    assert spawned_same_model.role == WorkspaceSessionRole.REVIEWER
-    assert spawned_same_model.ephemeral is True
-    assert spawned_same_model.caller_owned_ephemeral is False
-    assert spawned_same_model.env["MASO_BASE_URL"] == "http://127.0.0.1:11004"
-    assert "CLAUDE_HUB_TAB_ID" not in spawned_same_model.env
+    with pytest.raises(cross_reviewer.CrossReviewerUnavailableError):
+        await manager._select_or_create_reviewer(workspace, manager.tasks[task.id])
 
 
 def test_reviewer_keeps_high_variant_advertised_under_duplicate_default_mode() -> None:

@@ -88,10 +88,13 @@ SUBAGENT_PREAMBLE = (
 )
 _PREAMBLE_OPEN = "<claude_hub_subagent>"
 _PREAMBLE_CLOSE = "</claude_hub_subagent>"
+_DOT_PREF_HEADER = "User & project preferences (from Dot memory):"
 
 
-def wrap_first_prompt(prompt: str) -> str:
-    return f"{_PREAMBLE_OPEN}\n{SUBAGENT_PREAMBLE}\n{_PREAMBLE_CLOSE}\n\n{prompt}"
+def wrap_first_prompt(prompt: str, *, preferences: str = "") -> str:
+    pref = preferences.strip()
+    body = f"{SUBAGENT_PREAMBLE}\n\n{pref}" if pref else SUBAGENT_PREAMBLE
+    return f"{_PREAMBLE_OPEN}\n{body}\n{_PREAMBLE_CLOSE}\n\n{prompt}"
 
 
 # How long a parent close waits for a child close already in progress.
@@ -838,7 +841,24 @@ class SubagentService:
                 "nothing ran. Retry with the same call_id after it restarts.",
             )
         self._subagents[record.id] = record
-        self._spawn(record, turn, wrap_first_prompt(req.prompt), req.prompt)
+        pref_block = ""
+        if _DOT_PREF_HEADER not in req.prompt:
+            from .dot.context import recall_worker_preferences
+
+            ws_id = attribution[0] if attribution else ""
+            ws_name = attribution[1] if attribution else Path(cwd).name
+            pref_block = recall_worker_preferences(
+                ws_id,
+                ws_name,
+                req.prompt,
+                writable=True,
+            )
+        self._spawn(
+            record,
+            turn,
+            wrap_first_prompt(req.prompt, preferences=pref_block),
+            req.prompt,
+        )
         # A parent retired during the save found no published record to close.
         current = parent_id and self.runtime.get_tab(parent_id)
         if parent_id and (not current or current.archived):

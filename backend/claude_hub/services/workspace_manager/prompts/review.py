@@ -20,9 +20,9 @@ from .assignment import _AssignmentPromptsMixin
 BLIND_REVIEW_RULES = """Blind review rules:
 1. Input boundary: assess task goals and acceptance criteria, the actual Git diff and validation output. The worker's reasoning is unavailable; independently verify claims in code and the repository.
 2. Scope: report only defects introduced by this change or unmet task requirements and acceptance criteria. Do not report pre-existing defects.
-3. Severity: only P0 (functional failure, crash, data safety, or unmet core acceptance) and P1 (likely failure or missing necessary validation) are blocking. Style and defensive suggestions are P2, at most 1-2, and never cause review_failed.
-4. Evidence: each finding needs an exact path:line, a concrete failure scenario, and a short fix. Report only well-supported defects; if there are no blocking findings, pass without inventing issues.
-5. Convergence: on re-review verify the previous blocking findings and the worker's code-level rebuttal. Accept a supported rebuttal and do not overturn the previous direction without cause.
+3. Severity (P0/P1-only rework bar): only P0 (functional bugs, crashes, data/security risks, or unmet core acceptance) and P1 (contract breaks, concrete regressions, or missing required validation) may trigger review_failed rework. P2/P3 nits, style preferences, and defensive suggestions are recorded as non-blocking notes (at most 1-2) and NEVER trigger review_failed.
+4. Evidence: each finding needs an exact path:line, a concrete failure scenario, and a short fix. Report only well-supported defects; if there are no P0/P1 blocking findings, return review_passed without inventing issues.
+5. Convergence: on re-review verify the previous P0/P1 blocking findings and the worker's code-level rebuttal. Accept a supported rebuttal and do not overturn the previous direction without cause.
 """
 
 
@@ -198,6 +198,7 @@ class _ReviewPromptsMixin(_AssignmentPromptsMixin):
                     "confidence": report.confidence,
                     "requires_human_judgment": report.requires_human_judgment,
                     "review_reason": report.review_reason,
+                    "verified_review_subagent_id": report.verified_review_subagent_id,
                 }
             )
         else:
@@ -364,7 +365,7 @@ class _ReviewPromptsMixin(_AssignmentPromptsMixin):
             '"non_blocking_findings":[]}],"artifact_refs":[],"confidence":0.8,'
             '"requires_human_judgment":false}\'\n\n'
             "```\n"
-            "Use review_failed when the implementation agent can still fix concrete defects. "
+            "Use review_failed ONLY when P0/P1 defects (functional bugs, contract breaks, data/security risks) exist that the implementation agent can fix; record P2/P3 nits as non-blocking notes on review_passed. "
             "Use review_needs_input only for genuine blockers outside its control."
         )
 
@@ -433,13 +434,13 @@ class _ReviewPromptsMixin(_AssignmentPromptsMixin):
                 "- Goal fidelity; functional correctness end-to-end; scope control (no unrelated churn); "
                 "integration fit (architecture/state/API/UI conventions); regression safety; validation quality "
                 "matching the risk level; handoff quality (changed_files/validation/risks understandable).\n\n"
-                "Review exit criteria:\n"
-                "- review_passed: you actively tried to break the change (step 3 defect hunt) and found no blocking "
-                "defect; every acceptance criterion is satisfied; validation is adequate (gaps explicitly non-blocking); "
-                "residual risks acceptable for human acceptance. Do NOT pass merely because the implementation report "
-                "looked confident or because nothing obvious looked wrong.\n"
-                "- review_failed: at least one blocking defect/regression/scope issue/missing required validation that "
-                "the implementation agent can fix. Include a Required fixes section.\n"
+                "Review exit criteria (P0/P1-only rework bar):\n"
+                "- review_passed: you actively tried to break the change (step 3 defect hunt) and found 0 P0/P1 blocking "
+                "defects; every acceptance criterion is satisfied; validation is adequate (gaps explicitly non-blocking); "
+                "P2/P3 nits are recorded as non-blocking notes; residual risks acceptable for human acceptance. Do NOT pass "
+                "merely because the implementation report looked confident or because nothing obvious looked wrong.\n"
+                "- review_failed: at least one P0/P1 defect (functional bug, contract break, data/security risk, or missing "
+                "required validation) that the implementation agent can fix. Never fail for P2/P3 nits alone. Include a Required fixes section.\n"
                 "- review_needs_input: review cannot finish without a user/product decision, credential, unavailable "
                 "environment, or other judgment the implementation agent cannot safely infer.\n\n"
             )

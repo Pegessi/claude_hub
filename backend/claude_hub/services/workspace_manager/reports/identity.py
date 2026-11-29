@@ -132,6 +132,113 @@ class _ReportIdentityMixin(_WorkspaceManagerBase):
             task.review_completed_at,
         )
 
+    def _reviewer_report_is_non_blocking_only(
+        self, payload: AgentReportCreate | AgentReport
+    ) -> bool:
+        if payload.state != AgentReportState.REVIEW_FAILED:
+            return False
+        text_parts: list[str] = [
+            part
+            for part in (
+                payload.message,
+                payload.message_en,
+                payload.message_zh,
+                payload.summary_zh,
+                payload.validation,
+                payload.risks,
+                payload.review_reason,
+            )
+            if part
+        ]
+        if payload.evaluation_report is not None:
+            text_parts.extend(
+                part
+                for part in (
+                    *payload.evaluation_report.blocking_issues,
+                    *payload.evaluation_report.suggested_fixes,
+                    payload.evaluation_report.validation_reviewed or "",
+                    payload.evaluation_report.risks or "",
+                )
+                if part
+            )
+            for cr in payload.evaluation_report.criterion_results:
+                if cr.criterion:
+                    text_parts.append(cr.criterion)
+                if cr.evidence:
+                    text_parts.append(cr.evidence)
+            for pr in payload.evaluation_report.profile_results:
+                if pr.evidence:
+                    text_parts.append(pr.evidence)
+                text_parts.extend(pr.blocking_findings)
+                text_parts.extend(pr.non_blocking_findings)
+        if payload.acceptance_check:
+            for ac in payload.acceptance_check:
+                if ac.criterion:
+                    text_parts.append(ac.criterion)
+                if ac.evidence:
+                    text_parts.append(ac.evidence)
+        if payload.profile_results:
+            for pr in payload.profile_results:
+                if pr.evidence:
+                    text_parts.append(pr.evidence)
+                text_parts.extend(pr.blocking_findings)
+                text_parts.extend(pr.non_blocking_findings)
+        text = "\n".join(text_parts)
+        has_p0_p1_in_text = bool(
+            re.search(
+                r"(?:^|\b)(P0|P1)(?!\s*(?:/\s*(?:P0|P1))?\s*(?:blocking\s+)?(?:defects?|findings?|issues?|blockers?|items?)?\s*(?:[:=—\-]|\bis\b|\bare\b)?\s*(?:none|0|zero|nil|n/a|无|没有)\b)\b",
+                text,
+                re.MULTILINE | re.IGNORECASE,
+            )
+        )
+        if has_p0_p1_in_text:
+            return False
+        if payload.acceptance_check and any(
+            str(getattr(ac.status, "value", ac.status)).lower()
+            in {"failed", "partial", "not_checked"}
+            for ac in payload.acceptance_check
+        ):
+            return False
+
+        def _profile_result_has_unexplained_failure(pr: Any) -> bool:
+            if bool(pr.blocking_findings):
+                return True
+            status_str = str(getattr(pr.status, "value", pr.status)).lower()
+            if status_str == "not_checked":
+                return True
+            if status_str in {"failed", "partial"}:
+                if not pr.non_blocking_findings:
+                    return True
+                pr_text = "\n".join([pr.evidence or "", *pr.non_blocking_findings])
+                if not re.search(r"(?:^|\b)(P2|P3)\b", pr_text, re.MULTILINE):
+                    return True
+            return False
+
+        if payload.evaluation_report is not None and (
+            bool(payload.evaluation_report.blocking_issues)
+            or any(cr.passed is not True for cr in payload.evaluation_report.criterion_results)
+            or any(
+                _profile_result_has_unexplained_failure(pr)
+                for pr in payload.evaluation_report.profile_results
+            )
+        ):
+            return False
+        if payload.profile_results:
+            if any(_profile_result_has_unexplained_failure(pr) for pr in payload.profile_results):
+                return False
+            has_non_blocking_item = any(
+                bool(pr.non_blocking_findings) for pr in payload.profile_results
+            )
+            if has_non_blocking_item or all(
+                str(getattr(pr.status, "value", pr.status)).lower() == "passed"
+                for pr in payload.profile_results
+            ):
+                return True
+        if not text:
+            return False
+        has_p2_p3 = bool(re.search(r"(?:^|\b)(P2|P3)\b", text, re.MULTILINE))
+        return has_p2_p3
+
     def _compute_report_fingerprint(
         self,
         report: AgentReportCreate | AgentReport,
@@ -180,6 +287,8 @@ class _ReportIdentityMixin(_WorkspaceManagerBase):
         content = {k: data.get(k) for k in content_fields}
         if data.get("summary_zh") is not None:
             content["summary_zh"] = data["summary_zh"]
+        if data.get("verified_review_subagent_id") is not None:
+            content["verified_review_subagent_id"] = data["verified_review_subagent_id"]
         canonical = json.dumps(content, sort_keys=True, default=str)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

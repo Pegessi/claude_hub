@@ -230,6 +230,8 @@ async def main(browser_run: BrowserRun) -> None:
                     body = {"pinned_tab_ids": []}
                 elif path == "/api/env-presets":
                     body = {"custom_presets": [], "hidden_builtin_ids": []}
+                elif path == "/api/models/catalog" and method == "GET":
+                    body = {"quota_reserve_percent": 15, "providers": []}
                 elif path == "/api/feishu/bot/bots":
                     body = {
                         "pool_revision": 0,

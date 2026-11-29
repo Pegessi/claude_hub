@@ -295,6 +295,54 @@ async def main(browser_run: BrowserRun) -> None:
             body = None
             if method == "GET" and path == "/api/env-presets" and not parsed.query:
                 body = {"custom_presets": [], "hidden_builtin_ids": []}
+            elif method == "GET" and path == "/api/models/catalog" and not parsed.query:
+                body = {
+                    "quota_reserve_percent": 15,
+                    "providers": [
+                        {
+                            "provider": "codex",
+                            "label": "Codex",
+                            "models": ["gpt-5.4"],
+                            "model_options": [{"id": "gpt-5.4", "label": "GPT-5.4"}],
+                            "supports_effort": True,
+                            "effort_mode": "env_key",
+                            "effort_options": ["medium", "high"],
+                            "quota_state": "within",
+                        },
+                        {
+                            "provider": "maso",
+                            "label": "MASO",
+                            "models": ["model-alpha"],
+                            "model_options": [
+                                {
+                                    "id": "model-alpha",
+                                    "label": "Alpha",
+                                    "supported_reasoning_efforts": [
+                                        {
+                                            "id": "high",
+                                            "label": "High",
+                                            "provider_model_id": "model-alpha_reasoning_high",
+                                        }
+                                    ],
+                                }
+                            ],
+                            "supports_effort": True,
+                            "effort_mode": "model_variants",
+                            "effort_options": ["high"],
+                            "quota_state": "within",
+                        },
+                        {
+                            "provider": "claude",
+                            "label": "Claude",
+                            "models": [],
+                            "model_options": [],
+                            "supports_effort": False,
+                            "effort_mode": "none",
+                            "effort_options": [],
+                            "quota_state": "within",
+                        },
+                    ],
+                }
             elif method == "GET" and path == "/api/filesystem/list":
                 requested = parse_qs(parsed.query).get("path", ["/Users/me/workspace"])[0]
                 body = {
@@ -315,6 +363,14 @@ async def main(browser_run: BrowserRun) -> None:
                 body = WORKSPACES
             elif method == "GET" and path == "/api/tabs/status" and not parsed.query:
                 body = []
+            elif method == "GET" and path == "/api/tabs/archived" and not parsed.query:
+                body = []
+            elif (
+                method == "POST"
+                and re.fullmatch(r"/api/tabs/[^/]+/view", path)
+                and not parsed.query
+            ):
+                body = {"ok": True}
             elif method == "GET" and path == "/api/tabs/sidebar-preferences" and not parsed.query:
                 body = {"pinned_chat_ids": []}
             elif (
@@ -625,7 +681,9 @@ async def main(browser_run: BrowserRun) -> None:
                 await expect(modal.get_by_role("button", name="Chat", exact=True)).to_have_class(
                     "segment-button active"
                 )
-                await expect(modal.get_by_label("Agent", exact=True)).to_have_value("codex")
+                await expect(modal.get_by_test_id("task-routing-auto")).to_have_class(
+                    re.compile(r"\bactive\b")
+                )
             await expect(modal.get_by_text("Dispatch agent", exact=True)).to_have_count(0)
             await expect(modal.get_by_text("Clear context", exact=True)).to_have_count(0)
             return modal
@@ -836,6 +894,7 @@ async def main(browser_run: BrowserRun) -> None:
             )
         ).to_be_visible()
         assert len(create_calls) == before + 1
+        assert "agent_type" not in create_calls[-1]["body"]
         assert create_calls[-1]["body"]["goal"] == "Deliver the agreed outcome"
         assert create_calls[-1]["body"]["done_when"] == ["Unit checks pass", "Browser flow works"]
         assert create_calls[-1]["body"]["out_of_scope"] == ["No deployment"]
@@ -863,7 +922,23 @@ async def main(browser_run: BrowserRun) -> None:
         assert await load_create_attempt("ws-1") is None
 
         await modal.get_by_role("button", name="Chat", exact=True).click()
+        await modal.get_by_test_id("task-routing-explicit").click()
         await modal.get_by_label("Agent", exact=True).select_option("maso")
+        ums_trigger = modal.get_by_test_id("task-create-model-trigger")
+        await expect(ums_trigger).to_be_visible()
+        await ums_trigger.press("ArrowDown")
+        ums_popover = modal.get_by_test_id("task-create-model-popover")
+        await expect(ums_popover).to_be_visible()
+        await expect(ums_popover.get_by_role("option", name="Alpha")).to_be_visible()
+        ums_search = modal.get_by_test_id("task-create-model-search")
+        await expect(ums_search).to_be_focused()
+        await ums_search.press("ArrowDown")
+        await ums_search.press("Enter")
+        await expect(ums_popover).to_have_count(0)
+        await expect(ums_trigger).to_be_focused()
+        await modal.get_by_test_id("task-create-model-effort-group").get_by_role(
+            "radio", name="High", exact=True
+        ).click()
         await modal.get_by_label("Title", exact=True).fill("Attachment-only uncertain create")
         await paste_task_attachment(modal)
         await expect(modal.get_by_label("Task description", exact=True)).to_have_value("")
@@ -878,6 +953,7 @@ async def main(browser_run: BrowserRun) -> None:
         assert first_attachment_call["body"]["prompt"] == ""
         assert first_attachment_call["body"]["session_kind"] == "chat"
         assert first_attachment_call["body"]["agent_type"] == "maso"
+        assert first_attachment_call["body"]["model"] == "model-alpha_reasoning_high"
         assert "session_id" not in first_attachment_call["body"]
         assert "clear_context" not in first_attachment_call["body"]
         assert first_attachment_call["body"]["attachments"] == [EXPECTED_ATTACHMENT_CREATE]

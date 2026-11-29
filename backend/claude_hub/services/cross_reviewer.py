@@ -991,26 +991,26 @@ def are_candidates_distinct_families(a: CrossReviewCandidate, b: CrossReviewCand
     return fam_a != fam_b
 
 
-async def resolve_cross_reviewer_target(
+class CrossReviewerUnavailableError(RuntimeError):
+    """Raised when no eligible heterogeneous reviewer can be selected or spawned."""
+
+
+async def resolve_cross_reviewer_targets(
     worker_agent_type: AgentType,
     worker_env: Mapping[str, str] | None = None,
     *,
     maso_probe: MasoProbeFn | None = None,
     quota_by_provider: Mapping[str, ProviderQuota] | None = None,
-) -> CrossReviewerTarget | None:
-    """Resolve a heterogeneous Chat reviewer target, or return None if unavailable.
-
-    Select an advertised model from a different family when possible.
-    """
+) -> list[CrossReviewerTarget]:
+    """Resolve all eligible heterogeneous Chat reviewer targets in priority + reserve order."""
     env = dict(worker_env or {})
     from claude_hub.services.agent_stream.providers.spec import Surface, get_spec
     from claude_hub.services.cross_review_settings import read_subagent_settings
 
     settings = await asyncio.to_thread(read_subagent_settings)
-    has_non_maso_preference = any(
-        pref.provider != AgentType.MASO.value for pref in settings.preferred_candidates
-    )
-
+    base_url: str | None = None
+    models: list[StreamModelOption] = []
+    default_model: str | None = None
     skip_maso_probe = (
         maso_probe is None
         and os.environ.get("PYTEST_CURRENT_TEST")
@@ -1018,12 +1018,6 @@ async def resolve_cross_reviewer_target(
         and discover_maso_service is _ORIGINAL_DISCOVER_MASO_SERVICE
         and maso_discovery.discover_maso_service is _ORIGINAL_DISCOVER_MASO_SERVICE
     )
-    if skip_maso_probe and not has_non_maso_preference:
-        return None
-
-    base_url: str | None = None
-    models: list[StreamModelOption] = []
-    default_model: str | None = None
     if not skip_maso_probe:
         if maso_probe is not None:
             probe = maso_probe
@@ -1066,10 +1060,12 @@ async def resolve_cross_reviewer_target(
         worker_fam = resolve_agent_model_family(
             worker_agent_type, env, default_maso_model=default_model
         )
+        if not worker_fam:
+            return None
         for opt in cursor_models:
             opt_id = str(getattr(opt, "id", opt) or "").strip()
             fam = canonical_model_family(opt_id)
-            if fam and (not worker_fam or fam != worker_fam):
+            if fam and fam != worker_fam:
                 return opt_id
         for fallback_id in (
             "sonnet-4.6",
@@ -1078,7 +1074,7 @@ async def resolve_cross_reviewer_target(
             "gpt-5.4",
         ):
             fam = canonical_model_family(fallback_id)
-            if fam and (not worker_fam or fam != worker_fam):
+            if fam and fam != worker_fam:
                 return fallback_id
         return None
 
@@ -1120,6 +1116,7 @@ async def resolve_cross_reviewer_target(
         key=lambda c: is_candidate_below_reserve(c, effective_quota, settings.quota_reserve_percent)
     )
 
+    targets: list[CrossReviewerTarget] = []
     for cand in candidates:
         cand_type = AgentType(cand.provider)
         spec = get_spec(cand_type)
@@ -1141,12 +1138,15 @@ async def resolve_cross_reviewer_target(
                 reviewer_model=cand.model,
             ):
                 continue
-            return CrossReviewerTarget(
-                agent_type=AgentType.MASO,
-                session_kind=SessionKind.CHAT,
-                env=reviewer_env,
-                default_maso_model=default_model,
+            targets.append(
+                CrossReviewerTarget(
+                    agent_type=AgentType.MASO,
+                    session_kind=SessionKind.CHAT,
+                    env=reviewer_env,
+                    default_maso_model=default_model,
+                )
             )
+            continue
 
         if not native_provider_binary_available(cand_type):
             continue
@@ -1163,11 +1163,47 @@ async def resolve_cross_reviewer_target(
             default_maso_model=default_model,
             reviewer_model=cand.model,
         ):
-            return CrossReviewerTarget(
-                agent_type=cand_type,
-                session_kind=SessionKind.CHAT,
-                env=reviewer_env,
-                default_maso_model=default_model,
+            targets.append(
+                CrossReviewerTarget(
+                    agent_type=cand_type,
+                    session_kind=SessionKind.CHAT,
+                    env=reviewer_env,
+                    default_maso_model=default_model,
+                )
             )
 
-    return None
+    return targets
+
+
+async def resolve_cross_reviewer_target(
+    worker_agent_type: AgentType,
+    worker_env: Mapping[str, str] | None = None,
+    *,
+    maso_probe: MasoProbeFn | None = None,
+    quota_by_provider: Mapping[str, ProviderQuota] | None = None,
+) -> CrossReviewerTarget | None:
+    """Resolve the top heterogeneous Chat reviewer target, or return None if unavailable."""
+    has_non_maso_preference = False
+    if (
+        maso_probe is None
+        and os.environ.get("PYTEST_CURRENT_TEST")
+        and os.environ.get("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS") != "1"
+        and discover_maso_service is _ORIGINAL_DISCOVER_MASO_SERVICE
+        and maso_discovery.discover_maso_service is _ORIGINAL_DISCOVER_MASO_SERVICE
+    ):
+        from claude_hub.services.cross_review_settings import read_subagent_settings
+
+        settings = await asyncio.to_thread(read_subagent_settings)
+        has_non_maso_preference = any(
+            pref.provider != AgentType.MASO.value for pref in settings.preferred_candidates
+        )
+        if not has_non_maso_preference:
+            return None
+
+    targets = await resolve_cross_reviewer_targets(
+        worker_agent_type,
+        worker_env,
+        maso_probe=maso_probe,
+        quota_by_provider=quota_by_provider,
+    )
+    return targets[0] if targets else None

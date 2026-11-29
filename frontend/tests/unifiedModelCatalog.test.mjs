@@ -771,6 +771,8 @@ test('useTaskCreateFlow supports explicit model/env_preset and Global Priority A
 
   // 1. Explicit provider + resolved variant model + env_preset
   flow.open('ws-1')
+  assert.equal(flow.form.routing_mode, 'auto')
+  flow.form.routing_mode = 'explicit'
   flow.form.title = 'Explicit variant task'
   flow.form.prompt = 'Implement slice'
   flow.form.agent_type = 'maso'
@@ -784,11 +786,11 @@ test('useTaskCreateFlow supports explicit model/env_preset and Global Priority A
   assert.equal(payloads[0].model, 'model-alpha_reasoning_high')
   assert.equal(payloads[0].env_preset, 'preset-maso')
 
-  // 2. Global Priority (Auto) omits agent_type and model
+  // 2. Default local Global Priority (Auto) omits agent_type and model
   flow.open('ws-1')
+  assert.equal(flow.form.routing_mode, 'auto')
   flow.form.title = 'Auto routed task'
   flow.form.prompt = 'Run with global priority'
-  flow.form.routing_mode = 'auto'
   flow.form.env_preset = 'preset-default'
   await flow.submit()
   assert.equal(payloads[1].session_kind, 'chat')

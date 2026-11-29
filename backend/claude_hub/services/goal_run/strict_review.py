@@ -773,6 +773,7 @@ def build_strict_review_prompt(
     round_number: int,
     *,
     context: StrictReviewContext | None = None,
+    preferences: str = "",
 ) -> str:
     """Build the read-only adversarial cross-review prompt for the reviewer subagent."""
     excerpt = assistant_text.strip()
@@ -816,6 +817,7 @@ def build_strict_review_prompt(
         )
 
     context_block = f"\n{context.render_prompt_block()}" if context is not None else ""
+    pref_block = f"\n{preferences.strip()}\n" if preferences.strip() else ""
     rubric = ""
     if goal.strict_review_preset == "cross_review_slim":
         rubric += (
@@ -835,7 +837,7 @@ Do NOT edit, write, commit, delete, or mutate repository files or services.
 
 Authoritative Goal Objective:
 {goal.objective}
-{prior_rounds}{context_block}
+{prior_rounds}{context_block}{pref_block}
 Worker's latest checkpoint:
 {checkpoint_json}
 
@@ -1075,12 +1077,26 @@ async def run_subagent_strict_review(
         checkpoint=goal.checkpoint,
     )
     worker_turn_id = goal.completed_turn_ids[-1] if goal.completed_turn_ids else "latest"
+    from ..dot.context import recall_worker_preferences
+
+    review_cwd = context.primary_cwd or tab.cwd
+    ws_id = str(getattr(tab, "workspace_id", "") or "")
+    ws_name = str(getattr(tab, "workspace_name", "") or "") or (
+        Path(review_cwd).name if review_cwd else ""
+    )
+    reviewer_prefs = recall_worker_preferences(
+        ws_id,
+        ws_name,
+        f"{goal.objective}\n{assistant_text[:2000]}",
+        writable=False,
+    )
     prompt = build_strict_review_prompt(
         goal,
         worker_turn_id,
         assistant_text,
         round_number,
         context=context,
+        preferences=reviewer_prefs,
     )
     service = subagents_mod.get_subagent_service()
     errors: list[str] = []

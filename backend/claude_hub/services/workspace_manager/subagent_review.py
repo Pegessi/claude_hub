@@ -13,16 +13,24 @@ from claude_hub.services import subagents as subagents_mod
 from claude_hub.services.cross_review_settings import read_cross_review_settings
 from claude_hub.services.cross_reviewer import (
     _ORIGINAL_DISCOVER_MASO_SERVICE,
+    is_heterogeneous_reviewer,
     read_cached_quota_map,
     resolve_active_maso_tab_model,
     select_cross_reviewer_candidates,
 )
 from claude_hub.services.maso_discovery import discover_maso_service
 from claude_hub.services.task_transitions import apply_task_update
+from claude_hub.services.workspace_identity import resolve_path
 
 from ._constants import *  # noqa: F401,F403
 from ._task_execution import TaskExecutionConflict
 from .prompts.review import BLIND_REVIEW_RULES
+
+_SUBAGENT_ID_RE = re.compile(r"\bsa-[0-9a-f]{12}\b", re.IGNORECASE)
+_BLOCKING_SEVERITY_RE = re.compile(
+    r"(?:^|\b)(P0|P1)(?!\s*(?:/\s*(?:P0|P1))?\s*(?:blocking\s+)?(?:defects?|findings?|issues?|blockers?|items?)?\s*(?:[:=—\-]|\bis\b|\bare\b)?\s*(?:none|0|zero|nil|n/a|无|没有)\b)\b",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 _CHAT_SUBAGENT_PROVIDERS = frozenset(
     {
@@ -47,6 +55,303 @@ class _SubagentTaskReviewMixin:
         ):
             return service
         return None
+
+    def _extract_verified_review_subagent_ids(
+        self: Any,
+        trigger_report: AgentReport,
+    ) -> list[str]:
+        candidates: list[str] = []
+        for text in (
+            trigger_report.verified_review_subagent_id,
+            trigger_report.review_reason,
+        ):
+            if not text:
+                continue
+            for match in _SUBAGENT_ID_RE.finditer(text):
+                found = match.group(0).lower()
+                if found not in candidates:
+                    candidates.append(found)
+        return candidates
+
+    def _parse_verified_subagent_review_pass(
+        self: Any,
+        final_text: str,
+    ) -> tuple[bool, str, str, str]:
+        text = (final_text or "").strip()
+        if not text:
+            return False, "", "", ""
+        for tag in ("task-review", "goal-review"):
+            match = re.search(rf"<{tag}>\s*(.*?)\s*</{tag}>", text, re.DOTALL | re.IGNORECASE)
+            if not match:
+                continue
+            try:
+                data = json.loads(match.group(1))
+            except Exception:
+                return False, "", "", ""
+            if not isinstance(data, dict):
+                return False, "", "", ""
+            findings = data.get("findings", [])
+            if not isinstance(findings, list) or any(not isinstance(f, dict) for f in findings):
+                return False, "", "", ""
+            has_blocking = any(
+                str(f.get("severity", "")).strip().upper() in {"P0", "P1"}
+                or bool(
+                    _BLOCKING_SEVERITY_RE.search(
+                        f"{f.get('summary') or ''}\n{f.get('fix') or ''}\n{f.get('file') or ''}"
+                    )
+                )
+                for f in findings
+            )
+            if has_blocking:
+                return False, "", "", ""
+            combined_json_text = "\n".join(
+                str(data.get(k) or "") for k in ("summary", "validation", "risks")
+            )
+            if _BLOCKING_SEVERITY_RE.search(combined_json_text) or _BLOCKING_SEVERITY_RE.search(
+                text[: match.start()] + "\n" + text[match.end() :]
+            ):
+                return False, "", "", ""
+            raw_verdict = str(data.get("verdict") or "").strip().lower()
+            if raw_verdict in {"review_needs_input", "needs_input"}:
+                return False, "", "", ""
+            if raw_verdict not in {"review_passed", "pass", "passed", "review_failed", "block"}:
+                return False, "", "", ""
+            if raw_verdict in {"review_failed", "block"}:
+                has_non_blocking = bool(findings) and all(
+                    str(f.get("severity", "")).strip().upper() in {"P2", "P3"} for f in findings
+                )
+                if not has_non_blocking:
+                    return False, "", "", ""
+            summary = str(
+                data.get("summary") or "Verified heterogeneous subagent blind review passed."
+            )
+            notes = "\n".join(
+                f"{f.get('severity', '')} {f.get('file', '')}: {f.get('summary', '')} Fix: {f.get('fix', '')}".strip()
+                for f in findings
+            )
+            message = f"{summary}\n{notes}".strip() if notes else summary
+            return (
+                True,
+                message,
+                str(data.get("validation") or ""),
+                str(data.get("risks") or ""),
+            )
+
+        if _BLOCKING_SEVERITY_RE.search(text):
+            return False, "", "", ""
+        lower = text.lower()
+        if "review_failed" in lower or "review_needs_input" in lower:
+            return False, "", "", ""
+        if re.search(r"\bverdict\s*[:=]\s*(?:block|fail|failed|rejected)\b", lower):
+            return False, "", "", ""
+        has_pass_signal = bool(
+            "review_passed" in lower
+            or re.search(r"\bverdict\s*[:=]\s*(?:review_passed|pass|passed|approved)\b", lower)
+            or re.search(r"(?:^|\n)\s*(?:#+\s*)?verdict\s*[:\-]?\s*pass\b", lower)
+            or (
+                "pass" in lower
+                and (
+                    "0 p0" in lower
+                    or "zero p0" in lower
+                    or "no p0" in lower
+                    or "no blocking" in lower
+                    or "无阻塞" in lower
+                    or "0 项 p0" in lower
+                )
+            )
+        )
+        if not has_pass_signal:
+            return False, "", "", ""
+        summary_lines = [line.strip() for line in text.splitlines() if line.strip()][:6]
+        return True, "\n".join(summary_lines)[:1200], "", ""
+
+    async def _try_reuse_verified_subagent_review(
+        self: Any,
+        workspace: Workspace,
+        task: WorkspaceTask,
+        trigger_report: AgentReport,
+    ) -> bool:
+        if (
+            workspace.target != ExecutionTarget.LOCAL
+            or task.task_mode != WorkspaceTaskMode.REVIEWED
+            or self._is_goal_packet_approval_review(task, trigger_report)
+            or trigger_report.state
+            not in {AgentReportState.COMPLETED, AgentReportState.READY_FOR_REVIEW}
+        ):
+            return False
+        candidate_ids = self._extract_verified_review_subagent_ids(trigger_report)
+        if not candidate_ids:
+            return False
+        service = subagents_mod.get_subagent_service()
+        subagents_map = getattr(service, "_subagents", None) or {}
+        if not subagents_map:
+            return False
+
+        worker = self.sessions.get(task.session_id) if task.session_id else None
+        worker_agent_type = worker.agent_type if worker else task.agent_type
+        worker_env = dict(worker.env or {}) if worker else {}
+        if worker and worker.tab_id:
+            spec_key = (
+                "MASO_MODEL"
+                if worker_agent_type == AgentType.MASO
+                else ("CURSOR_MODEL" if worker_agent_type == AgentType.CURSOR else "")
+            )
+            if spec_key and (
+                not worker_env.get(spec_key)
+                or worker_env.get(spec_key, "").strip().lower()
+                in {"auto", "default", "recommended"}
+            ):
+                active_model = resolve_active_maso_tab_model(worker.tab_id)
+                if active_model:
+                    worker_env[spec_key] = active_model
+
+        task_cwd = (
+            task.worktree_path
+            or (worker.workspace_path if worker and worker.workspace_path else None)
+            or workspace.path
+        )
+        allowed_cwds = {resolve_path(task_cwd)} if task_cwd else set()
+        task_floor = task.started_at or task.created_at
+
+        for subagent_id in candidate_ids:
+            record = subagents_map.get(subagent_id)
+            if record is None:
+                continue
+            belongs_to_worker_tab = bool(
+                worker and worker.tab_id and record.parent_tab_id == worker.tab_id
+            )
+            belongs_to_task_cwd = bool(record.cwd and resolve_path(record.cwd) in allowed_cwds)
+            if not belongs_to_task_cwd:
+                continue
+            if worker and worker.tab_id:
+                if not belongs_to_worker_tab:
+                    continue
+            elif record.parent_tab_id:
+                continue
+
+            if task_floor is not None and record.created_at is not None:
+                if record.created_at.timestamp() < task_floor.timestamp():
+                    continue
+
+            if not record.turns:
+                continue
+            last_turn = record.turns[-1]
+            if last_turn.status != SubagentTurnStatus.COMPLETED or not last_turn.final_text:
+                continue
+
+            subagent_env: dict[str, str] = {}
+            if record.tab_id and getattr(service, "runtime", None) is not None:
+                try:
+                    sub_tab = service.runtime.get_tab(record.tab_id)
+                    if sub_tab is not None and getattr(sub_tab, "env", None):
+                        subagent_env = dict(sub_tab.env)
+                except Exception:
+                    subagent_env = {}
+            if record.model:
+                model_key = {
+                    AgentType.CLAUDE: "CLAUDE_MODEL",
+                    AgentType.CODEX: "CODEX_MODEL",
+                    AgentType.CURSOR: "CURSOR_MODEL",
+                    AgentType.MASO: "MASO_MODEL",
+                    AgentType.ANTIGRAVITY: "ANTIGRAVITY_MODEL",
+                }.get(record.agent_type)
+                if model_key and not subagent_env.get(model_key):
+                    subagent_env[model_key] = record.model
+
+            if not is_heterogeneous_reviewer(
+                worker_agent_type,
+                worker_env,
+                record.agent_type,
+                subagent_env,
+                reviewer_model=record.model,
+            ):
+                continue
+
+            passed, summary_msg, parsed_val, parsed_risks = (
+                self._parse_verified_subagent_review_pass(last_turn.final_text)
+            )
+            if not passed:
+                continue
+
+            now = self._runtime_now()
+            marker = f"subagent-reviewer:{record.id}"
+            reviewer = ManagedSession(
+                id=marker,
+                workspace_id=workspace.id,
+                tab_id=record.tab_id or marker,
+                role=WorkspaceSessionRole.REVIEWER,
+                agent_type=record.agent_type,
+                status=ManagedSessionStatus.IDLE,
+                title="Verified subagent reviewer",
+                workspace_path=task_cwd,
+                tmux_session="",
+                env=subagent_env,
+                created_at=now,
+                updated_at=now,
+            )
+            verdict_report = AgentReport(
+                id=str(uuid.uuid4()),
+                workspace_id=workspace.id,
+                task_id=task.id,
+                session_id=marker,
+                state=AgentReportState.REVIEW_PASSED,
+                message=(
+                    f"Reused verified heterogeneous subagent review ({record.id}, "
+                    f"{record.agent_type.value}:{record.model or 'default'}).\n{summary_msg}"
+                ).strip(),
+                validation=parsed_val or trigger_report.validation,
+                risks=parsed_risks or trigger_report.risks,
+                verified_review_subagent_id=record.id,
+                review_cycle=task.review_cycle,
+                created_at=now,
+            )
+            lessons = self._lesson_context_payload(
+                workspace, f"{task.title}\n{task.prompt}\n{trigger_report.message}"
+            )
+            lesson_ids = self._record_inlined_lesson_hits(task, lessons, now=now)
+            update = state_policy.compute_reviewer_verdict_task_update(
+                report_state=AgentReportState.REVIEW_PASSED,
+                reviewer_session_id=marker,
+                now=now,
+                report_review_cycle=verdict_report.review_cycle,
+                existing_review_completed_at=None,
+                existing_reviewed_at=task.reviewed_at,
+                existing_human_acceptance_requested_at=task.human_acceptance_requested_at,
+                preserve_existing_review_completed_at=False,
+                preserve_existing_reviewed_at=False,
+                preserve_existing_human_acceptance_requested_at=True,
+                human_acceptance_for_passed=True,
+            )
+            update.update(
+                {
+                    "review_attempts": task.review_attempts + 1,
+                    "review_requested_at": task.review_requested_at or now,
+                    "review_skipped_at": None,
+                    "review_skip_reason": None,
+                    "feedback_lesson_ids": list(
+                        dict.fromkeys([*task.feedback_lesson_ids, *lesson_ids])
+                    ),
+                }
+            )
+            self.reports[verdict_report.id] = verdict_report
+            self.tasks[task.id] = apply_task_update(task, update, cause="review_verdict")
+            wake_targets: set[tuple[str, str]] = set()
+            bridge_wake = self._bridge_report_to_agent_event(verdict_report, reviewer)
+            if bridge_wake is not None:
+                wake_targets.add(bridge_wake)
+            self._save_workspace_state(workspace.id)
+            if wake_targets:
+                self._wake_report_intake_runs(wake_targets)
+            await self._after_review_passed_effects(
+                task.id,
+                marker,
+                verdict_report,
+                expected_tab_id=reviewer.tab_id,
+                expected_created_at=reviewer.created_at,
+            )
+            self._notify_dot_task_committed(self.tasks.get(task.id))
+            return True
+        return False
 
     def _should_use_subagent_task_review(
         self: Any,

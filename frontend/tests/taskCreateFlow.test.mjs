@@ -42,31 +42,51 @@ function setup(t, target = 'local') {
   return { flow, workspace, calls }
 }
 
-test('local creation defaults to Chat, carries agent family and omits resident seat fields', async t => {
+test('local creation defaults to Global Priority Auto (omitting agent_type) and sends explicit provider/model only when chosen', async t => {
   const { flow, calls } = setup(t)
   assert.equal(flow.form.session_kind, 'chat')
+  assert.equal(flow.form.routing_mode, 'auto')
   assert.equal(flow.form.agent_type, 'codex')
   assert.deepEqual(flow.availableAgentTypes.value, ['codex', 'claude', 'maso', 'cursor', 'antigravity'])
   assert.equal('session_id' in flow.form, false)
   assert.equal('clear_context' in flow.form, false)
-  flow.form.agent_type = 'maso'
+
+  // Default untouched routing omits agent_type/model/effort so backend Global Priority + <15% reserve apply
   flow.form.related_task_id = 'previous-task'
   await flow.submit()
   assert.equal(calls.length, 1)
   assert.equal(calls[0].payload.session_kind, 'chat')
-  assert.equal(calls[0].payload.agent_type, 'maso')
+  assert.equal('agent_type' in calls[0].payload, false)
+  assert.equal('model' in calls[0].payload, false)
+  assert.equal('effort' in calls[0].payload, false)
   assert.equal(calls[0].payload.related_task_id, 'previous-task')
   assert.equal('session_id' in calls[0].payload, false)
   assert.equal('clear_context' in calls[0].payload, false)
+
+  // Re-opening resets to auto; explicit selection sends agent_type + resolved model/effort
   flow.open('ws')
   assert.equal(flow.form.session_kind, 'chat')
+  assert.equal(flow.form.routing_mode, 'auto')
+  flow.form.title = 'Explicit MASO task'
+  flow.form.prompt = 'Run on MASO'
+  flow.form.routing_mode = 'explicit'
+  flow.form.agent_type = 'maso'
+  flow.form.model = 'model-alpha'
+  flow.form.resolved_model = 'model-alpha_reasoning_high'
+  await flow.submit()
+  assert.equal(calls.length, 2)
+  assert.equal(calls[1].payload.agent_type, 'maso')
+  assert.equal(calls[1].payload.model, 'model-alpha_reasoning_high')
+  flow.open('ws')
+  assert.equal(flow.form.routing_mode, 'auto')
   assert.equal(flow.form.agent_type, 'codex')
 })
 
-test('remote creation defaults to Terminal and rejects Chat, local re-open restores Chat', async t => {
+test('remote creation defaults to Terminal and explicit routing, rejects Chat, local re-open restores Chat + Auto', async t => {
   const { flow, workspace, calls } = setup(t, 'remote')
   assert.equal(flow.isRemoteWorkspace.value, true)
   assert.equal(flow.form.session_kind, 'terminal')
+  assert.equal(flow.form.routing_mode, 'explicit')
   assert.deepEqual(flow.availableAgentTypes.value, ['codex', 'claude', 'cursor'])
   flow.setSessionKind('chat')
   assert.equal(flow.form.session_kind, 'terminal')
@@ -77,6 +97,7 @@ test('remote creation defaults to Terminal and rejects Chat, local re-open resto
   workspace.workspaces[0].target = 'local'
   flow.open('ws')
   assert.equal(flow.form.session_kind, 'chat')
+  assert.equal(flow.form.routing_mode, 'auto')
 })
 
 for (const provider of ['maso', 'antigravity']) {
@@ -107,6 +128,7 @@ test('retry preserves the frozen agent family and surface rather than creating a
     if (calls.length === 1) throw new Error('uncertain response')
     return { id: 'retry-task', ...payload }
   }
+  flow.form.routing_mode = 'explicit'
   flow.form.agent_type = 'cursor'
   await flow.submit()
   assert.ok(flow.pendingAttempt.value)

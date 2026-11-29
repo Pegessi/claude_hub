@@ -138,19 +138,109 @@ class _ReportReviewRequestMixin(_SubagentTaskReviewMixin, _AutonomousReportMixin
         )
         self._save_state()
 
+    def _record_heterogeneous_reviewer_unavailable(
+        self,
+        workspace: Workspace,
+        task: WorkspaceTask,
+        detail: str,
+    ) -> None:
+        now = self._runtime_now()
+        marker = "reviewer-unavailable"
+        msg = (
+            "Independent heterogeneous reviewer unavailable; cannot silently downgrade "
+            f"to same-family review. {detail}"
+        )
+        msg_zh = f"独立异构 Reviewer 当前不可用，已拒绝静默降级为同模型家族评审。{detail}"
+        report = AgentReport(
+            id=str(uuid.uuid4()),
+            workspace_id=workspace.id,
+            task_id=task.id,
+            session_id=marker,
+            state=AgentReportState.REVIEW_NEEDS_INPUT,
+            message=msg,
+            message_en=msg,
+            message_zh=msg_zh,
+            review_cycle=task.review_cycle,
+            created_at=now,
+        )
+        update = state_policy.compute_reviewer_verdict_task_update(
+            report_state=AgentReportState.REVIEW_NEEDS_INPUT,
+            reviewer_session_id=marker,
+            now=now,
+            report_review_cycle=report.review_cycle,
+            existing_review_completed_at=task.review_completed_at,
+            existing_reviewed_at=task.reviewed_at,
+            existing_human_acceptance_requested_at=task.human_acceptance_requested_at,
+            preserve_existing_review_completed_at=False,
+            preserve_existing_reviewed_at=False,
+            preserve_existing_human_acceptance_requested_at=False,
+        )
+        update["review_attempts"] = task.review_attempts + 1
+        update["review_requested_at"] = now
+        if task.task_mode == WorkspaceTaskMode.AUTONOMOUS:
+            placeholder = ManagedSession(
+                id=marker,
+                workspace_id=workspace.id,
+                tab_id=marker,
+                role=WorkspaceSessionRole.REVIEWER,
+                agent_type=task.agent_type,
+                status=ManagedSessionStatus.IDLE,
+                title="Unavailable Reviewer",
+                workspace_path=workspace.path,
+                tmux_session="",
+                created_at=now,
+                updated_at=now,
+            )
+            run, phase = self._autonomous_run_after_evaluation(task, placeholder, report, now=now)
+            if run is not None:
+                update["autonomous_run"] = run
+                update["human_acceptance_requested_at"] = (
+                    now if phase == AutonomousRunPhase.PASSED else None
+                )
+        self.reports[report.id] = report
+        self.tasks[task.id] = apply_task_update(task, update, cause="review_verdict")
+        self._save_workspace_state(workspace.id)
+        self._notify_dot_task_committed(self.tasks.get(task.id))
+
     async def _request_task_review_workspace_report(
         self,
         task: WorkspaceTask,
         trigger_report: AgentReport,
     ) -> None:
+        from claude_hub.services.cross_reviewer import CrossReviewerUnavailableError
+
         workspace = self.workspaces.get(task.workspace_id)
         if not workspace:
             raise KeyError(task.workspace_id)
+        if await self._try_reuse_verified_subagent_review(workspace, task, trigger_report):
+            return
         if self._should_use_subagent_task_review(workspace, task, trigger_report):
             self._start_subagent_task_review(workspace, task, trigger_report)
             return
         prior_sessions = set(self.sessions)
-        reviewer = await self._select_or_create_reviewer(workspace, task)
+        try:
+            reviewer = await self._select_or_create_reviewer(workspace, task)
+        except CrossReviewerUnavailableError as exc:
+            logger.warning(
+                "Heterogeneous reviewer unavailable for task_id=%s: %s",
+                task.id,
+                exc,
+            )
+            live_task = self.tasks.get(task.id)
+            if (
+                live_task is None
+                or not self._liveness_review_claim_valid(task)
+                or not self._workspace_owns_task(live_task)
+                or live_task.manual_aborted_at is not None
+                or live_task.status not in {WorkspaceTaskStatus.WORKING, WorkspaceTaskStatus.REVIEW}
+                or live_task.session_id != task.session_id
+                or live_task.review_cycle != task.review_cycle
+                or live_task.review_completed_at is not None
+                or live_task.human_accepted_at is not None
+            ):
+                return
+            self._record_heterogeneous_reviewer_unavailable(workspace, live_task, str(exc))
+            return
         if not self._liveness_review_claim_valid(task):
             if reviewer.id not in prior_sessions and reviewer.ephemeral:
                 await self._best_effort_delete_session(reviewer.id)
