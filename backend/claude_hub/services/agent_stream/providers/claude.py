@@ -84,6 +84,8 @@ class ClaudeSession(ProcessSession):
         self._active_turn_has_side_effect_or_output: bool = False
         self._active_turn_result_seen: bool = False
         self._active_turn_eof_recovered: bool = False
+        self._eof_recovery_task: Optional[asyncio.Task[bool]] = None
+        self._eof_recovery_replayed_uuid: Optional[str] = None
 
     def accepts_notification(self, record: Dict[str, Any]) -> bool:
         """Only the latest submitted input's result may release its turn guard.
@@ -243,19 +245,35 @@ class ClaudeSession(ProcessSession):
         self._active_turn_has_side_effect_or_output = False
         self._active_turn_result_seen = False
         self._active_turn_eof_recovered = False
+        self._eof_recovery_replayed_uuid = None
         if self._persistent_process_Reusable():
             self._end_turn()
             self._schedule_idle_reap_timer()
             return
         super().acknowledge_turn_complete()
 
+    async def _cancel_eof_recovery(self) -> None:
+        task = self._eof_recovery_task
+        current = asyncio.current_task()
+        if task is None or task is current:
+            return
+        self._eof_recovery_task = None
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
     async def cancel_active_turn(self) -> None:
         self._cancel_idle_reap_timer()
+        await self._cancel_eof_recovery()
         self._superseded_input_uuids.clear()
         self._active_stdin_payload = None
         self._active_turn_has_side_effect_or_output = False
         self._active_turn_result_seen = False
         self._active_turn_eof_recovered = False
+        self._eof_recovery_replayed_uuid = None
         self._launch_fingerprint = None
         self._persistent_stream_initialized = False
         await super().cancel_active_turn()
@@ -518,6 +536,7 @@ class ClaudeSession(ProcessSession):
 
     async def _send_text(self, text: str) -> None:
         self._cancel_idle_reap_timer()
+        await self._cancel_eof_recovery()
         provider_env = await self._build_provider_env()
         self.check_delivery_admission()
         stdin_text = self._build_stdin(text)
@@ -528,6 +547,7 @@ class ClaudeSession(ProcessSession):
         self._active_turn_has_side_effect_or_output = False
         self._active_turn_result_seen = False
         self._active_turn_eof_recovered = False
+        self._eof_recovery_replayed_uuid = None
         if not self._has_custom_spawn_oneshot() and self._persistent_process_Reusable(provider_env):
             try:
                 self.check_delivery_admission()
@@ -563,7 +583,7 @@ class ClaudeSession(ProcessSession):
 
     async def _steer_text(self, text: str) -> bool:
         """Append a user steering message to the active persistent stream-json turn."""
-        if not self._turn_in_flight or not self._persistent_process_Reusable():
+        if not self._turn_in_flight:
             return False
         prior_uuid = self._input_message_uuid
         prior_superseded = set(self._superseded_input_uuids)
@@ -571,34 +591,74 @@ class ClaudeSession(ProcessSession):
         stdin_text = self._build_stdin(text, preserve_prior_uuid=True)
         steered_uuid = self._input_message_uuid
         self._staged_images = []
+        # Atomically update the active replay payload together with
+        # _input_message_uuid BEFORE awaiting stdin.drain() or an in-flight
+        # EOF recovery so that a concurrent unexpected EOF recovery replays
+        # the steered envelope with the matching UUID.
+        self._active_stdin_payload = stdin_text
+        if not self._persistent_process_Reusable():
+            recovery_task = self._eof_recovery_task
+            if recovery_task is not None:
+                try:
+                    recovered = await asyncio.shield(recovery_task)
+                except (asyncio.CancelledError, Exception):
+                    recovered = False
+                if (
+                    recovered
+                    and self._process is not None
+                    and self._input_message_uuid == steered_uuid
+                ):
+                    if self._eof_recovery_replayed_uuid == steered_uuid:
+                        return True
+                    try:
+                        self.check_delivery_admission()
+                        await self._write_stdin_line(stdin_text)
+                        return True
+                    except Exception:
+                        pass
+            self._input_message_uuid = prior_uuid
+            self._superseded_input_uuids = prior_superseded
+            self._active_stdin_payload = prior_payload
+            return False
         target_proc = self._process
         try:
             self.check_delivery_admission()
-            # Atomically update the active replay payload together with
-            # _input_message_uuid BEFORE awaiting stdin.drain() so that a
-            # concurrent unexpected EOF recovery while drain() is suspended
-            # under pipe backpressure replays the steered envelope with the
-            # matching UUID.
-            self._active_stdin_payload = stdin_text
             await self._write_stdin_line(stdin_text)
             return True
         except Exception:
+            recovery_task = self._eof_recovery_task
+            if recovery_task is not None:
+                try:
+                    await asyncio.shield(recovery_task)
+                except (asyncio.CancelledError, Exception):
+                    pass
             if (
                 self._active_turn_eof_recovered
                 and self._process is not None
                 and self._process is not target_proc
                 and self._input_message_uuid == steered_uuid
             ):
-                # Concurrent active-turn EOF recovery already respawned with
-                # --resume and replayed this steered envelope on the replacement
-                # process while the old stdin.drain() failed on the dying pipe.
-                return True
+                if self._eof_recovery_replayed_uuid == steered_uuid:
+                    # Concurrent active-turn EOF recovery already respawned with
+                    # --resume and replayed this steered envelope on the
+                    # replacement process while the old stdin.drain() failed on
+                    # the dying pipe.
+                    return True
+                try:
+                    self.check_delivery_admission()
+                    await self._write_stdin_line(stdin_text)
+                    return True
+                except Exception:
+                    pass
+            await self._cancel_eof_recovery()
             self._input_message_uuid = prior_uuid
             self._superseded_input_uuids = prior_superseded
             self._active_stdin_payload = prior_payload
             return False
 
-    async def recover_active_turn_after_eof(self) -> bool:
+    async def recover_active_turn_after_eof(
+        self, expected_generation: Optional[int] = None
+    ) -> bool:
         """Bounded seamless recovery when a warm persistent process hits EOF mid-turn.
 
         If a verified persistent conversation closed stdout unexpectedly before
@@ -613,7 +673,16 @@ class ClaudeSession(ProcessSession):
         side effects; mark ``_delivery_uncertain = True`` and return ``False``
         so the caller fails closed without auto-replaying.
         """
+        existing = self._eof_recovery_task
+        current = asyncio.current_task()
+        if existing is not None and not existing.done() and existing is not current:
+            try:
+                return await asyncio.shield(existing)
+            except (asyncio.CancelledError, Exception):
+                return False
         if not self._turn_in_flight or self._active_turn_result_seen:
+            return False
+        if expected_generation is not None and self._stdout_generation != expected_generation:
             return False
         if self._has_custom_spawn_oneshot() or self._active_stdin_payload is None:
             return False
@@ -624,26 +693,97 @@ class ClaudeSession(ProcessSession):
             self._conversation_id_verified or self._persistent_stream_initialized
         ):
             return False
+        task = asyncio.create_task(
+            self._run_eof_recovery(
+                expected_generation=(
+                    self._stdout_generation if expected_generation is None else expected_generation
+                )
+            )
+        )
+        self._eof_recovery_task = task
+        try:
+            return await asyncio.shield(task)
+        except (asyncio.CancelledError, Exception):
+            return False
+        finally:
+            if self._eof_recovery_task is task and task.done():
+                self._eof_recovery_task = None
+
+    async def _run_eof_recovery(self, *, expected_generation: int) -> bool:
+        if not self._turn_in_flight or self._active_turn_result_seen:
+            return False
+        if self._stdout_generation != expected_generation:
+            return False
         self._active_turn_eof_recovered = True
         self._exit_error = None
         provider_env = await self._build_provider_env()
+        if not self._turn_in_flight or self._stdout_generation != expected_generation:
+            return False
         settings_path = self._write_selected_settings(provider_env)
         cmd = self._build_command(settings_path)
-        generation = self._stdout_generation + 1
+        generation = expected_generation + 1
         if settings_path is not None:
             self._network_settings_by_gen[generation] = settings_path
-        current_task = asyncio.current_task()
-        if current_task is not None and self._reader_task is current_task:
-            # Detach self._reader_task before _spawn_persistent_stream calls
-            # _terminate_process so we do not cancel our own recovery coroutine.
+        if self._reader_task is not None and self._stdout_generation == expected_generation:
+            # Detach the reader task that triggered this recovery before
+            # _terminate_process runs so we do not cancel the caller awaiting us.
             self._reader_task = None
         try:
-            self._prepared_provider_env = provider_env
-            await self._spawn_persistent_stream(cmd, self._active_stdin_payload)
+            await self._terminate_process()
+            if (
+                not self._turn_in_flight
+                or self._stdout_generation != generation
+                or self._active_stdin_payload is None
+            ):
+                path = self._network_settings_by_gen.pop(generation, None)
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return False
+            self.check_delivery_admission()
+            replay_payload = self._active_stdin_payload
+            replay_uuid = self._input_message_uuid
+            self._stderr_buffer = b""
+            self._exit_error = None
+            self._persistent_eof_seen = False
+            self._persistent_stream_initialized = False
+            proc = await self._spawn_subprocess(cmd, provider_env)
+            if not self._turn_in_flight or self._stdout_generation != generation:
+                await self._terminate_subprocess(proc, self._process_group)
+                self._process_group = 0
+                path = self._network_settings_by_gen.pop(generation, None)
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                return False
+            self._process = proc
+            try:
+                self.check_delivery_admission()
+            except BaseException:
+                await self._terminate_process()
+                raise
+            self._started = True
+            self._reader_task = asyncio.create_task(self._drain_oneshot_stdout(generation))
+            self._stderr_task = asyncio.create_task(self._drain_stderr())
+            # Refresh replay_payload/replay_uuid right before writing in case an
+            # in-flight _steer_text updated _active_stdin_payload while recovery
+            # was awaiting _terminate_process or _spawn_subprocess.
+            if self._active_stdin_payload is not None:
+                replay_payload = self._active_stdin_payload
+                replay_uuid = self._input_message_uuid
+            self._eof_recovery_replayed_uuid = replay_uuid
+            await self._write_stdin_line(replay_payload)
             self._launch_fingerprint = self._configuration_fingerprint(provider_env)
             return True
         except (Exception, asyncio.CancelledError):
             self._launch_fingerprint = None
+            self._eof_recovery_replayed_uuid = None
+            if self._process is not None and self._stdout_generation == generation:
+                await self._terminate_process()
             path = self._network_settings_by_gen.pop(generation, None)
             if path is not None:
                 try:
@@ -651,8 +791,6 @@ class ClaudeSession(ProcessSession):
                 except OSError:
                     pass
             return False
-        finally:
-            self._prepared_provider_env = None
 
     async def _drain_oneshot_stdout(self, generation: int) -> None:
         proc = self._process
@@ -702,7 +840,7 @@ class ClaudeSession(ProcessSession):
                     self._persistent_eof_seen = True
                     self._launch_fingerprint = None
                     self._persistent_stream_initialized = False
-                    if await self.recover_active_turn_after_eof():
+                    if await self.recover_active_turn_after_eof(expected_generation=generation):
                         return
                 try:
                     returncode = await proc.wait()
@@ -779,7 +917,10 @@ class ClaudeSession(ProcessSession):
 
     async def stop(self) -> None:
         self._cancel_idle_reap_timer()
+        await self._cancel_eof_recovery()
         self._superseded_input_uuids.clear()
+        self._active_stdin_payload = None
+        self._eof_recovery_replayed_uuid = None
         self._launch_fingerprint = None
         self._persistent_stream_initialized = False
         await super().stop()

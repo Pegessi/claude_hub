@@ -8017,3 +8017,185 @@ async def test_claude_steer_mid_drain_eof_replays_steered_uuid_on_replacement(
         finally:
             release_drain.set()
             await tailer.stop()
+
+    # Phase 2: Real OS pipe backpressure regression where _terminate_process
+    # during _run_eof_recovery breaks the real proc_1.stdin.drain() BEFORE
+    # self._process is assigned the replacement subprocess, verifying no
+    # fallback duplicate spawn, no turn_id=None text_delta, and zero leaked
+    # child processes after tailer.stop().
+    import sys
+
+    real_dir = tmp_path / "real_bp"
+    real_dir.mkdir(parents=True, exist_ok=True)
+    fake_claude_script = real_dir / "fake_claude.py"
+    spawn_log = real_dir / "spawns.jsonl"
+    fake_claude_script.write_text(
+        """import json, os, signal, sys, time
+
+mode_file = sys.argv[1]
+spawn_log = sys.argv[2]
+with open(spawn_log, "a", encoding="utf-8") as f:
+    f.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[3:]}) + "\\n")
+    f.flush()
+
+mode = "first"
+if os.path.exists(mode_file):
+    mode = "second"
+else:
+    with open(mode_file, "w", encoding="utf-8") as f:
+        f.write("started")
+
+if mode == "first":
+    line = sys.stdin.buffer.readline()
+    sys.stdout.write(json.dumps({"type": "system", "subtype": "init", "session_id": "conv-real-bp"}) + "\\n")
+    sys.stdout.flush()
+    # Do NOT read further from stdin so a large steering write hits real OS pipe backpressure.
+    # Wait until the test signals us to close stdout (triggering active-turn EOF recovery while
+    # keeping the process alive briefly so _terminate_process is what breaks stdin.drain()).
+    trigger_eof = mode_file + ".eof"
+    while not os.path.exists(trigger_eof):
+        time.sleep(0.01)
+    sys.stdout.close()
+    os.close(1)
+    time.sleep(5.0)
+else:
+    line = sys.stdin.buffer.readline()
+    env = json.loads(line.decode("utf-8"))
+    uid = env.get("uuid")
+    text = env["message"]["content"][-1]["text"]
+    with open(spawn_log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"pid": os.getpid(), "received_uuid": uid, "text_len": len(text)}) + "\\n")
+        f.flush()
+    sys.stdout.write(json.dumps({"type": "system", "subtype": "init", "session_id": "conv-real-bp"}) + "\\n")
+    sys.stdout.write(json.dumps({
+        "type": "assistant",
+        "message": {
+            "id": "msg-real-bp",
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Single recovered reply"}],
+        },
+    }) + "\\n")
+    sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "user_message_uuid": uid}) + "\\n")
+    sys.stdout.flush()
+    # Stay alive as a warm persistent process until stdin closes or SIGTERM arrives.
+    while sys.stdin.buffer.readline():
+        pass
+""",
+        encoding="utf-8",
+    )
+    mode_file = real_dir / "mode_marker"
+    sess_bp = _session(AgentType.CLAUDE).model_copy(
+        update={
+            "agent_session_id": "conv-real-bp",
+            "agent_session_id_verified": True,
+        }
+    )
+    native_bp = ClaudeNativeSession(sess_bp)
+    monkeypatch.setattr(native_bp, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    orig_build_cmd = native_bp._build_command
+
+    def custom_build_cmd(settings_path: Optional[Path] = None) -> list[str]:
+        base = orig_build_cmd(settings_path)
+        return [
+            sys.executable,
+            "-u",
+            str(fake_claude_script),
+            str(mode_file),
+            str(spawn_log),
+            *base,
+        ]
+
+    monkeypatch.setattr(native_bp, "_build_command", custom_build_cmd)
+
+    orig_spawn_sub = native_bp._spawn_subprocess
+    spawned_procs: list[asyncio.subprocess.Process] = []
+
+    async def delayed_spawn_sub(
+        cmd: list[str], env: Optional[Dict[str, str]]
+    ) -> asyncio.subprocess.Process:
+        if len(spawned_procs) >= 1:
+            await asyncio.sleep(0.05)
+        proc = await orig_spawn_sub(cmd, env)
+        spawned_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(native_bp, "_spawn_subprocess", delayed_spawn_sub)
+
+    store_bp = AgentStreamStore("ws-real-bp", "sess-real-bp")
+    tailer_bp = SessionTailer(
+        workspace_id="ws-real-bp",
+        session_id="sess-real-bp",
+        adapter=ClaudeJsonlAdapter(),
+        session_getter=lambda: sess_bp,
+        store=store_bp,
+        native_transport=native_bp,
+    )
+    queue_bp = await tailer_bp.subscribe()
+    try:
+        await tailer_bp.send_message("first turn", [], client_turn_id="turn-bp-1")
+        ev_start_1 = await asyncio.wait_for(queue_bp.get(), timeout=2.0)
+        assert ev_start_1.type == AgentStreamEventType.TURN_STARTED
+
+        for _ in range(100):
+            if native_bp._persistent_stream_initialized:
+                break
+            await asyncio.sleep(0.01)
+        assert native_bp._persistent_stream_initialized is True
+
+        large_steer_text = "STEER_PAYLOAD_" + ("x" * (512 * 1024))
+        steer_task = asyncio.create_task(
+            tailer_bp.send_message(
+                large_steer_text,
+                [],
+                client_turn_id="turn-bp-2",
+                delivery="steer",
+            )
+        )
+        ev_cancel_1 = await asyncio.wait_for(queue_bp.get(), timeout=2.0)
+        assert ev_cancel_1.type == AgentStreamEventType.TURN_COMPLETED
+        assert ev_cancel_1.turn_id == "turn-bp-1"
+        ev_start_2 = await asyncio.wait_for(queue_bp.get(), timeout=2.0)
+        assert ev_start_2.type == AgentStreamEventType.TURN_STARTED
+        assert ev_start_2.turn_id == "turn-bp-2"
+        await asyncio.sleep(0.03)
+        steered_uuid_bp = native_bp._input_message_uuid
+        assert steered_uuid_bp is not None
+
+        Path(str(mode_file) + ".eof").write_text("eof", encoding="utf-8")
+
+        await asyncio.wait_for(steer_task, timeout=5.0)
+        ev_delta = await asyncio.wait_for(queue_bp.get(), timeout=5.0)
+        assert ev_delta.type == AgentStreamEventType.TEXT_DELTA
+        assert ev_delta.payload["text"] == "Single recovered reply"
+        assert ev_delta.turn_id == "turn-bp-2"
+
+        ev_done = await asyncio.wait_for(queue_bp.get(), timeout=5.0)
+        assert ev_done.type == AgentStreamEventType.TURN_COMPLETED
+        assert ev_done.turn_id == "turn-bp-2"
+        assert ev_done.payload["status"] == "completed"
+        assert ev_done.payload["assistant_text"] == "Single recovered reply"
+
+        assert len(spawned_procs) == 2
+        log_entries = [
+            json.loads(line)
+            for line in spawn_log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        received_entries = [e for e in log_entries if "received_uuid" in e]
+        assert len(received_entries) == 1
+        assert received_entries[0]["received_uuid"] == steered_uuid_bp
+
+        persisted = await store_bp.read_since(0, 100, compact=False)
+        text_deltas = [e for e in persisted.events if e.type == AgentStreamEventType.TEXT_DELTA]
+        assert len(text_deltas) == 1
+        assert text_deltas[0].turn_id == "turn-bp-2"
+        terminals_turn_2 = [
+            e
+            for e in persisted.events
+            if e.type == AgentStreamEventType.TURN_COMPLETED and e.turn_id == "turn-bp-2"
+        ]
+        assert len(terminals_turn_2) == 1
+    finally:
+        await tailer_bp.stop()
+        for p in spawned_procs:
+            assert p.returncode is not None
