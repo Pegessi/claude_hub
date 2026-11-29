@@ -547,7 +547,7 @@ class DotSessionService(object):
             system_pack = str(state.get("session_pack") or "") or build_session_pack(self.store)
             existing_sent = _sent_turns(state)
             last_sent = existing_sent[-1] if existing_sent else {}
-            if last_sent.get("hub") and last_sent.get("ids") and not last_sent.get("acked"):
+            if last_sent and not last_sent.get("acked"):
                 prev_snapshot = last_sent.get("prev_turn_pack_snapshot")
                 setattr(self.store, "_turn_pack_snapshot", prev_snapshot)
             else:
@@ -578,7 +578,7 @@ class DotSessionService(object):
             ),
         )
         delivered = pack.delivered_event_ids
-        delivery_id = str(uuid.uuid4()) if delivered else None
+        delivery_id = str(uuid.uuid4())
         meta_target_seq = 0
         if isinstance(turn_metadata, dict):
             try:
@@ -615,10 +615,11 @@ class DotSessionService(object):
             "session_prepared_generation": prepared_generation,
             "session_turns": turns,
             "session_pack": system_pack,
-            "turn_pack_snapshot": pack.snapshot,
+            "turn_pack_snapshot": prev_snapshot,
             "rotate_requested": True if tidy else None,
             "sent_turns": [*_sent_turns(state), sent][-_SENT_TURNS_KEPT:],
         }
+        setattr(self.store, "_turn_pack_snapshot", prev_snapshot)
         if new_session:
             updates["session_started_at"] = now_iso()
         self.store.update_state(**updates)
@@ -787,13 +788,13 @@ class DotSessionService(object):
         return restored
 
     def mark_delivered(self, delivery_id: str | None) -> None:
-        """Record wake events as in-flight after provider input acceptance without advancing read/ACK cursor."""
+        """Record turn context delivery after provider input acceptance without advancing read/ACK cursor."""
         if not delivery_id:
             return
         with self.store.lock:
             sent = _sent_turns(self.store.read_state())
             for turn in sent:
-                if turn.get("delivery_id") == delivery_id and turn.get("hub"):
+                if turn.get("delivery_id") == delivery_id:
                     turn["acked"] = True
                     updates: dict[str, Any] = {"sent_turns": sent}
                     if isinstance(turn.get("turn_pack_snapshot"), dict):

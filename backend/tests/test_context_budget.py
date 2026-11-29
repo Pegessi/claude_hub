@@ -747,15 +747,61 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     )
     assert not p_span_refresh.is_incremental
 
+    # 2.5. Memory archival diff: when all recalled memory cards are archived and a subsequent recall
+    # succeeds with 0 hits, TurnPack emits `- [id] (removed)` for the archived cards and clears them from snapshot.
+    mem_store = DotStore(tmp_path / "dot-mem-archive")
+    mem_store.ensure()
+    mem_store.save_card(
+        Card(
+            id="k-archivable-1",
+            kind="knowledge",
+            title="Archivable memory note",
+            summary="Unique token xylophone_memory_target for recall test",
+            body="Detailed note about xylophone_memory_target",
+            scope="contextual",
+        )
+    )
+    mem_index = DotIndex(mem_store)
+    mem_index.sync()
+    m_pack1 = build_turn_pack(
+        mem_store,
+        mem_index,
+        "xylophone_memory_target",
+        first_turn=True,
+        session_turn=1,
+        now=t0,
+        wake=False,
+    )
+    assert "- [k-archivable-1] (knowledge) Archivable memory note" in m_pack1.text
+    assert [it["id"] for it in m_pack1.snapshot["sections"]["memory"]["items"]] == [
+        "k-archivable-1"
+    ]
+    mem_store.archive_card("k-archivable-1")
+    mem_index.sync()
+    m_pack2 = build_turn_pack(
+        mem_store,
+        mem_index,
+        "xylophone_memory_target",
+        first_turn=False,
+        session_turn=2,
+        now=t0 + timedelta(minutes=1),
+        wake=False,
+    )
+    assert m_pack2.is_incremental
+    assert "- [k-archivable-1] (removed)" in m_pack2.text
+    assert m_pack2.snapshot["sections"]["memory"]["items"] == []
+
     # 3. DotService session rotation, first-turn unconfirmed retry, crash recovery, and yield/failed turn rollback
     reset_turn_pack_snapshot(store)
     service = DotService(store)
     store.update_state(tab_id="tab-dot-diff", turn_pack_snapshot=None, sent_turns=None)
 
-    # 3a. First-turn unconfirmed retry: turn1 is prepared and associated, then cleared on rotation/launch failure
+    # 3a. First-turn unconfirmed retry (both via clear_conversation_association AND via ordinary user turn
+    # where associate_conversation succeeded but provider _send_text failed before mark_delivered):
     turn1_aborted = service.prepare_turn("prompt cache", None)
     assert "incremental diff (+/~/-)" not in turn1_aborted.turn_pack
     assert f"- [{focus_ids['f1']}]" in turn1_aborted.turn_pack
+    assert store.read_state().get("turn_pack_snapshot") is None
     assert service.associate_conversation(
         "conv-aborted-1",
         prepared_generation=turn1_aborted.prepared_generation,
@@ -768,25 +814,36 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     )
     assert store.read_state().get("turn_pack_snapshot") is None
 
-    # Subsequent retry must still emit the full baseline, never an unchanged marker!
-    turn1 = service.prepare_turn("prompt cache", None)
+    # Ordinary user turn where associate_conversation succeeded ("conv-diff-1"), but _send_text failed
+    # BEFORE mark_delivered was called. Retrying on the SAME conversation "conv-diff-1" must still
+    # emit the full Focus baseline, never an unchanged marker!
+    turn1_unacked = service.prepare_turn("prompt cache", None)
+    assert turn1_unacked.delivery_id is not None
+    assert "incremental diff (+/~/-)" not in turn1_unacked.turn_pack
+    assert f"- [{focus_ids['f1']}]" in turn1_unacked.turn_pack
+    assert service.associate_conversation(
+        "conv-diff-1",
+        prepared_generation=turn1_unacked.prepared_generation,
+        tab_id="tab-dot-diff",
+    )
+    assert store.read_state().get("turn_pack_snapshot") is None
+    turn1 = service.prepare_turn("prompt cache retry on same conv", "conv-diff-1")
     assert "incremental diff (+/~/-)" not in turn1.turn_pack
     assert f"- [{focus_ids['f1']}]" in turn1.turn_pack
     assert "- (unchanged" not in turn1.turn_pack
-    assert service.associate_conversation(
-        "conv-diff-1",
-        prepared_generation=turn1.prepared_generation,
-        tab_id="tab-dot-diff",
-    )
 
-    # 3b. Crash recovery (`recover_interrupted_deliveries`) when turn 1 was prepared in `sent_turns` but never completed:
-    # must restore `prev_turn_pack_snapshot` (None for turn 1) so the next turn on `"conv-diff-1"` re-sends full bodies!
+    # 3b. Crash recovery (`recover_interrupted_deliveries`) when turn 1 was prepared in `sent_turns`
+    # (even if mark_delivered was called before crash): must restore `prev_turn_pack_snapshot` (None for turn 1)
+    # so the next turn on `"conv-diff-1"` re-sends full bodies!
+    service.mark_delivered(turn1.delivery_id)
+    assert isinstance(store.read_state().get("turn_pack_snapshot"), dict)
     service.recover_interrupted_deliveries()
     assert store.read_state().get("turn_pack_snapshot") is None
     turn_after_crash = service.prepare_turn("prompt cache after crash", "conv-diff-1")
     assert "incremental diff (+/~/-)" not in turn_after_crash.turn_pack
     assert f"- [{focus_ids['f1']}]" in turn_after_crash.turn_pack
     assert "- (unchanged" not in turn_after_crash.turn_pack
+    service.mark_delivered(turn_after_crash.delivery_id)
     # Complete this turn normally so its baseline snapshot is committed
     service._turn_ended(
         None,
@@ -802,9 +859,11 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     store.update_focus(focus_ids["f3"], title="Updated cache target >95%")
     interrupted_delta = service.prepare_turn("mid-session turn before crash", "conv-diff-1")
     assert f"~ [{focus_ids['f3']}]" in interrupted_delta.turn_pack
+    service.mark_delivered(interrupted_delta.delivery_id)
     service.recover_interrupted_deliveries()
     after_mid_crash = service.prepare_turn("retry after mid-session crash", "conv-diff-1")
     assert f"~ [{focus_ids['f3']}]" in after_mid_crash.turn_pack
+    service.mark_delivered(after_mid_crash.delivery_id)
     service._turn_ended(
         None,
         None,
@@ -824,6 +883,7 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     # After yield_turn rollback, the next turn still reports f3 as `~` changed!
     user_after_yield = service.prepare_turn("status?", "conv-diff-1")
     assert f"~ [{focus_ids['f3']}]" in user_after_yield.turn_pack
+    service.mark_delivered(user_after_yield.delivery_id)
     service._turn_ended(
         None,
         None,
@@ -836,6 +896,7 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     store.update_focus(focus_ids["f5"], title="Updated attribution check")
     failed_turn = service.prepare_turn("check attribution", "conv-diff-1")
     assert f"~ [{focus_ids['f5']}]" in failed_turn.turn_pack
+    service.mark_delivered(failed_turn.delivery_id)
     service._turn_ended(
         None,
         None,
@@ -852,3 +913,77 @@ def test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback(
     assert after_rotate.rotate and after_rotate.new_session
     assert "incremental diff (+/~/-)" not in after_rotate.turn_pack
     assert f"- [{focus_ids['f1']}]" in after_rotate.turn_pack
+
+
+@pytest.mark.asyncio
+async def test_native_transport_ordinary_user_first_turn_send_failure_retries_full_baseline(
+    tmp_path: Path,
+) -> None:
+    """Production entry-point regression test: when an ordinary user first turn fails in _send_text
+    after prepare_turn + associate_conversation, retrying on the same transport must emit the full
+    Focus baseline rather than an unchanged marker, and only subsequent turns after a successful
+    send emit incremental diffs.
+    """
+    from unittest.mock import AsyncMock, patch
+
+    from claude_hub.services.agent_stream.native import ClaudeNativeSession
+    from claude_hub.services.dot import reset_dot_service
+
+    store, _index, focus_ids = _populate_typical_dot_store(tmp_path)
+    store.update_state(tab_id="tab-native-retry")
+    dot_service = DotService(store)
+    reset_dot_service(dot_service)
+    try:
+        now = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+        sess = ManagedSession(
+            id="terminal-tab-tab-native-retry",
+            workspace_id="terminal-tabs",
+            tab_id="tab-native-retry",
+            role=WorkspaceSessionRole.ORCHESTRATOR,
+            agent_type=AgentType.CLAUDE,
+            session_kind=SessionKind.CHAT,
+            status=ManagedSessionStatus.IDLE,
+            title="Dot",
+            workspace_path=str(tmp_path),
+            tmux_session="",
+            created_at=now,
+            updated_at=now,
+        )
+        transport = ClaudeNativeSession(sess)
+        spawn_calls: list[tuple[list[str], str]] = []
+
+        async def flaky_spawn(cmd: list[str], prompt: str) -> None:
+            spawn_calls.append((list(cmd), prompt))
+            if len(spawn_calls) == 1:
+                raise RuntimeError("simulated provider launch failure on first user turn")
+
+        with patch.object(transport, "_spawn_oneshot", side_effect=flaky_spawn):
+            with pytest.raises(RuntimeError, match="simulated provider launch failure"):
+                await transport.send_message("hello Dot", [])
+            # Committed snapshot must still be None because _on_turn_sent never ran!
+            assert store.read_state().get("turn_pack_snapshot") is None
+
+            # Retry on the SAME transport (which already adopted its rotated conversation_id):
+            await transport.send_message("hello Dot retry", [])
+            transport.acknowledge_turn_complete()
+            transport._conversation_id_verified = True
+
+            # Third call (turn 2 after first delivered turn): now incremental diff!
+            await transport.send_message("follow up", [])
+            transport.acknowledge_turn_complete()
+
+        assert len(spawn_calls) == 3
+        _cmd1, prompt1 = spawn_calls[0]
+        _cmd2, prompt2 = spawn_calls[1]
+        _cmd3, prompt3 = spawn_calls[2]
+
+        # Both attempt 1 (failed) and attempt 2 (first actually delivered turn) carry full Focus bodies
+        assert f"- [{focus_ids['f1']}] P1 Ship TurnPack incremental diff & CI byte lock" in prompt1
+        assert f"- [{focus_ids['f1']}] P1 Ship TurnPack incremental diff & CI byte lock" in prompt2
+        assert "- (unchanged" not in prompt2
+
+        # Attempt 3 (consecutive turn after delivered baseline) emits compact unchanged marker
+        assert "incremental diff (+/~/-)" in prompt3
+        assert "- (unchanged (5):" in prompt3
+    finally:
+        reset_dot_service(None)
