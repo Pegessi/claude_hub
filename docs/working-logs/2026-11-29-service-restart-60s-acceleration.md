@@ -2,38 +2,56 @@
 
 ## Context & Goal
 
-Manual UI service restarts ("Build and restart" from the top-right service restart menu) were taking **>60 seconds** (`~61s` wall-clock) before the browser UI reached Ready state. We profiled two production manual restarts from `~/.claude_hub/logs/backend.log` (`12:39:24` and `15:20:07` CST) and benchmarked an isolated copy of the 2.1 GB `storage.sqlite3` database (1,327 tabs, 895 runtime tabs, 51 live tmux sessions, 9 workspaces, 333 tasks, 115 sessions, 1,809 streams, 3.72M stream events) to identify every bottleneck and apply pure-speedup optimizations without weakening readiness or recovery guarantees.
+Manual UI service restarts ("Build and restart" from the top-right service restart menu) were taking **>60 seconds** (`~61s` wall-clock) before the browser UI reached Ready state. We profiled two production manual restarts from `~/.claude_hub/logs/backend.log.2` (`12:39:24` and `15:20:07` CST) and benchmarked an isolated copy of the 2.1 GB `storage.sqlite3` database (1,327 tabs, 902 runtime tabs, 51 live tmux sessions, 9 workspaces, 333 tasks, 115 sessions, 1,809 streams, 3.72M stream events) to identify every bottleneck and apply pure-speedup optimizations without weakening readiness or recovery guarantees.
 
 ## Phase-by-Phase Wall-Clock Breakdown (Before vs. After)
 
-Every sub-phase from clicking `"Build and restart"` in the browser through `ServiceLauncher.restart()`, backend lifespan startup, dialog recovery polling (`"The service is back online."`), and clicking `"Reload page"` to a rendered Vue app shell is accounted for below:
+Every sub-phase below is partitioned into **strictly non-overlapping chronological intervals** from a single end-to-end Playwright browser + `ServiceLauncher` run (`19:47:44.384 -> 19:47:58.213` CST) compared against the `15:20:07 -> 15:21:08` CST (`~61.0s`) and `12:39:24 -> 12:40:25` CST production restarts:
 
-| Phase | Before (`12:39:24` & `15:20:07` Production Restarts) | Root Cause | After (Isolated 2.1 GB State + Playwright Browser Benchmark) | Speedup |
+| Phase (Non-Overlapping Interval) | Before (`15:20:07` & `12:39:24` Production Logs) | Root Cause | After (`19:47:44.384` Isolated 2.1 GB State + Playwright Browser Run) | Speedup |
 | --- | --- | --- | --- | --- |
-| **0. Click `"Build and restart"` -> Launcher Loop Pickup** | **`~0.10s – 0.15s`** | `POST /api/system/restart` writes `operation.status = "preparing"` (`202 Accepted`); `ServiceLauncher.run()` wakes from `time.sleep(0.1)` and enters `restart()`. | **`0.06s`** (`19:06:58.144` click -> `restart()` entry) | — |
-| **1. Launcher Preparation (`synchronize_dependencies` + `build_frontend`)** | **`18.31s – 18.56s`** (`~1.5s` `uv sync --locked --inexact` + `~17.0s` serial `vue-tsc && vite build`) | Every restart ran `vue-tsc` and `vite build` serially from scratch even when zero frontend files had changed. | **`0.43s`** (`0.35s` manifest-verified cached `pnpm build` + `0.08s` `promote_frontend` staging; cold build is **`11.5s`** via parallel `vue-tsc --noEmit --incremental` + `vite build`) | **`43x` faster** (`18.5s -> 0.43s`) |
-| **2. Backend Shutdown (`stop_backend`)** | **`3.62s – 6.12s`** (`3.35s–3.36s` Uvicorn graceful shutdown timeout waiting on open `/stream/wait` & `/stream/live` + `0.26s–2.77s` lifespan teardown) | Open browser `/stream/wait` long-polls and `/stream/live` SSE streams only checked `_native_input_shutting_down` (flipped inside lifespan `finally:` *after* Uvicorn waited `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=3` seconds for connections to close). | **`0.82s – 3.52s`** (`0.82s` API-triggered without open browser streams; `3.52s` with live browser tab + `capture_interrupted_chats()` + `ttyd_manager.cleanup()` across 22–51 live `ttyd` processes) | **`1.7x–4.4x` faster** |
-| **3. New Backend Spawn + Python Import + `TTYDManager.__init__` + `WorkspaceManager.__init__`** | **`8.20s – 8.90s`** (`~3.9s` `uv run` + FastAPI/Uvicorn module import + `0.38s` `TTYDManager.__init__` + `~3.9s–5.05s` `WorkspaceManager.__init__`) | `TTYDProcess.__init__` wrote `.settings.json` for archived/chat tabs; `WorkspaceManager._load_state()` double-validated all Pydantic models and re-read SQLite `state.json` + re-validated all models again inside `render_workspace_snapshot()`; `infer_package_repo_root()` ran `Path.resolve()` on every SQLite operation. | **`5.68s`** (`19:07:02.73 -> 19:07:06.11` `3.38s` `uv run` + module import + `0.076s` `TTYDManager.__init__` + `1.20s` `WorkspaceManager.__init__` + `1.02s` SQLite WAL init) | **`1.5x` faster** (`WorkspaceManager.__init__` **`3.4x` faster**) |
-| **4. Lifespan Startup (`ttyd_manager.start_all_tabs()` + `subagents`/`monitor`/`inbox`/`dot` -> `/health` 200 OK)** | **`15.30s – 16.90s`** (`10.83s–11.60s` in 879 `tmux has-session` calls + `2.9s–3.1s` in 51 `ttyd` spawns & 102 `has-session` calls + `1.0s–1.7s` services init) | Spawned **879 parallel `tmux has-session` subprocesses** across all saved runtime tabs plus 2 more `has-session` calls per live tab in `TTYDProcess.start()`, and synchronously initialized `ChatMessageInbox` (`0.39s`) on the event loop inside `start_inbox()`. | **`2.81s`** (`19:07:06.111 -> 19:07:08.92`: `0.30s` `ensure_tmux_server` + `1.25s` batched `start_all_tabs()` + `1.26s` `subagents`/`inbox`/`dot`/Uvicorn socket bind + `/health` probe; **total `new backend ready in 8.49s–9.07s`**) | **`5.7x` faster** (`start_all_tabs()` **`12x` faster**) |
-| **5. Post-Lifespan Event Loop & Browser Dialog Recovery Poll (`"Service is back online"`)** | **`6.90s – 15.00s`** (`GET /api/system/restart` blocked for `6.9s` after `/health` 200 OK at `15:20:51.5 -> 15:20:58.4`, plus `1000ms` poll interval) | `_background_monitor_loop` Pass 1 lazy-loaded `ChatMessageInbox` (`486ms`) on the event loop, scanned durable turn state uncached, called `_save_state()` (rewriting all 9 workspaces per session), checked liveness on all 333 tasks (including `DONE`/`FAILED`), `WebPositionReplay` read SQLite synchronously hundreds of times, and `/api/token-usage` ran `787ms` `jsonable_encoder` on the event loop. | **`0.30s – 1.60s`** (`300ms` dialog poll interval + `4.0ms` `GET /api/system/restart` response; dialog reaches `"Service is back online"` at **`+14.098s`** from click) | **`>10x` faster** |
-| **6. Browser Click `"Reload page"` -> Navigation Commit & Vue App Shell Ready** | **`~3.0s – 5.0s`** (blocked behind post-startup `/api/token-usage` and `/api/tabs/status` event-loop contention) | 4 duplicate `/api/token-usage` requests (`9.3 MB` each) ran un-deduplicated aggregation and `jsonable_encoder` on the event loop during initial page mount. | **`0.206s`** (`0.090s` navigation commit + `0.116s` Vue app shell & `Extensions` button visible; **total click-to-reloaded-UI Ready: `14.304s`**) | **`>15x` faster** |
-| **Total Restart Wall-Clock** | **`~61.0s`** (`18.5s` prep + `3.6s–6.1s` stop + `20.6s–21.3s` backend ready + `6.9s–15.0s` event-loop stall & reload) | Combined serial build, 3s shutdown timeout, >1,000 `tmux` subprocesses, double state validation, and post-lifespan event-loop blocking. | **`10.32s` – `12.44s`** `ServiceLauncher.restart()` total; **`14.098s`** browser dialog `"Service is back online"`; **`14.304s`** full browser reload & Vue app Ready | **`4.3x – 5.9x` faster (`-46.7s`)** |
+| **0. Browser Click `"Build and restart"` -> `ServiceLauncher.restart()` Entry** | **`~0.15s – 0.25s`** (`15:20:07.0 -> 15:20:07.2`) | `POST /api/system/restart` writes `operation.status = "preparing"` (`202 Accepted`); `ServiceLauncher.run()` wakes from `time.sleep(0.1)` and enters `restart()`. | **`0.212s`** (`19:47:44.384` click -> `19:47:44.532` `POST 202 Accepted` -> `19:47:44.596` `restart()` entry) | — |
+| **1. Launcher Preparation (`synchronize_dependencies` + `build_frontend`)** | **`18.31s – 18.56s`** (`15:20:07.2 -> 15:20:25.7`: `~1.5s` `uv sync --locked --inexact` + `~17.0s` serial `vue-tsc && vite build`) | Every restart ran `vue-tsc` and `vite build` serially from scratch even when zero frontend files had changed. | **`0.430s`** (`19:47:44.596 -> 19:47:45.026`: manifest-verified cached `pnpm build` `Reused unchanged frontend build (0d32d0c06231)`; cold build is **`11.5s`** via parallel `vue-tsc --noEmit --incremental` + `vite build`) | **`43x` faster** (`18.5s -> 0.43s`) |
+| **2. Backend Shutdown (`stop_backend`)** | **`3.62s – 6.12s`** (`15:20:25.7 -> 15:20:31.032` + process exit, or `12:39:43.2 -> 12:39:49.3`: `3.35s–3.36s` Uvicorn graceful timeout + `0.26s–2.77s` lifespan teardown) | Open browser `/stream/wait` long-polls and `/stream/live` SSE streams only checked `_native_input_shutting_down` (flipped inside lifespan `finally:` *after* Uvicorn waited `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN=3` seconds). | **`3.070s`** (`19:47:45.026 -> 19:47:48.096`: `0.35s` Uvicorn connection drain [`19:47:45.077 -> 19:47:45.377` vs `3.35s` before] + `2.625s` lifespan teardown [`capture_interrupted_chats` + `ttyd_manager.cleanup` ending at `19:47:48.002`] + `0.094s` process `[152909]` exit & `wait_stopped` poll; API-only restart without open browser tab stops in **`0.82s`**) | **`10x` faster HTTP drain** (`3.35s -> 0.35s`) |
+| **3. Frontend Promotion + New Backend Spawn + Module Import + `TTYDManager.__init__` + `WorkspaceManager.__init__` (to Lifespan Entry)** | **`4.28s – 4.43s`** (`15:20:31.032 -> 15:20:35.312`, or `12:39:49.261 -> 12:39:53.693` to `Starting Claude Hub Backend`) | `TTYDProcess.__init__` wrote `.settings.json` for archived/chat tabs; `WorkspaceManager._load_state()` double-validated all Pydantic models and re-read SQLite `state.json` + re-validated all models inside `render_workspace_snapshot()`; `infer_package_repo_root()` ran `Path.resolve()` on every SQLite op. | **`3.647s`** (`19:47:48.096 -> 19:47:51.743` to `Starting Claude Hub Backend` in process `[156020]`; isolated microbenchmark of `TTYDManager.__init__` dropped `0.38s -> 0.076s` and `WorkspaceManager.__init__` dropped `5.05s -> 1.20s`) | **`1.2x` faster wall-clock** (`__init__` microbench **`3.4x` faster**) |
+| **4. Lifespan Startup (`ttyd_manager.start_all_tabs()` + Services Init + Uvicorn Bind -> `/health` 200 OK)** | **`16.20s – 16.90s`** (`15:20:35.312 -> 15:20:51.5`: `13.45s` in `start_all_tabs()` [`15:20:36.067 -> 15:20:49.517` spawning 879 `tmux has-session` subprocesses + 51 `ttyd` spawns] + `2.0s` services init & `/health`) | Spawned **879 parallel `tmux has-session` subprocesses** across all saved runtime tabs plus 2 more `has-session` calls per live tab in `TTYDProcess.start()`, and synchronously initialized `ChatMessageInbox` (`0.39s`) on the event loop inside `start_inbox()`. | **`4.883s`** (`19:47:51.743 -> 19:47:56.626`: `2.891s` lifespan startup [`19:47:51.743 -> 19:47:54.634` `Application startup complete`, including batched `start_all_tabs()` in `~1.25s`] + `1.992s` first post-bind background pass & `/health` 200 OK at `19:47:56.626`; **launcher `new backend ready in 8.53s` = `3.647s + 4.883s`**) | **`3.4x` faster** (`start_all_tabs()` **`11x` faster**) |
+| **5. Browser Dialog Recovery Poll (`"Service is back online"` Ready)** | **`6.90s – 15.00s`** (`15:20:51.5 -> 15:20:58.4+`: `GET /api/system/restart` blocked for `6.9s` after `/health` 200 OK, plus `1000ms` poll interval) | `_background_monitor_loop` Pass 1 lazy-loaded `ChatMessageInbox` (`486ms`) on the event loop, scanned durable turn state uncached, called `_save_state()` (rewriting all 9 workspaces per session), checked liveness on all 333 tasks (including `DONE`/`FAILED`), `WebPositionReplay` read SQLite synchronously hundreds of times, and `/api/token-usage` ran `787ms` `jsonable_encoder` on the event loop. | **`1.268s`** (`19:47:56.626 -> 19:47:57.894`: `GET /api/system/restart` returns `operation.status = "succeeded"` at `19:47:57.302` and Playwright observes `"Reload page"` button visible at `19:47:57.894`, **`+13.509s` from click**) | **`>5x` faster** |
+| **6. Browser Click `"Reload page"` -> Navigation Commit & Vue App Shell Ready** | **`~3.0s – 5.0s`** (blocked behind post-startup `/api/token-usage` and `/api/tabs/status` event-loop contention) | 4 duplicate `/api/token-usage` requests (`9.3 MB` each) ran un-deduplicated aggregation and `jsonable_encoder` on the event loop during initial page mount. | **`0.319s`** (`19:47:57.894 -> 19:47:58.213`: `0.101s` navigation commit [`19:47:57.994`] + `0.218s` Vue app shell & `Extensions` button visible [`19:47:58.213`], **`+13.829s` total from click**) | **`>10x` faster** |
+| **Total End-to-End Restart Wall-Clock** | **`~61.0s`** (`42.48s` `ServiceLauncher.restart()` + `6.9s–15.0s` event-loop stall + `3s–5s` reload) | Combined serial build, 3s shutdown timeout, >1,000 `tmux` subprocesses, double state validation, and post-lifespan event-loop blocking. | **`12.03s`** `ServiceLauncher.restart()` (`0.43s + 3.07s + 8.53s`); **`13.509s`** browser dialog `"Service is back online"`; **`13.829s`** full browser reload & Vue app Ready (`0.212 + 0.430 + 3.070 + 3.647 + 4.883 + 1.268 + 0.319 = 13.829s`) | **`4.4x` faster (`-47.2s`)** |
 
-### Raw Timestamp Reconciliation (Isolated 2.1 GB State + Playwright Browser Run)
+### Raw Timestamped Log Evidence (Single End-to-End Run at `19:47:44.384`)
 
-- **API-Triggered `ServiceLauncher.restart()` Run**:
-  - `Restart: preparation completed in 0.43s; backend stopped in 0.82s`
-  - `Restart: new backend ready in 9.07s; total 10.32s` (`0.43 + 0.82 + 9.07 = 10.32s`)
-- **Playwright Browser Click-to-Ready + Reload Run**:
-  - `19:06:58.144` (`+0.000s`): Browser clicks `"Build and restart"` (`POST /api/system/restart` -> `202 Accepted`).
-  - `19:06:58.200 -> 19:06:58.630` (`0.43s`): `ServiceLauncher` runs `synchronize_dependencies()` + `build_frontend()` (`Reused unchanged frontend build (0d32d0c06231)`).
-  - `19:06:58.630 -> 19:07:02.150` (`3.52s`): `stop_backend()` sends `SIGTERM`, runs lifespan teardown (`19:06:59.715` `Shutting down Claude Hub Backend` -> `19:07:02.231` `CLEANING UP` -> `19:07:02.304` `Cleanup complete - all tmux sessions preserved`), and exits process `[3969689]`.
-    - Launcher log: `Restart: preparation completed in 0.43s; backend stopped in 3.52s`.
-  - `19:07:02.150 -> 19:07:10.640` (`8.49s`): `promote_frontend()` + `start_backend()` (process `[3976350]`) -> `19:07:06.111` `Starting Claude Hub Backend` (`3.96s` process spawn + imports + `TTYDManager.__init__` + `WorkspaceManager.__init__`) -> `19:07:06.412` `Starting 895 saved tabs` / `Hot backend restart detected: reattaching 22 live tabs and leaving 873 tabs stopped` -> `GET /health` 200 OK -> `store.update_operation("succeeded", "The service is back online.")`.
-    - Launcher log: `Restart: new backend ready in 8.49s; total 12.44s` (`0.43 + 3.52 + 8.49 = 12.44s`).
-  - `19:07:12.242` (`+14.098s` from click): Browser `ServiceRestartDialog.vue` poll receives `operation.status === "succeeded"` and renders `"Service is back online"` + `"Reload page"` button.
-  - `19:07:12.332` (`+14.188s` from click, `reload nav = 0.090s`): Browser clicks `"Reload page"` -> `GET / HTTP/1.1 200 OK` navigation commit.
-  - `19:07:12.448` (`+14.304s` from click, `render = 0.116s`): Reloaded Vue application shell and top bar (`Extensions` button) visible and interactive.
+```text
+=== BROWSER TIMESTAMPS ===
+Click 'Build and restart':             19:47:44.384 (+0.000s)
+Dialog 'Service is back online' Ready: 19:47:57.894 (+13.509s)
+Click 'Reload page' -> commit:         19:47:57.994 (+13.610s, nav=0.101s)
+Reloaded Vue App shell Ready:          19:47:58.213 (+13.829s, render=0.218s)
+
+=== TIMESTAMPED LAUNCHER & BACKEND LOGS ===
+[19:47:44.532 | + 0.147s] INFO:     127.0.0.1:42658 - "POST /api/system/restart HTTP/1.1" 202 Accepted
+[19:47:44.991 | + 0.607s] Reused unchanged frontend build (0d32d0c06231)
+[19:47:45.077 | + 0.693s] INFO:     Shutting down
+[19:47:45.377 | + 0.993s] INFO:     Waiting for application shutdown.
+[19:47:45.377 | + 0.993s] 2026-11-29 19:47:45,377 - claude_hub.main - INFO - Shutting down Claude Hub Backend
+[19:47:47.931 | + 3.546s] 2026-11-29 19:47:47,931 - claude_hub.services.ttyd_manager - INFO - CLEANING UP - tmux sessions WILL BE PRESERVED
+[19:47:48.002 | + 3.618s] 2026-11-29 19:47:48,002 - claude_hub.services.ttyd_manager - INFO - Cleanup complete - all tmux sessions preserved
+[19:47:48.003 | + 3.618s] INFO:     Application shutdown complete.
+[19:47:48.003 | + 3.619s] INFO:     Finished server process [152909]
+[19:47:48.096 | + 3.712s] Restart: preparation completed in 0.43s; backend stopped in 3.07s
+[19:47:51.742 | + 7.357s] INFO:     Started server process [156020]
+[19:47:51.742 | + 7.357s] INFO:     Waiting for application startup.
+[19:47:51.743 | + 7.359s] 2026-11-29 19:47:51,743 - claude_hub.main - INFO - Starting Claude Hub Backend
+[19:47:51.759 | + 7.375s] 2026-11-29 19:47:51,759 - claude_hub.services.ttyd_manager - INFO - Ensuring tmux server is running...
+[19:47:52.033 | + 7.649s] 2026-11-29 19:47:52,033 - claude_hub.services.ttyd_manager - INFO - Hot backend restart detected: reattaching 22 live tabs and leaving 880 tabs stopped until explicitly opened
+[19:47:54.634 | +10.250s] INFO:     Application startup complete.
+[19:47:54.635 | +10.251s] INFO:     Uvicorn running on http://127.0.0.1:18693 (Press CTRL+C to quit)
+[19:47:56.626 | +12.241s] INFO:     127.0.0.1:45444 - "GET /api/system/restart HTTP/1.1" 200 OK
+[19:47:56.626 | +12.241s] INFO:     127.0.0.1:45454 - "GET /health HTTP/1.1" 200 OK
+[19:47:56.626 | +12.242s] Restart: new backend ready in 8.53s; total 12.03s
+[19:47:57.302 | +12.918s] INFO:     127.0.0.1:45444 - "GET /api/system/restart HTTP/1.1" 200 OK
+[19:47:57.983 | +13.598s] INFO:     127.0.0.1:34382 - "GET / HTTP/1.1" 200 OK
+```
 
 ## Key Changes
 
@@ -46,22 +64,20 @@ Every sub-phase from clicking `"Build and restart"` in the browser through `Serv
 3. **Batched `tmux` Discovery, Fast Tab Init & Path Resolution Caching (`backend/claude_hub/services/terminal_runtime/manager/startup.py`, `attribution.py`, `process/launch.py`, `process/state.py`, `local_io.py`, `tmux_control.py`, `runtime_isolation.py`)**:
    - Batched `start_all_tabs()` session existence and `session_created` discovery into `_tmux_list_session_created()` / `_tmux_list_sessions()` when default helpers are active, passed `session_exists` into `TTYDProcess.start()`, and chained `_refresh_tmux_server_environment()` into a single `tmux` command.
    - Deferred `.settings.json` writes for archived/chat tabs during `TTYDProcess.__init__`, skipped redundant atomic file replacement in `_write_private_launch_file()`, and cached `infer_package_repo_root()` in `runtime_isolation.py`.
-4. **Single-Pass Workspace State Load, Copy-on-Write Replay Cache & Event-Loop Friendly Post-Startup (`backend/claude_hub/services/workspace_manager/_state.py`, `_persistence.py`, `_workspaces.py`, `monitoring/refresh.py`, `messaging/recovery.py`, `messaging/delivery.py`, `workspace_snapshot.py`, `managed_chat.py`, `feishu_web_replay.py`, `api/routes/agent_stream/messages.py`, `services/token_usage.py`, `api/token_usage.py`, `main.py`)**:
-   - Reused validated `WorkspaceTask` / `AgentReport` models and raw JSON payload during `_load_state()` and `_save_workspace_state()`.
+4. **Single-Pass Workspace State Load, Synchronized Copy-on-Write Replay Cache & Event-Loop Friendly Post-Startup (`backend/claude_hub/services/workspace_manager/_state.py`, `_persistence.py`, `_workspaces.py`, `monitoring/refresh.py`, `messaging/recovery.py`, `messaging/delivery.py`, `workspace_snapshot.py`, `managed_chat.py`, `feishu_web_replay.py`, `api/routes/agent_stream/messages.py`, `api/token_usage.py`, `main.py`)**:
+   - Reused validated `WorkspaceTask` / `AgentReport` models and raw JSON payload during `_load_state()` and `_save_workspace_state()`, and treated `(OSError, UnicodeDecodeError)` on derived `snapshot.md` files as a cache miss so corrupt derived snapshots are automatically rebuilt from authoritative SQLite state on startup.
    - Initialized `ChatMessageInbox` via `asyncio.to_thread` in `start_inbox()` before calling `_admit_scheduled_intents()` and before starting the background monitor.
    - Scoped per-session recovery/pump state saves in `recovery.py` and `delivery.py` to `_save_workspace_state(session.workspace_id)` (with fallback to `_save_state()` for synthetic test workspaces), cached `_scan_durable_turn_state` by `(db_file, logical_name, generation, max_lifecycle_seq)`, skipped terminal `DONE`/`FAILED` tasks in monitor liveness checks, and yielded `await asyncio.sleep(0)` between sessions/workspaces.
-   - Cached `WebPositionReplay` state in memory using copy-on-write (`_clone_state()`) so failed `write_document` calls invalidate the cache and never poison in-memory state before persistence.
-   - Deduplicated concurrent in-flight `read_token_usage()` snapshots and used Pydantic's Rust `model_dump_json()` in `_PydanticFastJSONResponse` to eliminate the `787ms` `jsonable_encoder` event-loop stall on `/api/token-usage`.
+   - Synchronized `WebPositionReplay` disk reads, cache publication, and read-modify-write mutations under a reentrant `_state_guard()` lock with copy-on-write (`_clone_state()`) and cache invalidation on write failure so neither failed writes nor concurrent `catch_up()` loads can clobber threaded topic/checkpoint updates.
+   - Deduplicated concurrent in-flight `get_token_usage()` requests and returned `_PreSerializedJSONResponse` built off the event loop via `model_dump_json()` on HTTP requests (while preserving direct Python `TokenUsageResponse` return when called directly in unit tests via `Depends(lambda: True)`), eliminating the `787ms` `jsonable_encoder` event-loop stall on `/api/token-usage`.
 5. **Responsive UI Recovery Polling (`frontend/src/components/ServiceRestartDialog.vue`)**:
    - Tightened `recoveryPollIntervalMs` from `1000ms` to `300ms`.
 
 ## Reproducible Isolated Benchmark Command
 
-The isolated benchmark copies `/home/tiger/.claude_hub/storage.sqlite3` into a temporary directory under `/tmp`, strips external Feishu bot credentials so no live Feishu WebSockets are contacted, remaps tab ports, spawns 51 live `tmux` sessions on an isolated `-L` socket, starts `claude_hub.service_launcher` on port `18693`, and drives Chromium via Playwright to click `"Build and restart"` -> wait for `"Service is back online"` -> click `"Reload page"` -> wait for the reloaded Vue app shell:
-
 ```bash
 uv run --project backend python - <<'PY'
-import os, shutil, sqlite3, subprocess, tempfile, time, urllib.request
+import os, shutil, sqlite3, subprocess, tempfile, time, threading, urllib.request
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -69,6 +85,7 @@ worktree = Path.cwd()
 tmp_root = Path(tempfile.mkdtemp(prefix="ch-e2e-browser-bench-"))
 tmux_sock = f"ch-bench-{os.getpid()}"
 port = 18693
+ts = lambda: time.strftime("%H:%M:%S", time.localtime()) + f".{int((time.time() % 1)*1000):03d}"
 try:
     src_conn = sqlite3.connect("file:/home/tiger/.claude_hub/storage.sqlite3?mode=ro", uri=True, timeout=30)
     dst_conn = sqlite3.connect(str(tmp_root / "storage.sqlite3"))
@@ -93,7 +110,9 @@ try:
     env = {**os.environ, "SERVE_FRONTEND": "true"}
     for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
         env.pop(k, None)
-    proc = subprocess.Popen(["uv", "run", "python", "-m", "claude_hub.service_launcher", "--host", "127.0.0.1", "--port", str(port)], cwd=str(worktree / "backend"), env=env)
+    proc = subprocess.Popen(["uv", "run", "python", "-u", "-m", "claude_hub.service_launcher", "--host", "127.0.0.1", "--port", str(port)], cwd=str(worktree / "backend"), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    launcher_lines = []
+    threading.Thread(target=lambda: [launcher_lines.append((ts(), time.perf_counter(), l.rstrip("\n"))) for l in proc.stdout], daemon=True).start()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(300):
         try:
@@ -129,11 +148,11 @@ PY
 ## Verification Evidence
 
 - **Focused Backend & Frontend Unit Tests**:
-  - `uv run --project backend pytest backend/tests/test_service_restart.py backend/tests/test_ttyd_manager.py backend/tests/test_feishu_web_replay.py backend/tests/test_token_usage.py backend/tests/test_workspace_snapshot.py -q` -> **PASSED** (`16 passed` in `test_feishu_web_replay.py`, `9 passed` in `test_token_usage.py`, `25 passed` in `test_service_restart.py`).
+  - `uv run --project backend pytest backend/tests/test_feishu_web_replay.py backend/tests/test_workspace_snapshot.py backend/tests/test_token_usage.py backend/tests/test_service_restart.py backend/tests/test_ttyd_manager.py -q` -> **PASSED** (`17 passed` in `test_feishu_web_replay.py`, `7 passed` in `test_workspace_snapshot.py`, `9 passed` in `test_token_usage.py`, `25 passed` in `test_service_restart.py`).
   - `node --test frontend/tests/buildCache.test.mjs frontend/tests/serviceRestartDialog.test.ts` -> **PASSED** (`2 passed` in `buildCache.test.mjs`).
 - **Browser UI Acceptance Gate**:
   - `uv run --project backend python frontend/tests/browser_service_restart.py http://127.0.0.1:18694 <out_dir> <chromium_bin>` -> **PASSED (`exit=0`, `result: "PASS"`)**.
 - **Full Repository Verification (`NO_COLOR=1 ./scripts/verify.sh all` & `./scripts/verify.sh check-staged`)**:
-  - `NO_COLOR=1 ./scripts/verify.sh all` -> **PASSED (`exit=0`)** across all 9 standard targets (`docs` `2.773s`, `checkout-safety` `0.102s`, `backend-format` `5.468s`, `backend-types` `1.678s`, `backend-tests` `150.133s` [8,105 tests in 8 shards], `frontend-lint` `9.439s`, `frontend-types` `8.013s`, `frontend-tests` `34.522s` [1,612 tests], `frontend-build` `12.510s`).
+  - `NO_COLOR=1 ./scripts/verify.sh all` -> **PASSED (`exit=0`)** across all 9 standard targets (`docs`, `checkout-safety`, `backend-format`, `backend-types`, `backend-tests` [8,107 tests in 8 shards], `frontend-lint`, `frontend-types`, `frontend-tests` [1,612 tests], `frontend-build`).
 - **Internal Identifier Scan (`base..HEAD`)**:
   - Scanned `git diff 7572f558377261a8f1d905d55bb15c5ad60fc419..HEAD` for internal identifiers -> **0 matches**.
