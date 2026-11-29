@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
+from ..models.agent_stream import normalize_provider_usage
 from ..models.schema_domains import token_usage as _tu
 
 _SEM_PROMPT = "Input includes cached prompt tokens; effective total = uncached input + output."
@@ -189,6 +193,7 @@ class _TurnUsageRecord:
         default_factory=dict
     )
     by_model: Dict[str, Tuple[_CountersAccum, _CountersAccum]] = field(default_factory=dict)
+    child_message_ids: Dict[str, Set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -232,7 +237,7 @@ class _ModelBucket:
 
 
 def _sort_models(buckets: Dict[Tuple[str, str], _ModelBucket]) -> List[_tu.ModelTokenUsage]:
-    k = lambda m: (m.usage.total, m.usage.gross_total, m.turns)
+    k = lambda m: (m.usage.gross_total, m.usage.total, m.turns)
     return sorted((b.to_model() for b in buckets.values()), key=k, reverse=True)
 
 
@@ -283,8 +288,13 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
 
     child_accum = _CountersAccum()
     children_by_thread: Dict[str, Tuple[_CountersAccum, Optional[str]]] = {}
+    child_message_ids: Dict[str, Set[str]] = {}
     children_raw = usage_raw.get("children")
+    children_mod: Optional[str] = None
     if isinstance(children_raw, dict):
+        cm_raw = children_raw.get("model")
+        if isinstance(cm_raw, str) and cm_raw.strip():
+            children_mod = cm_raw.strip()
         by_th = children_raw.get("by_thread")
         if isinstance(by_th, dict) and by_th:
             for tid, t_u in by_th.items():
@@ -295,9 +305,14 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
                         tm = t_u.get("model")
                         children_by_thread[tid] = (
                             t_acc,
-                            tm.strip() if isinstance(tm, str) and tm.strip() else None,
+                            tm.strip() if isinstance(tm, str) and tm.strip() else children_mod,
                         )
                         child_accum.add_accum(t_acc)
+                        raw_mids = t_u.get("message_ids")
+                        if isinstance(raw_mids, list):
+                            mset = {str(x) for x in raw_mids if isinstance(x, str) and x}
+                            if mset:
+                                child_message_ids[tid] = mset
         else:
             child_accum.add_dict(children_raw, source=provider)
 
@@ -308,6 +323,10 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
         for _, (c_acc, c_mod) in children_by_thread.items():
             if c_mod or default_model:
                 c_m_bucks.setdefault(str(c_mod or default_model), _CountersAccum()).add_accum(c_acc)
+        if not children_by_thread and child_accum.is_nonzero() and (children_mod or default_model):
+            c_m_bucks.setdefault(str(children_mod or default_model), _CountersAccum()).add_accum(
+                child_accum
+            )
         for m_name, m_u in by_m_raw.items():
             if isinstance(m_name, str) and m_name.strip() and isinstance(m_u, dict):
                 tot_m = _CountersAccum()
@@ -321,16 +340,24 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
     else:
         if main_accum.is_nonzero() and default_model:
             by_model[default_model] = (_sum_acc(main_accum), _CountersAccum())
-        for _, (c_acc, c_mod) in children_by_thread.items():
-            em = c_mod or default_model
-            if em and c_acc.is_nonzero():
-                mp, cp = by_model.get(em, (_CountersAccum(), _CountersAccum()))
-                cp.add_accum(c_acc)
-                by_model[em] = (mp, cp)
+        if children_by_thread:
+            for _, (c_acc, c_mod) in children_by_thread.items():
+                em = c_mod or children_mod or default_model
+                if em and c_acc.is_nonzero():
+                    mp, cp = by_model.get(em, (_CountersAccum(), _CountersAccum()))
+                    cp.add_accum(c_acc)
+                    by_model[em] = (mp, cp)
+        elif child_accum.is_nonzero() and (children_mod or default_model):
+            em = str(children_mod or default_model)
+            mp, cp = by_model.get(em, (_CountersAccum(), _CountersAccum()))
+            cp.add_accum(child_accum)
+            by_model[em] = (mp, cp)
 
     metered = main_accum.is_nonzero() or child_accum.is_nonzero()
     args = (turn_id_str, seq, created_at_str, status, provider, default_model, metered)
-    return _TurnUsageRecord(*args, main_accum, child_accum, children_by_thread, by_model)
+    return _TurnUsageRecord(
+        *args, main_accum, child_accum, children_by_thread, by_model, child_message_ids
+    )
 
 
 def _dedupe_turn_records(records: Iterable[_TurnUsageRecord]) -> List[_TurnUsageRecord]:
@@ -355,10 +382,8 @@ def _session_id_from_stream_name(stream_name: str) -> str:
     return next((fn[: -len(s)] for s in (".events.jsonl", ".jsonl") if fn.endswith(s)), fn)
 
 
-def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    raw = value.strip()
+@lru_cache(maxsize=65536)
+def _parse_iso_dt_cached(raw: str) -> Optional[datetime]:
     if raw.endswith("Z"):
         raw = raw[:-1] + "+00:00"
     try:
@@ -372,9 +397,22 @@ def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
     )
 
 
-def _turn_local_date(turn: _TurnUsageRecord, target_tz: tzinfo) -> Optional[date]:
-    dt = _parse_iso_dt(turn.created_at)
+def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return _parse_iso_dt_cached(value.strip())
+
+
+@lru_cache(maxsize=65536)
+def _iso_to_local_date(raw: str, target_tz: tzinfo) -> Optional[date]:
+    dt = _parse_iso_dt_cached(raw)
     return dt.astimezone(target_tz).date() if dt is not None else None
+
+
+def _turn_local_date(turn: _TurnUsageRecord, target_tz: tzinfo) -> Optional[date]:
+    if not isinstance(turn.created_at, str) or not turn.created_at.strip():
+        return None
+    return _iso_to_local_date(turn.created_at.strip(), target_tz)
 
 
 def _session_backfill_date(
@@ -538,3 +576,402 @@ def build_daily_series_for_range(
     return [
         (day_map[d].to_point() if d in day_map else _DailyBucketAccum(d).to_point()) for d in dates
     ]
+
+
+def _scale_accum(acc: _CountersAccum, ratio: float) -> _CountersAccum:
+    if ratio <= 0:
+        return _CountersAccum()
+    if ratio >= 1.0:
+        return _sum_acc(acc)
+    inp = int(round(acc.input * ratio))
+    cached = min(inp, int(round(acc.cached * ratio)))
+    uncached = max(0, inp - cached)
+    cwrite = int(round(acc.cache_write * ratio))
+    out = int(round(acc.output * ratio))
+    reas = int(round(acc.reasoning * ratio))
+    tot = uncached + out if (inp or out or cached) else int(round(acc.total * ratio))
+    gross = inp + out if (inp or out or cached) else int(round(acc.gross_total * ratio))
+    return _CountersAccum(inp, uncached, cached, cwrite, out, reas, tot, gross)
+
+
+def _distribute_to_turns(
+    turns: List[_TurnUsageRecord],
+    idxs: List[int],
+    delta_acc: _CountersAccum,
+    provider: str,
+    fallback_model: str,
+    *,
+    add_to_existing: bool = False,
+    weights: Optional[List[int]] = None,
+) -> List[_TurnUsageRecord]:
+    new_turns = list(turns)
+    n_t = len(idxs)
+    tot_w = float(sum(weights)) if weights else float(n_t)
+    rem = delta_acc
+    for pos_i, t_idx in enumerate(idxs):
+        ratio = (weights[pos_i] / tot_w) if weights else (1.0 / n_t)
+        part = rem if pos_i == n_t - 1 else _scale_accum(delta_acc, ratio)
+        rem = rem.subtract_accum(part)
+        old_tr = new_turns[t_idx]
+        t_mod = old_tr.model or fallback_model
+        if add_to_existing:
+            new_main = _sum_acc(old_tr.main_usage, part)
+            new_by_m = dict(old_tr.by_model)
+            mp, cp = new_by_m.get(t_mod, (_CountersAccum(), _CountersAccum()))
+            new_by_m[t_mod] = (_sum_acc(mp, part), cp)
+            c_u, c_th, c_mids = (
+                old_tr.child_usage,
+                old_tr.children_by_thread,
+                old_tr.child_message_ids,
+            )
+        else:
+            new_main = part
+            new_by_m = {t_mod: (_sum_acc(part), _CountersAccum())}
+            c_u, c_th, c_mids = _CountersAccum(), {}, {}
+        new_turns[t_idx] = _TurnUsageRecord(
+            turn_id=old_tr.turn_id,
+            sequence=old_tr.sequence,
+            created_at=old_tr.created_at,
+            status=old_tr.status,
+            provider=provider,
+            model=t_mod,
+            metered=True,
+            main_usage=new_main,
+            child_usage=c_u,
+            children_by_thread=c_th,
+            by_model=new_by_m,
+            child_message_ids=c_mids,
+        )
+    return new_turns
+
+
+def _clone_claude_turn(
+    ct: _TurnUsageRecord,
+    *,
+    turn_id: Optional[str] = None,
+    sequence: Optional[int] = None,
+    created_at: Optional[str] = None,
+    status: str = "completed",
+    model: Optional[str] = None,
+) -> _TurnUsageRecord:
+    return _TurnUsageRecord(
+        turn_id=turn_id if turn_id is not None else ct.turn_id,
+        sequence=sequence if sequence is not None else ct.sequence,
+        created_at=created_at if created_at is not None else ct.created_at,
+        status=status,
+        provider="claude",
+        model=model or ct.model,
+        metered=True,
+        main_usage=_sum_acc(ct.main_usage),
+        child_usage=_sum_acc(ct.child_usage),
+        children_by_thread=dict(ct.children_by_thread),
+        by_model={k: (_sum_acc(v[0]), _sum_acc(v[1])) for k, v in ct.by_model.items()},
+        child_message_ids={k: set(v) for k, v in ct.child_message_ids.items()},
+    )
+
+
+def recover_retired_workspace_sessions(
+    session_meta: Dict[str, Dict[str, Any]],
+    ws_states: Dict[str, Dict[str, Any]],
+    streams_by_session: Dict[str, _StreamUsageData],
+    tabs_ws_names: Dict[str, str],
+) -> None:
+    """Register retired workspace worker/reviewer sessions still present in streams or tasks."""
+    task_session_roles: Dict[str, Tuple[str, str, Optional[str]]] = {}
+    for w_key, ws_doc in ws_states.items():
+        raw_tasks = ws_doc.get("tasks")
+        t_list: List[Any] = raw_tasks if isinstance(raw_tasks, list) else []
+        for t in t_list:
+            if not isinstance(t, dict):
+                continue
+            ca = str(t.get("started_at") or t.get("created_at") or "") or None
+            w_sid = t.get("session_id")
+            if isinstance(w_sid, str) and w_sid and w_sid not in session_meta:
+                task_session_roles.setdefault(w_sid, (w_key, "worker", ca))
+            r_sid = t.get("review_session_id")
+            if isinstance(r_sid, str) and r_sid and r_sid not in session_meta:
+                task_session_roles[r_sid] = (w_key, "reviewer", ca)
+
+    for sid, sd in streams_by_session.items():
+        if sid in session_meta or not sd.turns:
+            continue
+        resolved_ws_id: Optional[str] = None
+        parts = sd.stream_name.split("/")
+        if len(parts) >= 4 and parts[0] == "workspaces" and parts[2] == "agent_streams":
+            resolved_ws_id = parts[1]
+        role = "worker"
+        ca = sd.turns[0].created_at
+        if sid in task_session_roles:
+            t_ws, role, t_ca = task_session_roles[sid]
+            resolved_ws_id = resolved_ws_id or t_ws
+            ca = ca or t_ca
+        elif any((tr.turn_id or "").startswith("review:") for tr in sd.turns):
+            role = "reviewer"
+        if not resolved_ws_id:
+            continue
+        ws_doc = ws_states.get(resolved_ws_id, {})
+        ws_name = _resolve_workspace_display_name(resolved_ws_id, ws_doc, tabs_ws_names)
+        prov = next((tr.provider for tr in sd.turns if tr.provider != "unknown"), "unknown")
+        if prov == "terminal":
+            continue
+        mod = next((tr.model for tr in sd.turns if tr.model), None)
+        session_meta[sid] = {
+            "chat_id": sid,
+            "session_id": sid,
+            "title": sid,
+            "provider": prov,
+            "model": mod,
+            "surface": "workspace_session",
+            "role": role,
+            "workspace_id": resolved_ws_id,
+            "workspace_name": ws_name,
+            "archived": True,
+            "parent_chat_id": None,
+            "agent_session_id": None,
+            "created_at": ca,
+        }
+
+
+def _read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
+    res, shift = 0, 0
+    n = len(buf)
+    while pos < n:
+        b = buf[pos]
+        pos += 1
+        res |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return res, pos
+        shift += 7
+    return res, pos
+
+
+def _parse_cursor_root_blob(buf: bytes) -> Tuple[int, List[str]]:
+    pos, n = 0, len(buf)
+    used_tok = 0
+    turn_ids: List[str] = []
+    while pos < n:
+        tag, pos = _read_varint(buf, pos)
+        if tag == 0:
+            break
+        fn, wt = tag >> 3, tag & 0x7
+        if wt == 0:
+            _, pos = _read_varint(buf, pos)
+        elif wt == 1:
+            pos += 8
+        elif wt == 2:
+            length, pos = _read_varint(buf, pos)
+            if fn == 8 and length == 32:
+                turn_ids.append(buf[pos : pos + length].hex())
+            elif fn == 5 and length > 0:
+                spos, send = pos, min(n, pos + length)
+                while spos < send:
+                    stag, spos = _read_varint(buf, spos)
+                    sfn, swt = stag >> 3, stag & 0x7
+                    if swt == 0:
+                        sval, spos = _read_varint(buf, spos)
+                        if sfn == 1:
+                            used_tok = sval
+                            break
+                    elif swt == 2:
+                        slen, spos = _read_varint(buf, spos)
+                        spos += slen
+                    else:
+                        break
+            pos += length
+        elif wt == 5:
+            pos += 4
+        else:
+            break
+    return used_tok, turn_ids
+
+
+def _extract_cursor_root_used_tokens(db_p: Path) -> int:
+    used_tok = 0
+    try:
+        conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=0.5)
+        try:
+            row = conn.execute("SELECT value FROM meta WHERE key='0'").fetchone()
+            if row and row[0]:
+                meta_obj = json.loads(bytes.fromhex(str(row[0])).decode("utf-8"))
+                rid = meta_obj.get("latestRootBlobId")
+                if isinstance(rid, str) and rid:
+                    brow = conn.execute("SELECT data FROM blobs WHERE id=?", (rid,)).fetchone()
+                    if brow and brow[0]:
+                        used_tok, _ = _parse_cursor_root_blob(bytes(brow[0]))
+        finally:
+            conn.close()
+    except Exception:
+        return 0
+    return used_tok
+
+
+_TAB_ID_RE = re.compile(r"CLAUDE_HUB_TAB_ID=([0-9a-fA-F-]{36})")
+_REPORT_SID_RE = re.compile(r"claude-hub session report ([A-Za-z0-9_-]+)")
+_UPDATED_AT_RE = re.compile(r'"updated_at"\s*:\s*([0-9.]+)')
+_CREATED_AT_RE = re.compile(r'"created_at"\s*:\s*([0-9.]+)')
+_MODEL_STR_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
+_MASO_INDEX_HEADER_CACHE: Dict[
+    str, Tuple[int, int, Optional[str], Optional[str], Optional[float], Optional[str]]
+] = {}
+
+
+def _read_maso_index_header(
+    agent_sid: str,
+) -> Tuple[Optional[str], Optional[str], Optional[float], Optional[str]]:
+    idx_p = Path.home() / ".maso" / "sessions" / agent_sid / "index.json"
+    if not idx_p.is_file():
+        return None, None, None, None
+    try:
+        st = idx_p.stat()
+        mtime_ns, sz = st.st_mtime_ns, st.st_size
+    except OSError:
+        return None, None, None, None
+    cache_key = f"{idx_p}:{agent_sid}"
+    cached = _MASO_INDEX_HEADER_CACHE.get(cache_key)
+    if cached is not None and cached[0] == mtime_ns and cached[1] == sz:
+        return cached[2], cached[3], cached[4], cached[5]
+    tid: Optional[str] = None
+    sid: Optional[str] = None
+    ts_val: Optional[float] = st.st_mtime
+    mod: Optional[str] = None
+    try:
+        with idx_p.open("rb") as f:
+            head = f.read(16384).decode("utf-8", errors="replace")
+            m_tab = _TAB_ID_RE.search(head)
+            if m_tab:
+                tid = m_tab.group(1)
+            m_sess = _REPORT_SID_RE.search(head)
+            if m_sess:
+                sid = m_sess.group(1)
+            m_up = _UPDATED_AT_RE.search(head[:256]) or _CREATED_AT_RE.search(head[:256])
+            if m_up:
+                ts_val = float(m_up.group(1))
+            if sz > 196608:
+                f.seek(sz - 196608)
+                tail = f.read(196608).decode("utf-8", errors="replace")
+            else:
+                tail = head
+            matches = _MODEL_STR_RE.findall(tail)
+            if matches:
+                mod = matches[-1]
+    except Exception:
+        pass
+    _MASO_INDEX_HEADER_CACHE[cache_key] = (mtime_ns, sz, tid, sid, ts_val, mod)
+    return tid, sid, ts_val, mod
+
+
+def _parse_codex_jsonl_tail(jf: Path, sz: int) -> Optional[Dict[str, Any]]:
+    last_u: Optional[Dict[str, Any]] = None
+    last_model: Optional[str] = None
+    try:
+        with jf.open("rb") as f:
+            if sz > 262144:
+                f.seek(sz - 262144)
+            tail = f.read().decode("utf-8", errors="replace")
+        for ln in reversed(tail.splitlines()):
+            if '"token_count"' in ln and last_u is None:
+                obj = json.loads(ln)
+                p = obj.get("payload") or {}
+                if isinstance(p, dict) and p.get("type") == "token_count":
+                    last_u = normalize_provider_usage(p, "codex", prefer_cumulative=True)
+            elif '"turn_context"' in ln and last_model is None:
+                obj = json.loads(ln)
+                p = obj.get("payload") or {}
+                if isinstance(p, dict) and isinstance(p.get("model"), str) and p["model"].strip():
+                    last_model = p["model"].strip()
+            if last_u is not None and last_model is not None:
+                break
+    except Exception:
+        return None
+    if last_u is not None and last_model and "model" not in last_u:
+        last_u = {**last_u, "model": last_model}
+    return last_u
+
+
+def _match_unreferenced_maso_sessions(
+    session_meta: Dict[str, Dict[str, Any]],
+    enriched_streams: Dict[str, _StreamUsageData],
+    maso_session_usage: Dict[str, Dict[str, Any]],
+    maso_session_models: Dict[str, str],
+) -> Dict[str, List[Tuple[str, Dict[str, Any], Optional[float], Optional[str]]]]:
+    known_maso_asids: Set[str] = {
+        str(m["agent_session_id"])
+        for m in session_meta.values()
+        if m.get("provider") == "maso"
+        and isinstance(m.get("agent_session_id"), str)
+        and m["agent_session_id"]
+    }
+    chat_id_to_sid: Dict[str, str] = {m["chat_id"]: s for s, m in session_meta.items()}
+    unreferenced_maso = [
+        (asid, u) for asid, u in maso_session_usage.items() if asid not in known_maso_asids
+    ]
+    if not unreferenced_maso:
+        return {}
+    unref_headers: List[
+        Tuple[str, Dict[str, Any], Optional[str], Optional[str], Optional[float], Optional[str]]
+    ] = []
+    for asid, u in unreferenced_maso:
+        tid, r_sid, ts_val, mod = _read_maso_index_header(asid)
+        if ts_val is None and isinstance(u.get("updated_at"), str):
+            dt = _parse_iso_dt(u["updated_at"])
+            if dt is not None:
+                ts_val = dt.timestamp()
+        mod = (
+            maso_session_models.get(asid)
+            or (u.get("model") if isinstance(u.get("model"), str) else None)
+            or mod
+        )
+        unref_headers.append((asid, u, tid, r_sid, ts_val, mod))
+
+    used_unref_asids: Set[str] = set()
+    for sid, meta in session_meta.items():
+        if (
+            meta["provider"] != "maso"
+            or meta.get("agent_session_id")
+            or not meta.get("archived")
+            or meta.get("surface") != "workspace_session"
+        ):
+            continue
+        sd = enriched_streams.get(sid)
+        turns = list(sd.turns) if sd else []
+        if not turns or any(tr.metered for tr in turns):
+            continue
+        last_dt = _parse_iso_dt(turns[-1].created_at)
+        last_ts = last_dt.timestamp() if last_dt else None
+        best_asid: Optional[str] = None
+        best_mod: Optional[str] = None
+        for asid, _u, _tid, r_sid, _ts_val, mod in unref_headers:
+            if asid in used_unref_asids:
+                continue
+            if r_sid == sid:
+                best_asid, best_mod = asid, mod
+                break
+        if best_asid is None and last_ts is not None:
+            cands = [
+                (abs(ts_val - last_ts), asid, mod)
+                for asid, _u, _tid, _rsid, ts_val, mod in unref_headers
+                if asid not in used_unref_asids and ts_val is not None
+            ]
+            if cands:
+                diff_s, cand_asid, cand_mod = min(cands, key=lambda x: x[0])
+                if diff_s < 60.0:
+                    best_asid, best_mod = cand_asid, cand_mod
+        if best_asid is not None:
+            used_unref_asids.add(best_asid)
+            meta["agent_session_id"] = best_asid
+            if best_mod and not meta.get("model"):
+                meta["model"] = best_mod
+
+    rotated_by_sid: Dict[str, List[Tuple[str, Dict[str, Any], Optional[float], Optional[str]]]] = {}
+    for asid, u, tid, r_sid, ts_val, mod in unref_headers:
+        if asid in used_unref_asids:
+            continue
+        target_sid = None
+        if r_sid and r_sid in session_meta:
+            target_sid = r_sid
+        elif tid and tid in chat_id_to_sid:
+            target_sid = chat_id_to_sid[tid]
+        if target_sid:
+            used_unref_asids.add(asid)
+            rotated_by_sid.setdefault(target_sid, []).append((asid, u, ts_val, mod))
+    return rotated_by_sid

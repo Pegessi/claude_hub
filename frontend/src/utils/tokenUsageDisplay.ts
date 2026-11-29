@@ -137,6 +137,16 @@ export function resolveTodayUsage(data: TokenUsageResponse | null | undefined): 
   }
 }
 
+export function resolveGrossTokens(
+  counters: Pick<TokenCounters, 'total'> & Partial<Pick<TokenCounters, 'gross_total' | 'input' | 'output'>>,
+): number {
+  if (typeof counters.gross_total === 'number' && Number.isFinite(counters.gross_total) && counters.gross_total > 0) {
+    return counters.gross_total
+  }
+  const sumInOut = (counters.input ?? 0) + (counters.output ?? 0)
+  return sumInOut > 0 ? sumInOut : (counters.total ?? 0)
+}
+
 export function formatTriggerBadgeText(
   data: TokenUsageResponse | null | undefined,
   state?: { isLoading?: boolean; error?: string | null },
@@ -145,16 +155,18 @@ export function formatTriggerBadgeText(
   if (state?.error && !data) return 'Unavailable'
   if (!data) return 'Inspect'
   const today = resolveTodayUsage(data)
-  return `Today ${formatCompactTokens(today.totals.total)}`
+  return `Today ${formatCompactTokens(resolveGrossTokens(today.totals))}`
 }
 
 export function formatTriggerTooltip(data: TokenUsageResponse | null | undefined): string {
   if (!data) return 'Token usage analytics'
   const today = resolveTodayUsage(data)
   const allTotals = data.windows?.all?.totals ?? data.totals
+  const todayGross = resolveGrossTokens(today.totals)
+  const allGross = resolveGrossTokens(allTotals)
   return [
-    `Today (${today.date || 'local'}): ${formatCompactTokens(today.totals.total)} (${formatExactTokens(today.totals.total)} effective tokens)`,
-    `All-time effective: ${formatCompactTokens(allTotals.total)} (${formatExactTokens(allTotals.total)} tokens)`,
+    `Today (${today.date || 'local'}): ${formatCompactTokens(todayGross)} total (${formatCompactTokens(today.totals.total)} effective)`,
+    `All-time total: ${formatCompactTokens(allGross)} (${formatCompactTokens(allTotals.total)} effective)`,
   ].join(' · ')
 }
 
@@ -307,11 +319,12 @@ export function buildDailyChartGeometry(
   let totalSum = 0
   let peakPoint: DailyTokenUsagePoint | null = null
   for (const pt of series) {
-    const val = Math.max(0, pt.usage?.total ?? 0)
+    const val = Math.max(0, pt.usage ? resolveGrossTokens(pt.usage) : 0)
     totalSum += val
     if (val > maxTotal || peakPoint === null) {
       if (val > maxTotal) maxTotal = val
-      if (peakPoint === null || val > (peakPoint.usage?.total ?? 0)) {
+      const peakVal = peakPoint?.usage ? resolveGrossTokens(peakPoint.usage) : 0
+      if (peakPoint === null || val > peakVal) {
         peakPoint = pt
       }
     }
@@ -323,8 +336,8 @@ export function buildDailyChartGeometry(
   const points: DailyChartCoordinate[] = series.map((pt, index) => {
     const ratioX = series.length === 1 ? 0.5 : index / (series.length - 1)
     const x = Number((padLeft + ratioX * plotWidth).toFixed(1))
-    const val = Math.max(0, pt.usage?.total ?? 0)
-    const mainVal = Math.max(0, pt.main_usage?.total ?? 0)
+    const val = Math.max(0, pt.usage ? resolveGrossTokens(pt.usage) : 0)
+    const mainVal = Math.max(0, pt.main_usage ? resolveGrossTokens(pt.main_usage) : 0)
     const y = Number((baselineY - (val / domainMax) * plotHeight).toFixed(1))
     const mainY = Number((baselineY - (Math.min(val, mainVal) / domainMax) * plotHeight).toFixed(1))
     return {

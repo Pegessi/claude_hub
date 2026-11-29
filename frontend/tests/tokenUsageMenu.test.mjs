@@ -182,22 +182,23 @@ test('top-bar trigger badge displays Today usage with B-unit formatting instead 
   assert.equal(display.formatTriggerBadgeText(null, { isLoading: true }), 'Loading…')
   assert.equal(display.formatTriggerBadgeText(null, { error: 'HTTP 500' }), 'Unavailable')
   assert.equal(display.formatTriggerBadgeText(null), 'Inspect')
-  assert.equal(display.formatTriggerBadgeText(payload), 'Today 1.92B')
-  assert.match(display.formatTriggerTooltip(payload), /Today \(2026-11-29\): 1\.92B/)
-  assert.match(display.formatTriggerTooltip(payload), /All-time effective: 14\.8B/)
+  assert.equal(display.formatTriggerBadgeText(payload), 'Today 4.22B')
+  assert.match(display.formatTriggerTooltip(payload), /Today \(2026-11-29\): 4\.22B total \(1\.92B effective\)/)
+  assert.match(display.formatTriggerTooltip(payload), /All-time total: 32\.6B \(14\.8B effective\)/)
 })
 
 test('buildDailyChartGeometry and resolveRangeWindow support Today, 7d default, 30d, and All', () => {
   const payload = buildMockResponse()
   const win7d = display.resolveRangeWindow(payload, '7d')
   assert.equal(win7d.totals.total, 4_181_300_000)
+  assert.equal(win7d.totals.gross_total, 9_198_860_000)
   const series7d = display.resolveChartSeries(payload, '7d')
   assert.equal(series7d.length, 7)
 
   const geom = display.buildDailyChartGeometry(series7d, { todayDate: '2026-11-29' })
   assert.equal(geom.points.length, 7)
   assert.equal(geom.xTicks.length, 7)
-  assert.equal(geom.maxTotal, 1_916_300_000)
+  assert.equal(geom.maxTotal, 4_215_860_000)
   assert.equal(geom.points[6].isToday, true)
   assert.equal(geom.points[6].label, 'Today')
   assert.match(geom.linePath, /^M /)
@@ -253,14 +254,13 @@ test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend 
         return false
       },
       closest(selector) {
-        if (selector === 'details:not([open])') {
-          let cur = this
-          while (cur) {
-            if (cur.tag === 'details' && !cur.props?.open) return cur
-            cur = cur.parent
-          }
+        if (selector !== 'details:not([open])') return null
+        const walkUp = node => {
+          if (!node) return null
+          if (node.tag === 'details' && !node.props?.open) return node
+          return walkUp(node.parent)
         }
-        return null
+        return walkUp(this)
       },
       querySelector(selector) {
         if (selector === 'summary') {
@@ -358,36 +358,39 @@ test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend 
 
     const badge = walk(root, n => n.props?.['data-testid'] === 'token-usage-trigger-badge')[0]
     assert.ok(badge, 'trigger badge rendered')
-    assert.equal(textOf(badge).trim(), 'Today 1.92B')
+    assert.equal(textOf(badge).trim(), 'Today 4.22B')
 
     // Open modal
     const triggerBtn = walk(root, n => n.props?.class === 'token-usage-summary')[0]
     triggerBtn.props.onClick()
     await flush()
 
-    // Verify 7d is active by default and KPI shows 7d total (4.18B)
+    // Verify 7d is active by default and KPI shows 7d gross total (9.2B) alongside Effective (4.18B)
     const btn7d = walk(root, n => n.props?.['data-range'] === '7d')[0]
     assert.equal(btn7d.props['aria-pressed'], true)
     const kpiTotal = walk(root, n => n.props?.['data-testid'] === 'kpi-effective-total')[0]
-    assert.equal(textOf(kpiTotal).trim(), '4.18B')
+    assert.equal(textOf(kpiTotal).trim(), '9.2B')
 
-    // Verify SVG chart is rendered with 7 daily points
+    // Verify SVG chart is rendered with 7 daily points and provider summary strip is visible
     const svg = walk(root, n => n.props?.['data-testid'] === 'token-usage-trend-svg')[0]
     assert.ok(svg, '7d daily trend SVG chart rendered')
     const dots = walk(svg, n => String(n.props?.class || '').includes('chart-point-dot'))
     assert.equal(dots.length, 7)
+    const provStrip = walk(root, n => n.props?.['data-testid'] === 'token-usage-provider-strip')[0]
+    assert.ok(provStrip, 'provider summary strip rendered')
+    assert.match(textOf(provStrip), /codex/i)
 
-    // Switch to Today range -> KPI updates to 1.92B
+    // Switch to Today range -> KPI updates to 4.22B gross total
     const btnToday = walk(root, n => n.props?.['data-range'] === 'today')[0]
     btnToday.props.onClick()
     await flush()
-    assert.equal(textOf(kpiTotal).trim(), '1.92B')
+    assert.equal(textOf(kpiTotal).trim(), '4.22B')
 
-    // Switch to All range -> KPI updates to 14.8B
+    // Switch to All range -> KPI updates to 32.6B gross total
     const btnAll = walk(root, n => n.props?.['data-range'] === 'all')[0]
     btnAll.props.onClick()
     await flush()
-    assert.equal(textOf(kpiTotal).trim(), '14.8B')
+    assert.equal(textOf(kpiTotal).trim(), '32.6B')
 
     // Verify focus trap includes native <summary> elements in By Chat / By Task
     // so pressing Tab on Filter does NOT prematurely wrap to Refresh
