@@ -1030,6 +1030,39 @@ def test_cross_reviewer_provider_agnostic_family_heterogeneity_and_intra_tier_re
         is True
     )
 
+    cursor_catalog = [
+        StreamModelOption.model_validate(
+            {
+                "id": "gemini-4-argon",
+                "label": "Argon",
+                "supported_reasoning_efforts": [
+                    {"id": "high", "label": "High", "provider_model_id": "gemini-4-argon-high"}
+                ],
+            }
+        ),
+        StreamModelOption.model_validate(
+            {
+                "id": "gemini-4-neon",
+                "label": "Neon",
+                "supported_reasoning_efforts": [
+                    {
+                        "id": "xhigh",
+                        "label": "Extra High",
+                        "provider_model_id": "gemini-4-neon-xhigh",
+                    }
+                ],
+            }
+        ),
+        StreamModelOption.model_validate(
+            {
+                "id": "gemini-4-carbon",
+                "label": "Carbon",
+                "supported_reasoning_efforts": [
+                    {"id": "high", "label": "High", "provider_model_id": "gemini-4-carbon-high"}
+                ],
+            }
+        ),
+    ]
     priority_for_argon = routing.select_cross_reviewer_candidates(
         AgentType.MASO,
         {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
@@ -1046,9 +1079,34 @@ def test_cross_reviewer_provider_agnostic_family_heterogeneity_and_intra_tier_re
             preference("cursor", "gemini-4-neon", "xhigh"),
             preference("cursor", "gemini-4-carbon", "high"),
         ],
+        cursor_models=cursor_catalog,
     )
     assert [(c.provider, c.model) for c in priority_for_argon[:3]] == [
         ("cursor", "gemini-4-neon-xhigh"),
+        ("cursor", "gemini-4-carbon-high"),
+        ("maso", "gpt-6-astra_reasoning_high"),
+    ]
+
+    # When a non-empty Cursor catalog does NOT advertise the requested effort (e.g. high on
+    # a model that only advertises xhigh), select_cross_reviewer_candidates respects the
+    # catalog's negative result and skips that unadvertised variant.
+    rejected_unadvertised = routing.select_cross_reviewer_candidates(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        maso_base_url="http://127.0.0.1:11004",
+        maso_models=[
+            StreamModelOption(id="gemini-4-argon_reasoning_high", label="Argon High"),
+            StreamModelOption(id="gpt-6-astra_reasoning_high", label="Astra High"),
+        ],
+        default_maso_model="gemini-4-argon_reasoning_high",
+        allow_same_model_fallback=False,
+        preferred_candidates=[
+            preference("cursor", "gemini-4-neon", "high"),
+            preference("cursor", "gemini-4-carbon", "high"),
+        ],
+        cursor_models=cursor_catalog,
+    )
+    assert [(c.provider, c.model) for c in rejected_unadvertised[:2]] == [
         ("cursor", "gemini-4-carbon-high"),
         ("maso", "gpt-6-astra_reasoning_high"),
     ]

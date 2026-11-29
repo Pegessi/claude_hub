@@ -984,43 +984,15 @@ def select_cross_reviewer_candidates(
             candidate_env = {"MASO_BASE_URL": maso_base_url}
         else:
             candidate_env = {}
-        raw_pref_candidate = CrossReviewCandidate(
-            preference.provider,
-            preference.model,
-            preference.effort,
-            candidate_env or None,
-        )
-        catalog = cursor_models if preference.provider == "cursor" else model_seq
-        candidate = resolve_candidate_variant(raw_pref_candidate, catalog)
-        if (
-            candidate is None
-            and preference.model
-            and preference.effort
-            and (
-                preference.provider == "cursor" or (preference.provider == "maso" and not model_seq)
-            )
-        ):
-            base = (
-                _MASO_VARIANT_SUFFIX_RE.sub("", preference.model)
-                if preference.provider == "maso"
-                else re.sub(
-                    rf"-(?:{_EFFORT_PATTERN}|extra-high)$",
-                    "",
-                    preference.model,
-                    flags=re.IGNORECASE,
-                )
-            )
-            suffix = (
-                f"_reasoning_{preference.effort}"
-                if preference.provider == "maso"
-                else f"-{preference.effort}"
-            )
-            candidate = CrossReviewCandidate(
+        candidate = resolve_candidate_variant(
+            CrossReviewCandidate(
                 preference.provider,
-                base + suffix,
-                None,
+                preference.model,
+                preference.effort,
                 candidate_env or None,
-            )
+            ),
+            cursor_models if preference.provider == "cursor" else model_seq,
+        )
         if candidate is None:
             continue
         if candidate.provider == "maso" and not candidate.model and default_maso_model:
