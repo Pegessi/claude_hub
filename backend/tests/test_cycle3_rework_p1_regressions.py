@@ -387,6 +387,24 @@ async def test_managed_reviewer_auto_selection_enforces_heterogeneity_reserve_an
         selected.env,
         default_maso_model="model-argon_reasoning_high",
     )
+    assert cross_reviewer.is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.CURSOR,
+        {"CURSOR_MODEL": "gemini-4-neon-xhigh"},
+    )
+    assert cross_reviewer.is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.CURSOR,
+        {"CURSOR_MODEL": "gemini-4-carbon-high"},
+    )
+    assert not cross_reviewer.is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.CURSOR,
+        {"CURSOR_MODEL": "gemini-4-argon-high"},
+    )
     manager.sessions.pop(selected.id, None)
     manager.sessions.pop(below_reserve_codex_idle.id, None)
 

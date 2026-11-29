@@ -34,9 +34,14 @@ from claude_hub.models import (
 from claude_hub.services import cross_reviewer, managed_chat
 from claude_hub.services.agent_stream.maso_http import MasoServiceUnavailable
 from claude_hub.services.cross_reviewer import (
+    are_candidates_distinct_families,
+    canonical_model_family,
     is_heterogeneous_reviewer,
     maso_model_family,
+    resolve_agent_model_family,
     resolve_cross_reviewer_target,
+    resolve_cross_reviewer_targets,
+    select_cross_reviewer_candidates,
 )
 from claude_hub.services.workspace_manager import WorkspaceManager
 
@@ -137,7 +142,7 @@ def test_heterogeneity_matrix() -> None:
         {"MASO_MODEL": "gemini-example_reasoning_medium"},
     )
 
-    # Same provider + same model family -> False
+    # Same normalized model code (including across providers / effort suffixes) -> False
     assert not is_heterogeneous_reviewer(
         AgentType.MASO,
         {"MASO_MODEL": "gemini-example"},
@@ -151,16 +156,65 @@ def test_heterogeneity_matrix() -> None:
         {"MASO_MODEL": "astra-example_reasoning_xhigh"},
     )
     assert not is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.CURSOR,
+        {"CURSOR_MODEL": "gemini-4-argon-high"},
+    )
+    assert not is_heterogeneous_reviewer(
         AgentType.CLAUDE,
-        {"ANTHROPIC_MODEL": "sonnet"},
+        {"ANTHROPIC_MODEL": "claude-opus-4-6"},
         AgentType.CLAUDE,
-        {"ANTHROPIC_MODEL": "opus"},
+        {"ANTHROPIC_MODEL": "claude-opus-4-6-high"},
     )
     assert not is_heterogeneous_reviewer(
         AgentType.CODEX,
         {},
         AgentType.CODEX,
         {},
+    )
+
+    # Distinct normalized model codes (e.g. argon vs neon vs carbon, sonnet vs opus) -> True
+    assert canonical_model_family("gemini-4-argon_reasoning_high") == "gemini-4-argon"
+    assert canonical_model_family("cursor/gemini-4-argon-high") == "gemini-4-argon"
+    assert canonical_model_family("gemini-4-neon-xhigh") == "gemini-4-neon"
+    assert canonical_model_family("gemini-4-carbon-high") == "gemini-4-carbon"
+    assert canonical_model_family("gemini-4-carbon_reasoning_high") == "gemini-4-carbon"
+    assert canonical_model_family("auto") == ""
+    assert canonical_model_family("default") == ""
+    assert resolve_agent_model_family(AgentType.CLAUDE, {}) == "claude"
+    assert resolve_agent_model_family(AgentType.CODEX, {}) == "gpt"
+    assert is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.CURSOR,
+        {"CURSOR_MODEL": "gemini-4-neon-xhigh"},
+    )
+    assert is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.CURSOR,
+        {"CURSOR_MODEL": "gemini-4-carbon-high"},
+    )
+    assert is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-carbon_reasoning_high"},
+    )
+    assert is_heterogeneous_reviewer(
+        AgentType.CLAUDE,
+        {"ANTHROPIC_MODEL": "sonnet"},
+        AgentType.CLAUDE,
+        {"ANTHROPIC_MODEL": "opus"},
+    )
+    assert are_candidates_distinct_families(
+        cross_reviewer.CrossReviewCandidate("maso", model="gemini-4-argon_reasoning_high"),
+        cross_reviewer.CrossReviewCandidate("cursor", model="gemini-4-neon-xhigh"),
+    )
+    assert not are_candidates_distinct_families(
+        cross_reviewer.CrossReviewCandidate("maso", model="gemini-4-argon_reasoning_high"),
+        cross_reviewer.CrossReviewCandidate("cursor", model="gemini-4-argon-high"),
     )
 
 
@@ -307,6 +361,86 @@ async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
     assert pref_target_without_maso is not None
     assert pref_target_without_maso.agent_type == AgentType.CLAUDE
     assert pref_target_without_maso.env == {"ANTHROPIC_MODEL": "opus"}
+
+    # 8. When Worker is maso/gemini-4-argon_reasoning_high, preferred_candidates skips
+    # same-code gemini-4-argon (maso and cursor) and promotes gemini-4-neon (xhigh)
+    # and gemini-4-carbon (high) ahead of built-in gpt-6-astra.
+    argon_worker_prefs = cross_review_settings.SubagentPrioritySettings(
+        preferred_candidates=[
+            SubagentModelPreference(provider="maso", model="gemini-4-argon", effort="high"),
+            SubagentModelPreference(provider="cursor", model="gemini-4-argon", effort="high"),
+            SubagentModelPreference(provider="cursor", model="gemini-4-neon", effort="xhigh"),
+            SubagentModelPreference(provider="cursor", model="gemini-4-carbon", effort="high"),
+        ]
+    )
+    monkeypatch.setattr(cross_review_settings, "read_subagent_settings", lambda: argon_worker_prefs)
+
+    async def argon_astra_probe(_env: dict[str, str]):
+        return (
+            "http://127.0.0.1:11004",
+            [
+                StreamModelOption(
+                    id="gemini-4-argon",
+                    label="gemini-4-argon",
+                    provider_model_id="gemini-4-argon",
+                    supported_reasoning_efforts=[
+                        StreamReasoningEffortOption(
+                            id="high",
+                            label="High",
+                            provider_model_id="gemini-4-argon_reasoning_high",
+                        )
+                    ],
+                ),
+                StreamModelOption(
+                    id="gpt-6-astra",
+                    label="gpt-6-astra",
+                    provider_model_id="gpt-6-astra",
+                    supported_reasoning_efforts=[
+                        StreamReasoningEffortOption(
+                            id="high",
+                            label="High",
+                            provider_model_id="gpt-6-astra_reasoning_high",
+                        )
+                    ],
+                ),
+            ],
+            "gemini-4-argon_reasoning_high",
+        )
+
+    ordered_candidates = select_cross_reviewer_candidates(
+        AgentType.MASO,
+        {
+            "MASO_BASE_URL": "http://127.0.0.1:11004",
+            "MASO_MODEL": "gemini-4-argon_reasoning_high",
+        },
+        maso_base_url="http://127.0.0.1:11004",
+        maso_models=(await argon_astra_probe({}))[1],
+        default_maso_model="gemini-4-argon_reasoning_high",
+        allow_same_model_fallback=False,
+        preferred_candidates=argon_worker_prefs.preferred_candidates,
+    )
+    assert [(c.provider, c.model) for c in ordered_candidates[:3]] == [
+        ("cursor", "gemini-4-neon-xhigh"),
+        ("cursor", "gemini-4-carbon-high"),
+        ("maso", "gpt-6-astra_reasoning_high"),
+    ]
+
+    ordered_targets = await resolve_cross_reviewer_targets(
+        AgentType.MASO,
+        {
+            "MASO_BASE_URL": "http://127.0.0.1:11004",
+            "MASO_MODEL": "gemini-4-argon_reasoning_high",
+        },
+        maso_probe=argon_astra_probe,
+    )
+    assert [
+        (t.agent_type, t.env.get("CURSOR_MODEL") or t.env.get("MASO_MODEL"))
+        for t in ordered_targets[:3]
+    ] == [
+        (AgentType.CURSOR, "gemini-4-neon-xhigh"),
+        (AgentType.CURSOR, "gemini-4-carbon-high"),
+        (AgentType.MASO, "gpt-6-astra_reasoning_high"),
+    ]
 
 
 @pytest.mark.asyncio
