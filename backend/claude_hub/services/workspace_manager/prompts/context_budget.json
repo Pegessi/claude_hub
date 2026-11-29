@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "description": "Explicit UTF-8 byte and character budgets for Claude Hub system prompts, Dot SessionPack/TurnPack, Worker/Reviewer bootstrap & assignment prompts, and CLI runtime guidance.",
+  "budgets": {
+    "dot_session_pack_default_bytes": 5000,
+    "dot_session_pack_max_bytes": 12000,
+    "dot_default_role_bytes": 1200,
+    "dot_turn_rules_bytes": 2600,
+    "dot_tool_guide_bytes": 1150,
+    "dot_brief_template_bytes": 1400,
+    "dot_wake_message_bytes": 1100,
+    "dot_tidy_message_bytes": 550,
+    "dot_morning_patrol_message_bytes": 320,
+    "dot_turn_pack_max_bytes": 5500,
+    "dot_turn_pack_baseline_typical_bytes": 3000,
+    "dot_turn_pack_incremental_unchanged_bytes": 620,
+    "dot_turn_pack_incremental_single_delta_bytes": 900,
+    "dot_turn_pack_min_multi_turn_savings_ratio": 0.65,
+    "worker_bootstrap_prompt_bytes": 2300,
+    "dispatcher_bootstrap_prompt_bytes": 1000,
+    "worker_assignment_reviewed_bytes": 3800,
+    "worker_assignment_subagent_bytes": 4400,
+    "worker_preferences_max_bytes": 1900,
+    "execution_policy_bytes": 1850,
+    "blind_review_rules_bytes": 1300,
+    "reviewer_bootstrap_prompt_bytes": 2750,
+    "blind_review_prompt_typical_bytes": 8600,
+    "cli_hub_runtime_guidance_bytes": 5600,
+    "cli_subagent_runtime_guidance_bytes": 5100,
+    "cli_question_protocol_guidance_bytes": 1400
+  }
+}
