@@ -53,6 +53,8 @@ LOW_SENTINEL=1.1.1.1
 HIGH_SENTINEL=223.5.5.5
 COOLDOWN_SECONDS=30
 ALLOW_ADOPT_PHYSICAL_SPLIT_ROUTES=1
+# Separate opt-in: no extra write timing unless explicitly set to exactly 1.
+DNS_PREVENTIVE_STRIP=0
 IPV6_REPAIR_INTERFACE=
 IPV6_REPAIR_GATEWAY=
 IPV6_REPAIR_IPV4_GATEWAY=
@@ -143,6 +145,9 @@ LAST_IPV6_CONNECTIVITY=$(state_get last_ipv6_connectivity)
 LAST_DNS_REPAIR_AT=$(state_get last_dns_repair_at)
 [ -n "$LAST_DNS_REPAIR_AT" ] || LAST_DNS_REPAIR_AT=never
 DNS_REPAIR_COUNT=$(as_uint "$(state_get dns_repair_count)")
+DNS_PREVENTIVE_COUNT=$(as_uint "$(state_get dns_preventive_count)")
+LAST_DNS_PREVENTIVE_AT=$(state_get last_dns_preventive_at)
+[ -n "$LAST_DNS_PREVENTIVE_AT" ] || LAST_DNS_PREVENTIVE_AT=never
 IPV6_REPAIR_COUNT=$(as_uint "$(state_get ipv6_repair_count)")
 LAST_IPV6_REPAIR_AT=$(state_get last_ipv6_repair_at)
 [ -n "$LAST_IPV6_REPAIR_AT" ] || LAST_IPV6_REPAIR_AT=never
@@ -174,6 +179,7 @@ IPV6_CONNECTIVITY=not_checked
 REPAIRED=none
 DNS_STATUS=not_checked
 DNS_DEFAULT_STATE=not_checked
+DNS_TRIGGER=not_checked
 DNS_ACTION_START=none
 DNS_ACTION_END=none
 DNS_ACTION_OUTCOME=none
@@ -495,7 +501,7 @@ EOF
     esac
   fi
   DNS_ACTION_END=$(monotonic_now)
-  log_notice "dns_strip dispatch_mono=$DNS_ACTION_START result_mono=$DNS_ACTION_END outcome=$DNS_ACTION_OUTCOME"
+  log_notice "dns_strip trigger=$DNS_TRIGGER dispatch_mono=$DNS_ACTION_START result_mono=$DNS_ACTION_END outcome=$DNS_ACTION_OUTCOME"
   check_probes
   case "$DNS_ACTION_OUTCOME" in stripped|republished_or_unchanged) return 0 ;; esac
   DNS_STATUS=refused_postwrite_change
@@ -504,13 +510,19 @@ EOF
 
 ensure_dns() {
   DNS_CYCLE_PHYSICAL="$PHYSICAL_INTERFACE|$PHYSICAL_GATEWAY|$PHYSICAL_ADDRESS"
+  DNS_TRIGGER=reactive
   if dns_primary_has_nameserver; then
     DNS_STATUS=default_present
-    return 0
+    [ "$DNS_PREVENTIVE_STRIP" = 1 ] || return 0
+    DNS_TRIGGER=preventive
   fi
   check_probes
   DNS_AUTH_DEFAULT=$DNS_DEFAULT_STATE
   if ! zt_bad_keys_present; then
+    if [ "$DNS_AUTH_DEFAULT" = present ]; then
+      DNS_STATUS=default_present_no_expected_bad_keys
+      return 0
+    fi
     DNS_STATUS=broken_no_expected_bad_keys
     return 1
   fi
@@ -538,9 +550,16 @@ ensure_dns() {
   fi
   check_probes
   if dns_primary_has_nameserver && [ "$DNS_ACTION_OUTCOME" = stripped ]; then
-    DNS_STATUS=repaired_stripped
-    DNS_REPAIR_COUNT=$((DNS_REPAIR_COUNT + 1))
-    LAST_DNS_REPAIR_AT=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+    if [ "$DNS_TRIGGER" = preventive ]; then
+      # Count completed preventive key strips, not avoided outages.
+      DNS_STATUS=proactive_stripped
+      DNS_PREVENTIVE_COUNT=$((DNS_PREVENTIVE_COUNT + 1))
+      LAST_DNS_PREVENTIVE_AT=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+    else
+      DNS_STATUS=repaired_stripped
+      DNS_REPAIR_COUNT=$((DNS_REPAIR_COUNT + 1))
+      LAST_DNS_REPAIR_AT=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)
+    fi
     return 0
   fi
   DNS_STATUS=strip_failed_or_republished
@@ -687,6 +706,10 @@ write_state() {
     echo "owned_gateway=$OWNED_GATEWAY"
     echo "dns_status=$DNS_STATUS"
     echo "dns_default_state=$DNS_DEFAULT_STATE"
+    echo "dns_trigger=$DNS_TRIGGER"
+    echo "dns_preventive_strip=$DNS_PREVENTIVE_STRIP"
+    echo "dns_preventive_count=$DNS_PREVENTIVE_COUNT"
+    echo "last_dns_preventive_at=$LAST_DNS_PREVENTIVE_AT"
     echo "dns_action_dispatch_mono=$DNS_ACTION_START"
     echo "dns_action_result_mono=$DNS_ACTION_END"
     echo "dns_action_outcome=$DNS_ACTION_OUTCOME"
@@ -786,10 +809,14 @@ if [ "$low_good" -eq 1 ] && [ "$high_good" -eq 1 ]; then
   check_probes
   ensure_dns || true
   check_probes
-  if [ "$DNS_STATUS" = "repaired_stripped" ]; then
+  if [ "$DNS_STATUS" = repaired_stripped ] || [ "$DNS_STATUS" = proactive_stripped ]; then
     record_dns_acceptance
     check_probes
     REPAIRED="dns_${DNS_STATUS}"
+    if [ "$DNS_TRIGGER" = preventive ]; then
+      log_notice "DNS preventive key strip $CONNECTIVITY"
+      finish stripped_preventive_dns
+    fi
     log_notice "DNS heal via key strip $CONNECTIVITY"
     finish repaired_dns_stripped
   fi

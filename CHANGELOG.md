@@ -7,6 +7,11 @@
 
 ## Released
 
+### feat(ops): expose separate opt-in preventive DNS key stripping
+
+- Keep preventive timing disabled by default and reuse the same strict DNS write gates when explicitly enabled.
+- Separate preventive action counters/logs from reactive recovery; republication is not counted as an avoided outage. Operational deployment remains separately authorized.
+
 ### fix(ops): distinguish default DNS and revalidate service repairs
 
 - Classify default, domain, scoped and service-specific resolvers separately and refuse unknown output.

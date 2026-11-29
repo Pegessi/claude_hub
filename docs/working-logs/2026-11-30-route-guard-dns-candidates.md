@@ -65,3 +65,40 @@ live baseline failed both primary regression cases as expected. Independent
 implementation review passed 22 focused full-script cases plus one namespace
 case, with the source hash unchanged. This proves isolated candidate behavior,
 not historical attribution, deployment or continued live health.
+
+## Candidate B: separate preventive opt-in
+
+`DNS_PREVENTIVE_STRIP` defaults to `0` before root configuration is read; only
+exactly `1` enables the additional timing. With default DNS present, expected
+bad fields may then enter A's same write core. Missing DNS remains reactive.
+Observe never writes. Separate `dns_preventive_count`, trigger/status and action
+logs count completed key strips, not avoided outages or successful healing.
+Immediate republication is refused as success; it is not counted as mitigation.
+
+The measurable offline hypothesis is narrow: for an already observed bad
+service with default DNS still present, A leaves two fields while B removes them
+once, preserving address/interface and remaining idempotent on the next cycle.
+A future approved trial would measure primary takeovers per comparable service
+republication and total DNS-empty seconds. The seven selected historical
+windows total 46.486 seconds, with maximum 9.376 seconds; selected windows are
+not an estimated global failure rate or a promised reduction.
+
+B cannot prevent a takeover that happens in the same publication callback,
+before its next interval, or in an undetected last-hop/ABA race. It increases
+service notifications and read-modify-write competition. Keep it off unless the
+additional design decision is approved separately; candidate A alone is the
+narrower deliverable. Neither candidate is deployed in this task cycle.
+
+Candidate B source SHA-256:
+`3bc6cc2366fa377aa6ef1c6f476edda460e9da1c6def7bbb5bffc5cda2863f5e`.
+The final combined suite passed all 60 cases in 227.468 seconds. Independent B
+review passed its 10 cases plus environment/config opt-in refusal checks. Two
+archived real macOS DNS outputs also passed parser-format checks; this is stored
+format evidence, not present or continuous live DNS acceptance.
+
+`verify.sh all` ran: docs/checkout-safety passed; seven application targets could
+not run because this worktree lacks backend/frontend dependencies (and has tool
+version warnings). This is not an application-suite pass. Deployment/rollback
+command blocks are concrete but only syntax-checked, not executed. The live
+source/config/plist remain the baseline; natural-cycle and benefit validation
+are future approval-gated work.

@@ -84,6 +84,7 @@ elif name == 'route':
 elif name == 'scutil':
     if args==['--dns']:
         d['dns_reads']=d.get('dns_reads',0)+1
+        if d['dns_reads']==d.get('change_dns_on_read'): d.update(d.get('dns_read_change',{}))
         if d['dns_reads']==d.get('recover_dns_on_read'):
             d['dns_bad']=False;d.pop('dns_shape',None)
         save()
@@ -337,7 +338,106 @@ class GuardFixture(unittest.TestCase):
         self.assertNotIn("Setup", content)
         self.assertEqual(self.data.get("service_address", "10.170.51.30"), "10.170.51.30")
         logs = (self.root / "logs.jsonl").read_text()
-        self.assertIn("dns_strip dispatch_mono=", logs)
+        self.assertIn("dispatch_mono=", logs)
+
+    def enable_prevention(self, mode="repair"):
+        (self.root / "config").write_text("MODE=" + mode + "\nDNS_PREVENTIVE_STRIP=1\n")
+
+    def test_prevention_is_disabled_by_default_and_invalid_values(self):
+        self.assertEqual(self.run_guard()["dns_status"], "default_present")
+        self.assertEqual(self.writes(), [])
+        for value in ["2", "yes"]:
+            (self.root / "config").write_text("MODE=repair\nDNS_PREVENTIVE_STRIP=" + value + "\n")
+            self.assertEqual(self.run_guard()["dns_status"], "default_present")
+            self.assertEqual(self.writes(), [])
+
+    def test_opt_in_strips_bad_keys_with_default_present_then_is_idempotent(self):
+        self.enable_prevention()
+        state = self.run_guard()
+        self.assertEqual(state["decision"], "stripped_preventive_dns")
+        self.assertEqual(state["dns_trigger"], "preventive")
+        self.assertEqual(state["dns_action_outcome"], "stripped")
+        self.assertEqual(state["dns_preventive_count"], "1")
+        self.assertEqual(state["dns_repair_count"], "0")
+        self.assertEqual(state["last_dns_repair_at"], "never")
+        self.assertEqual(len(self.writes()), 1)
+        self.assertTrue(self.data["zt_clean"])
+        self.assertEqual(self.data.get("service_address", "10.170.51.30"), "10.170.51.30")
+        state = self.run_guard()
+        self.assertEqual(state["dns_preventive_count"], "1")
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_opt_in_missing_dns_remains_reactive_and_separately_counted(self):
+        self.enable_prevention()
+        state = self.run_guard(dns_bad=True)
+        self.assertEqual(state["decision"], "repaired_dns_stripped")
+        self.assertEqual(state["dns_trigger"], "reactive")
+        self.assertEqual(state["dns_preventive_count"], "0")
+        self.assertEqual(state["dns_repair_count"], "1")
+
+    def test_opt_in_still_requires_expected_service_and_all_route_gates(self):
+        cases = [{"service_absent": True}, {"service_iface": "feth777"},
+                 {"service_router": "192.0.2.1"}, {"service_server": "192.0.2.1"},
+                 {"service_truncated": True}, {"zt_iface": "en1"},
+                 {"zt_mask": "255.255.0.0"}, {"vpn": True}, {"vpn_specific": True},
+                 {"unknown_default": True}, {"foreign_physical_specific": True},
+                 {"two_physical": True}, {"low_missing": True}, {"unknown_ifa": True}]
+        self.enable_prevention()
+        for change in cases:
+            with self.subTest(change=change):
+                self.data = {}
+                (self.root / "writes.jsonl").write_text("")
+                (self.root / "state/state").write_text("owned_routes=1\nowned_interface=en1\nowned_gateway=192.168.1.1\n")
+                self.run_guard(**change)
+                self.assertEqual(self.writes(), [])
+
+    def test_opt_in_requires_prior_ownership_and_allow_default_false(self):
+        self.enable_prevention()
+        (self.root / "state/state").write_text("owned_routes=0\n")
+        self.assertEqual(self.run_guard()["dns_status"], "refused_safety")
+        self.assertEqual(self.writes(), [])
+        (self.root / "zt.conf").write_text("allowDefault=1\n")
+        self.assertEqual(self.run_guard()["decision"], "precondition_allow_default_not_false")
+        self.assertEqual(self.writes(), [])
+
+    def test_opt_in_observe_has_no_network_write(self):
+        self.enable_prevention(mode="observe")
+        self.assertEqual(self.run_guard()["dns_status"], "would_strip")
+        self.assertEqual(self.writes(), [])
+
+    def test_opt_in_visible_service_and_physical_changes_refuse_dispatch(self):
+        self.enable_prevention()
+        for change in [
+            {"change_on_service_read": 3, "service_read_change": {"service_address": "10.170.51.31"}},
+            {"change_on_service_read": 2, "service_read_change": {"address": "192.168.1.12", "low_ifa": "192.168.1.12", "high_ifa": "192.168.1.12"}},
+            {"change_dns_on_read": 2, "dns_read_change": {"dns_bad": True}},
+        ]:
+            with self.subTest(change=change):
+                self.data = {}
+                (self.root / "writes.jsonl").write_text("")
+                self.run_guard(**change)
+                self.assertEqual(self.writes(), [])
+
+    def test_opt_in_republication_is_not_counted_as_avoided_outage(self):
+        self.enable_prevention()
+        state = self.run_guard(republish=True)
+        self.assertEqual(state["dns_action_outcome"], "republished_or_unchanged")
+        self.assertEqual(state["dns_status"], "strip_failed_or_republished")
+        self.assertEqual(state["dns_preventive_count"], "0")
+        self.assertEqual(len(self.writes()), 1)
+
+    def test_opt_in_timeout_and_next_cycle(self):
+        self.enable_prevention()
+        self.assertEqual(self.run_guard(hang_on_service_read=3)["decision"], "probe_failed")
+        self.assertEqual(self.writes(), [])
+        self.assertEqual(self.run_guard(hang_on_service_read=None)["decision"], "stripped_preventive_dns")
+
+    def test_opt_in_preserves_existing_owned_ifa_repair_path(self):
+        self.enable_prevention()
+        state = self.run_guard(low_ifa="192.168.1.9")
+        self.assertEqual(state["decision"], "repaired_low")
+        self.assertEqual([x[0] for x in self.writes()], ["route"])
+        self.assertEqual(state["zt_route_interface"], "feth1924")
 
     def test_owned_stale_ifa_same_gateway_interface_and_idempotence(self):
         state = self.run_guard(low_ifa="192.168.1.9", high_ifa="192.168.1.9")
