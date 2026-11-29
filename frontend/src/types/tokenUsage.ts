@@ -1,4 +1,5 @@
 export type TokenUsageCoverageState = 'complete' | 'partial' | 'unavailable' | 'no_turns'
+export type TokenUsageTimeRange = 'today' | '7d' | '30d' | 'all'
 
 export interface TokenCounters {
   input: number
@@ -99,8 +100,26 @@ export interface ProviderCoverageSummary {
   usage: TokenCounters
 }
 
-export interface TokenUsageResponse {
-  as_of: string
+export interface DailyTokenUsagePoint {
+  date: string
+  label: string
+  turns: number
+  metered_turns: number
+  unmetered_turns: number
+  chats: number
+  tasks: number
+  models: number
+  top_model?: string | null
+  usage: TokenCounters
+  main_usage: TokenCounters
+  child_usage: TokenCounters
+  by_model?: ModelTokenUsage[]
+}
+
+export interface TokenUsageWindowSnapshot {
+  time_range: TokenUsageTimeRange
+  start_date?: string | null
+  end_date?: string | null
   totals: TokenCounters
   main_totals: TokenCounters
   child_totals: TokenCounters
@@ -115,6 +134,35 @@ export interface TokenUsageResponse {
   by_chat: ChatTokenUsageSummary[]
   by_task: TaskTokenUsageSummary[]
   child_agents: ChildAgentUsageItem[]
+  daily_series: DailyTokenUsagePoint[]
+}
+
+export interface TokenUsageResponse {
+  as_of: string
+  time_range?: TokenUsageTimeRange
+  timezone?: string
+  today_date?: string
+  today_totals?: TokenCounters
+  today_main_totals?: TokenCounters
+  today_child_totals?: TokenCounters
+  today_turns?: number
+  today_models?: number
+  totals: TokenCounters
+  main_totals: TokenCounters
+  child_totals: TokenCounters
+  total_chats: number
+  total_tasks: number
+  total_turns: number
+  metered_turns: number
+  unmetered_turns: number
+  coverage: TokenUsageCoverageState
+  by_provider: ProviderCoverageSummary[]
+  by_model: ModelTokenUsage[]
+  by_chat: ChatTokenUsageSummary[]
+  by_task: TaskTokenUsageSummary[]
+  child_agents: ChildAgentUsageItem[]
+  daily_series?: DailyTokenUsagePoint[]
+  windows?: Record<string, TokenUsageWindowSnapshot>
 }
 
 /** Normalized per-turn usage attached to ``TimelineTurn.usage`` in the Chat timeline. */

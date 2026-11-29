@@ -25,7 +25,8 @@ Users need practical token-usage visibility inside Claude Hub across Chats, Work
      - `by_chat` unions parent->child links from both `subagents.json` and `tabs.json` (`parent_tab_id`), preserves 0-direct-turn parent chats that have nonzero attached children, and emits orphan child sessions whose parent chat was deleted so `sum(c.usage.total for c in by_chat) == totals.total` when unfiltered.
    - Reports explicit coverage states (`complete`, `partial`, `unavailable`, `no_turns`) so unmetered turns (such as Cursor ACP turns without token counters) are visibly flagged rather than fabricated as zero.
 
-3. **Compact Hub UI**:
-   - `TokenUsageMenu.vue` in `AppExtensionActions.vue`: compact summary button and modal dialog with `By Chat`, `By Task`, `By Model`, and `Child Agents` tabs plus provider coverage semantics.
+3. **Compact Hub UI & Daily Trend Analytics**:
+   - `TokenUsageMenu.vue` in `AppExtensionActions.vue`: compact top-bar menu trigger badge displaying Today's token usage (`Today 1.92B`) with `formatCompactTokens` `'B'` unit formatting above `1e9`, plus a responsive analytics modal / 390px mobile bottom sheet featuring a `Today` / `7d` (default) / `30d` / `All` segmented time-range selector, an interactive SVG 7-day daily trend line/area chart with day-level inspection, scannable KPI cards, and range-filtered `By Chat`, `By Task`, `By Model`, and `Child Agents` breakdowns with proportional usage share bars.
+   - `services/token_usage.py` & `services/token_usage_helpers.py`: timezone-aware (`Asia/Shanghai` / client timezone) daily bucketed time-series (`daily_series`) and window snapshots (`windows["today" | "7d" | "30d" | "all"]`) where each session's MASO session-level backfill delta is computed once against all recorded turns and attributed to its session date without leaking across time windows.
    - `ChatTurn.vue` & timeline reducer: per-turn usage pill with detailed hover tooltip on completed Chat turns.
    - `TaskOverview.vue`: collapsible Token Usage breakdown card inside the Workspace Task detail view.

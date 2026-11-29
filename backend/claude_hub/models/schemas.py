@@ -173,12 +173,15 @@ from claude_hub.models.schema_domains.terminal import (
 from claude_hub.models.schema_domains.token_usage import (
     ChatTokenUsageSummary,
     ChildAgentUsageItem,
+    DailyTokenUsagePoint,
     ModelTokenUsage,
     ProviderCoverageSummary,
     TaskTokenUsageSummary,
     TokenCounters,
     TokenUsageCoverageState,
     TokenUsageResponse,
+    TokenUsageTimeRange,
+    TokenUsageWindowSnapshot,
 )
 from claude_hub.models.schema_domains.workspaces import (
     Workspace,

@@ -7,6 +7,12 @@
 
 ## Released
 
+### feat(usage): upgrade Token Usage dashboard with Today B-unit badge, 7d daily trend chart, time-range filtering, and 390px mobile sheet
+
+- Add `formatCompactTokens` (`>= 1e9` formatted with `'B'` units such as `1.2B` / `1.92B`) in `frontend/src/utils/tokenUsageDisplay.ts`, and update the top-bar `TokenUsageMenu` trigger badge to display Today's effective token usage (`Today <count>`) in the resolved local/`Asia/Shanghai` day boundary.
+- Extend `GET /api/token-usage` and `services/token_usage.py` (with helper module `services/token_usage_helpers.py`) with timezone-aware daily bucketed time-series (`daily_series`), pre-aggregated and queryable time-range windows (`today`, `7d`, `30d`, `all`), `today_totals`, and non-leaking session-level MASO backfill windowing.
+- Redesign `TokenUsageMenu.vue` with a segmented time-range switcher defaulting to `7d`, an interactive SVG daily line/area trend chart with main-agent comparison and day-level callout inspection, range-reactive KPI cards and breakdown tabs (`By Chat`, `By Task`, `By Model`, `Child Agents`) with proportional share bars, and a zero-overflow 390px mobile bottom-sheet layout.
+
 ### feat(dot,models): unify two-tier model priority, HubEventStream, on-demand preferences, and frontend model selector
 
 - Extend `SubagentPrioritySettings` with two-tier priority queues (`preferred_candidates` for Primary work and `lightweight_candidates` for Lightweight triage/scouting/reaping), configurable `quota_reserve_percent` (default `15%` automatic reserve guard), advertised model-variant/suffix effort resolution (`maso`, `cursor`), and `GET /api/models/catalog` + enriched `/api/subagents/settings` payloads; route `agent run`, `dot delegate`, auto-routed Workspace tasks, Cross-Review heterogeneous family selection, Feishu realtime agent, demand patrol/digest, Dot scouting Stages 1 & 2, and feedback reaper through one unified priority resolver.
