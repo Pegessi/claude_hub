@@ -239,7 +239,7 @@ class _StateMixin(_WorkspaceManagerBase):
             try:
                 if f"Source SHA-256: {state_hash}" in snap_file.read_text(encoding="utf-8"):
                     continue
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 pass
             ws_tasks = {
                 item.id: item for item in self.tasks.values() if item.workspace_id == workspace_id
