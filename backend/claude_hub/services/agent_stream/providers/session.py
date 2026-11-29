@@ -461,22 +461,25 @@ class SessionCore(ABC):
         Called while the caller (or this method) holds ``_send_lock`` and a turn
         is already in flight. Returns ``True`` when the provider accepted the
         steering input in place (keeping the current turn guard active), or
-        ``False`` when native steering is unavailable or failed so the caller
+        ``False`` when native steering is unavailable or rejected so the caller
         can smoothly fall back to ``cancel_active_turn`` + ``send_message``.
+        When the steering request already crossed the transport write boundary
+        and its ACK is uncertain, re-raises with ``_submission_delivery_uncertain``
+        so the caller retains the active turn without re-sending the prompt.
         """
         if not self.supports_active_steering or not self._turn_in_flight:
             return False
         self._submission_delivery_uncertain = False
         self._submission_outcome_uncertain = False
+        self.check_delivery_admission()
+        if images:
+            self._stage_images(images)
         try:
-            self.check_delivery_admission()
-            if images:
-                self._stage_images(images)
-            try:
-                prompt, seed_included = await self._with_first_turn_prefixes(text)
-            except asyncio.CancelledError:
-                self._clear_staged_images()
-                raise
+            prompt, seed_included = await self._with_first_turn_prefixes(text)
+        except BaseException:
+            self._clear_staged_images()
+            raise
+        try:
             steered = await self._steer_text(prompt)
             if not steered:
                 self._clear_staged_images()
@@ -486,9 +489,20 @@ class SessionCore(ABC):
                 await self._mark_seed_delivered()
             return True
         except asyncio.CancelledError:
-            self._clear_staged_images()
+            if not (
+                self._delivery_uncertain
+                or self._submission_delivery_uncertain
+                or self._submission_outcome_uncertain
+            ):
+                self._clear_staged_images()
             raise
         except Exception:
+            if (
+                self._delivery_uncertain
+                or self._submission_delivery_uncertain
+                or self._submission_outcome_uncertain
+            ):
+                raise
             self._clear_staged_images()
             return False
 
