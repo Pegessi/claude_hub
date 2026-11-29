@@ -446,6 +446,7 @@ class InputMixin(SessionState):
                         turn_id=superseded_turn_id,
                         run_epoch=superseded_epoch,
                         status="cancelled",
+                        extra_payload={"steered": True},
                     )
                     self._notify_post_persist(superseded_completed)
                 except Exception:

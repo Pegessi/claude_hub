@@ -7541,6 +7541,11 @@ async def test_tailer_native_steering_migrates_mid_stream_text_and_tool_state(
             tool_done = await asyncio.wait_for(queue.get(), timeout=1.0)
             assert tool_done.type == AgentStreamEventType.TOOL_CALL_COMPLETED
             assert tool_done.call_id == "tool-keep-1"
+            # Persistent tool event attribution is preserved on the turn/epoch
+            # that started the tool call so turn-scoped reducers merge start
+            # and completion into one record.
+            assert tool_done.turn_id == "turn-1"
+            assert tool_done.run_epoch == tool_start.run_epoch
             assert "tool-keep-1" not in tailer._active_tool_call_ids
 
             done_2 = await asyncio.wait_for(queue.get(), timeout=1.0)
@@ -7548,6 +7553,33 @@ async def test_tailer_native_steering_migrates_mid_stream_text_and_tool_state(
             assert done_2.turn_id == "turn-2"
             assert done_2.payload["status"] == "completed"
             assert done_2.payload["assistant_text"] == " world"
+
+            # Replay the persisted store through a turn-scoped tool reducer:
+            # tool-keep-1 must resolve to a single complete record with name,
+            # args, result, and completed status (never split into a result-less
+            # card on turn-1 and a name/args-less card on turn-2).
+            persisted_page = await store.read_since(0, 100, compact=False)
+            tool_records_by_turn: Dict[tuple[Optional[str], str], Dict[str, Any]] = {}
+            for ev in persisted_page.events:
+                if ev.type == AgentStreamEventType.TOOL_CALL_STARTED and ev.call_id:
+                    key = (ev.turn_id, ev.call_id)
+                    rec = tool_records_by_turn.setdefault(key, {})
+                    rec["name"] = ev.payload.get("name")
+                    rec["args"] = ev.payload.get("args")
+                    rec["status"] = "running"
+                elif ev.type == AgentStreamEventType.TOOL_CALL_COMPLETED and ev.call_id:
+                    key = (ev.turn_id, ev.call_id)
+                    rec = tool_records_by_turn.setdefault(key, {})
+                    rec["status"] = ev.payload.get("status")
+                    rec["result"] = ev.payload.get("result")
+            assert list(tool_records_by_turn.keys()) == [("turn-1", "tool-keep-1")]
+            merged_tool = tool_records_by_turn[("turn-1", "tool-keep-1")]
+            assert merged_tool == {
+                "name": "Bash",
+                "args": {"command": "pytest"},
+                "status": "completed",
+                "result": "1 passed",
+            }
         finally:
             await tailer.stop()
 
@@ -7779,3 +7811,66 @@ async def test_tailer_steer_fallback_clears_stale_tool_and_approval_wait_state(
         assert tailer._waiting_for_external_activity() is False
     finally:
         await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_idle_reap_serialized_with_concurrent_send_message(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """When ``reap_idle_process_if_expired`` races a concurrent ``send_message``
+    at the TTL boundary, ``_send_lock`` serializes them so ``send_message``
+    never writes to the dying ``proc_1`` stdin while ``_terminate_process`` is
+    awaiting reader cancellation."""
+    native = ClaudeNativeSession(_session(AgentType.CLAUDE))
+    native.idle_process_ttl_s = 0.01
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc_1 = _FakeProcess(stdout_lines=[])
+    proc_2 = _FakeProcess(stdout_lines=[])
+    spawn_calls: list[list[str]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        spawn_calls.append(list(args))
+        return proc_1 if len(spawn_calls) == 1 else proc_2
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        try:
+            await native.send_message("turn 1", [])
+            init_rec = {"type": "system", "subtype": "init", "session_id": "conv-reap-race"}
+            proc_1.stdout.push(json.dumps(init_rec).encode() + b"\n")
+            rec = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert rec is not None
+            native.maybe_capture_conversation_id(rec)
+            # Cancel background timer so we can deterministically race reap + send.
+            native.acknowledge_turn_complete()
+            native._cancel_idle_reap_timer()
+            native._idle_since = time.monotonic() - 1.0
+
+            reap_entered_terminate = asyncio.Event()
+            orig_terminate = native._terminate_process
+
+            async def slow_terminate() -> None:
+                reap_entered_terminate.set()
+                await asyncio.sleep(0.03)
+                await orig_terminate()
+
+            monkeypatch.setattr(native, "_terminate_process", slow_terminate)
+
+            reap_task = asyncio.create_task(
+                native.reap_idle_process_if_expired(now=time.monotonic())
+            )
+            await asyncio.wait_for(reap_entered_terminate.wait(), timeout=1.0)
+
+            # Start send_message while reap is mid-termination: send_message must
+            # wait on _send_lock and then spawn proc_2 rather than writing to proc_1.
+            send_task = asyncio.create_task(native.send_message("turn 2 concurrent", []))
+            reaped = await asyncio.wait_for(reap_task, timeout=1.0)
+            await asyncio.wait_for(send_task, timeout=1.0)
+
+            assert reaped is True
+            assert len(spawn_calls) == 2
+            assert len(proc_1.stdin.written) == 1
+            assert len(proc_2.stdin.written) == 1
+            assert native._process is proc_2
+            assert native.turn_in_flight is True
+        finally:
+            await native.stop()

@@ -77,6 +77,7 @@ class ClaudeSession(ProcessSession):
         self._launch_fingerprint: Optional[Tuple[Any, ...]] = None
         self._idle_since: Optional[float] = None
         self._idle_reap_task: Optional[asyncio.Task[None]] = None
+        self._idle_reaping: bool = False
         self._persistent_eof_seen: bool = False
         self._persistent_stream_initialized: bool = False
         self._active_stdin_payload: Optional[str] = None
@@ -152,6 +153,8 @@ class ClaudeSession(ProcessSession):
         )
 
     def _persistent_process_Reusable(self, provider_env: Optional[Dict[str, str]] = None) -> bool:
+        if self._idle_reaping:
+            return False
         if not (self._conversation_id_verified or self._persistent_stream_initialized):
             return False
         proc = self._process
@@ -206,22 +209,32 @@ class ClaudeSession(ProcessSession):
     async def reap_idle_process_if_expired(self, *, now: Optional[float] = None) -> bool:
         """Release the persistent Claude process if it has been idle past TTL.
 
-        Does NOT fail the session or clear ``_conversation_id``: the next turn
-        seamlessly respawns ``claude`` with ``--resume <conversation_id>``.
+        Serialized under ``_send_lock`` so an idle reap can never tear down a
+        warm process while a concurrent ``send_message`` is inspecting or
+        writing to its ``stdin``. Does NOT fail the session or clear
+        ``_conversation_id``: the next turn seamlessly respawns ``claude``
+        with ``--resume <conversation_id>``.
         """
-        if self._turn_in_flight or self._process is None:
+        if self._turn_in_flight or self._process is None or self._idle_since is None:
             return False
-        idle_since = self._idle_since
-        if idle_since is None:
-            return False
-        check_now = time.monotonic() if now is None else now
-        if check_now - idle_since < self.idle_process_ttl_s:
-            return False
-        self._cancel_idle_reap_timer()
-        self._launch_fingerprint = None
-        self._persistent_stream_initialized = False
-        await self._terminate_process()
-        return True
+        async with self._send_lock:
+            if self._turn_in_flight or self._process is None:
+                return False
+            idle_since = self._idle_since
+            if idle_since is None:
+                return False
+            check_now = time.monotonic() if now is None else now
+            if check_now - idle_since < self.idle_process_ttl_s:
+                return False
+            self._idle_reaping = True
+            try:
+                self._cancel_idle_reap_timer()
+                self._launch_fingerprint = None
+                self._persistent_stream_initialized = False
+                await self._terminate_process()
+                return True
+            finally:
+                self._idle_reaping = False
 
     def acknowledge_turn_complete(self) -> None:
         """Release the turn guard while keeping a healthy persistent process alive."""

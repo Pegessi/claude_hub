@@ -92,6 +92,7 @@ class PublicationMixin(SessionState):
             self._active_turn_metadata = None
             self._active_turn_summary = ""
             self._active_tool_call_ids.clear()
+            self._active_tool_call_origins.clear()
             self._blocking_approval_call_ids.clear()
             self._waiting_for_model_capacity = False
             self._goal_terminal_at = None
@@ -255,6 +256,7 @@ class PublicationMixin(SessionState):
             # Drop it on resolve so the answer does not leave the watchdog
             # suppressed for the rest of the turn.
             self._active_tool_call_ids.discard(event.call_id)
+            self._active_tool_call_origins.pop(event.call_id, None)
 
     async def _emit_approval_resolved(
         self,
@@ -302,6 +304,7 @@ class PublicationMixin(SessionState):
             self._pending_approvals.pop(key)
             self._blocking_approval_call_ids.discard(key)
             self._active_tool_call_ids.discard(key)
+            self._active_tool_call_origins.pop(key, None)
         session = self._session_getter()
         if session is None:
             return

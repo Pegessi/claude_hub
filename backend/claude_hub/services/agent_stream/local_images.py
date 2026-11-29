@@ -708,11 +708,12 @@ class ImageReferenceBuffer:
         turn = (str(event.run_epoch), str(event.turn_id))
         if event.type == "turn_completed":
             self._tails = {key: tail for key, tail in self._tails.items() if key[:2] != turn}
-            self._pending_image_tools = {
-                key: paths
-                for key, paths in self._pending_image_tools.items()
-                if (str(key[0]), str(key[1])) != turn
-            }
+            if event.payload.get("steered") is not True:
+                self._pending_image_tools = {
+                    key: paths
+                    for key, paths in self._pending_image_tools.items()
+                    if (str(key[0]), str(key[1])) != turn
+                }
         if event.type == "tool_call_started":
             paths = image_paths_from_event(event)
             payload = event.payload
