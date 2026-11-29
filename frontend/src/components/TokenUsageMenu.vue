@@ -970,7 +970,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref, toRaw } from 'vue'
 import type { TokenUsageResponse, TokenUsageTimeRange } from '@/types/tokenUsage'
 import {
   buildDailyChartGeometry,
@@ -1139,15 +1139,32 @@ function closeModal() {
   target?.focus?.()
 }
 
+function isFocusableVisible(el: HTMLElement, dialog: HTMLElement): boolean {
+  if (el.hasAttribute?.('hidden') || el.getAttribute?.('aria-hidden') === 'true') {
+    return false
+  }
+  const closedDetails = el.closest?.('details:not([open])') as HTMLElement | null
+  if (closedDetails && dialog.contains?.(closedDetails)) {
+    const isDirectSummary =
+      el.tagName?.toUpperCase() === 'SUMMARY' && closedDetails.querySelector?.('summary') === el
+    if (!isDirectSummary) return false
+  }
+  if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+    const style = window.getComputedStyle(el)
+    if (style.display === 'none' || style.visibility === 'hidden') return false
+  }
+  return true
+}
+
 function trapFocus(event: KeyboardEvent) {
   if (event.defaultPrevented) return
   const dialog = modalRef.value
   if (!dialog || typeof dialog.querySelectorAll !== 'function') return
   const focusable = [
     ...dialog.querySelectorAll<HTMLElement>(
-      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), details > summary:first-of-type, summary, [tabindex]:not([tabindex="-1"])',
     ),
-  ]
+  ].filter((el, idx, arr) => arr.indexOf(el) === idx && isFocusableVisible(el, dialog))
   const first = focusable[0]
   const last = focusable[focusable.length - 1]
   if (!first || !last) {
@@ -1155,15 +1172,18 @@ function trapFocus(event: KeyboardEvent) {
     dialog.focus?.()
     return
   }
-  const active =
-    typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null
-  if (!active || !focusable.includes(active)) {
+  const rawActive =
+    (typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null) ??
+    ((dialog.getRootNode?.() as { activeElement?: HTMLElement | null } | null)?.activeElement ??
+      null)
+  const active = rawActive ? (toRaw(rawActive) as HTMLElement) : null
+  if (!active || !focusable.some(el => toRaw(el) === active)) {
     event.preventDefault()
     ;(event.shiftKey ? last : first).focus?.()
-  } else if (event.shiftKey && active === first) {
+  } else if (event.shiftKey && active === toRaw(first)) {
     event.preventDefault()
     last.focus?.()
-  } else if (!event.shiftKey && active === last) {
+  } else if (!event.shiftKey && active === toRaw(last)) {
     event.preventDefault()
     first.focus?.()
   }
@@ -1793,6 +1813,12 @@ onMounted(() => {
 
 .usage-item-summary::-webkit-details-marker {
   display: none;
+}
+
+.usage-item-summary:focus-visible {
+  outline: 2px solid var(--ch-color-accent);
+  outline-offset: -2px;
+  border-radius: var(--ch-radius-md, 8px);
 }
 
 .usage-item--static .usage-item-summary {
