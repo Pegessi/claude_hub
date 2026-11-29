@@ -23,6 +23,12 @@ logger = logging.getLogger("claude_hub.services.ttyd_manager")
 
 
 def _write_private_launch_file(runtime: RuntimeBindings, path: Path, content: str) -> None:
+    try:
+        st = path.stat()
+        if (st.st_mode & 0o777) == 0o600 and path.read_text(encoding="utf-8") == content:
+            return
+    except OSError:
+        pass
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     temporary = Path(name)

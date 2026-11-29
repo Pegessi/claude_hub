@@ -253,6 +253,32 @@ async def main(browser_run: BrowserRun) -> None:
                 elif path == "/api/dot/identity" and request.method == "GET":
                     # The Dot launcher in the tab bar reads Dot's name and avatar.
                     body = {"name": "Dot", "avatar": "", "avatar_image": None}
+                elif path == "/api/token-usage" and request.method == "GET":
+                    body = {
+                        "generated_at": NOW,
+                        "totals": {
+                            "input": 0,
+                            "output": 0,
+                            "cached_input": 0,
+                            "reasoning": 0,
+                            "total": 0,
+                        },
+                        "by_model": [],
+                        "by_tab": [],
+                        "by_task": [],
+                        "by_subagent": [],
+                        "daily_series": [],
+                        "today": {
+                            "date": "2026-10-15",
+                            "totals": {
+                                "input": 0,
+                                "output": 0,
+                                "cached_input": 0,
+                                "reasoning": 0,
+                                "total": 0,
+                            },
+                        },
+                    }
                 elif path == "/api/quota" and request.method == "GET":
                     query = parse_qs(parsed.query)
                     provider = query.get("provider", [None])[0]

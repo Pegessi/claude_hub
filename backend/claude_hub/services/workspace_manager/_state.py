@@ -1,5 +1,6 @@
 """Construction, path helpers, and state loading."""
 
+import hashlib
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -126,6 +127,7 @@ class _StateMixin(_WorkspaceManagerBase):
         # Cache of resolved git worktree roots per workspace id: (timestamp, roots).
         # Used by artifact preview to resolve markdown produced inside a worktree.
         self._worktree_root_cache: dict[str, tuple[float, list[Path]]] = {}
+        self._loaded_workspace_raw_payloads: dict[str, dict[str, Any]] = {}
         self.task_mailbox = TaskMailbox(self)
         # Schedule loading only parses records; reference resolution and firing
         # happen later. Reject unknown fields before core recovery can save.
@@ -224,8 +226,36 @@ class _StateMixin(_WorkspaceManagerBase):
         # A snapshot may be absent/stale after a crash or a derived-output failure.
         # Rebuild from committed files only; never save mutable state to refresh a cache.
         for workspace_id in self.workspaces:
-            if document_exists(self._workspace_state_file(workspace_id)):
+            state_file = self._workspace_state_file(workspace_id)
+            if not document_exists(state_file):
+                continue
+            raw_payload = self._loaded_workspace_raw_payloads.get(workspace_id)
+            if raw_payload is None:
                 self._refresh_snapshot_best_effort(workspace_id)
+                continue
+            state_text = json.dumps(raw_payload, indent=2)
+            state_hash = hashlib.sha256(state_text.encode("utf-8")).hexdigest()
+            snap_file = self.snapshot_path(workspace_id)
+            try:
+                if f"Source SHA-256: {state_hash}" in snap_file.read_text(encoding="utf-8"):
+                    continue
+            except OSError:
+                pass
+            ws_tasks = {
+                item.id: item for item in self.tasks.values() if item.workspace_id == workspace_id
+            }
+            ws_reports = {
+                item.id: item for item in self.reports.values() if item.workspace_id == workspace_id
+            }
+            self._refresh_snapshot_best_effort(
+                workspace_id,
+                state_text=state_text,
+                parsed_tasks=ws_tasks,
+                parsed_reports=ws_reports,
+                sessions_raw=raw_payload.get("sessions", []),
+                task_events_raw=raw_payload.get("task_events") or [],
+            )
+        self._loaded_workspace_raw_payloads.clear()
 
     def _cleanup_legacy_feedback_reaper_tasks(self) -> int:
         """Retire leftover legacy unfinished ``feedback_reaper`` board tasks on load.
@@ -396,6 +426,26 @@ class _StateMixin(_WorkspaceManagerBase):
             TaskEvent(**item)
         return raw
 
+    def _parse_workspace_state_models(
+        self, candidate: dict[str, Any]
+    ) -> tuple[list[WorkspaceTask], list[ManagedSession], list[AgentReport]]:
+        tasks = [
+            WorkspaceTask(**self._normalize_task_item(item)) for item in candidate.get("tasks", [])
+        ]
+        sessions = [
+            ManagedSession(**self._normalize_session_item(item))
+            for item in candidate.get("sessions", [])
+        ]
+        reports = [
+            AgentReport(**self._normalize_report_item(item))
+            for item in candidate.get("reports", [])
+        ]
+        for item in candidate.get("task_events") or []:
+            if not isinstance(item, dict):
+                raise ValueError("workspace state 'task_events' entries must be objects")
+            TaskEvent(**item)
+        return tasks, sessions, reports
+
     def _migrate_workspace_state_payload(
         self,
         workspace_id: str,
@@ -458,13 +508,45 @@ class _StateMixin(_WorkspaceManagerBase):
             self.workspaces[workspace_id] = Workspace(**self._normalize_workspace_item(item))
 
         migrated_any = False
+        self._loaded_workspace_raw_payloads.clear()
         for workspace_id in self.workspaces:
             state_file = self._workspace_state_file(workspace_id)
             index_item = index_items.get(workspace_id)
+            parsed_models: (
+                tuple[list[WorkspaceTask], list[ManagedSession], list[AgentReport]] | None
+            ) = None
+
+            def _validate_and_cache(
+                raw: Any,
+                _wid: str = workspace_id,
+                _idx: dict[str, Any] | None = index_item,
+            ) -> dict[str, Any]:
+                nonlocal parsed_models
+                if not isinstance(raw, dict):
+                    raise ValueError("workspace state payload must be a JSON object")
+                for key in ("tasks", "sessions", "reports"):
+                    if not isinstance(raw.get(key, []), list):
+                        raise ValueError(f"workspace state {key!r} must be a list")
+                needs_migration = self._payload_needs_legacy_migration(raw, _idx)
+                self._validate_task_record_fields(
+                    raw.get("tasks", []), allow_legacy=needs_migration
+                )
+                candidate = raw
+                if needs_migration:
+                    candidate = migrate_raw_workspace_state(
+                        workspace_id=_wid,
+                        raw=raw,
+                        index_item=dict(_idx) if _idx is not None else None,
+                    ).state
+                parsed = self._parse_workspace_state_models(candidate)
+                if not needs_migration:
+                    parsed_models = parsed
+                return raw
+
             result = self._load_durable_json(
                 state_file,
                 label=f"workspace state ({workspace_id})",
-                validator=self._workspace_state_validator(workspace_id, index_item),
+                validator=_validate_and_cache,
             )
             data = result.data
             if not isinstance(data, dict):
@@ -476,6 +558,7 @@ class _StateMixin(_WorkspaceManagerBase):
                 data = self._migrate_workspace_state_payload(
                     workspace_id, state_file, data, index_item
                 )
+                parsed_models = None
             if state_has_legacy_orchestration_keys(data):
                 raise ValueError(
                     f"Legacy Agent Tree keys remain after migration workspace_id={workspace_id}"
@@ -484,15 +567,25 @@ class _StateMixin(_WorkspaceManagerBase):
                 index_dirty = True
             if state_file.with_suffix(".json.pre-migration-backup").exists():
                 migrated_any = True
-            for item in data.get("tasks", []):
-                task = WorkspaceTask(**self._normalize_task_item(item))
-                self.tasks[task.id] = task
-            for item in data.get("sessions", []):
-                session = ManagedSession(**self._normalize_session_item(item))
-                self.sessions[session.id] = session
-            for item in data.get("reports", []):
-                report = AgentReport(**self._normalize_report_item(item))
-                self.reports[report.id] = report
+            self._loaded_workspace_raw_payloads[workspace_id] = data
+            if parsed_models is not None:
+                tasks_list, sessions_list, reports_list = parsed_models
+                for task in tasks_list:
+                    self.tasks[task.id] = task
+                for session in sessions_list:
+                    self.sessions[session.id] = session
+                for report in reports_list:
+                    self.reports[report.id] = report
+            else:
+                for item in data.get("tasks", []):
+                    task = WorkspaceTask(**self._normalize_task_item(item))
+                    self.tasks[task.id] = task
+                for item in data.get("sessions", []):
+                    session = ManagedSession(**self._normalize_session_item(item))
+                    self.sessions[session.id] = session
+                for item in data.get("reports", []):
+                    report = AgentReport(**self._normalize_report_item(item))
+                    self.reports[report.id] = report
             from ..task_graph import materialize_loaded_task_graph
 
             materialize_loaded_task_graph(self.tasks, workspace_id)

@@ -233,6 +233,7 @@ class _WorkspacesMixin(
                 # _refresh_session_statuses would.
                 if statuses is not _GUARD_STEP_FAILED:
                     refresh_changed = False
+                    changed_workspaces: set[str] = set()
                     for session in refresh_sessions:
                         item_changed = await _guard_awaitable(
                             "refresh_session_statuses",
@@ -242,13 +243,33 @@ class _WorkspacesMixin(
                                 statuses,
                             ),
                         )
-                        refresh_changed = item_changed is True or refresh_changed
+                        if item_changed is True:
+                            refresh_changed = True
+                            ws_id = getattr(session, "workspace_id", None)
+                            if isinstance(ws_id, str) and ws_id:
+                                changed_workspaces.add(ws_id)
                     if refresh_changed:
-                        _guard_call(
-                            "refresh_session_statuses",
-                            "phase=save_state",
-                            self._save_state,
-                        )
+                        save_ws = getattr(self, "_save_workspace_state", None)
+                        if (
+                            save_ws is not None
+                            and changed_workspaces
+                            and getattr(self._save_state, "__func__", None)
+                            is getattr(type(self), "_save_state", None)
+                            and all(wid in self.workspaces for wid in changed_workspaces)
+                        ):
+                            for wid in changed_workspaces:
+                                _guard_call(
+                                    "refresh_session_statuses",
+                                    "phase=save_state",
+                                    save_ws,
+                                    wid,
+                                )
+                        else:
+                            _guard_call(
+                                "refresh_session_statuses",
+                                "phase=save_state",
+                                self._save_state,
+                            )
                 # Expire stale processing call_ids for sessions whose tmux
                 # inbox is gone (STOPPED). A call_id in processing means the
                 # pump successfully sent it to tmux; for live sessions the
@@ -304,7 +325,11 @@ class _WorkspacesMixin(
                         self.dispatch_workspace(workspace_id, refresh_sessions=False),
                     )
                     for task_id in [
-                        t.id for t in self.tasks.values() if t.workspace_id == workspace_id
+                        t.id
+                        for t in self.tasks.values()
+                        if t.workspace_id == workspace_id
+                        and getattr(t, "status", None)
+                        not in {WorkspaceTaskStatus.DONE, WorkspaceTaskStatus.FAILED}
                     ]:
                         await _guard_awaitable(
                             "task_liveness",
@@ -316,6 +341,7 @@ class _WorkspacesMixin(
                         f"workspace_id={workspace_id}",
                         self._tick_task_lifecycles(workspace_id),
                     )
+                    await asyncio.sleep(0)
                 # Resident agents: iterate exactly like _tick_resident_agents
                 # (one ``now`` snapshot, same due filter and arguments) but give
                 # each workspace its own timeout budget.

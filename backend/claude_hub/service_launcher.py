@@ -100,7 +100,7 @@ class ServiceLauncher:
                 )
             if self.is_healthy():
                 return
-            time.sleep(0.25)
+            time.sleep(0.1)
         raise RuntimeError("The backend did not become ready in time. Check the service logs.")
 
     def stop_backend(self) -> None:
@@ -347,7 +347,7 @@ class ServiceLauncher:
                     operation = self.store.read().get("operation")
                     if operation and operation["status"] == "preparing":
                         self.restart()
-                    time.sleep(0.25)
+                    time.sleep(0.1)
                 return self.child.returncode if self.child is not None else 1
             finally:
                 self.stop_backend()

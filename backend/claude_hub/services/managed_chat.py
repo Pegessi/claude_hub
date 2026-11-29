@@ -360,17 +360,45 @@ def validate_accepted_delivery(
         raise ValueError("Durable provider handoff identity or payload is inconsistent")
 
 
+_DURABLE_TURN_STATE_CACHE: dict[
+    tuple[str, str],
+    tuple[int, int, Literal["empty", "terminal", "unfinished", "unknown"]],
+] = {}
+_DURABLE_TURN_STATE_CACHE_MAX = 512
+
+
 def _scan_durable_turn_state(
     store: AgentStreamStore,
 ) -> Literal["empty", "terminal", "unfinished", "unknown"]:
-    from .local_storage import unpack
+    from .local_storage import storage_location, unpack
 
     unfinished: set[str] = set()
     saw_lifecycle = False
     try:
+        db_file, logical_name = storage_location(store.path)
+        cache_key = (str(db_file), logical_name)
         with store._read_database() as (db, name):
+            if name < 0:
+                _DURABLE_TURN_STATE_CACHE.pop(cache_key, None)
+                return "empty"
             if db.execute("SELECT 1 FROM stream_errors WHERE name=? LIMIT 1", (name,)).fetchone():
+                _DURABLE_TURN_STATE_CACHE.pop(cache_key, None)
                 return "unknown"
+            gen_row = db.execute("SELECT generation FROM streams WHERE id=?", (name,)).fetchone()
+            seq_row = db.execute(
+                "SELECT max(sequence) FROM stream_events WHERE name=? AND kind IN ('turn_started','turn_completed')",
+                (name,),
+            ).fetchone()
+            generation = int(gen_row[0]) if gen_row and gen_row[0] is not None else 0
+            max_lifecycle_seq = int(seq_row[0]) if seq_row and seq_row[0] is not None else -1
+            if max_lifecycle_seq < 0:
+                if len(_DURABLE_TURN_STATE_CACHE) >= _DURABLE_TURN_STATE_CACHE_MAX:
+                    _DURABLE_TURN_STATE_CACHE.pop(next(iter(_DURABLE_TURN_STATE_CACHE)), None)
+                _DURABLE_TURN_STATE_CACHE[cache_key] = (generation, -1, "empty")
+                return "empty"
+            cached = _DURABLE_TURN_STATE_CACHE.get(cache_key)
+            if cached is not None and cached[0] == generation and cached[1] == max_lifecycle_seq:
+                return cached[2]
             for (body,) in db.execute(
                 "SELECT body FROM stream_events WHERE name=? AND kind IN ('turn_started','turn_completed') ORDER BY sequence",
                 (name,),
@@ -383,7 +411,13 @@ def _scan_durable_turn_state(
                     unfinished.add(key)
                 else:
                     unfinished.discard(key)
-        return "unfinished" if unfinished else ("terminal" if saw_lifecycle else "empty")
+        result: Literal["empty", "terminal", "unfinished", "unknown"] = (
+            "unfinished" if unfinished else ("terminal" if saw_lifecycle else "empty")
+        )
+        if len(_DURABLE_TURN_STATE_CACHE) >= _DURABLE_TURN_STATE_CACHE_MAX:
+            _DURABLE_TURN_STATE_CACHE.pop(next(iter(_DURABLE_TURN_STATE_CACHE)), None)
+        _DURABLE_TURN_STATE_CACHE[cache_key] = (generation, max_lifecycle_seq, result)
+        return result
     except (OSError, ValueError, AttributeError):
         return "unknown"
 

@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc && vite build",
+    "build": "node scripts/build.mjs",
     "build:bundle": "vite build",
     "typecheck": "vue-tsc --noEmit",
     "preview": "vite preview",

@@ -254,6 +254,7 @@ test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend 
       },
       closest(selector) {
         if (selector === 'details:not([open])') {
+          // eslint-disable-next-line @typescript-eslint/no-this-alias
           let cur = this
           while (cur) {
             if (cur.tag === 'details' && !cur.props?.open) return cur
