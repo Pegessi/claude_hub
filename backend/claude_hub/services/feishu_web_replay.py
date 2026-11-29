@@ -46,9 +46,19 @@ class WebPositionReplay:
         self._guard = guard or nullcontext
         self._cached_state: dict[str, Any] | None = None
 
+    @staticmethod
+    def _clone_state(state: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "version": state.get("version", 1),
+            "initialized": bool(state.get("initialized", False)),
+            "chats": dict(state.get("chats", {})),
+            "topics": {
+                tid: dict(topic) if isinstance(topic, dict) else topic
+                for tid, topic in state.get("topics", {}).items()
+            },
+        }
+
     def _load(self) -> dict[str, Any]:
-        if self._cached_state is not None and self.path.exists() is False:
-            return self._cached_state
         try:
             value = read_document(self.path)
         except FileNotFoundError:
@@ -61,17 +71,21 @@ class WebPositionReplay:
         if not isinstance(value.get("topics", {}), dict):
             raise ValueError("invalid Feishu Web topic checkpoints")
         value.setdefault("topics", {})
-        self._cached_state = value
-        return value
+        self._cached_state = self._clone_state(value)
+        return self._clone_state(self._cached_state)
 
     def _load_cached(self) -> dict[str, Any]:
         if self._cached_state is not None:
-            return self._cached_state
+            return self._clone_state(self._cached_state)
         return self._load()
 
     def _save_state(self, state: dict[str, Any]) -> None:
-        write_document(self.path, state)
-        self._cached_state = state
+        try:
+            write_document(self.path, state)
+        except BaseException:
+            self._cached_state = None
+            raise
+        self._cached_state = self._clone_state(state)
 
     def remember_topic(
         self, topic_id: str, chat_id: str, position: int, chat_type: int = 0

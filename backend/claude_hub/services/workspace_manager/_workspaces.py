@@ -302,6 +302,7 @@ class _WorkspacesMixin(
                         f"session_id={session_id}",
                         self._recover_processing_via_receipt(session_id),
                     )
+                    await asyncio.sleep(0)
                 # Pump any pending call_ids that were not yet delivered to
                 # tmux (e.g. the pump failed on a previous cycle, or a new
                 # message was enqueued). This is the live counterpart to the
@@ -315,6 +316,7 @@ class _WorkspacesMixin(
                         f"session_id={session_id}",
                         self._pump_session_messages(session_id),
                     )
+                    await asyncio.sleep(0)
                 for workspace_id in list(self.workspaces):
                     # dispatch and lifecycle are guarded independently: a
                     # failing dispatch for one workspace must skip neither its
