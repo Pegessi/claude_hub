@@ -407,6 +407,48 @@ async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
             "gemini-4-argon_reasoning_high",
         )
 
+    async def cursor_catalog(_provider: str) -> list[StreamModelOption]:
+        return [
+            StreamModelOption(
+                id="gemini-4-argon",
+                label="gemini-4-argon",
+                provider_model_id="gemini-4-argon",
+                supported_reasoning_efforts=[
+                    StreamReasoningEffortOption(
+                        id="high",
+                        label="High",
+                        provider_model_id="gemini-4-argon-high",
+                    )
+                ],
+            ),
+            StreamModelOption(
+                id="gemini-4-neon",
+                label="gemini-4-neon",
+                provider_model_id="gemini-4-neon",
+                supported_reasoning_efforts=[
+                    StreamReasoningEffortOption(
+                        id="xhigh",
+                        label="Extra High",
+                        provider_model_id="gemini-4-neon-xhigh",
+                    )
+                ],
+            ),
+            StreamModelOption(
+                id="gemini-4-carbon",
+                label="gemini-4-carbon",
+                provider_model_id="gemini-4-carbon",
+                supported_reasoning_efforts=[
+                    StreamReasoningEffortOption(
+                        id="high",
+                        label="High",
+                        provider_model_id="gemini-4-carbon-high",
+                    )
+                ],
+            ),
+        ]
+
+    monkeypatch.setattr(native, "available_models_for", cursor_catalog)
+
     ordered_candidates = select_cross_reviewer_candidates(
         AgentType.MASO,
         {
@@ -418,9 +460,33 @@ async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
         default_maso_model="gemini-4-argon_reasoning_high",
         allow_same_model_fallback=False,
         preferred_candidates=argon_worker_prefs.preferred_candidates,
+        cursor_models=await cursor_catalog("cursor"),
     )
     assert [(c.provider, c.model) for c in ordered_candidates[:3]] == [
         ("cursor", "gemini-4-neon-xhigh"),
+        ("cursor", "gemini-4-carbon-high"),
+        ("maso", "gpt-6-astra_reasoning_high"),
+    ]
+
+    # Non-empty cursor_models that does NOT advertise the requested effort must NOT be
+    # overridden by offline variant synthesis: unadvertised effort is skipped.
+    unadvertised_effort_candidates = select_cross_reviewer_candidates(
+        AgentType.MASO,
+        {
+            "MASO_BASE_URL": "http://127.0.0.1:11004",
+            "MASO_MODEL": "gemini-4-argon_reasoning_high",
+        },
+        maso_base_url="http://127.0.0.1:11004",
+        maso_models=(await argon_astra_probe({}))[1],
+        default_maso_model="gemini-4-argon_reasoning_high",
+        allow_same_model_fallback=False,
+        preferred_candidates=[
+            SubagentModelPreference(provider="cursor", model="gemini-4-neon", effort="ultra"),
+            SubagentModelPreference(provider="cursor", model="gemini-4-carbon", effort="high"),
+        ],
+        cursor_models=await cursor_catalog("cursor"),
+    )
+    assert [(c.provider, c.model) for c in unadvertised_effort_candidates[:2]] == [
         ("cursor", "gemini-4-carbon-high"),
         ("maso", "gpt-6-astra_reasoning_high"),
     ]
