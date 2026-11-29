@@ -1453,3 +1453,239 @@ async def test_cycle3_regressions_by_task_shared_initiator_review_bounds_and_by_
     assert chats_by_id["tab-orphan-child"].usage.total == 900
     assert sum(c.usage.total for c in res.by_chat) == res.totals.total
     assert sum(c.usage.input for c in res.by_chat) == res.totals.input
+
+
+@pytest.mark.asyncio
+async def test_daily_time_series_and_time_range_filtering_today_7d_30d_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify daily bucketed time-series and time-range filtering (today, 7d, 30d, all)
+    with Asia/Shanghai timezone boundaries and non-leaking MASO backfill."""
+    from claude_hub.api.token_usage import get_token_usage
+    from claude_hub.models import User
+
+    runtime_home = tmp_path / "runtime_daily"
+    state_root = runtime_home / "workspaces"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    import importlib
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    ws_id = "ws-daily-range"
+    write_document(
+        runtime_home / "workspaces" / "index.json",
+        {"workspaces": [{"id": ws_id, "name": "analytics_ws"}]},
+    )
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-daily-chat",
+                    "name": "Daily Analytics Chat",
+                    "agent_type": "codex",
+                    "session_kind": "chat",
+                    "env": {"CODEX_MODEL": "gpt-5.4"},
+                    "created_at": "2026-10-01T00:00:00Z",
+                },
+                {
+                    "id": "tab-historical-chat",
+                    "name": "Old Archive Chat",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "env": {"CLAUDE_MODEL": "claude-sonnet-4-6"},
+                    "created_at": "2026-10-01T00:00:00Z",
+                },
+            ]
+        },
+    )
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        state_root / ws_id / "state.json",
+        {
+            "sessions": [
+                {
+                    "id": "sess-worker-daily",
+                    "workspace_id": ws_id,
+                    "tab_id": "tab-worker-daily",
+                    "title": "Daily Worker",
+                    "role": "worker",
+                    "agent_type": "maso",
+                    "status": "ready",
+                    "env": {"MASO_MODEL": "kimi-k2.5"},
+                    "created_at": "2026-11-26T08:00:00Z",
+                }
+            ],
+            "tasks": [
+                {
+                    "id": "task-recent-7d",
+                    "workspace_id": ws_id,
+                    "title": "7d Feature Task",
+                    "status": "done",
+                    "session_id": "sess-worker-daily",
+                    "created_at": "2026-11-26T08:00:00Z",
+                    "started_at": "2026-11-26T08:00:00Z",
+                    "completed_at": "2026-11-26T12:00:00Z",
+                }
+            ],
+        },
+    )
+
+    chat_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-daily-chat")
+    hist_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-historical-chat")
+    worker_store = AgentStreamStore(ws_id, "sess-worker-daily")
+
+    # 1. Turn 45 days before 2026-11-29 (2026-10-15 UTC) -> only in 'all' (effective: 5,000)
+    await hist_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-historical-chat",
+            tab_id="tab-historical-chat",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-45d-ago",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 10000,
+                    "cached": 6000,
+                    "output": 1000,
+                    "total": 5000,
+                    "source": "claude",
+                    "model": "claude-sonnet-4-6",
+                },
+            },
+            created_at=datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    # 2. Turn 15 days before 2026-11-29 (2026-11-14 UTC) -> in '30d' and 'all' (effective: 3,000)
+    await chat_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-daily-chat",
+            tab_id="tab-daily-chat",
+            agent_type=AgentType.CODEX,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-15d-ago",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 6000,
+                    "cached": 3500,
+                    "output": 500,
+                    "total": 3000,
+                    "source": "codex",
+                    "model": "gpt-5.4",
+                },
+            },
+            created_at=datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    # 3. Worker turn 3 days before 2026-11-29 (2026-11-26 UTC) -> in '7d', '30d', 'all' (effective: 2,000)
+    await worker_store.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="sess-worker-daily",
+            tab_id="tab-worker-daily",
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="dispatch:task-recent-7d:1",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 4000,
+                    "cached": 2400,
+                    "output": 400,
+                    "total": 2000,
+                    "source": "maso",
+                    "model": "kimi-k2.5",
+                },
+            },
+            created_at=datetime(2026, 11, 26, 9, 0, tzinfo=timezone.utc),
+        )
+    )
+
+    # 4. Turn on 2026-11-28 17:30 UTC == 2026-11-29 01:30 Asia/Shanghai (Today in UTC+8!) -> effective: 1,200
+    await chat_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-daily-chat",
+            tab_id="tab-daily-chat",
+            agent_type=AgentType.CODEX,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="turn-today-shanghai",
+            payload={
+                "status": "completed",
+                "usage": {
+                    "input": 2500,
+                    "cached": 1500,
+                    "output": 200,
+                    "total": 1200,
+                    "source": "codex",
+                    "model": "gpt-5.4",
+                },
+            },
+            created_at=datetime(2026, 11, 28, 17, 30, tzinfo=timezone.utc),
+        )
+    )
+
+    res_all = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    assert res_all.time_range == "all"
+    assert res_all.today_date == "2026-11-29"
+    # Today in Asia/Shanghai (2026-11-29) includes the 2026-11-28T17:30Z turn (01:30 CST)
+    assert res_all.today_totals.total == 1200
+    assert res_all.today_turns == 1
+    assert res_all.today_models == 1
+
+    # Verify all four precomputed windows
+    assert set(res_all.windows.keys()) == {"today", "7d", "30d", "all"}
+    assert res_all.windows["today"].totals.total == 1200
+    assert res_all.windows["7d"].totals.total == 1200 + 2000
+    assert res_all.windows["30d"].totals.total == 1200 + 2000 + 3000
+    assert res_all.windows["all"].totals.total == 1200 + 2000 + 3000 + 5000
+
+    # Verify daily series bucket lengths and sum invariants
+    assert len(res_all.windows["today"].daily_series) == 1
+    assert len(res_all.windows["7d"].daily_series) == 7
+    assert len(res_all.windows["30d"].daily_series) == 30
+    assert (
+        sum(pt.usage.total for pt in res_all.windows["7d"].daily_series)
+        == res_all.windows["7d"].totals.total
+    )
+    assert (
+        sum(pt.usage.total for pt in res_all.windows["30d"].daily_series)
+        == res_all.windows["30d"].totals.total
+    )
+    assert (
+        sum(pt.usage.total for pt in res_all.windows["all"].daily_series)
+        == res_all.windows["all"].totals.total
+    )
+
+    # Verify filtered API call (`range=7d`) returns 7d top-level totals while preserving `today_totals`
+    res_7d = await get_token_usage(
+        workspace_id=None,
+        chat_id=None,
+        task_id=None,
+        include_archived=True,
+        time_range=None,
+        range_alias="7d",
+        tz="Asia/Shanghai",
+        utc_offset_minutes=None,
+        as_of_date="2026-11-29",
+        current_user=User(open_id="u-test", name="tester", email="tester@example.com"),
+    )
+    assert res_7d.time_range == "7d"
+    assert res_7d.totals.total == 3200
+    assert res_7d.today_totals.total == 1200
+    assert len(res_7d.daily_series) == 7
+    assert len(res_7d.by_task) == 1
+    assert res_7d.by_task[0].task_id == "task-recent-7d"
+    # Old archive chat (45d ago) must not appear in 7d by_chat
+    assert {c.chat_id for c in res_7d.by_chat} == {"tab-daily-chat", "tab-worker-daily"}

@@ -1,8 +1,15 @@
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { setImmediate } from 'node:timers'
 import test from 'node:test'
 import ts from 'typescript'
+
+const require = createRequire(import.meta.url)
+const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc')
+const vueUrl = import.meta.resolve('vue')
+const vue = await import(vueUrl)
 
 const readSource = path => readFileSync(new URL(`../src/${path}`, import.meta.url), 'utf8')
 const moduleUrl = text => {
@@ -16,17 +23,304 @@ const displaySource = readSource('utils/tokenUsageDisplay.ts')
 const displayUrl = moduleUrl(displaySource)
 const display = await import(displayUrl)
 
-test('formatTokenCount and formatExactTokens format numbers honestly', () => {
-  assert.equal(display.formatTokenCount(0), '0')
-  assert.equal(display.formatTokenCount(950), '950')
-  assert.equal(display.formatTokenCount(1450), '1.4k')
-  assert.equal(display.formatTokenCount(125_400), '125k')
-  assert.equal(display.formatTokenCount(2_340_000), '2.34M')
+const imports = { vue: vueUrl, '@/utils/tokenUsageDisplay': displayUrl }
+const rewrite = text =>
+  text.replace(/from\s+(['"])([^'"]+)\1/g, (full, _quote, name) =>
+    imports[name] ? `from ${JSON.stringify(imports[name])}` : full,
+  )
+
+const menuSource = readSource('components/TokenUsageMenu.vue')
+const { descriptor } = parse(menuSource, { filename: 'TokenUsageMenu.vue' })
+const compiled = compileScript(descriptor, { id: 'token-usage-menu', genDefaultAs: '__component' })
+const TokenUsageMenu = (
+  await import(moduleUrl(rewrite(`${compiled.content}\nexport default __component`)))
+).default
+const templateCode = compileTemplate({
+  source: descriptor.template.content,
+  filename: 'TokenUsageMenu.vue',
+  id: 'token-usage-menu',
+  compilerOptions: { bindingMetadata: compiled.bindings },
+}).code
+const { render: renderTokenUsageMenu } = await import(moduleUrl(rewrite(templateCode)))
+
+const flush = async () => {
+  for (let step = 0; step < 5; step += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+function makeCounters(total, input = total * 2, cached = total, output = Math.round(total * 0.2)) {
+  return {
+    input,
+    uncached_input: Math.max(0, input - cached),
+    cached,
+    cache_write: 0,
+    output,
+    reasoning: 0,
+    total,
+    gross_total: input + output,
+  }
+}
+
+const sample7dSeries = [
+  { date: '2026-11-23', label: '11-23', turns: 8, metered_turns: 8, unmetered_turns: 0, chats: 2, tasks: 1, models: 2, top_model: 'gpt-5.4', usage: makeCounters(120_000_000), main_usage: makeCounters(90_000_000), child_usage: makeCounters(30_000_000) },
+  { date: '2026-11-24', label: '11-24', turns: 12, metered_turns: 12, unmetered_turns: 0, chats: 3, tasks: 1, models: 2, top_model: 'gpt-5.4', usage: makeCounters(240_000_000), main_usage: makeCounters(180_000_000), child_usage: makeCounters(60_000_000) },
+  { date: '2026-11-25', label: '11-25', turns: 6, metered_turns: 6, unmetered_turns: 0, chats: 2, tasks: 0, models: 1, top_model: 'claude-sonnet-4-6', usage: makeCounters(95_000_000), main_usage: makeCounters(80_000_000), child_usage: makeCounters(15_000_000) },
+  { date: '2026-11-26', label: '11-26', turns: 15, metered_turns: 15, unmetered_turns: 0, chats: 4, tasks: 2, models: 3, top_model: 'kimi-k2.5', usage: makeCounters(410_000_000), main_usage: makeCounters(300_000_000), child_usage: makeCounters(110_000_000) },
+  { date: '2026-11-27', label: '11-27', turns: 19, metered_turns: 19, unmetered_turns: 0, chats: 4, tasks: 2, models: 3, top_model: 'gpt-5.4', usage: makeCounters(520_000_000), main_usage: makeCounters(380_000_000), child_usage: makeCounters(140_000_000) },
+  { date: '2026-11-28', label: '11-28', turns: 22, metered_turns: 22, unmetered_turns: 0, chats: 5, tasks: 3, models: 3, top_model: 'gpt-5.4', usage: makeCounters(880_000_000), main_usage: makeCounters(620_000_000), child_usage: makeCounters(260_000_000) },
+  { date: '2026-11-29', label: '11-29', turns: 34, metered_turns: 34, unmetered_turns: 0, chats: 6, tasks: 3, models: 3, top_model: 'gpt-5.4', usage: makeCounters(1_916_300_000), main_usage: makeCounters(1_400_000_000), child_usage: makeCounters(516_300_000) },
+]
+
+function buildMockResponse() {
+  const todayWindow = {
+    time_range: 'today',
+    start_date: '2026-11-29',
+    end_date: '2026-11-29',
+    totals: makeCounters(1_916_300_000),
+    main_totals: makeCounters(1_400_000_000),
+    child_totals: makeCounters(516_300_000),
+    total_chats: 2,
+    total_tasks: 1,
+    total_turns: 34,
+    metered_turns: 34,
+    unmetered_turns: 0,
+    coverage: 'complete',
+    by_provider: [{ provider: 'codex', chats: 2, turns: 34, metered_turns: 34, unmetered_turns: 0, coverage: 'complete', semantics_note: 'Codex note', usage: makeCounters(1_916_300_000) }],
+    by_model: [{ model: 'gpt-5.4', provider: 'codex', turns: 34, child_calls: 4, usage: makeCounters(1_916_300_000), main_usage: makeCounters(1_400_000_000), child_usage: makeCounters(516_300_000) }],
+    by_chat: [{ chat_id: 'chat-today', session_id: 'sess-today', title: 'Today Sprint Chat', provider: 'codex', model: 'gpt-5.4', surface: 'direct_chat', archived: false, turns: 34, metered_turns: 34, unmetered_turns: 0, coverage: 'complete', coverage_note: 'All 34 turns metered.', usage: makeCounters(1_916_300_000), main_usage: makeCounters(1_400_000_000), child_usage: makeCounters(516_300_000), child_count: 1, children: [], by_model: [] }],
+    by_task: [{ task_id: 'task-today', workspace_id: 'ws-1', workspace_name: 'claude_hub', title: 'Today Task', status: 'working', task_mode: 'reviewed', turns: 12, metered_turns: 12, unmetered_turns: 0, coverage: 'complete', coverage_note: 'All 12 turns metered.', usage: makeCounters(640_000_000), worker_usage: makeCounters(500_000_000), reviewer_usage: makeCounters(140_000_000), child_usage: makeCounters(140_000_000), child_count: 1, children: [], by_model: [] }],
+    child_agents: [{ id: 'child-today', kind: 'hub_subagent', label: 'Explorer Subagent', provider: 'codex', model: 'gpt-5.4', turns: 4, metered_turns: 4, unmetered_turns: 0, coverage: 'complete', usage: makeCounters(516_300_000) }],
+    daily_series: [sample7dSeries[6]],
+  }
+
+  const sevenDayWindow = {
+    ...todayWindow,
+    time_range: '7d',
+    start_date: '2026-11-23',
+    end_date: '2026-11-29',
+    totals: makeCounters(4_181_300_000),
+    main_totals: makeCounters(3_050_000_000),
+    child_totals: makeCounters(1_131_300_000),
+    total_chats: 6,
+    total_tasks: 3,
+    total_turns: 116,
+    metered_turns: 116,
+    daily_series: sample7dSeries,
+  }
+
+  const thirtyDayWindow = {
+    ...sevenDayWindow,
+    time_range: '30d',
+    start_date: '2026-10-31',
+    end_date: '2026-11-29',
+    totals: makeCounters(9_450_000_000),
+    daily_series: Array.from({ length: 30 }, (_, idx) => ({
+      date: `2026-11-${String(idx + 1).padStart(2, '0')}`,
+      label: `11-${String(idx + 1).padStart(2, '0')}`,
+      turns: 10,
+      metered_turns: 10,
+      unmetered_turns: 0,
+      chats: 3,
+      tasks: 1,
+      models: 2,
+      top_model: 'gpt-5.4',
+      usage: makeCounters(315_000_000),
+      main_usage: makeCounters(240_000_000),
+      child_usage: makeCounters(75_000_000),
+    })),
+  }
+
+  const allWindow = {
+    ...thirtyDayWindow,
+    time_range: 'all',
+    start_date: null,
+    end_date: null,
+    totals: makeCounters(14_800_000_000),
+  }
+
+  return {
+    as_of: '2026-11-29T12:00:00Z',
+    time_range: 'all',
+    timezone: 'Asia/Shanghai',
+    today_date: '2026-11-29',
+    today_totals: todayWindow.totals,
+    today_main_totals: todayWindow.main_totals,
+    today_child_totals: todayWindow.child_totals,
+    today_turns: 34,
+    today_models: 1,
+    ...allWindow,
+    daily_series: sample7dSeries,
+    windows: {
+      today: todayWindow,
+      '7d': sevenDayWindow,
+      '30d': thirtyDayWindow,
+      all: allWindow,
+    },
+  }
+}
+
+test('formatCompactTokens and formatTokenCount format numbers including B units >= 1e9', () => {
+  assert.equal(display.formatCompactTokens(0), '0')
+  assert.equal(display.formatCompactTokens(950), '950')
+  assert.equal(display.formatCompactTokens(1450), '1.4k')
+  assert.equal(display.formatCompactTokens(125_400), '125k')
+  assert.equal(display.formatCompactTokens(2_340_000), '2.34M')
+  assert.equal(display.formatCompactTokens(999_990_000), '1B')
+  assert.equal(display.formatCompactTokens(1_000_000_000), '1B')
+  assert.equal(display.formatCompactTokens(1_200_000_000), '1.2B')
+  assert.equal(display.formatCompactTokens(1_916_300_000), '1.92B')
+  assert.equal(display.formatCompactTokens(15_400_000_000), '15.4B')
+  assert.equal(display.formatTokenCount(1_916_300_000), '1.92B')
   assert.equal(display.formatExactTokens(125400), '125,400')
   assert.equal(display.coverageBadgeLabel('complete'), 'Complete')
   assert.equal(display.coverageBadgeLabel('partial'), 'Partial')
   assert.equal(display.coverageBadgeLabel('unavailable'), 'Unmetered')
   assert.equal(display.coverageBadgeLabel('no_turns'), 'No turns')
+})
+
+test('top-bar trigger badge displays Today usage with B-unit formatting instead of all-time total', () => {
+  const payload = buildMockResponse()
+  assert.equal(display.formatTriggerBadgeText(null, { isLoading: true }), 'Loading…')
+  assert.equal(display.formatTriggerBadgeText(null, { error: 'HTTP 500' }), 'Unavailable')
+  assert.equal(display.formatTriggerBadgeText(null), 'Inspect')
+  assert.equal(display.formatTriggerBadgeText(payload), 'Today 1.92B')
+  assert.match(display.formatTriggerTooltip(payload), /Today \(2026-11-29\): 1\.92B/)
+  assert.match(display.formatTriggerTooltip(payload), /All-time effective: 14\.8B/)
+})
+
+test('buildDailyChartGeometry and resolveRangeWindow support Today, 7d default, 30d, and All', () => {
+  const payload = buildMockResponse()
+  const win7d = display.resolveRangeWindow(payload, '7d')
+  assert.equal(win7d.totals.total, 4_181_300_000)
+  const series7d = display.resolveChartSeries(payload, '7d')
+  assert.equal(series7d.length, 7)
+
+  const geom = display.buildDailyChartGeometry(series7d, { todayDate: '2026-11-29' })
+  assert.equal(geom.points.length, 7)
+  assert.equal(geom.xTicks.length, 7)
+  assert.equal(geom.maxTotal, 1_916_300_000)
+  assert.equal(geom.points[6].isToday, true)
+  assert.equal(geom.points[6].label, 'Today')
+  assert.match(geom.linePath, /^M /)
+  assert.match(geom.areaPath, /Z$/)
+
+  const geom30d = display.buildDailyChartGeometry(display.resolveChartSeries(payload, '30d'))
+  assert.equal(geom30d.points.length, 30)
+  assert.ok(geom30d.xTicks.length <= 7)
+})
+
+test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend chart with range switching', async () => {
+  const payload = buildMockResponse()
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => payload,
+  })
+
+  try {
+    const createNode = tag => ({
+      tag,
+      props: {},
+      children: [],
+      parent: null,
+      text: '',
+      focus() {},
+      closest() { return null },
+      querySelectorAll() { return [] },
+      addEventListener() {},
+      removeEventListener() {},
+      getRootNode() { return globalThis.document ?? { activeElement: null } },
+    })
+    const renderer = vue.createRenderer({
+      createElement: tag => createNode(tag),
+      createText: text => ({ tag: '#text', props: {}, children: [], parent: null, text: String(text) }),
+      createComment: text => ({ tag: '#comment', props: {}, children: [], parent: null, text: String(text) }),
+      setText: (node, text) => { node.text = String(text) },
+      setElementText: (el, text) => {
+        el.children = [{ tag: '#text', props: {}, children: [], parent: el, text: String(text) }]
+      },
+      insert: (child, parent, anchor = null) => {
+        child.parent = parent
+        const idx = anchor ? parent.children.indexOf(anchor) : -1
+        if (idx >= 0) parent.children.splice(idx, 0, child)
+        else parent.children.push(child)
+      },
+      remove: child => {
+        if (!child.parent) return
+        const idx = child.parent.children.indexOf(child)
+        if (idx >= 0) child.parent.children.splice(idx, 1)
+        child.parent = null
+      },
+      parentNode: node => node.parent,
+      nextSibling: node => {
+        if (!node.parent) return null
+        const idx = node.parent.children.indexOf(node)
+        return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null
+      },
+      patchProp: (el, key, _prev, next) => {
+        if (next === undefined || next === null) delete el.props[key]
+        else el.props[key] = next
+      },
+      insertStaticContent: (content, parent) => {
+        const node = createNode('#static')
+        node.text = content
+        parent.children.push(node)
+        return [node, node]
+      },
+    })
+
+    const root = createNode('root')
+    const app = renderer.createApp({ ...TokenUsageMenu, render: renderTokenUsageMenu })
+    app.mount(root)
+    await flush()
+
+    const walk = (node, pred, out = []) => {
+      if (pred(node)) out.push(node)
+      for (const ch of node.children || []) walk(ch, pred, out)
+      return out
+    }
+    const textOf = node => {
+      if (node.tag === '#text' || node.tag === '#static') return node.text || ''
+      return (node.children || []).map(textOf).join('')
+    }
+
+    const badge = walk(root, n => n.props?.['data-testid'] === 'token-usage-trigger-badge')[0]
+    assert.ok(badge, 'trigger badge rendered')
+    assert.equal(textOf(badge).trim(), 'Today 1.92B')
+
+    // Open modal
+    const triggerBtn = walk(root, n => n.props?.class === 'token-usage-summary')[0]
+    triggerBtn.props.onClick()
+    await flush()
+
+    // Verify 7d is active by default and KPI shows 7d total (4.18B)
+    const btn7d = walk(root, n => n.props?.['data-range'] === '7d')[0]
+    assert.equal(btn7d.props['aria-pressed'], true)
+    const kpiTotal = walk(root, n => n.props?.['data-testid'] === 'kpi-effective-total')[0]
+    assert.equal(textOf(kpiTotal).trim(), '4.18B')
+
+    // Verify SVG chart is rendered with 7 daily points
+    const svg = walk(root, n => n.props?.['data-testid'] === 'token-usage-trend-svg')[0]
+    assert.ok(svg, '7d daily trend SVG chart rendered')
+    const dots = walk(svg, n => String(n.props?.class || '').includes('chart-point-dot'))
+    assert.equal(dots.length, 7)
+
+    // Switch to Today range -> KPI updates to 1.92B
+    const btnToday = walk(root, n => n.props?.['data-range'] === 'today')[0]
+    btnToday.props.onClick()
+    await flush()
+    assert.equal(textOf(kpiTotal).trim(), '1.92B')
+
+    // Switch to All range -> KPI updates to 14.8B
+    const btnAll = walk(root, n => n.props?.['data-range'] === 'all')[0]
+    btnAll.props.onClick()
+    await flush()
+    assert.equal(textOf(kpiTotal).trim(), '14.8B')
+
+    app.unmount()
+  } finally {
+    globalThis.fetch = prevFetch
+  }
 })
 
 test('cacheHitPercent calculates cache ratio only when input > 0', () => {

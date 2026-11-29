@@ -1,10 +1,11 @@
 """Token usage accounting response schemas."""
 
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
 TokenUsageCoverageState = Literal["complete", "partial", "unavailable", "no_turns"]
+TokenUsageTimeRange = Literal["today", "7d", "30d", "all"]
 
 
 class TokenCounters(BaseModel):
@@ -134,10 +135,30 @@ class ProviderCoverageSummary(BaseModel):
     usage: TokenCounters = Field(default_factory=TokenCounters)
 
 
-class TokenUsageResponse(BaseModel):
-    """Complete token-usage snapshot across Hub Chats, Workspace Tasks, models, and child agents."""
+class DailyTokenUsagePoint(BaseModel):
+    """One local-calendar-day bucket of token usage."""
 
-    as_of: str
+    date: str
+    label: str
+    turns: int = 0
+    metered_turns: int = 0
+    unmetered_turns: int = 0
+    chats: int = 0
+    tasks: int = 0
+    models: int = 0
+    top_model: Optional[str] = None
+    usage: TokenCounters = Field(default_factory=TokenCounters)
+    main_usage: TokenCounters = Field(default_factory=TokenCounters)
+    child_usage: TokenCounters = Field(default_factory=TokenCounters)
+    by_model: List[ModelTokenUsage] = Field(default_factory=list)
+
+
+class TokenUsageWindowSnapshot(BaseModel):
+    """Pre-aggregated token usage view for a specific time range (today, 7d, 30d, all)."""
+
+    time_range: TokenUsageTimeRange = "all"
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
     totals: TokenCounters = Field(default_factory=TokenCounters)
     main_totals: TokenCounters = Field(default_factory=TokenCounters)
     child_totals: TokenCounters = Field(default_factory=TokenCounters)
@@ -152,3 +173,34 @@ class TokenUsageResponse(BaseModel):
     by_chat: List[ChatTokenUsageSummary] = Field(default_factory=list)
     by_task: List[TaskTokenUsageSummary] = Field(default_factory=list)
     child_agents: List[ChildAgentUsageItem] = Field(default_factory=list)
+    daily_series: List[DailyTokenUsagePoint] = Field(default_factory=list)
+
+
+class TokenUsageResponse(BaseModel):
+    """Complete token-usage snapshot across Hub Chats, Workspace Tasks, models, and child agents."""
+
+    as_of: str
+    time_range: TokenUsageTimeRange = "all"
+    timezone: str = "Asia/Shanghai"
+    today_date: str = ""
+    today_totals: TokenCounters = Field(default_factory=TokenCounters)
+    today_main_totals: TokenCounters = Field(default_factory=TokenCounters)
+    today_child_totals: TokenCounters = Field(default_factory=TokenCounters)
+    today_turns: int = 0
+    today_models: int = 0
+    totals: TokenCounters = Field(default_factory=TokenCounters)
+    main_totals: TokenCounters = Field(default_factory=TokenCounters)
+    child_totals: TokenCounters = Field(default_factory=TokenCounters)
+    total_chats: int = 0
+    total_tasks: int = 0
+    total_turns: int = 0
+    metered_turns: int = 0
+    unmetered_turns: int = 0
+    coverage: TokenUsageCoverageState = "no_turns"
+    by_provider: List[ProviderCoverageSummary] = Field(default_factory=list)
+    by_model: List[ModelTokenUsage] = Field(default_factory=list)
+    by_chat: List[ChatTokenUsageSummary] = Field(default_factory=list)
+    by_task: List[TaskTokenUsageSummary] = Field(default_factory=list)
+    child_agents: List[ChildAgentUsageItem] = Field(default_factory=list)
+    daily_series: List[DailyTokenUsagePoint] = Field(default_factory=list)
+    windows: Dict[str, TokenUsageWindowSnapshot] = Field(default_factory=dict)
