@@ -105,6 +105,9 @@ class ProcessStateMixin(ProcessHost):
             # gates Structured on the same Cursor data root, including custom
             # HOME/CURSOR_DATA_DIR launch environments.
             self.env["CURSOR_DATA_DIR"] = self.cursor_data_dir
+        self.archived: bool = bool(archived)
+        self.archived_at: Optional[datetime] = archived_at
+        self.from_persisted_state = from_persisted_state
         self._prepare_agent_env()
         if agent_type != AgentType.CLAUDE:
             self._setup_tunnel_env()
@@ -114,8 +117,6 @@ class ProcessStateMixin(ProcessHost):
         # Soft-delete state. Archived tabs keep their JSONL history but have
         # no live runtime; ``archived_at`` is set once at archive time and
         # drives the archived-browser sort order.
-        self.archived: bool = bool(archived)
-        self.archived_at: Optional[datetime] = archived_at
         # When the user last opened this tab. Drives the unread flag: a turn
         # that completed after this is "unread".
         self.last_viewed_at: Optional[datetime] = last_viewed_at

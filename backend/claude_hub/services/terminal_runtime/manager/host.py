@@ -327,11 +327,15 @@ class ManagerHost(ABC):
         raise NotImplementedError()
 
     @abstractmethod
-    def _backfill_agent_session_ids(self) -> None:
+    def _backfill_agent_session_ids(
+        self, session_created_by_name: Optional[Dict[str, float]] = ...
+    ) -> None:
         raise NotImplementedError()
 
     @abstractmethod
-    def _backfill_codex_session_ids(self) -> None:
+    def _backfill_codex_session_ids(
+        self, session_created_by_name: Optional[Dict[str, float]] = ...
+    ) -> None:
         raise NotImplementedError()
 
     @abstractmethod

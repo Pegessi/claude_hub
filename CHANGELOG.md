@@ -7,6 +7,13 @@
 
 ## Released
 
+### perf(restart,startup): accelerate manual UI service restart from >60s to ~13.7s end-to-end Ready
+
+- Parallelize `vue-tsc --noEmit --incremental` and `vite build` in `frontend/scripts/build.mjs` (`18.7s -> 11.5s` cold) and add SHA-256 content-digest caching across `src/`, `public/`, `index.html`, `package.json`, `pnpm-lock.yaml`, `tsconfig*.json`, and `vite.config.ts` (`18.7s -> 0.35s` when frontend inputs are unchanged), while tightening `ServiceLauncher` and `ServiceRestartDialog.vue` poll intervals (`0.25s -> 0.1s` and `1000ms -> 300ms`).
+- Exit open `/stream/wait` long-poll and `/stream/live` SSE loops immediately when `service_restart.is_restarting()` or `_native_input_shutting_down` is true (`services/service_restart.py`, `api/routes/agent_stream/observation.py`), eliminating the 3.0s `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` wait during `ServiceLauncher.stop_backend()`.
+- Batch `ttyd_manager.start_all_tabs()` session existence and `session_created` discovery into a single `_tmux_list_session_created()` / `_tmux_list_sessions()` call instead of spawning `879 + 102` per-tab `tmux has-session` subprocesses, pass `session_exists` into `TTYDProcess.start()`, and batch `_refresh_tmux_server_environment()` into one chained `tmux` command (`14.7s-15.6s -> 1.25s`).
+- Defer `.settings.json` launch file writes for archived/chat tabs during `TTYDManager.__init__` (`0.38s -> 0.076s`), reuse already-validated models and raw payload in `WorkspaceManager._load_state()` and `render_workspace_snapshot()` (`5.05s -> 1.20s`), pre-initialize `ChatMessageInbox` via `asyncio.to_thread` before starting the workspace monitor, cache `_scan_durable_turn_state()` by `(db_file, logical_name, generation, max_lifecycle_seq)`, scope session-status state saves to changed workspaces, skip terminal `DONE`/`FAILED` tasks in monitor liveness checks, yield to the event loop between workspaces, and cache `WebPositionReplay` state in memory.
+
 ### feat(usage): upgrade Token Usage dashboard with Today B-unit badge, 7d daily trend chart, time-range filtering, and 390px mobile sheet
 
 - Add `formatCompactTokens` (`>= 1e9` formatted with `'B'` units such as `1.2B` / `1.92B`) in `frontend/src/utils/tokenUsageDisplay.ts`, and update the top-bar `TokenUsageMenu` trigger badge to display Today's effective token usage (`Today <count>`) in the resolved local/`Asia/Shanghai` day boundary.

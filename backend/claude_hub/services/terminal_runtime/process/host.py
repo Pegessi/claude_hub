@@ -209,7 +209,7 @@ class ProcessHost(ABC):
         raise NotImplementedError()
 
     @abstractmethod
-    async def start(self) -> None:
+    async def start(self, *, session_exists: Optional[bool] = None) -> None:
         raise NotImplementedError()
 
     @abstractmethod

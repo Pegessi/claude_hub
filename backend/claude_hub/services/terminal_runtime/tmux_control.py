@@ -37,6 +37,10 @@ def _tmux_server_running(runtime: RuntimeBindings) -> bool:
     return ret == 0
 
 
+_STDLIB_SUBPROCESS_RUN = subprocess.run
+_STDLIB_CREATE_SUBPROCESS_EXEC = asyncio.create_subprocess_exec
+
+
 def _refresh_tmux_server_environment(runtime: RuntimeBindings) -> None:
     """Make future panes inherit this backend's stable launch environment.
 
@@ -46,6 +50,34 @@ def _refresh_tmux_server_environment(runtime: RuntimeBindings) -> None:
     Session-specific credentials remain in the per-tab launch wrapper; this
     boundary only repairs stable process-launch keys and removes test markers.
     """
+    if subprocess.run is _STDLIB_SUBPROCESS_RUN:
+        chained_args: list[str] = []
+        for key in _TMUX_LAUNCH_ENV_KEYS:
+            value = os.environ.get(key)
+            if chained_args:
+                chained_args.append(";")
+            if value is not None:
+                chained_args.extend(["set-environment", "-g", key, value])
+            else:
+                chained_args.extend(["set-environment", "-gu", key])
+
+        for key in _TMUX_STALE_ENV_KEYS:
+            if chained_args:
+                chained_args.append(";")
+            chained_args.extend(["set-environment", "-gu", key])
+
+        if chained_args:
+            try:
+                batch = subprocess.run(
+                    runtime.tmux_command(*chained_args),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=_TMUX_CONTROL_TIMEOUT_SECONDS,
+                )
+                if batch.returncode == 0:
+                    return
+            except (FileNotFoundError, subprocess.TimeoutExpired):
+                pass
 
     for key in _TMUX_LAUNCH_ENV_KEYS:
         value = os.environ.get(key)
