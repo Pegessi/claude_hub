@@ -597,6 +597,7 @@ class DotSessionService(object):
             "first": new_session,
             "db_tentative_read": False,
             "prev_turn_pack_snapshot": prev_snapshot,
+            "turn_pack_snapshot": pack.snapshot,
         }
         if hub:
             sent["hub"] = True
@@ -671,7 +672,8 @@ class DotSessionService(object):
                 return False
             if state.get("session_conversation_id") != conversation_id:
                 return False
-            self.store.update_state(session_conversation_id=None)
+            self.store.update_state(session_conversation_id=None, turn_pack_snapshot=None)
+            setattr(self.store, "_turn_pack_snapshot", None)
             return True
 
     def _turn_ended(
@@ -717,6 +719,10 @@ class DotSessionService(object):
                 prev_snap = turn.get("prev_turn_pack_snapshot")
                 changes["turn_pack_snapshot"] = prev_snap
                 setattr(self.store, "_turn_pack_snapshot", prev_snap)
+            elif isinstance(turn.get("turn_pack_snapshot"), dict):
+                committed_snap = turn["turn_pack_snapshot"]
+                changes["turn_pack_snapshot"] = committed_snap
+                setattr(self.store, "_turn_pack_snapshot", committed_snap)
             if failed and turn.get("first"):
                 changes["rotate_requested"] = True
             tidied, last = (
@@ -761,6 +767,10 @@ class DotSessionService(object):
             sent = _sent_turns(state)
             if not sent:
                 return 0
+            earliest_interrupted_prev = sent[0].get("prev_turn_pack_snapshot")
+            recovered_snapshot = (
+                earliest_interrupted_prev if isinstance(earliest_interrupted_prev, dict) else None
+            )
             for turn in sent:
                 if turn.get("hub") and turn.get("acked"):
                     ids = [str(one) for one in turn.get("ids") or [] if one]
@@ -769,7 +779,11 @@ class DotSessionService(object):
                             restored += self.store.mark_inbox_unread(ids)
                         else:
                             restored += len(ids)
-            self.store.update_state(sent_turns=None)
+            setattr(self.store, "_turn_pack_snapshot", recovered_snapshot)
+            self.store.update_state(
+                sent_turns=None,
+                turn_pack_snapshot=recovered_snapshot,
+            )
         return restored
 
     def mark_delivered(self, delivery_id: str | None) -> None:
@@ -781,7 +795,11 @@ class DotSessionService(object):
             for turn in sent:
                 if turn.get("delivery_id") == delivery_id and turn.get("hub"):
                     turn["acked"] = True
-                    self.store.update_state(sent_turns=sent)
+                    updates: dict[str, Any] = {"sent_turns": sent}
+                    if isinstance(turn.get("turn_pack_snapshot"), dict):
+                        updates["turn_pack_snapshot"] = turn["turn_pack_snapshot"]
+                        setattr(self.store, "_turn_pack_snapshot", turn["turn_pack_snapshot"])
+                    self.store.update_state(**updates)
                     return
 
     def request_rotation(
