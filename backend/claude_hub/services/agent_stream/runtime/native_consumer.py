@@ -324,6 +324,17 @@ class NativeConsumerMixin(SessionState):
                 # Active (possibly viewer-less) turn: fall through and keep
                 # consuming. Records are still persisted even with zero
                 # subscribers, so nothing is lost while no viewer is attached.
+            reap_idle_process = getattr(transport, "reap_idle_process_if_expired", None)
+            if callable(reap_idle_process) and not transport.turn_in_flight:
+                async with self._send_lock:
+                    if not transport.turn_in_flight and self._active_turn_id is None:
+                        try:
+                            await reap_idle_process()
+                        except Exception:
+                            logger.exception(
+                                "idle process reap failed for session %s",
+                                self.session_id,
+                            )
             try:
                 record = await asyncio.wait_for(
                     transport.read_line(), timeout=self._deps.POLL_INTERVAL_S
@@ -455,6 +466,40 @@ class NativeConsumerMixin(SessionState):
                 # breaking the exactly-one-terminal invariant and misrouting the
                 # Feishu FIFO. Mirrors the fatal-EOF locked path above.
                 if not self._turn_completed_seen:
+                    recover_active = getattr(transport, "recover_active_turn_after_eof", None)
+                    if callable(recover_active) and not truncated_final:
+                        recovered = False
+                        try:
+                            async with self._send_lock:
+                                if (
+                                    self._active_turn_id is not None
+                                    and not self._turn_completed_seen
+                                    and not self._assistant_text
+                                    and not self._active_tool_call_ids
+                                    and not self._blocking_approval_call_ids
+                                ):
+                                    recovered = bool(await recover_active())
+                                    if recovered:
+                                        self._last_event_at = time.monotonic()
+                                        ended_session = self._session_getter()
+                                        if ended_session is not None:
+                                            self.adapter.clear_turn_state(
+                                                NormalizeContext(
+                                                    session_id=self.session_id,
+                                                    tab_id=ended_session.tab_id,
+                                                    agent_type=ended_session.agent_type,
+                                                    run_epoch=self._run_epoch,
+                                                    turn_id=self._active_turn_id,
+                                                )
+                                            )
+                        except Exception:
+                            recovered = False
+                            logger.exception(
+                                "native active-turn EOF recovery failed for session %s",
+                                self.session_id,
+                            )
+                        if recovered:
+                            continue
                     if truncated_final:
                         logger.warning(
                             "clean EOF cut off the final assistant message for "
@@ -491,6 +536,7 @@ class NativeConsumerMixin(SessionState):
                             )
                         self._active_turn_id = None
                         self._active_tool_call_ids.clear()
+                        self._active_tool_call_origins.clear()
                         self._blocking_approval_call_ids.clear()
                         self._reset_queue_wait_state()
                         self._goal_terminal_at = None
@@ -524,6 +570,7 @@ class NativeConsumerMixin(SessionState):
                     async with self._send_lock:
                         self._active_turn_id = None
                         self._active_tool_call_ids.clear()
+                        self._active_tool_call_origins.clear()
                         self._blocking_approval_call_ids.clear()
                         self._reset_queue_wait_state()
                         self._goal_terminal_at = None

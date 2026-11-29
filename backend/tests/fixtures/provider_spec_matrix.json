@@ -56,6 +56,7 @@
     },
     "solo": "bypass_flag",
     "stream_source": "stdout_stream_json",
+    "supports_active_steering": false,
     "supports_conversation_rotation": true,
     "surfaces": [
       "direct_chat",
@@ -127,6 +128,7 @@
     },
     "solo": "bypass_flag",
     "stream_source": "stdout_stream_json",
+    "supports_active_steering": true,
     "supports_conversation_rotation": true,
     "surfaces": [
       "direct_chat",
@@ -140,7 +142,7 @@
     ],
     "system_instruction_channel": "cli_flag",
     "tool_timeline": true,
-    "transport": "cli_oneshot"
+    "transport": "cli_persistent"
   },
   "codex": {
     "approval_channels": {
@@ -206,6 +208,7 @@
     },
     "solo": "sandbox_policy",
     "stream_source": "rpc_notifications",
+    "supports_active_steering": true,
     "supports_conversation_rotation": true,
     "surfaces": [
       "direct_chat",
@@ -280,6 +283,7 @@
     },
     "solo": "always",
     "stream_source": "rpc_notifications",
+    "supports_active_steering": false,
     "supports_conversation_rotation": true,
     "surfaces": [
       "direct_chat",
@@ -355,6 +359,7 @@
     },
     "solo": "none",
     "stream_source": "sse",
+    "supports_active_steering": false,
     "supports_conversation_rotation": true,
     "surfaces": [
       "direct_chat",
@@ -419,6 +424,7 @@
     },
     "solo": "none",
     "stream_source": "transcript_jsonl",
+    "supports_active_steering": false,
     "supports_conversation_rotation": false,
     "surfaces": [
       "resident",
@@ -493,6 +499,7 @@
     },
     "solo": "sandbox_policy",
     "stream_source": "rpc_notifications",
+    "supports_active_steering": false,
     "supports_conversation_rotation": true,
     "surfaces": [
       "direct_chat",

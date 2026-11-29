@@ -344,6 +344,36 @@ class AgentStreamAdapter:
         for key in stale_keys:
             self._turn_state.pop(key, None)
 
+    def migrate_turn_state(
+        self,
+        session_id: str,
+        *,
+        from_epoch: int,
+        to_epoch: int,
+        from_turn_id: Optional[str] = None,
+        to_turn_id: Optional[str] = None,
+    ) -> None:
+        """Migrate in-flight per-turn accumulators across a native in-turn steer.
+
+        When an active turn is steered in place (``turn/steer`` or persistent
+        ``stream-json`` stdin append), the Hub opens a new ``(turn_id,
+        run_epoch)`` while the provider keeps streaming the same active message
+        and tool calls. Re-keying the accumulators preserves already-emitted
+        text/thinking prefixes, streaming tool argument buffers, emitted tool
+        call deduplication, and open message lifecycle counts so the post-steer
+        continuation reconciles cleanly without duplicating pre-steer text or
+        tool cards.
+        """
+        if from_epoch == to_epoch:
+            return
+        matching_keys = [
+            key for key in self._turn_state if key[0] == session_id and key[1] == from_epoch
+        ]
+        for key in matching_keys:
+            state = self._turn_state.pop(key, None)
+            if state is not None:
+                self._turn_state[(session_id, to_epoch, key[2])] = state
+
     def _reset_message_state(self, ctx: NormalizeContext) -> None:
         """Reset per-message text/thinking accumulators and tool buffers.
 

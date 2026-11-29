@@ -256,6 +256,7 @@ class ProviderSpec(BaseModel):
     # Capabilities
     images: ImageTransport = ImageTransport.NONE
     tool_timeline: bool = False
+    supports_active_steering: bool = False
     plan_mode: PlanMode = PlanMode.NONE
     system_instruction_channel: Literal[
         "none", "cli_flag", "rpc_config", "prompt_sentinel", "prompt_prefix"
@@ -351,7 +352,7 @@ REGISTRY: Mapping[AgentType, ProviderSpec] = MappingProxyType(
         AgentType.CLAUDE: ProviderSpec(
             id=AgentType.CLAUDE,
             display_name="Claude Code",
-            transport=TransportKind.CLI_ONESHOT,
+            transport=TransportKind.CLI_PERSISTENT,
             stream_source=StreamEventSource.STDOUT_STREAM_JSON,
             binary="claude",
             resume=ResumeSpec(
@@ -363,6 +364,7 @@ REGISTRY: Mapping[AgentType, ProviderSpec] = MappingProxyType(
             edit_resend=True,
             images=ImageTransport.SDK_BASE64,
             tool_timeline=True,
+            supports_active_steering=True,
             plan_mode=PlanMode.CLI_FLAG_PROBED,
             system_instruction_channel="cli_flag",
             approval_channels=ApprovalChannels.for_surfaces(_TUI_APPROVAL),
@@ -402,6 +404,7 @@ REGISTRY: Mapping[AgentType, ProviderSpec] = MappingProxyType(
             edit_resend=True,
             images=ImageTransport.RPC_TEMP_FILE,
             tool_timeline=True,
+            supports_active_steering=True,
             plan_mode=PlanMode.RPC_COLLABORATION,
             system_instruction_channel="rpc_config",
             approval_channels=ApprovalChannels.for_surfaces(_RPC_APPROVAL),
