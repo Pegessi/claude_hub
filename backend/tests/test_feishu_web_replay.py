@@ -460,3 +460,57 @@ async def test_concurrent_catch_up_load_does_not_clobber_thread_topic_or_checkpo
         "7500000000000000020",
     }
     assert persisted["chats"][chat.id] == 0
+
+
+@pytest.mark.asyncio
+async def test_state_guard_acquires_session_guard_before_replay_lock_without_abba_deadlock(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    chat = WebChat(id="7300000000000000050", last_position=0)
+    web = SimpleNamespace(
+        feed_cards=AsyncMock(
+            return_value=FeedPage(cards=(FeedCard(id=chat.id),), chats={chat.id: chat})
+        ),
+        messages_at=AsyncMock(return_value=[]),
+    )
+
+    session_lock = threading.RLock()
+    t1_in_session = threading.Event()
+    t2_waiting_session = threading.Event()
+
+    @contextmanager
+    def session_guard() -> Iterator[None]:
+        with session_lock:
+            yield
+
+    replay = WebPositionReplay(tmp_path / "replay.json", guard=session_guard)
+    await replay.catch_up(web, AsyncMock())
+
+    # Simulate _settle_web_message holding the outer session_guard first,
+    # then calling mark_handled while another thread enters replay._load() / remember_topic().
+    def settle_worker() -> None:
+        with session_guard():
+            t1_in_session.set()
+            assert t2_waiting_session.wait(timeout=5.0)
+            replay.mark_handled(WebMessage(id="7400000000000000051", chat_id=chat.id, position=0))
+
+    def catch_up_worker() -> None:
+        assert t1_in_session.wait(timeout=5.0)
+        t2_waiting_session.set()
+        replay._load()
+        replay.remember_topic("7500000000000000099", chat.id, 5)
+
+    await asyncio.wait_for(
+        asyncio.gather(
+            asyncio.to_thread(settle_worker),
+            asyncio.to_thread(catch_up_worker),
+        ),
+        timeout=5.0,
+    )
+    loaded = replay._load()
+    assert loaded["chats"][chat.id] == 0
+    assert loaded["topics"]["7500000000000000099"]["position"] == 5

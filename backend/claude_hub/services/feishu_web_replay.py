@@ -50,7 +50,7 @@ class WebPositionReplay:
 
     @contextmanager
     def _state_guard(self) -> Any:
-        with self._lock, self._guard():
+        with self._guard(), self._lock:
             yield
 
     @staticmethod
