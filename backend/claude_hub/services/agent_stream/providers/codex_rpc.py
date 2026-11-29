@@ -310,6 +310,61 @@ class CodexProtocolSession(CodexConfiguredSession):
             self._turn_start_claimed_while_pending = False
             self._turn_start_claimed_id_while_pending = None
 
+    async def _steer_text(self, text: str) -> bool:
+        """Attempt native ``turn/steer`` on the active Codex turn.
+
+        Returns ``True`` when the app-server accepts the steer request in place,
+        or ``False`` when active steering is unavailable or rejected so the
+        caller can smoothly fall back to ``turn/interrupt`` + ``turn/start``.
+        """
+        if (
+            not self._started
+            or self._process is None
+            or not self._turn_in_flight
+            or not self._thread_id
+            or not self._provider_turn_id
+            or self._pending_questions
+        ):
+            return False
+        input_items: List[Dict[str, Any]] = [{"type": "text", "text": text}]
+        image_paths = self._staged_images
+        self._staged_images = []
+        for img_path in image_paths:
+            input_items.append({"type": "localImage", "path": str(img_path)})
+        params: Dict[str, Any] = {
+            "threadId": self._thread_id,
+            "expectedTurnId": self._provider_turn_id,
+            "input": input_items,
+        }
+        prior_last_error = self._last_error
+        # Track steered images with the in-flight turn before sending so an
+        # immediate turn/completed notification cleans them up too.
+        self._inflight_images.extend(image_paths)
+        try:
+            self.check_delivery_admission()
+            response = await self._send_request("turn/steer", params)
+            if isinstance(response, dict):
+                steered_turn_id = response.get("turnId")
+                if not isinstance(steered_turn_id, str) or not steered_turn_id:
+                    turn_obj = response.get("turn")
+                    if isinstance(turn_obj, dict):
+                        steered_turn_id = turn_obj.get("id")
+                if (
+                    isinstance(steered_turn_id, str)
+                    and steered_turn_id
+                    and steered_turn_id not in self._retired_provider_turn_ids
+                    and steered_turn_id != self._discard_turn_id
+                ):
+                    self._provider_turn_id = steered_turn_id
+            return True
+        except Exception:
+            self._last_error = prior_last_error
+            if image_paths:
+                remaining = [p for p in self._inflight_images if p not in set(image_paths)]
+                self._inflight_images = remaining
+                self._cleanup_images(image_paths)
+            return False
+
     def _stage_images(self, images: List[bytes]) -> None:
         """Stage images to temp files for the next turn/start as localImage.
 

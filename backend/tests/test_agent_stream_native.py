@@ -7013,3 +7013,359 @@ async def test_codex_slow_model_list_returns_disk_catalog_within_budget_and_shar
         release_rpc.set()
         if first._model_discovery_task is not None and not first._model_discovery_task.done():
             await first._model_discovery_task
+
+
+@pytest.mark.asyncio
+async def test_claude_persistent_stream_json_reuses_stdin_across_turns(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Claude persistent stream-json keeps stdin open and reuses the warm process
+    across consecutive turns without respawning."""
+    native = ClaudeNativeSession(_session(AgentType.CLAUDE))
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc = _FakeProcess(stdout_lines=[])
+    spawn_mock = AsyncMock(return_value=proc)
+
+    with patch("asyncio.create_subprocess_exec", spawn_mock):
+        try:
+            await native.send_message("first turn", [])
+            assert spawn_mock.await_count == 1
+            assert proc.stdin._closed is False
+
+            init_record = {"type": "system", "subtype": "init", "session_id": "conv-persisted-1"}
+            proc.stdout.push(json.dumps(init_record).encode() + b"\n")
+            read_init = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert read_init == init_record
+            native.maybe_capture_conversation_id(read_init)
+            assert native._conversation_id == "conv-persisted-1"
+            assert native._conversation_id_verified is True
+
+            first_uuid = native._input_message_uuid
+            assert first_uuid is not None
+            result_1 = {"type": "result", "subtype": "success", "user_message_uuid": first_uuid}
+            proc.stdout.push(json.dumps(result_1).encode() + b"\n")
+            read_res1 = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert read_res1 == result_1
+            assert native.accepts_notification(read_res1) is True
+            native.acknowledge_turn_complete()
+            assert native.turn_in_flight is False
+            assert native._process is proc
+
+            # Second turn must write to the same process's stdin without spawning a new process.
+            await native.send_message("second turn", [])
+            assert spawn_mock.await_count == 1
+            assert native.turn_in_flight is True
+            second_uuid = native._input_message_uuid
+            assert second_uuid is not None and second_uuid != first_uuid
+            assert len(proc.stdin.written) == 2
+            second_envelope = json.loads(proc.stdin.written[1].decode("utf-8"))
+            assert second_envelope["uuid"] == second_uuid
+            assert second_envelope["message"]["content"][-1]["text"] == "second turn"
+        finally:
+            await native.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_idle_process_reap_and_seamless_resume_on_next_turn(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """When idle past idle_process_ttl_s, ClaudeSession releases the subprocess
+    and seamlessly respawns with ``--resume <conversation_id>`` on the next turn."""
+    native = ClaudeNativeSession(_session(AgentType.CLAUDE))
+    native.idle_process_ttl_s = 0.02
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc_1 = _FakeProcess(stdout_lines=[])
+    proc_2 = _FakeProcess(stdout_lines=[])
+    spawn_calls: list[tuple[Any, ...]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        spawn_calls.append(args)
+        return proc_1 if len(spawn_calls) == 1 else proc_2
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        try:
+            await native.send_message("turn 1", [])
+            init_rec = {"type": "system", "subtype": "init", "session_id": "conv-idle-resume"}
+            proc_1.stdout.push(json.dumps(init_rec).encode() + b"\n")
+            rec = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert rec is not None
+            native.maybe_capture_conversation_id(rec)
+            native.acknowledge_turn_complete()
+            assert native._process is proc_1
+
+            # Wait for tiered idle reaper to release proc_1.
+            await asyncio.sleep(0.06)
+            assert native._process is None
+            assert proc_1._terminated is True
+            assert native._conversation_id == "conv-idle-resume"
+            assert native._conversation_id_verified is True
+
+            # Next turn seamlessly respawns with --resume conv-idle-resume.
+            await native.send_message("turn 2 after idle reap", [])
+            assert len(spawn_calls) == 2
+            second_cmd = list(spawn_calls[1])
+            resume_idx = second_cmd.index("--resume")
+            assert second_cmd[resume_idx + 1] == "conv-idle-resume"
+            assert native._process is proc_2
+        finally:
+            await native.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_unexpected_eof_rebuilds_with_resume_and_uuid_isolation(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """If the persistent Claude process hits unexpected EOF between turns, the
+    next turn transparently rebuilds with ``--resume`` and isolates completion
+    by ``user_message_uuid``."""
+    native = ClaudeNativeSession(_session(AgentType.CLAUDE))
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc_1 = _FakeProcess(stdout_lines=[])
+    proc_2 = _FakeProcess(stdout_lines=[])
+    spawn_calls: list[tuple[Any, ...]] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> _FakeProcess:
+        spawn_calls.append(args)
+        return proc_1 if len(spawn_calls) == 1 else proc_2
+
+    with patch("asyncio.create_subprocess_exec", side_effect=fake_exec):
+        try:
+            await native.send_message("turn 1", [])
+            init_rec = {"type": "system", "subtype": "init", "session_id": "conv-eof-resume"}
+            proc_1.stdout.push(json.dumps(init_rec).encode() + b"\n")
+            rec = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert rec is not None
+            native.maybe_capture_conversation_id(rec)
+            u1 = native._input_message_uuid
+            proc_1.stdout.push(
+                json.dumps(
+                    {"type": "result", "subtype": "success", "user_message_uuid": u1}
+                ).encode()
+                + b"\n"
+            )
+            res = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert res is not None and native.accepts_notification(res)
+            native.acknowledge_turn_complete()
+
+            # Simulate unexpected process exit (EOF on proc_1 stdout).
+            proc_1.stdout.push(b"")
+            eof = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert eof is None
+            assert native._persistent_eof_seen is True
+
+            # Next turn automatically spawns proc_2 with --resume conv-eof-resume.
+            await native.send_message("turn 2 after eof", [])
+            assert len(spawn_calls) == 2
+            second_cmd = list(spawn_calls[1])
+            resume_idx = second_cmd.index("--resume")
+            assert second_cmd[resume_idx + 1] == "conv-eof-resume"
+            u2 = native._input_message_uuid
+            assert u2 is not None and u2 != u1
+
+            # Stale result from u1 must be rejected; u2's result is accepted.
+            assert (
+                native.accepts_notification(
+                    {"type": "result", "subtype": "success", "user_message_uuid": u1}
+                )
+                is False
+            )
+            assert (
+                native.accepts_notification(
+                    {"type": "result", "subtype": "success", "user_message_uuid": u2}
+                )
+                is True
+            )
+        finally:
+            await native.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_in_turn_active_steering_appends_stdin_and_updates_uuid(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Steering an active Claude turn writes a new SDKUserMessage to the live
+    stdin without killing the process and updates user_message_uuid filtering."""
+    native = ClaudeNativeSession(_session(AgentType.CLAUDE))
+    monkeypatch.setattr(native, "_build_provider_env", AsyncMock(return_value={"PATH": "/bin"}))
+    proc = _FakeProcess(stdout_lines=[])
+
+    with patch("asyncio.create_subprocess_exec", return_value=proc):
+        try:
+            await native.send_message("initial instruction", [])
+            init_rec = {"type": "system", "subtype": "init", "session_id": "conv-steer"}
+            proc.stdout.push(json.dumps(init_rec).encode() + b"\n")
+            rec = await asyncio.wait_for(native.read_line(), timeout=1.0)
+            assert rec is not None
+            native.maybe_capture_conversation_id(rec)
+
+            first_uuid = native._input_message_uuid
+            assert first_uuid is not None
+
+            steered = await native.steer_active_turn("steered adjustment", [_VALID_PNG])
+            assert steered is True
+            assert proc._terminated is False
+            assert native.turn_in_flight is True
+            steered_uuid = native._input_message_uuid
+            assert steered_uuid is not None and steered_uuid != first_uuid
+            assert len(proc.stdin.written) == 2
+            steered_envelope = json.loads(proc.stdin.written[1].decode("utf-8"))
+            assert steered_envelope["uuid"] == steered_uuid
+            assert steered_envelope["message"]["content"][0]["type"] == "image"
+            assert steered_envelope["message"]["content"][1]["text"] == "steered adjustment"
+
+            # Pre-steer result record is ignored; steered result record is accepted.
+            assert (
+                native.accepts_notification(
+                    {"type": "result", "subtype": "success", "user_message_uuid": first_uuid}
+                )
+                is False
+            )
+            assert (
+                native.accepts_notification(
+                    {"type": "result", "subtype": "success", "user_message_uuid": steered_uuid}
+                )
+                is True
+            )
+        finally:
+            await native.stop()
+
+
+@pytest.mark.asyncio
+async def test_codex_steer_active_turn_uses_turn_steer_and_falls_back_on_error() -> None:
+    """CodexProtocolSession.steer_active_turn sends ``turn/steer`` with
+    expectedTurnId and returns False on RPC error so the caller can fall back
+    to turn/interrupt."""
+    native = _codex_session()
+    native._started = True
+    native._process = cast(asyncio.subprocess.Process, _FakeProcess([]))
+    native._thread_id = "th-steer-1"
+    native._provider_turn_id = "tu-active-1"
+    native._turn_in_flight = True
+    native._hub_runtime_guidance_injected = True
+
+    calls: list[tuple[str, Dict[str, Any]]] = []
+
+    async def fake_send_request(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        calls.append((method, params))
+        return {"turnId": "tu-steered-2"}
+
+    native._send_request = fake_send_request  # type: ignore[method-assign]
+    steered = await native.steer_active_turn("focus on unit tests", [_VALID_PNG])
+    assert steered is True
+    assert len(calls) == 1
+    method, params = calls[0]
+    assert method == "turn/steer"
+    assert params["threadId"] == "th-steer-1"
+    assert params["expectedTurnId"] == "tu-active-1"
+    assert params["input"][0] == {"type": "text", "text": "focus on unit tests"}
+    assert params["input"][1]["type"] == "localImage"
+    assert native._provider_turn_id == "tu-steered-2"
+    assert len(native._inflight_images) == 1
+    native._cleanup_images(native._inflight_images)
+    native._inflight_images = []
+
+    from claude_hub.services.agent_stream.providers.contracts import ProviderRpcError
+
+    # When turn/steer raises ProviderRpcError (e.g. method not found or no active turn),
+    # steer_active_turn cleans up staged images and returns False without clobbering last_error.
+    async def failing_send_request(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        raise ProviderRpcError("turn/steer unsupported", code=-32601)
+
+    native._send_request = failing_send_request  # type: ignore[method-assign]
+    native._last_error = None
+    steered_fail = await native.steer_active_turn("fallback message", [_VALID_PNG])
+    assert steered_fail is False
+    assert native._last_error is None
+    assert native._inflight_images == []
+
+
+@pytest.mark.asyncio
+async def test_tailer_send_message_steer_uses_native_active_steering_and_falls_back(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """SessionTailer.send_message(delivery='steer') uses native active steering
+    when supported, and falls back to cancel_active_turn + send_message when
+    steer_active_turn returns False."""
+    from claude_hub.services.agent_stream.providers.contracts import ProviderRpcError
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.agent_stream.tailer import SessionTailer
+
+    monkeypatch.setattr(
+        importlib.import_module("claude_hub.services.workspace_manager"), "STATE_ROOT", tmp_path
+    )
+    native = _codex_session()
+    native._started = True
+    native._process = cast(asyncio.subprocess.Process, _FakeProcess([]))
+    native._thread_id = "th-tailer-steer"
+    rpc_calls: list[tuple[str, Dict[str, Any]]] = []
+    steer_should_succeed = True
+
+    async def fake_rpc(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+        rpc_calls.append((method, params))
+        if method == "turn/start":
+            return {"turn": {"id": f"tu-{len(rpc_calls)}", "status": "running"}}
+        if method == "turn/steer":
+            if not steer_should_succeed:
+                raise ProviderRpcError("cannot steer", code=-32000)
+            return {"turnId": "tu-steered"}
+        if method == "turn/interrupt":
+            native._notification_queue.put_nowait(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "turn/completed",
+                    "params": {
+                        "threadId": "th-tailer-steer",
+                        "turn": {"id": params.get("turnId"), "status": "interrupted"},
+                    },
+                }
+            )
+            return {}
+        return {}
+
+    native._send_request = fake_rpc  # type: ignore[method-assign]
+    store = AgentStreamStore("ws-steer", "sess-steer")
+    tailer = SessionTailer(
+        workspace_id="ws-steer",
+        session_id="sess-steer",
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: native.session,
+        store=store,
+        native_transport=native,
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("turn 1", [], client_turn_id="c-turn-1")
+        ev1 = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert ev1.type == AgentStreamEventType.TURN_STARTED
+        assert ev1.turn_id == "c-turn-1"
+        assert [m for m, _ in rpc_calls] == ["turn/start"]
+
+        # Steer in-turn: succeeds via turn/steer without turn/interrupt.
+        await tailer.send_message("steer 1", [], client_turn_id="c-turn-2", delivery="steer")
+        ev_cancel = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert ev_cancel.type == AgentStreamEventType.TURN_COMPLETED
+        assert ev_cancel.turn_id == "c-turn-1"
+        assert ev_cancel.payload["status"] == "cancelled"
+        ev2 = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert ev2.type == AgentStreamEventType.TURN_STARTED
+        assert ev2.turn_id == "c-turn-2"
+        assert [m for m, _ in rpc_calls] == ["turn/start", "turn/steer"]
+        assert tailer._active_turn_id == "c-turn-2"
+        assert native.turn_in_flight is True
+
+        # Steer when turn/steer fails: smoothly falls back to turn/interrupt + turn/start.
+        steer_should_succeed = False
+        await tailer.send_message(
+            "steer 2 fallback", [], client_turn_id="c-turn-3", delivery="steer"
+        )
+        assert [m for m, _ in rpc_calls] == [
+            "turn/start",
+            "turn/steer",
+            "turn/steer",
+            "turn/interrupt",
+            "turn/start",
+        ]
+        assert tailer._active_turn_id == "c-turn-3"
+        assert native.turn_in_flight is True
+    finally:
+        await tailer.stop()
