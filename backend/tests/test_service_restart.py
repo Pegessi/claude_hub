@@ -924,3 +924,141 @@ async def test_stream_shutdown_flushes_sessions_concurrently_before_returning():
     await manager.stop_all()
     assert flushed == {str(i) for i in range(8)}
     assert manager._tailers == {}
+
+
+@pytest.mark.asyncio
+async def test_wait_stream_events_exits_promptly_when_service_is_restarting(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream as agent_stream_mod
+    from claude_hub.api.routes.agent_stream import observation
+    from claude_hub.models import AgentStreamEventPage, StreamCapabilities
+    from claude_hub.services import service_restart
+
+    queue: asyncio.Queue = asyncio.Queue()
+
+    class FakeStore:
+        async def read_since(self, since, limit=200):
+            return AgentStreamEventPage(events=[], next_sequence=since, has_more=False)
+
+    class FakeManager:
+        def get_store(self, _ws_id, _sess_id):
+            return FakeStore()
+
+        async def subscribe(self, _session):
+            return queue
+
+        def unsubscribe(self, _session_id, _queue):
+            pass
+
+        def hard_failed(self, _session_id):
+            return False
+
+    restarting = False
+    monkeypatch.setattr(agent_stream_mod, "_native_input_shutting_down", False)
+    monkeypatch.setattr(service_restart, "is_restarting", lambda: restarting)
+
+    async def flip_restarting():
+        nonlocal restarting
+        await asyncio.sleep(0.05)
+        restarting = True
+
+    flipper = asyncio.create_task(flip_restarting())
+    started = time.monotonic()
+    try:
+        result = await observation.wait_stream_events_for(
+            session=SimpleNamespace(workspace_id="ws-1", id="sess-1"),
+            manager=FakeManager(),
+            session_exists=lambda: True,
+            payload=observation.AgentStreamWaitRequest(since_sequence=0, timeout_seconds=10.0),
+            bindings=SimpleNamespace(),
+            capabilities=StreamCapabilities(structured=True, source="native"),
+        )
+    finally:
+        await flipper
+
+    assert time.monotonic() - started < 1.5
+    assert result == AgentStreamEventPage(events=[], next_sequence=0, has_more=False)
+
+
+@pytest.mark.asyncio
+async def test_start_all_tabs_batches_session_lookup_when_default_helpers_active(
+    monkeypatch, tmp_path
+):
+    from claude_hub.models import AgentType, ExecutionTarget, SessionKind
+
+    ttyd_mod = sys.modules["claude_hub.services.ttyd_manager"]
+
+    monkeypatch.setattr(ttyd_mod, "_RUNTIME_HOME", tmp_path)
+    monkeypatch.setattr(ttyd_mod, "STATE_FILE", tmp_path / "tabs.json")
+    monkeypatch.setattr(ttyd_mod, "ORDER_FILE", tmp_path / "tab_order.json")
+    monkeypatch.setattr(ttyd_mod, "LAUNCH_ENV_DIR", tmp_path / "launch_env")
+    monkeypatch.setattr(ttyd_mod, "_ensure_tmux_server", lambda: True)
+
+    list_created_calls = 0
+
+    async def fake_list_session_created():
+        nonlocal list_created_calls
+        list_created_calls += 1
+        return {"claude-hub-11111111": 100.0}
+
+    def fail_per_tab_has_session(_session_name):
+        raise AssertionError("start_all_tabs should use batched _tmux_list_session_created")
+
+    async def fail_per_tab_has_session_async(_session_name):
+        raise AssertionError("start_all_tabs should not spawn per-tab has-session")
+
+    monkeypatch.setattr(ttyd_mod, "_tmux_list_session_created", fake_list_session_created)
+    monkeypatch.setattr(ttyd_mod, "_DEFAULT_TMUX_LIST_SESSION_CREATED", fake_list_session_created)
+    monkeypatch.setattr(ttyd_mod, "_tmux_session_exists", fail_per_tab_has_session)
+    monkeypatch.setattr(ttyd_mod, "_tmux_session_exists_async", fail_per_tab_has_session_async)
+    monkeypatch.setattr(
+        ttyd_mod, "_DEFAULT_TMUX_SESSION_EXISTS_ASYNC", fail_per_tab_has_session_async
+    )
+
+    manager = ttyd_mod.TTYDManager()
+
+    async def noop_prune() -> None:
+        return None
+
+    monkeypatch.setattr(manager, "_prune_orphan_tmux_sessions", noop_prune)
+    p_live = ttyd_mod.TTYDProcess(
+        tab_id="11111111-1111-1111-1111-111111111111",
+        name="live-tab",
+        port=19001,
+        cwd=str(tmp_path),
+        agent_type=AgentType.TERMINAL,
+        target=ExecutionTarget.LOCAL,
+        session_kind=SessionKind.TERMINAL,
+    )
+    p_stopped = ttyd_mod.TTYDProcess(
+        tab_id="22222222-2222-2222-2222-222222222222",
+        name="stopped-tab",
+        port=19002,
+        cwd=str(tmp_path),
+        agent_type=AgentType.TERMINAL,
+        target=ExecutionTarget.LOCAL,
+        session_kind=SessionKind.TERMINAL,
+    )
+    started_tabs: list[tuple[str, bool | None]] = []
+
+    async def record_start(tab_id: str, session_exists: bool | None = None) -> None:
+        started_tabs.append((tab_id, session_exists))
+
+    monkeypatch.setattr(
+        p_live,
+        "start",
+        lambda *, session_exists=None: record_start(p_live.tab_id, session_exists),
+    )
+    monkeypatch.setattr(
+        p_stopped,
+        "start",
+        lambda *, session_exists=None: record_start(p_stopped.tab_id, session_exists),
+    )
+    manager.processes = {p_live.tab_id: p_live, p_stopped.tab_id: p_stopped}
+
+    await manager.start_all_tabs()
+
+    assert list_created_calls == 1
+    assert started_tabs == [(p_live.tab_id, True)]

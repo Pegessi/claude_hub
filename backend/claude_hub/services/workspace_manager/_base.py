@@ -88,6 +88,7 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
     _task_execution_operations: dict[str, int]
     _workspace_mutation_held: ContextVar[tuple[str, asyncio.Task[Any] | None] | None]
     _worktree_root_cache: dict[str, tuple[float, list[Path]]]
+    _loaded_workspace_raw_payloads: dict[str, dict[str, Any]]
     reports: dict[str, AgentReport]
     scheduled_task_runs: dict[str, ScheduledTaskRun]
     scheduled_tasks: dict[str, ScheduledTask]
@@ -406,7 +407,14 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
 
     @abstractmethod
     def _refresh_snapshot_best_effort(
-        self, workspace_id: str, *, state_text: str | None = None
+        self,
+        workspace_id: str,
+        *,
+        state_text: str | None = None,
+        parsed_tasks: dict[str, WorkspaceTask] | None = None,
+        parsed_reports: dict[str, AgentReport] | None = None,
+        sessions_raw: list[dict[str, Any]] | None = None,
+        task_events_raw: list[dict[str, Any]] | None = None,
     ) -> None: ...
 
     @abstractmethod

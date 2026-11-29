@@ -265,12 +265,21 @@ async def _tmux_session_exists_async(session_name: str) -> bool:
     return await tmux_control._tmux_session_exists_async(_RUNTIME, session_name)
 
 
+_DEFAULT_TMUX_SESSION_EXISTS_ASYNC = _tmux_session_exists_async
+
+
 async def _tmux_list_sessions() -> set[str]:
     return await tmux_control._tmux_list_sessions(_RUNTIME)
 
 
+_DEFAULT_TMUX_LIST_SESSIONS = _tmux_list_sessions
+
+
 async def _tmux_list_session_created() -> dict[str, float]:
     return await tmux_control._tmux_list_session_created(_RUNTIME)
+
+
+_DEFAULT_TMUX_LIST_SESSION_CREATED = _tmux_list_session_created
 
 
 async def _finish_tmux_launcher_rollback(
@@ -285,6 +294,9 @@ async def _tmux_kill_session(session_name: str) -> None:
 
 def _tmux_session_created(session_name: str) -> Optional[float]:
     return tmux_control._tmux_session_created(_RUNTIME, session_name)
+
+
+_DEFAULT_TMUX_SESSION_CREATED = _tmux_session_created
 
 
 def _claude_project_dir_for_cwd(cwd: str) -> Path:

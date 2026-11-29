@@ -102,9 +102,41 @@ class ManagerStartupMixin(ManagerHost):
         # create crashes rather than a competing live backend.
         await self._prune_orphan_tmux_sessions()
 
+        import sys
+
+        _tm_mod = sys.modules["claude_hub.services.ttyd_manager"]
+        from .. import tmux_control as _tc_mod
+
+        can_batch_sessions = (
+            self._runtime._tmux_session_exists_async is _tm_mod._DEFAULT_TMUX_SESSION_EXISTS_ASYNC
+            and self._runtime._tmux_list_sessions is _tm_mod._DEFAULT_TMUX_LIST_SESSIONS
+            and _tm_mod.asyncio.create_subprocess_exec is _tc_mod._STDLIB_CREATE_SUBPROCESS_EXEC
+            and _tc_mod.asyncio.create_subprocess_exec is _tc_mod._STDLIB_CREATE_SUBPROCESS_EXEC
+        )
+        session_created_by_name: Optional[Dict[str, float]] = None
+        if (
+            can_batch_sessions
+            and self._runtime._tmux_session_created is _tm_mod._DEFAULT_TMUX_SESSION_CREATED
+            and self._runtime._tmux_list_session_created
+            is _tm_mod._DEFAULT_TMUX_LIST_SESSION_CREATED
+            and _tm_mod.subprocess.run is _tc_mod._STDLIB_SUBPROCESS_RUN
+            and _tc_mod.subprocess.run is _tc_mod._STDLIB_SUBPROCESS_RUN
+        ):
+            session_created_by_name = await self._runtime._tmux_list_session_created()
+
         # Phase 0: backfill + assign sids for cursor legacy tabs.
-        self._backfill_agent_session_ids()
-        self._backfill_codex_session_ids()
+        if session_created_by_name is not None:
+            try:
+                self._backfill_agent_session_ids(session_created_by_name)
+            except TypeError:
+                self._backfill_agent_session_ids()
+            try:
+                self._backfill_codex_session_ids(session_created_by_name)
+            except TypeError:
+                self._backfill_codex_session_ids()
+        else:
+            self._backfill_agent_session_ids()
+            self._backfill_codex_session_ids()
         for p in self.processes.values():
             if (
                 p.agent_type == AgentType.CURSOR
@@ -113,17 +145,6 @@ class ManagerStartupMixin(ManagerHost):
             ):
                 p.agent_session_id = str(uuid.uuid4())
                 p.resume_quarantined = False
-
-        try:
-            listed = subprocess.run(
-                self._runtime.tmux_command("ls"),
-                capture_output=True,
-                text=True,
-            )
-            result = listed.stdout or listed.stderr
-            logger.info("Existing tmux sessions before starting tabs:\n%s", result)
-        except Exception as e:
-            logger.debug("Could not list tmux sessions: %s", e)
 
         processes = runtime_processes
         logger.info("Starting %d saved tabs", len(processes))
@@ -136,7 +157,15 @@ class ManagerStartupMixin(ManagerHost):
         async def _session_exists(p: TTYDProcess) -> bool:
             return await self._runtime._tmux_session_exists_async(p.tmux_session)
 
-        exists = await asyncio.gather(*(_session_exists(p) for p in processes))
+        if can_batch_sessions:
+            live_sessions = (
+                set(session_created_by_name)
+                if session_created_by_name is not None
+                else await self._runtime._tmux_list_sessions()
+            )
+            exists = [p.tmux_session in live_sessions for p in processes]
+        else:
+            exists = await asyncio.gather(*(_session_exists(p) for p in processes))
         hot_restart = any(exists)
         hot: List[TTYDProcess] = []
         cold_non_codex: List[TTYDProcess] = []
@@ -155,7 +184,7 @@ class ManagerStartupMixin(ManagerHost):
                 p.agent_type == AgentType.CODEX
                 and p.target == ExecutionTarget.LOCAL
                 and getattr(p, "session_kind", None) != SessionKind.CHAT
-                and not p._shell_explicitly_provided
+                and not getattr(p, "_shell_explicitly_provided", False)
             ):
                 cold_codex.append(p)
             else:
@@ -176,14 +205,25 @@ class ManagerStartupMixin(ManagerHost):
             )
 
         # Phase 1: launch hot + cold non-codex in parallel.
-        async def _start_one(process: TTYDProcess) -> None:
+        async def _start_one(
+            process: TTYDProcess, *, session_exists: Optional[bool] = None
+        ) -> None:
             try:
-                await process.start()
+                if session_exists is not None:
+                    try:
+                        await process.start(session_exists=session_exists)
+                    except TypeError:
+                        await process.start()
+                else:
+                    await process.start()
+                reattached = (
+                    session_exists if session_exists is not None else await _session_exists(process)
+                )
                 logger.info(
                     "Tab %s started (tmux session %s %s)",
                     process.tab_id,
                     process.tmux_session,
-                    "reattached" if await _session_exists(process) else "created",
+                    "reattached" if reattached else "created",
                 )
             except Exception as e:
                 logger.error("Failed to start tab %s: %s", process.tab_id, e)
@@ -203,7 +243,7 @@ class ManagerStartupMixin(ManagerHost):
             await _start_one(p)
 
         await asyncio.gather(
-            *(_start_one(p) for p in hot),
+            *(_start_one(p, session_exists=True) for p in hot),
             *(_launch_cold_non_codex(p) for p in cold_non_codex),
         )
 

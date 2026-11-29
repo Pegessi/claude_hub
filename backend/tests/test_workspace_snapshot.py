@@ -231,3 +231,23 @@ async def test_snapshot_brief_and_overview_include_initiator_progress(manager, w
     overview = manager.get_board_overview(done_per_workspace=5)
     assert any(t.id == task.id for t in overview["tasks"])
     assert overview["attention_counts"][workspace.id] >= 1
+
+
+def test_corrupt_non_utf8_derived_snapshot_is_rebuilt_on_startup(manager, workspace):
+    task = create(manager, workspace, "survive corrupt snapshot")
+    snap_path = manager.snapshot_path(workspace.id)
+    state_bytes = json.dumps(
+        read_document(manager._workspace_state_file(workspace.id)), indent=2
+    ).encode("utf-8")
+    expected_hash = hashlib.sha256(state_bytes).hexdigest()
+
+    # Even if a crash leaves invalid UTF-8 bytes in the derived snapshot file
+    # (including alongside the matching Source SHA-256 marker), cold startup
+    # must treat it as a cache miss and rebuild a valid UTF-8 snapshot.
+    snap_path.write_bytes(f"Source SHA-256: {expected_hash}\n".encode("utf-8") + b"\xff\xfe\xfd")
+
+    reloaded = WorkspaceManager()
+    assert reloaded.tasks[task.id].title == "survive corrupt snapshot"
+    repaired_text = snap_path.read_text(encoding="utf-8")
+    assert f"Source SHA-256: {expected_hash}" in repaired_text
+    assert "survive corrupt snapshot" in repaired_text

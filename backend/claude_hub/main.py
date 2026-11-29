@@ -203,7 +203,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             # monitor; Feishu routing lives in the API layer.
             workspace_manager.configure_task_notifier(deliver_task_notice)
             workspace_manager.configure_liveness_watch(task_liveness_watch)
-            workspace_manager.start_background_monitor()
             from .api.routes.agent_stream.messages import start_inbox
 
             try:
@@ -211,6 +210,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             except Exception:
                 # Corrupt delivery evidence disables the inbox, not unrelated Chats.
                 logger.exception("Chat message inbox unavailable; refusing inbox delivery")
+            workspace_manager.start_background_monitor()
             try:
                 from .services.dot import get_dot_service
 
@@ -299,6 +299,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                                 await stop_feishu_websockets(drain_timeout_seconds=0)
                             except Exception:
                                 logger.exception("Failed to stop Feishu Bot WebSockets")
+                            finally:
+                                _reset_tailer_manager()
             else:
                 logger.info("Shutting down Claude Hub SAFE_PREVIEW Backend")
 

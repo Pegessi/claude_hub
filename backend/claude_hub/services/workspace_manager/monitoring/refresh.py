@@ -20,18 +20,26 @@ class _StatusRefreshMixin(_WorkspaceManagerBase):
         # the per-session refresh below is split out so the background monitor
         # can bound each session independently.
         statuses = await self._collect_session_agent_statuses(sessions)
-        changed = False
+        changed_workspaces: set[str] = set()
         for session in sessions:
-            changed = (
-                await self._refresh_one_session_status(
-                    session,
-                    statuses,
-                )
-                or changed
-            )
+            if await self._refresh_one_session_status(
+                session,
+                statuses,
+            ):
+                changed_workspaces.add(session.workspace_id)
 
-        if changed:
-            self._save_state()
+        if changed_workspaces:
+            save_ws = getattr(self, "_save_workspace_state", None)
+            if (
+                save_ws is not None
+                and getattr(self._save_state, "__func__", None)
+                is getattr(type(self), "_save_state", None)
+                and all(wid in self.workspaces for wid in changed_workspaces)
+            ):
+                for wid in changed_workspaces:
+                    save_ws(wid)
+            else:
+                self._save_state()
 
     def _monitor_refresh_sessions(self, workspace_id: Optional[str]) -> list[ManagedSession]:
         """Sessions a status refresh round covers, in stable iteration order."""

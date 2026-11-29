@@ -30,7 +30,9 @@ logger = logging.getLogger("claude_hub.services.ttyd_manager")
 
 
 class ManagerAttributionMixin(ManagerHost):
-    def _backfill_agent_session_ids(self) -> None:
+    def _backfill_agent_session_ids(
+        self, session_created_by_name: Optional[Dict[str, float]] = None
+    ) -> None:
         """Conservatively pin ``agent_session_id`` for pre-feature claude tabs.
 
         Tabs that were already running before session-id pinning shipped have
@@ -59,7 +61,10 @@ class ManagerAttributionMixin(ManagerHost):
 
                 label = f"tab {process.tab_id} ({process.name})"
 
-                session_created = self._runtime._tmux_session_created(process.tmux_session)
+                if session_created_by_name is not None:
+                    session_created = session_created_by_name.get(process.tmux_session)
+                else:
+                    session_created = self._runtime._tmux_session_created(process.tmux_session)
                 if session_created is None:
                     logger.info(f"skipped session-id backfill for {label}: no live session")
                     continue
@@ -96,7 +101,9 @@ class ManagerAttributionMixin(ManagerHost):
         if backfilled:
             self._save_state()
 
-    def _backfill_codex_session_ids(self) -> None:
+    def _backfill_codex_session_ids(
+        self, session_created_by_name: Optional[Dict[str, float]] = None
+    ) -> None:
         """Conservatively pin ``agent_session_id`` for codex tabs.
 
         Analogous to ``_backfill_agent_session_ids`` for Claude but operating on
@@ -123,6 +130,18 @@ class ManagerAttributionMixin(ManagerHost):
                     and process.cwd
                 ):
                     continue
+                if (
+                    getattr(process, "agent_session_id_verified", False)
+                    and process.agent_session_id
+                ):
+                    continue
+                if (
+                    session_created_by_name is not None
+                    and process.tmux_session not in session_created_by_name
+                ):
+                    label = f"tab {process.tab_id} ({process.name})"
+                    logger.info(f"skipped codex session-id backfill for {label}: no live session")
+                    continue
                 # Skip tabs that already have a real codex session id (exists
                 # in session_index). Placeholder uuids generated at __init__
                 # are not in the index and still need backfill.
@@ -136,7 +155,10 @@ class ManagerAttributionMixin(ManagerHost):
 
                 label = f"tab {process.tab_id} ({process.name})"
 
-                session_created = self._runtime._tmux_session_created(process.tmux_session)
+                if session_created_by_name is not None:
+                    session_created = session_created_by_name.get(process.tmux_session)
+                else:
+                    session_created = self._runtime._tmux_session_created(process.tmux_session)
                 if session_created is None:
                     logger.info(f"skipped codex session-id backfill for {label}: no live session")
                     continue

@@ -67,7 +67,9 @@ async def test_incomplete_page_does_not_advance_checkpoint(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_sparse_positions_advance_only_after_visible_high_water(tmp_path: Path) -> None:
+async def test_sparse_positions_advance_only_after_visible_high_water(
+    tmp_path: Path,
+) -> None:
     chat = WebChat(id="7300000000000000010", last_position=0)
     web = SimpleNamespace(
         feed_cards=AsyncMock(
@@ -91,7 +93,9 @@ async def test_sparse_positions_advance_only_after_visible_high_water(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_known_topic_replays_numeric_messages_from_saved_position(tmp_path: Path) -> None:
+async def test_known_topic_replays_numeric_messages_from_saved_position(
+    tmp_path: Path,
+) -> None:
     replay = WebPositionReplay(tmp_path / "replay.json")
     replay.remember_topic("7500000000000000001", "7300000000000000001", 3)
     web = SimpleNamespace(
@@ -173,7 +177,9 @@ async def test_topic_replay_respects_server_start_position(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
-async def test_new_empty_chat_and_empty_topic_do_not_block_replay(tmp_path: Path) -> None:
+async def test_new_empty_chat_and_empty_topic_do_not_block_replay(
+    tmp_path: Path,
+) -> None:
     replay = WebPositionReplay(tmp_path / "replay.json")
     chat = WebChat(id="7300000000000000070")
     web = SimpleNamespace(
@@ -194,7 +200,9 @@ async def test_new_empty_chat_and_empty_topic_do_not_block_replay(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_delivery_failure_does_not_advance_past_failed_position(tmp_path: Path) -> None:
+async def test_delivery_failure_does_not_advance_past_failed_position(
+    tmp_path: Path,
+) -> None:
     chat = WebChat(id="7300000000000000020", last_position=1)
     web = SimpleNamespace(
         feed_cards=AsyncMock(
@@ -235,7 +243,10 @@ async def test_snapshot_discovers_old_topic_without_delivering_history(
             return_value=FeedPage(cards=(FeedCard(id=chat_id),), chats={chat_id: chat})
         ),
         messages_at=AsyncMock(
-            return_value=[WebMessage(id="7400000000000000030", chat_id=chat_id, position=0), root]
+            return_value=[
+                WebMessage(id="7400000000000000030", chat_id=chat_id, position=0),
+                root,
+            ]
         ),
         topics=AsyncMock(return_value={topic_id: SimpleNamespace(chat=chat_id, last=4, start=0)}),
         topic_messages=AsyncMock(),
@@ -255,7 +266,9 @@ async def test_snapshot_discovers_old_topic_without_delivering_history(
 
 
 @pytest.mark.asyncio
-async def test_snapshot_keeps_empty_topic_for_first_offline_reply(tmp_path: Path) -> None:
+async def test_snapshot_keeps_empty_topic_for_first_offline_reply(
+    tmp_path: Path,
+) -> None:
     chat_id = "7300000000000000035"
     topic_id = "7500000000000000035"
     chat = WebChat(id=chat_id, thread=True, has_last=True, last_position=0)
@@ -280,7 +293,9 @@ async def test_snapshot_keeps_empty_topic_for_first_offline_reply(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_topic_registered_during_snapshot_uses_snapshot_baseline(tmp_path: Path) -> None:
+async def test_topic_registered_during_snapshot_uses_snapshot_baseline(
+    tmp_path: Path,
+) -> None:
     chat_id, topic_id = "7300000000000000036", "7500000000000000036"
     chat = WebChat(id=chat_id, thread=True, has_last=True, last_position=0)
     entered, release = asyncio.Event(), asyncio.Event()
@@ -307,7 +322,9 @@ async def test_topic_registered_during_snapshot_uses_snapshot_baseline(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_live_checkpoint_advances_only_contiguous_positions(tmp_path: Path) -> None:
+async def test_live_checkpoint_advances_only_contiguous_positions(
+    tmp_path: Path,
+) -> None:
     chat = WebChat(id="7300000000000000050", last_position=0)
     web = SimpleNamespace(
         feed_cards=AsyncMock(
@@ -340,3 +357,160 @@ async def test_topic_reply_does_not_advance_main_chat_position(tmp_path: Path) -
         WebMessage(id="7400000000000000051", chat_id=chat.id, position=1, topic_position=1)
     )
     assert replay._load()["chats"][chat.id] == -1
+
+
+@pytest.mark.asyncio
+async def test_write_failure_does_not_poison_cached_topic_or_checkpoint_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import claude_hub.services.feishu_web_replay as replay_mod
+
+    chat = WebChat(id="7300000000000000050", last_position=0)
+    web = SimpleNamespace(
+        feed_cards=AsyncMock(
+            return_value=FeedPage(cards=(FeedCard(id=chat.id),), chats={chat.id: chat})
+        )
+    )
+    replay = WebPositionReplay(tmp_path / "replay.json")
+    await replay.catch_up(web, AsyncMock())
+
+    real_write = replay_mod.write_document
+    should_fail = True
+
+    def flaky_write(path: Path, payload: dict) -> None:
+        if should_fail:
+            raise OSError("simulated disk/SQLite commit failure")
+        real_write(path, payload)
+
+    monkeypatch.setattr(replay_mod, "write_document", flaky_write)
+
+    with pytest.raises(OSError):
+        replay.remember_topic("7500000000000000001", chat.id, 10)
+    with pytest.raises(OSError):
+        replay.mark_handled(WebMessage(id="7400000000000000051", chat_id=chat.id, position=0))
+
+    should_fail = False
+    assert replay.remember_topic("7500000000000000001", chat.id, 10) is True
+    assert replay._load()["topics"]["7500000000000000001"]["position"] == 10
+
+    replay.mark_handled(WebMessage(id="7400000000000000051", chat_id=chat.id, position=0))
+    assert replay._load()["chats"][chat.id] == 0
+
+
+@pytest.mark.asyncio
+async def test_concurrent_catch_up_load_does_not_clobber_thread_topic_or_checkpoint_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import claude_hub.services.feishu_web_replay as replay_mod
+
+    chat = WebChat(id="7300000000000000050", last_position=0)
+    web = SimpleNamespace(
+        feed_cards=AsyncMock(
+            return_value=FeedPage(cards=(FeedCard(id=chat.id),), chats={chat.id: chat})
+        ),
+        messages_at=AsyncMock(return_value=[]),
+    )
+    replay_path = tmp_path / "replay.json"
+    seed = WebPositionReplay(replay_path)
+    await seed.catch_up(web, AsyncMock())
+
+    # Fresh instance with cold cache (`_cached_state is None`) to exercise
+    # concurrent `catch_up() -> _load()` vs threaded `remember_topic` / `mark_handled`.
+    replay = WebPositionReplay(replay_path)
+    real_read = replay_mod.read_document
+    read_entered = threading.Event()
+    allow_read_finish = threading.Event()
+    pause_first_read = True
+
+    def controlled_read(path: Path) -> object:
+        nonlocal pause_first_read
+        data = real_read(path)
+        if pause_first_read:
+            pause_first_read = False
+            read_entered.set()
+            assert allow_read_finish.wait(timeout=5.0)
+        return data
+
+    monkeypatch.setattr(replay_mod, "read_document", controlled_read)
+
+    catch_up_task = asyncio.create_task(asyncio.to_thread(replay._load))
+    await asyncio.to_thread(read_entered.wait, 5.0)
+
+    # Start concurrent thread updates while `_load()` is mid-flight holding `_state_guard`.
+    topic_a_task = asyncio.create_task(
+        asyncio.to_thread(replay.remember_topic, "7500000000000000010", chat.id, 3)
+    )
+    handled_task = asyncio.create_task(
+        asyncio.to_thread(
+            replay.mark_handled,
+            WebMessage(id="7400000000000000051", chat_id=chat.id, position=0),
+        )
+    )
+    await asyncio.sleep(0.02)
+    allow_read_finish.set()
+
+    await asyncio.gather(catch_up_task, topic_a_task, handled_task)
+    assert await asyncio.to_thread(replay.remember_topic, "7500000000000000020", chat.id, 7)
+
+    persisted = real_read(replay_path)
+    assert set(persisted["topics"].keys()) == {
+        "7500000000000000010",
+        "7500000000000000020",
+    }
+    assert persisted["chats"][chat.id] == 0
+
+
+@pytest.mark.asyncio
+async def test_state_guard_acquires_session_guard_before_replay_lock_without_abba_deadlock(
+    tmp_path: Path,
+) -> None:
+    import threading
+    from collections.abc import Iterator
+    from contextlib import contextmanager
+
+    chat = WebChat(id="7300000000000000050", last_position=0)
+    web = SimpleNamespace(
+        feed_cards=AsyncMock(
+            return_value=FeedPage(cards=(FeedCard(id=chat.id),), chats={chat.id: chat})
+        ),
+        messages_at=AsyncMock(return_value=[]),
+    )
+
+    session_lock = threading.RLock()
+    t1_in_session = threading.Event()
+    t2_waiting_session = threading.Event()
+
+    @contextmanager
+    def session_guard() -> Iterator[None]:
+        with session_lock:
+            yield
+
+    replay = WebPositionReplay(tmp_path / "replay.json", guard=session_guard)
+    await replay.catch_up(web, AsyncMock())
+
+    # Simulate _settle_web_message holding the outer session_guard first,
+    # then calling mark_handled while another thread enters replay._load() / remember_topic().
+    def settle_worker() -> None:
+        with session_guard():
+            t1_in_session.set()
+            assert t2_waiting_session.wait(timeout=5.0)
+            replay.mark_handled(WebMessage(id="7400000000000000051", chat_id=chat.id, position=0))
+
+    def catch_up_worker() -> None:
+        assert t1_in_session.wait(timeout=5.0)
+        t2_waiting_session.set()
+        replay._load()
+        replay.remember_topic("7500000000000000099", chat.id, 5)
+
+    await asyncio.wait_for(
+        asyncio.gather(
+            asyncio.to_thread(settle_worker),
+            asyncio.to_thread(catch_up_worker),
+        ),
+        timeout=5.0,
+    )
+    loaded = replay._load()
+    assert loaded["chats"][chat.id] == 0
+    assert loaded["topics"]["7500000000000000099"]["position"] == 5
