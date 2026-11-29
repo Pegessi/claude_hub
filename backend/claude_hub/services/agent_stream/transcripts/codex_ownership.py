@@ -290,6 +290,29 @@ class CodexOwnership(AgentStreamAdapter):
             self._turn_usage_scope[ctx.session_id] = scope
             self._latest_usage.pop(ctx.session_id, None)
 
+    def migrate_turn_state(
+        self,
+        session_id: str,
+        *,
+        from_epoch: int,
+        to_epoch: int,
+        from_turn_id: Optional[str] = None,
+        to_turn_id: Optional[str] = None,
+    ) -> None:
+        super().migrate_turn_state(
+            session_id,
+            from_epoch=from_epoch,
+            to_epoch=to_epoch,
+            from_turn_id=from_turn_id,
+            to_turn_id=to_turn_id,
+        )
+        if self._turn_usage_scope.get(session_id) == (from_epoch, from_turn_id):
+            self._turn_usage_scope[session_id] = (to_epoch, to_turn_id)
+        if from_turn_id and to_turn_id and from_turn_id != to_turn_id:
+            inflight = self._inflight_reasoning.pop(from_turn_id, None)
+            if inflight:
+                self._inflight_reasoning.setdefault(to_turn_id, {}).update(inflight)
+
     def _record_codex_usage_update(
         self,
         raw: Dict[str, Any],

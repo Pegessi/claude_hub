@@ -116,6 +116,8 @@ class CodexConfiguredSession(ProcessSession):
         self._interrupted = asyncio.Event()
         # Per-request response futures keyed by JSON-RPC id.
         self._pending_requests: Dict[int, asyncio.Future[Dict[str, Any]]] = {}
+        self._last_request_written: bool = False
+        self._uncertain_steer_req_ids: set[int] = set()
         # Server→client question requests awaiting an answer, keyed by the
         # server's JSON-RPC id. The value is the request params (with
         # ``questions``); consumed by :meth:`answer_pending_question`.
@@ -196,6 +198,8 @@ class CodexConfiguredSession(ProcessSession):
             self._turn_start_claimed_id_while_pending = None
             self._delivery_uncertain = False
             self._submission_outcome_uncertain = False
+            self._last_request_written = False
+            self._uncertain_steer_req_ids.clear()
             self._cleanup_images(staged)
             self._cleanup_images(inflight)
 

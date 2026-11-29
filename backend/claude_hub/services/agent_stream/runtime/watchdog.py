@@ -36,6 +36,7 @@ class WatchdogMixin(SessionState):
         self._final_assistant_text = ""
         self._final_text_after_tool = False
         self._active_tool_call_ids.clear()
+        self._active_tool_call_origins.clear()
         self._blocking_approval_call_ids.clear()
         self._reset_queue_wait_state()
         self._goal_terminal_at = None
@@ -213,6 +214,7 @@ class WatchdogMixin(SessionState):
         self._terminalize_native_runtime("completed")
         self._active_turn_id = None
         self._active_tool_call_ids.clear()
+        self._active_tool_call_origins.clear()
         self._blocking_approval_call_ids.clear()
         self._reset_queue_wait_state()
         self._goal_terminal_at = None
@@ -314,6 +316,7 @@ class WatchdogMixin(SessionState):
         self._terminalize_native_runtime("completed")
         self._active_turn_id = None
         self._active_tool_call_ids.clear()
+        self._active_tool_call_origins.clear()
         self._blocking_approval_call_ids.clear()
         self._reset_queue_wait_state()
         self._goal_terminal_at = None
@@ -498,6 +501,7 @@ class WatchdogMixin(SessionState):
             return
         if event.type == AgentStreamEventType.TOOL_CALL_STARTED:
             self._active_tool_call_ids.add(call_id)
+            self._active_tool_call_origins[call_id] = (event.turn_id, event.run_epoch)
             label = tool_activity_label(event.payload)
             if label is not None:
                 # Prune first: live ids are the authority, so a label whose
@@ -510,6 +514,13 @@ class WatchdogMixin(SessionState):
                 }
                 self._active_tool_labels[call_id] = label
         elif event.type == AgentStreamEventType.TOOL_CALL_COMPLETED:
+            origin = self._active_tool_call_origins.pop(call_id, None)
+            if origin is not None:
+                orig_turn_id, orig_epoch = origin
+                if orig_turn_id is not None and event.turn_id != orig_turn_id:
+                    event.turn_id = orig_turn_id
+                if orig_epoch is not None and event.run_epoch != orig_epoch:
+                    event.run_epoch = orig_epoch
             self._active_tool_call_ids.discard(call_id)
             self._active_tool_labels.pop(call_id, None)
 

@@ -297,6 +297,7 @@ class RetirementMixin(SessionState):
         # against a later turn.
         self._pending_approvals.clear()
         self._active_tool_call_ids.clear()
+        self._active_tool_call_origins.clear()
         self._blocking_approval_call_ids.clear()
         self._reset_queue_wait_state()
         self._goal_terminal_at = None
