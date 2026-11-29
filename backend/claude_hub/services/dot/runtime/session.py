@@ -240,7 +240,8 @@ class DotSessionService(object):
         self._wake_pending = True
         self._yielded_at = time.monotonic()
         with self.store.lock:
-            sent = _sent_turns(self.store.read_state())
+            state = self.store.read_state()
+            sent = _sent_turns(state)
             turn = sent[-1] if sent else {}
             if not turn.get("hub"):
                 return
@@ -254,7 +255,12 @@ class DotSessionService(object):
             turn["acked"] = False
             turn["db_tentative_read"] = False
             turn["ids"] = []
-            self.store.update_state(sent_turns=sent)
+            prev_snap = turn.get("prev_turn_pack_snapshot")
+            setattr(self.store, "_turn_pack_snapshot", prev_snap)
+            self.store.update_state(
+                sent_turns=sent,
+                turn_pack_snapshot=prev_snap,
+            )
 
     def setup_lock(self) -> asyncio.Lock:
         """Serialize setup, identity edits and execution replacement on one owner."""
@@ -307,7 +313,9 @@ class DotSessionService(object):
                 session_turns=0,
                 journal_seq=-1,
                 session_pack=None,
+                turn_pack_snapshot=None,
             )
+            setattr(self.store, "_turn_pack_snapshot", None)
             await asyncio.to_thread(self.store.commit, "dot: new chat tab")
         assert tab_id is not None
         self.ensure_schedules(tab_id)
@@ -533,8 +541,19 @@ class DotSessionService(object):
         if new_session:
             turns = 0
             system_pack = build_session_pack(self.store)
+            prev_snapshot = None
+            setattr(self.store, "_turn_pack_snapshot", None)
         else:
             system_pack = str(state.get("session_pack") or "") or build_session_pack(self.store)
+            existing_sent = _sent_turns(state)
+            last_sent = existing_sent[-1] if existing_sent else {}
+            if last_sent.get("hub") and last_sent.get("ids") and not last_sent.get("acked"):
+                prev_snapshot = last_sent.get("prev_turn_pack_snapshot")
+                setattr(self.store, "_turn_pack_snapshot", prev_snapshot)
+            else:
+                prev_snapshot = state.get("turn_pack_snapshot")
+                if not isinstance(prev_snapshot, dict):
+                    prev_snapshot = getattr(self.store, "_turn_pack_snapshot", None)
         turns += 1
         recall_text = "" if tidy else (patrol_seed or text if patrol else text)
         pack: TurnPack = build_turn_pack(
@@ -543,10 +562,12 @@ class DotSessionService(object):
             recall_text,
             first_turn=new_session,
             session_turn=turns,
+            now=now,
             recall=(not hub) or patrol,
             inbox=not tidy,
             wake=hub,
             exclude_event_ids=self._in_flight_hub_event_ids(state),
+            previous_snapshot=prev_snapshot,
             reach=reach_note(
                 (
                     ("tidy" if tidy else "patrol" if patrol else "wake")
@@ -575,6 +596,7 @@ class DotSessionService(object):
             "delivery_id": delivery_id,
             "first": new_session,
             "db_tentative_read": False,
+            "prev_turn_pack_snapshot": prev_snapshot,
         }
         if hub:
             sent["hub"] = True
@@ -592,6 +614,7 @@ class DotSessionService(object):
             "session_prepared_generation": prepared_generation,
             "session_turns": turns,
             "session_pack": system_pack,
+            "turn_pack_snapshot": pack.snapshot,
             "rotate_requested": True if tidy else None,
             "sent_turns": [*_sent_turns(state), sent][-_SENT_TURNS_KEPT:],
         }
@@ -690,6 +713,10 @@ class DotSessionService(object):
                 return
             rest = [one for one in sent if one not in before]
             changes: dict[str, Any] = {"sent_turns": rest or None}
+            if failed or cancelled:
+                prev_snap = turn.get("prev_turn_pack_snapshot")
+                changes["turn_pack_snapshot"] = prev_snap
+                setattr(self.store, "_turn_pack_snapshot", prev_snap)
             if failed and turn.get("first"):
                 changes["rotate_requested"] = True
             tidied, last = (
@@ -772,7 +799,8 @@ class DotSessionService(object):
                 and state.get("session_prepared_generation") != prepared_generation
             ):
                 return False
-            self.store.update_state(rotate_requested=True)
+            self.store.update_state(rotate_requested=True, turn_pack_snapshot=None)
+            setattr(self.store, "_turn_pack_snapshot", None)
             return True
 
     async def notify(self, text: str, *, title: Optional[str] = None, tone: str = "info") -> str:

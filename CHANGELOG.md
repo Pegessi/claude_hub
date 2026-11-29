@@ -7,6 +7,11 @@
 
 ## Released
 
+### feat(dot,prompts): add TurnPack consecutive-turn incremental diff and CI context byte budget guards
+
+- Upgrade `build_turn_pack` in `backend/claude_hub/services/dot/context.py` and `DotSessionService` in `backend/claude_hub/services/dot/runtime/session.py` to record per-session snapshot fingerprints across `Focus`, `Tracked work`, `Memory`, and `Pending obligations`, emitting compact 1-line unchanged markers or `+` added / `~` changed / `-` removed deltas on consecutive turns while automatically refreshing full baselines on first turn, session rotation, turn-span ceiling, or idle time gap (`> 30m`) and rolling back snapshots on preempted (`yield_turn`) or failed/cancelled turns.
+- Add `backend/claude_hub/services/workspace_manager/prompts/context_budget.json`, `budget.py`, and `backend/tests/test_context_budget.py` to lock UTF-8 byte ceilings for Dot `SessionPack`, `TurnPack` baseline/incremental diff, Worker bootstrap/assignment prompts, Blind Reviewer prompts, and CLI runtime guidance blocks in CI.
+
 ### feat(usage): upgrade Token Usage dashboard with Today B-unit badge, 7d daily trend chart, time-range filtering, and 390px mobile sheet
 
 - Add `formatCompactTokens` (`>= 1e9` formatted with `'B'` units such as `1.2B` / `1.92B`) in `frontend/src/utils/tokenUsageDisplay.ts`, and update the top-bar `TokenUsageMenu` trigger badge to display Today's effective token usage (`Today <count>`) in the resolved local/`Asia/Shanghai` day boundary.
