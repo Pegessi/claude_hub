@@ -777,6 +777,7 @@ def build_turn_pack(
         section_specs.append(("events", events_title, event_entries))
 
     curr_memory: list[dict[str, str]] = []
+    recall_succeeded = False
     if recall and recallable(text) and index is not None:
         query_text = _build_recall_query(store, text) if text.strip() else text
         try:
@@ -787,21 +788,22 @@ def build_turn_pack(
                 scopes=_allowed_turn_scopes(store),
                 min_relevance=1.0,
             )
+            recall_succeeded = True
         except Exception:
             # A locked or broken index costs the recall, not the turn's whole pack.
             logger.warning("dot: recall failed", exc_info=True)
             hits = []
         if hits:
             curr_memory = _take_items(_memory_items(hits), _RECALL_CHARS)
-            if curr_memory:
-                memory_entries = _build_diff_entries(
-                    curr_memory,
-                    prev_memory,
-                    is_baseline=is_baseline,
-                    empty_placeholder=None,
-                )
-                if memory_entries:
-                    section_specs.append(("memory", _MEMORY_TITLE, memory_entries))
+        if recall_succeeded and (curr_memory or (is_incremental and prev_memory)):
+            memory_entries = _build_diff_entries(
+                curr_memory,
+                prev_memory,
+                is_baseline=is_baseline,
+                empty_placeholder=None,
+            )
+            if memory_entries:
+                section_specs.append(("memory", _MEMORY_TITLE, memory_entries))
 
     if first_turn:
         recent = store.recent_journal()
