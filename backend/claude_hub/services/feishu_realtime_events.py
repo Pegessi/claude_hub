@@ -97,10 +97,8 @@ def _valid_http_url(value: str) -> str:
 
 def is_courtesy_or_ack_only(text: str) -> bool:
     raw = (text or "").strip()
-    if not raw:
-        return True
-    if any(_valid_http_url(m.group(0)) for m in _HTTP_URL_RE.finditer(raw)):
-        return False
+    if not raw or any(_valid_http_url(m.group(0)) for m in _HTTP_URL_RE.finditer(raw)):
+        return not raw
     cleaned = _INLINE_AT_MENTION_RE.sub(" ", _HTML_TAG_RE.sub(" ", _HTML_AT_TAG_RE.sub(" ", raw)))
     if _SUBSTANTIVE_ISSUE_RE.search(cleaned):
         return False
@@ -274,12 +272,9 @@ class FeishuRealtimeEventConfig:
     @classmethod
     def from_runtime(cls) -> FeishuRealtimeEventConfig:
         d = _read_runtime_json_documents()
-        v = lambda s, sc=True: _setting_values(
-            [f"CLAUDE_HUB_{x}" if x.isupper() else x for x in s.split()], d, split_commas=sc
-        )  # noqa: E731
-        b = lambda s, df: _setting_bool(
-            [f"CLAUDE_HUB_{x}" if x.isupper() else x for x in s.split()], d, default=df
-        )  # noqa: E731
+        ks = lambda s: [f"CLAUDE_HUB_{x}" if x.isupper() else x for x in s.split()]  # noqa: E731
+        v = lambda s, sc=True: _setting_values(ks(s), d, split_commas=sc)  # noqa: E731
+        b = lambda s, df: _setting_bool(ks(s), d, default=df)  # noqa: E731
         w_ids = v(
             "FEISHU_WATCH_CHAT_IDS FEISHU_REALTIME_WATCH_CHAT_IDS PATROL_WATCH_CHAT_IDS FEISHU_PRIORITY_CHAT_IDS watch_chat_ids"
         )
@@ -525,7 +520,8 @@ class FeishuRealtimeEventRouter:
                 created_at_ms,
                 time.time(),
             )
-            ext = (
+            rec = _FallbackRecord(
+                *base,
                 False,
                 alias_id,
                 item_id,
@@ -535,7 +531,6 @@ class FeishuRealtimeEventRouter:
                 matched_urls,
                 event,
             )
-            rec = _FallbackRecord(*base, *ext)
             self._mark_collisions(rec)
             self._pending_fallbacks[item_id] = rec
 
@@ -807,6 +802,29 @@ class FeishuRealtimeEventRouter:
         )
         if bool(c_tid) != bool(rec.thread_ids):
             return False
+        c_sid, c_sname = (
+            str(kw.get("sender_id") or "").strip().casefold(),
+            " ".join(str(kw.get("sender_name") or "").split()).casefold(),
+        )
+        r_sname = self._sender_name_for(rec)
+        if c_sname and r_sname and c_sname != r_sname:
+            return False
+        rec_fn = getattr(self._last_web_transport, "reconcile_cached_web_message", None)
+        if not verified_msg and clean_mid.startswith("om_") and callable(rec_fn):
+            wm_kw = dict(
+                chat_id=str(kw.get("chat_id") or ""),
+                text=text,
+                create_time_ms=created_at_ms,
+                thread_id=c_tid,
+                reply_to=c_rto,
+                sender_id=c_sid,
+                sender_name=c_sname,
+            )
+            wm = rec_fn(clean_mid, **wm_kw)
+            if wm is not None and getattr(wm, "id", "") == rec.web_msg_id:
+                self._sync_transport_chats(self._last_web_transport)
+                rec_mkeys, cand_mkeys = self._rec_mkeys(rec), self._msg_keys(clean_mid)
+                verified_msg = bool(cand_mkeys & rec_mkeys)
         if c_tid:
             c_tkeys = self._msg_keys(c_tid) | (self._msg_keys(c_rto) if c_rto else set())
             r_tkeys = {x for t in rec.thread_ids for x in self._msg_keys(t)}
@@ -818,14 +836,9 @@ class FeishuRealtimeEventRouter:
             )
             if not (c_tkeys & r_tkeys) and (same_om or same_wb or not verified_msg):
                 return False
-        c_sid, c_sname = (
-            str(kw.get("sender_id") or "").strip().casefold(),
-            " ".join(str(kw.get("sender_name") or "").split()).casefold(),
-        )
-        c_skeys, r_skeys, r_sname = (
+        c_skeys, r_skeys = (
             self._sender_keys(c_sid) if c_sid else set(),
             {x for s in rec.sender_ids for x in self._sender_keys(s)},
-            self._sender_name_for(rec),
         )
         if c_skeys and r_skeys:
             c_ou, r_ou = {x for x in c_skeys if x.startswith("ou_")}, {
@@ -836,10 +849,7 @@ class FeishuRealtimeEventRouter:
             }
             if (c_ou and r_ou and not (c_ou & r_ou)) or (c_wb and r_wb and not (c_wb & r_wb)):
                 return False
-        return not (
-            (c_sname and r_sname and c_sname != r_sname)
-            or not (verified_msg or (c_skeys and r_skeys and (c_skeys & r_skeys)))
-        )
+        return bool(verified_msg or (c_skeys and r_skeys and (c_skeys & r_skeys)))
 
     def note_candidate_batch(self, candidates: Sequence[Any]) -> None:
         with self._lock:
@@ -854,17 +864,11 @@ class FeishuRealtimeEventRouter:
             ]
             all_recs = (*self._cross_transport_records.values(), *self._pending_fallbacks.values())
             for i, (m1, s1, h1, ck1) in enumerate(rows):
-                has_dup = (
-                    m1
-                    and s1 > 0
-                    and h1
-                    and ck1
-                    and any(
-                        m2 not in {"", m1} and s2 == s1 and h2 == h1 and bool(ck1 & ck2)
-                        for m2, s2, h2, ck2 in rows[i + 1 :]
-                    )
+                dup = bool(m1 and s1 > 0 and h1 and ck1) and any(
+                    m2 not in {"", m1} and s2 == s1 and h2 == h1 and bool(ck1 & ck2)
+                    for m2, s2, h2, ck2 in rows[i + 1 :]
                 )
-                for r in all_recs if has_dup else ():
+                for r in all_recs if dup else ():
                     if (
                         (r.created_at_ms // 1000) == s1
                         and h1 in r.content_hashes
@@ -908,26 +912,15 @@ class FeishuRealtimeEventRouter:
                 alias = rec.alias_id or (rec.item_id if rec.item_id.startswith("om_") else "")
                 sids, tids, cks = set(rec.sender_ids), set(rec.thread_ids), set(rec.chat_keys)
                 for cand in (() if direct else rec_cands):
-                    cmid = str(getattr(cand, "message_id", "") or "").strip()
+                    g = lambda a: str(getattr(cand, a, "") or "").strip()  # noqa: E731
+                    cmid = g("message_id")
                     if (
                         not cmid or not rec_id_set or cmid in rec_id_set
                     ) and self._matches_candidate_obj(rec, cand):
                         direct, alias = True, cmid or alias
-                        sids |= (
-                            {s.strip().casefold()}
-                            if (s := str(getattr(cand, "sender_id", "") or ""))
-                            else set()
-                        )
-                        tids |= (
-                            {t.strip().casefold()}
-                            if (t := str(getattr(cand, "thread_id", "") or ""))
-                            else set()
-                        )
-                        cks |= (
-                            self._chat_keys(c)
-                            if (c := str(getattr(cand, "chat_id", "") or ""))
-                            else set()
-                        )
+                        sids |= {s.casefold()} if (s := g("sender_id")) else set()
+                        tids |= {t.casefold()} if (t := g("thread_id")) else set()
+                        cks |= self._chat_keys(c) if (c := g("chat_id")) else set()
                         break
                 if direct:
                     self._record_handled(
@@ -1011,12 +1004,7 @@ class FeishuRealtimeEventRouter:
             g("sender_id").strip().casefold(),
             g("text"),
         )
-        chat_id, chat_name, created_at_ms = (
-            g("chat_id"),
-            g("chat_name"),
-            int(kw.get("created_at_ms") or 0),
-        )
-        reply_to, sender_name = g("reply_to"), g("sender_name")
+        chat_id, sender_name = g("chat_id"), g("sender_name")
         with self._lock:
             if clean_mid and (
                 clean_mid in self._handled_msg_ids
@@ -1050,9 +1038,9 @@ class FeishuRealtimeEventRouter:
         return False
 
     def should_suppress_openapi_mention(self, message: Mapping[str, Any], own_id: str) -> bool:
-        g = lambda *ks: next(
-            (str(message.get(k) or "").strip() for k in ks if message.get(k)), ""
-        )  # noqa: E731
+        def g(*ks: str) -> str:
+            return next((str(message.get(k) or "").strip() for k in ks if message.get(k)), "")
+
         mid, cid, tid, rto = (
             g("message_id"),
             g("chat_id"),
@@ -1114,12 +1102,16 @@ class FeishuRealtimeEventRouter:
                         (ck, tk) if topic_id else ck,
                     )
             prefs = {
-                msg.parent_id.strip(),
-                msg.root_id.strip(),
-                (user_msg.parent_id or "").strip(),
-                (user_msg.root_id or "").strip(),
-                topic_id,
-            } - {""}
+                s.strip()
+                for s in (
+                    msg.parent_id,
+                    msg.root_id,
+                    user_msg.parent_id,
+                    user_msg.root_id,
+                    topic_id,
+                )
+                if s and s.strip()
+            }
             for p in prefs:
                 for pk in ({p, p.casefold()} | self._msg_keys(p, web_transport)) - {""}:
                     _put_mark(self._owner_parent_replies, pk)
@@ -1127,11 +1119,8 @@ class FeishuRealtimeEventRouter:
     def has_owner_replied(self, *, chat_id: str, **kw: Any) -> bool:
         chat_keys = self._chat_keys(chat_id, kw.get("web_transport"))
         owner_ids, wt = set(kw.get("owner_ids") or ()), kw.get("web_transport")
-        clean_tid = str(kw.get("thread_id") or "").strip()
-        clean_mid, clean_rto = (
-            str(kw.get("message_id") or "").strip(),
-            str(kw.get("reply_to") or "").strip(),
-        )
+        g = lambda k: str(kw.get(k) or "").strip()  # noqa: E731
+        clean_tid, clean_mid, clean_rto = g("thread_id"), g("message_id"), g("reply_to")
         ms, pos, tpos = (
             int(kw.get("created_at_ms") or 0),
             int(kw.get("position") or 0),
@@ -1206,13 +1195,14 @@ class FeishuRealtimeEventRouter:
             return False
         try:
             async with asyncio.timeout(2.5):
-                ctype = "thread" if tid else "chat"
-                page = await user_client.list_messages_page(
-                    container_id_type=ctype,
+                c_type = "thread" if tid else "chat"
+                kw_p = dict(
+                    container_id_type=c_type,
                     container_id=cid,
                     sort_type="ByCreateTimeDesc",
                     page_size=20,
                 )
+                page = await user_client.list_messages_page(**kw_p)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -1240,7 +1230,7 @@ class FeishuRealtimeEventRouter:
         return False
 
     async def _ensure_chat_metadata(
-        self, web_chat_id: str, web_transport: Any, *, refresh: bool = False
+        self, web_chat_id: str, web_transport: Any, *, refresh: bool = False, sender_id: str = ""
     ) -> tuple[str, str]:
         if web_transport is None or not web_chat_id:
             return "", ""
@@ -1257,18 +1247,37 @@ class FeishuRealtimeEventRouter:
         )
         now_m = time.monotonic()
         stale = (now_m - self._chat_meta_ts.get(web_chat_id, 0.0)) >= 60.0
-        need_fetch = cached is None or not open_chat_id or not chat_name or refresh or stale
-        if need_fetch and web_client is not None and hasattr(web_client, "chats"):
+        chats_fn = getattr(web_client, "chats", None)
+        if (cached is None or not open_chat_id or not chat_name or refresh or stale) and callable(
+            chats_fn
+        ):
             try:
                 async with asyncio.timeout(2.5):
-                    chats_map = await web_client.chats([web_chat_id])
-                fetched = chats_map.get(web_chat_id) if isinstance(chats_map, Mapping) else None
-                if fetched is not None:
+                    chats_map = await chats_fn([web_chat_id])
+                if isinstance(chats_map, Mapping) and (fetched := chats_map.get(web_chat_id)):
                     self._chat_meta_ts[web_chat_id] = now_m
-                    if hasattr(web_transport, "_remember_chat"):
-                        web_transport._remember_chat(fetched)
+                    if fn := getattr(web_transport, "_remember_chat", None):
+                        fn(fetched)
                     open_chat_id = str(getattr(fetched, "open_chat_id", "") or open_chat_id)
                     chat_name = str(getattr(fetched, "name", "") or chat_name)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        s_clean, ch_cache = (sender_id or "").strip(), getattr(web_transport, "_chatter_cache", {})
+        ch_fn = getattr(web_client, "chatters", None)
+        if (
+            is_web_entity_id(s_clean)
+            and isinstance(ch_cache, Mapping)
+            and s_clean not in ch_cache
+            and callable(ch_fn)
+        ):
+            try:
+                async with asyncio.timeout(1.5):
+                    ch_map = await ch_fn([s_clean])
+                if isinstance(ch_map, Mapping) and (ch := ch_map.get(s_clean)) is not None:
+                    if fn := getattr(web_transport, "_remember_chatter", None):
+                        fn(ch)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -1319,9 +1328,9 @@ class FeishuRealtimeEventRouter:
             self.record_owner_pushed_message(pushed, user_msg, web_transport=wt)
             return False
         cfg, wcid = self.resolve_config(), (msg.chat_id or user_msg.chat_id).strip()
-        is_bot = user_msg.sender_open_id.startswith(
-            ("cli_", "app_", "bot_")
-        ) or msg.from_id.startswith(("cli_", "app_", "bot_"))
+        is_bot = any(
+            s.startswith(("cli_", "app_", "bot_")) for s in (user_msg.sender_open_id, msg.from_id)
+        )
         if not cfg.enabled or not wcid or is_bot:
             return False
         m_ids = extract_mentioned_user_ids(msg.type, msg.content)
@@ -1353,7 +1362,9 @@ class FeishuRealtimeEventRouter:
                 and not (cks & w_cf)
                 and cached_nm not in cfg.watch_chat_names
             )
-            ocid, cname = await self._ensure_chat_metadata(wcid, wt, refresh=ref)
+            ocid, cname = await self._ensure_chat_metadata(
+                wcid, wt, refresh=ref, sender_id=msg.from_id or user_msg.sender_open_id
+            )
             if ocid:
                 cks |= self._chat_keys(ocid, wt)
         if cks & cfg.automated_chat_ids:
@@ -1365,9 +1376,10 @@ class FeishuRealtimeEventRouter:
             if m_urls
             else []
         )
-        is_w_url = bool(m_urls)
-        fb_base = (cname, cks, tid, user_msg.sender_open_id, ftxt, user_msg.create_time_ms)
+        is_w_url, ms = bool(m_urls), user_msg.create_time_ms
+        fb_base = (cname, cks, tid, user_msg.sender_open_id, ftxt, ms)
         in_topic = bool(tid) and any((ck, tid) in self._owner_topic_replies for ck in cks)
+        mid = user_msg.message_id
         if not is_at_me and not is_w_url:
             has_q = _SUBSTANTIVE_ISSUE_RE.search(ftxt) or "?" in ftxt or "？" in ftxt or bool(urls)
             if (
@@ -1375,32 +1387,23 @@ class FeishuRealtimeEventRouter:
                 and not is_courtesy_or_ack_only(ftxt)
                 and has_q
             ):
-                mid = user_msg.message_id
                 self._add_fallback_record(
                     mid, mid, "uncovered_message", *fb_base, "", user_msg.text
                 )
             return False
         self._sync_transport_chats(wt)
-        al = (
-            fn(user_msg.message_id)
-            if callable(fn := getattr(wt, "get_message_alias", None))
-            else None
-        )
-        cmid = al if isinstance(al, str) and al.startswith("om_") else user_msg.message_id
+        al = fn(mid) if callable(fn := getattr(wt, "get_message_alias", None)) else None
+        cmid = al if isinstance(al, str) and al.startswith("om_") else mid
         s_set = {
             s.strip().casefold()
             for s in (user_msg.sender_open_id, msg.from_id)
             if isinstance(s, str) and s.strip()
         }
-        ms = user_msg.create_time_ms
         chk_kw: dict[str, Any] = dict(chat_name=cname, thread_id=tid, text=ftxt, created_at_ms=ms)
         if self.is_message_handled(
             cmid, chat_id=ocid or wcid, sender_id=user_msg.sender_open_id, **chk_kw
         ) or self.is_message_handled(
-            user_msg.message_id,
-            chat_id=wcid,
-            sender_id=msg.from_id or user_msg.sender_open_id,
-            **chk_kw,
+            mid, chat_id=wcid, sender_id=msg.from_id or user_msg.sender_open_id, **chk_kw
         ):
             return False
         rec_args = (cks, cname, {tid} if tid else None, s_set, ftxt, user_msg.text, ms)
@@ -1409,8 +1412,8 @@ class FeishuRealtimeEventRouter:
             self.suppressed_count += 1
             self.suppressed_courtesy_count += int(courtesy)
             self.suppressed_replied_count += int(not courtesy)
-            self._record_handled(user_msg.message_id, cmid, *rec_args)
-            for sup_key in {user_msg.message_id, cmid} - {""}:
+            self._record_handled(mid, cmid, *rec_args)
+            for sup_key in {mid, cmid} - {""}:
                 try:
                     await record_suppressed_external_event("feishu", sup_key[:256])
                 except Exception:
@@ -1422,9 +1425,7 @@ class FeishuRealtimeEventRouter:
         ):
             return await _suppress(courtesy=True)
         tpos = int(getattr(msg, "topic_position", None) or 0)
-        r_kw: dict[str, Any] = dict(
-            chat_id=wcid, thread_id=tid, message_id=user_msg.message_id, created_at_ms=ms
-        )
+        r_kw: dict[str, Any] = dict(chat_id=wcid, thread_id=tid, message_id=mid, created_at_ms=ms)
         r_kw.update(
             position=msg.position, topic_position=tpos, web_transport=wt, owner_ids=eff_oids
         )
@@ -1447,7 +1448,7 @@ class FeishuRealtimeEventRouter:
             u[:400] for u in (m_urls or urls)[:5]
         ]
         pl: dict[str, Any] = dict(
-            zip(keys[:6], (ocid or wcid, wcid, cname[:200], ctype, cmid, user_msg.message_id))
+            zip(keys[:6], (ocid or wcid, wcid, cname[:200], ctype, cmid, mid))
         )
         pl.update(
             zip(keys[6:10], (tid, user_msg.sender_open_id[:120], ftxt[:500], trig)),
@@ -1470,19 +1471,11 @@ class FeishuRealtimeEventRouter:
             delivery_err = str(exc) or type(exc).__name__
             logger.warning("Feishu real-time event delivery failed for %s", cmid, exc_info=True)
         if delivery_err is not None:
-            fb_tail = (
-                cmid if cmid != user_msg.message_id else "",
-                user_msg.text,
-                m_urls or urls,
-                event,
-                delivery_err,
-            )
-            self._add_fallback_record(
-                cmid, user_msg.message_id, "failed_delivery", *fb_base, *fb_tail
-            )
+            fb_t = (cmid if cmid != mid else "", user_msg.text, m_urls or urls, event, delivery_err)
+            self._add_fallback_record(cmid, mid, "failed_delivery", *fb_base, *fb_t)
             return False
         self.emitted_count += 1
-        self._record_handled(user_msg.message_id, cmid, *rec_args)
+        self._record_handled(mid, cmid, *rec_args)
         return True
 
 

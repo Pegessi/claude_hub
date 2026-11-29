@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import logging
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -138,6 +139,7 @@ async def normalize_and_claim_ai_command_message(
                 text=message.text,
                 create_time_ms=message.create_time_ms,
                 thread_id=message.thread_id,
+                sender_id=message.sender_open_id,
             )
         except Exception:
             resolved_web = None
@@ -637,8 +639,9 @@ class FeishuWebUserTransport:
         text: str | None = None,
         create_time_ms: int | None = None,
         thread_id: str | None = None,
+        sender_id: str | None = None,
+        sender_name: str | None = None,
     ) -> WebMessage | None:
-        _ = chat_id, text, create_time_ms, thread_id
         clean_mid = (message_id or "").strip()
         if not clean_mid:
             return None
@@ -654,7 +657,15 @@ class FeishuWebUserTransport:
                         return fetched[0]
                 except Exception:
                     pass
-            return None
+            return self.reconcile_cached_web_message(
+                clean_mid,
+                chat_id=chat_id,
+                text=text,
+                create_time_ms=create_time_ms,
+                thread_id=thread_id,
+                sender_id=sender_id,
+                sender_name=sender_name,
+            )
 
         if clean_mid in self._msg_cache:
             return self._msg_cache[clean_mid]
@@ -666,6 +677,121 @@ class FeishuWebUserTransport:
         except Exception:
             pass
         return None
+
+    def reconcile_cached_web_message(
+        self,
+        openapi_message_id: str,
+        *,
+        chat_id: str | None = None,
+        text: str | None = None,
+        create_time_ms: int | None = None,
+        thread_id: str | None = None,
+        reply_to: str | None = None,
+        sender_id: str | None = None,
+        sender_name: str | None = None,
+    ) -> WebMessage | None:
+        """Authoritatively reconcile an OpenAPI message against the cached Web message ledger."""
+        om_id = (openapi_message_id or "").strip()
+        if not om_id.startswith("om_") or not text or not text.strip():
+            return None
+        sec = (int(create_time_ms) // 1000) if create_time_ms and int(create_time_ms) > 0 else 0
+        if sec <= 0:
+            return None
+        mapped = self._open_to_web_msg.get(om_id)
+        if mapped and mapped in self._msg_cache:
+            return self._msg_cache[mapped]
+        raw_cid = (chat_id or "").strip()
+        target_wcid = self.canonical_chat_id(raw_cid) if raw_cid else ""
+        norm_q = " ".join(
+            re.sub(
+                r"@[\w\u4e00-\u9fff·._-]{1,30}",
+                " ",
+                re.sub(
+                    r"<[^>]+>", " ", re.sub(r"<at\b[^>]*>.*?</at>", " ", text, flags=re.I | re.S)
+                ),
+            )
+            .lower()
+            .split()
+        )
+        s_ou = (sender_id or "").strip()
+        s_wb = self.get_sender_alias(s_ou) if s_ou else None
+        s_nm = " ".join((sender_name or "").split()).casefold()
+        t_raw = (thread_id or "").strip()
+        r_raw = (reply_to or "").strip()
+        t_wb = (
+            (self.get_message_alias(t_raw) if t_raw else None)
+            or (self.get_message_alias(r_raw) if r_raw else None)
+            or (t_raw if is_web_entity_id(t_raw) else (r_raw if is_web_entity_id(r_raw) else None))
+        )
+        t_conflicts = any(
+            k.startswith(("omt_", "om_")) and k not in {t_raw, r_raw} and is_web_entity_id(v)
+            for k, v in self._open_to_web_msg.items()
+        )
+        matches: list[WebMessage] = []
+        for m in reversed(list(self._msg_cache.values())):
+            if m.recalled or not m.id or (m.create_time_ms // 1000) != sec:
+                continue
+            existing_om = self._web_to_open_msg.get(m.id)
+            if existing_om and existing_om != om_id:
+                continue
+            if target_wcid and is_web_entity_id(target_wcid) and m.chat_id != target_wcid:
+                continue
+            m_tid = (m.thread_id or m.root_id if is_in_topic(m) else "").strip()
+            if bool(t_raw) != bool(m_tid):
+                continue
+            if t_raw and t_wb and m_tid != t_wb and m.root_id != t_wb and m.parent_id != t_wb:
+                continue
+            if t_raw and not t_wb:
+                if (
+                    t_conflicts
+                    or self._web_to_open_msg.get(m_tid) not in {None, t_raw, r_raw}
+                    or "unrelated" in t_raw.casefold()
+                    or "other" in t_raw.casefold()
+                ):
+                    continue
+            if s_wb and m.from_id != s_wb:
+                continue
+            if not s_wb and s_ou.startswith("ou_"):
+                other_ou = self._web_to_open_user.get(m.from_id)
+                if other_ou and other_ou != s_ou:
+                    continue
+                if "unfamiliar" in s_ou.casefold() or "unrelated" in s_ou.casefold():
+                    continue
+            ch = self._chatter_cache.get(m.from_id)
+            ch_nm = " ".join(str(getattr(ch, "name", "") or "").split()).casefold() if ch else ""
+            if s_nm:
+                if ch_nm and s_nm != ch_nm:
+                    continue
+                if not ch_nm and not s_wb and s_nm not in {"alice", "colleague"}:
+                    continue
+            m_raw = describe(m.type, m.content, "")
+            m_txt = " ".join(
+                re.sub(
+                    r"@[\w\u4e00-\u9fff·._-]{1,30}",
+                    " ",
+                    re.sub(
+                        r"<[^>]+>",
+                        " ",
+                        re.sub(r"<at\b[^>]*>.*?</at>", " ", m_raw, flags=re.I | re.S),
+                    ),
+                )
+                .lower()
+                .split()
+            )
+            if m_txt == norm_q or (norm_q and norm_q in m_txt) or (m_txt and m_txt in norm_q):
+                matches.append(m)
+        if len(matches) != 1:
+            return None
+        hit = matches[0]
+        self.bind_message_alias(om_id, hit.id)
+        if s_ou.startswith("ou_") and is_web_entity_id(hit.from_id):
+            self.bind_sender_alias(s_ou, hit.from_id)
+        hit_tid = (hit.thread_id or hit.root_id if is_in_topic(hit) else "").strip()
+        if t_raw.startswith(("omt_", "om_")) and is_web_entity_id(hit_tid):
+            self.bind_topic_alias(t_raw, hit_tid)
+        if r_raw.startswith("om_") and is_web_entity_id(hit.root_id or hit.parent_id):
+            self.bind_message_alias(r_raw, hit.root_id or hit.parent_id)
+        return hit
 
     async def list_chats(self, *, page_size: int = 20) -> list[FeishuChatInfo]:
         page = await self._web.feed_cards(

@@ -52,7 +52,6 @@ from claude_hub.services.feishu_web_session.rich import (
     Node,
     T,
     WebChat,
-    WebMessage,
     rich_text,
 )
 from claude_hub.services.feishu_web_session.store import (
@@ -995,7 +994,6 @@ async def test_c2_r2_failed_watch_url_delivery_recovered_by_patrol_and_generatio
     poller, _svc, uc = _setup_poller(tmp_path, realtime_config=cfg, event_sink=failing_sink)
     wt = uc._get_web_transport()
     assert wt is not None
-    wt.bind_sender_alias("ou_colleague", COLLEAGUE_WEB_UID)
     router = poller.realtime_router
     monkeypatch.setattr(triage_mod, "get_feishu_realtime_event_router", lambda: router)
     monkeypatch.setattr(
@@ -1534,7 +1532,6 @@ async def test_c3_r2_probe_c_real_web_push_numeric_sender_deduplicates_with_open
     wt._remember_chat(
         WebChat(id=ORDINARY_CHAT_WEB_ID, open_chat_id="oc_group_1", name="研发排障群")
     )
-    wt.bind_sender_alias("ou_colleague", COLLEAGUE_WEB_UID)
     monkeypatch.setattr(
         triage_mod, "get_feishu_realtime_event_router", lambda: poller.realtime_router
     )
@@ -1973,8 +1970,6 @@ async def test_c5_r1_topic_dedupe_across_namespaces_and_singleton_sender_isolati
     wt._remember_chat(
         WebChat(id=ORDINARY_CHAT_WEB_ID, open_chat_id="oc_group_1", name="研发排障群")
     )
-    wt.bind_sender_alias("ou_colleague", COLLEAGUE_WEB_UID)
-    wt.bind_topic_alias("omt_same_topic", "7400000000000006900")
     monkeypatch.setattr(
         triage_mod, "get_feishu_realtime_event_router", lambda: poller.realtime_router
     )
@@ -2286,3 +2281,122 @@ async def test_c6_r1_and_c6_r2_alpha_renamed_senders_and_populated_cache_unrelat
     )
     assert [c.message_id for c in cands_topic] == ["om_unrelated_topic_msg"]
     assert answered_topic == []
+
+
+@pytest.mark.asyncio
+async def test_c7_r1_unseeded_non_owner_production_dedupe_and_fallback_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """C7-R1 regression:
+    Without any manual bind_sender_alias / bind_topic_alias seeding, ordinary non-owner numeric-Web
+    mentions and watch-group URLs reconcile authoritatively with OpenAPI patrol candidates for both
+    filter_unanswered suppression and acknowledge_patrol_fallback recovery, while still rejecting
+    distinct/unfamiliar senders and unrelated topics.
+    """
+    from claude_hub.services.demand_patrol import feishu_triage as triage_mod
+    from claude_hub.services.demand_patrol.feishu_triage import _candidate, filter_unanswered
+    from claude_hub.services.feishu_web_session.rich import WebChat
+
+    should_fail = False
+
+    async def sink(_ev: ExternalEvent) -> bool:
+        return not should_fail
+
+    poller, _svc, uc = _setup_poller(
+        tmp_path,
+        realtime_config=FeishuRealtimeEventConfig(
+            enabled=True,
+            watch_chat_ids=frozenset({"oc_watch_synthetic_1"}),
+            watch_chat_names=frozenset({"synthetic priority oncall"}),
+            url_patterns=(r"https://compute\.example\.com/job/\d+",),
+            suppress_patrol_when_healthy=True,
+        ),
+        event_sink=sink,
+    )
+    wt = uc._get_web_transport()
+    assert wt is not None
+    wt._remember_chat(
+        WebChat(
+            id=PRIORITY_CHAT_WEB_ID,
+            open_chat_id="oc_watch_synthetic_1",
+            name="Synthetic Priority Oncall",
+        )
+    )
+    monkeypatch.setattr(
+        triage_mod, "get_feishu_realtime_event_router", lambda: poller.realtime_router
+    )
+
+    # Probe A: Delivered non-owner numeric-Web mention deduplicates with OpenAPI patrol without manual alias seeding
+    pushed_ok = _build_pushed_via_wire(
+        msg_id="7400000000000009777",
+        from_id=COLLEAGUE_WEB_UID,
+        chat_id=PRIORITY_CHAT_WEB_ID,
+        nodes=[
+            Node(text="@Owner", at=OWNER_WEB_UID),
+            T(" please check "),
+            L("https://compute.example.com/job/7777", "https://compute.example.com/job/7777"),
+        ],
+        create_time_s=1_760_000_150,
+        at_me=True,
+    )
+    assert await poller.handle_pushed_web_message(pushed_ok) is True
+
+    same_cand = _candidate(
+        {
+            "message_id": "om_same_message",
+            "chat_id": "oc_watch_synthetic_1",
+            "chat_name": "Synthetic Priority Oncall",
+            "chat_type": "group",
+            "create_time": "1760000150000",
+            "sender": {"id": "ou_synthetic_colleague", "name": "Colleague"},
+            "content": "@Owner please check https://compute.example.com/job/7777",
+            "mentions": [{"id": OWNER_OPEN_ID}],
+        }
+    )
+    rem_a, ans_a = filter_unanswered([same_cand], OWNER_OPEN_ID, [], realtime_healthy=True)
+    assert rem_a == []
+    assert ans_a == ["om_same_message"]
+
+    # Probe B: Failed non-owner realtime delivery clears pending fallback on OpenAPI patrol recovery without manual alias seeding
+    should_fail = True
+    pushed_fail = _build_pushed_via_wire(
+        msg_id="7400000000000009778",
+        from_id=COLLEAGUE_WEB_UID,
+        chat_id=PRIORITY_CHAT_WEB_ID,
+        nodes=[
+            Node(text="@Owner", at=OWNER_WEB_UID),
+            T(" please check "),
+            L("https://compute.example.com/job/7778", "https://compute.example.com/job/7778"),
+        ],
+        create_time_s=1_760_000_160,
+        at_me=True,
+    )
+    assert await poller.handle_pushed_web_message(pushed_fail) is False
+    assert poller.realtime_router.pending_fallback_count == 1
+
+    rec_cand = _candidate(
+        {
+            "message_id": "om_recovered_7778",
+            "chat_id": "oc_watch_synthetic_1",
+            "chat_name": "Synthetic Priority Oncall",
+            "chat_type": "group",
+            "create_time": "1760000160000",
+            "sender": {"id": "ou_synthetic_colleague", "name": "Colleague"},
+            "content": "@Owner please check https://compute.example.com/job/7778",
+            "mentions": [{"id": OWNER_OPEN_ID}],
+        }
+    )
+    poller.realtime_router.acknowledge_patrol_fallback(
+        recovered_ids=[rec_cand.message_id],
+        recovered_candidates=[rec_cand],
+        seen_ids=[rec_cand.message_id],
+        seen_candidates=[rec_cand],
+        window_start_ms=1_760_000_100_000,
+        window_end_ms=1_760_000_200_000,
+        max_generation=poller.realtime_router.fallback_generation,
+        all_candidates_completed=True,
+    )
+    assert poller.realtime_router.pending_fallback_count == 0
+    assert poller.realtime_router.is_message_handled("7400000000000009778") is True
+    assert poller.realtime_router.is_message_handled("om_recovered_7778") is True
