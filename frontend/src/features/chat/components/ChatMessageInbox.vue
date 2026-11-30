@@ -32,7 +32,7 @@
         v-for="receipt in receipts"
         :key="receipt.message_id"
       >
-        Hub message {{ receipt.message_id.slice(0, 8) }} · {{ receipt.state }}
+        {{ receipt.label || `Hub message ${receipt.message_id.slice(0, 8)}` }} · {{ receipt.state }}
         <span v-if="receipt.waiting_reason"> · {{ receipt.waiting_reason }}</span>
         <span v-if="receipt.state === 'uncertain'"> · Delivery uncertain; check status before retrying.</span>
       </li>

@@ -344,3 +344,48 @@ def test_send_result_list_and_close(hub: Hub) -> None:
     assert hub.requests[-1].url.params["parent_tab_id"] == "parent-tab"
     closed = _run(["--json", "agent", "close", "sa-1"])
     assert json.loads(closed.stdout)["closed"] is True
+
+
+@pytest.mark.parametrize("command", ["run", "send"])
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--background"], "always"),
+        (["--background", "--no-notify-parent"], "never"),
+        (["--background", "--notify-parent", "auto"], "auto"),
+        (["--notify-parent", "always"], "always"),
+        (["--no-notify-parent"], "never"),
+        ([], None),
+    ],
+)
+def test_notification_options(hub: Hub, command: str, flags, expected) -> None:
+    hub.poll_results = [_turn("completed", final_text="done")]
+    args = ["agent", command] + (["sa-1"] if command == "send" else [])
+    result = _run(args + ["--prompt", "task"] + flags)
+    assert result.exit_code == 0, result.output
+    assert hub.bodies()[0].get("notify_parent") == expected
+
+
+@pytest.mark.parametrize("command", ["run", "send"])
+def test_notification_options_are_mutually_exclusive(hub: Hub, command: str) -> None:
+    args = ["agent", command] + (["sa-1"] if command == "send" else [])
+    result = _run(args + ["--prompt", "task", "--notify-parent", "auto", "--no-notify-parent"])
+    assert result.exit_code == 2
+    assert "Pass only one" in result.output
+    assert not hub.requests
+
+
+def test_notify_parent_client_sends_optional_turn_query() -> None:
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=_turn("completed", parent_notify_status="queued"))
+
+    with HubClient(base_url="http://test", transport=httpx.MockTransport(handler)) as client:
+        assert client.notify_subagent_parent("sa-1", "turn-1")["parent_notify_status"] == "queued"
+        client.notify_subagent_parent("sa-1")
+    assert requests[0].method == "POST"
+    assert requests[0].url.path == "/api/subagents/sa-1/notify-parent"
+    assert requests[0].url.params["turn_id"] == "turn-1"
+    assert not requests[1].url.params

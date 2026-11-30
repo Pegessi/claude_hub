@@ -16,6 +16,12 @@ export interface SubagentSummary {
   last_turn_id: string | null
   last_status: 'running' | 'completed' | 'failed' | 'timeout' | 'cancelled' | null
   last_summary: string | null
+  notify_parent?: 'auto' | 'always' | 'never'
+  last_caller_collected?: boolean
+  parent_notify_status?: 'pending' | 'queued' | 'delivered' | 'skipped' | 'failed' | null
+  parent_notify_message_id?: string | null
+  parent_notify_error?: string | null
+  parent_notified_at?: string | null
 }
 
 export interface SubagentJumpChip {
@@ -36,6 +42,12 @@ export interface SubagentJumpChip {
   /** Running children are "active"; everything else is history ("earlier"). */
   group: 'active' | 'earlier'
   createdAt: string
+  lastTurnId: string | null
+  notifyParent: NonNullable<SubagentSummary['notify_parent']>
+  parentNotifyStatus: NonNullable<SubagentSummary['parent_notify_status']> | null
+  parentNotifyError: string | null
+  lastStatus: SubagentSummary['last_status']
+  canDeliverToParent: boolean
   /** Both Hub and native children open in the unified detail window. */
   canOpen: boolean
 }
@@ -46,6 +58,10 @@ export type SubagentDockRow = SubagentJumpChip | NativeSubagentRow
 
 export const SUBAGENT_JUMP_MAX_CHIPS = 30
 const POLL_INTERVAL_MS = 5000
+
+export function subagentActivePollIntervalMs(): number {
+  return 2000
+}
 
 export function subagentPollIntervalMs(): number {
   return POLL_INTERVAL_MS
@@ -119,6 +135,12 @@ export function toSubagentJumpChip(
     canOpen: tabId !== null,
     group: state === 'running' ? 'active' : 'earlier',
     createdAt: summary.created_at,
+    lastTurnId: summary.last_turn_id,
+    notifyParent: summary.notify_parent ?? 'auto',
+    parentNotifyStatus: summary.parent_notify_status ?? null,
+    parentNotifyError: summary.parent_notify_error ?? null,
+    lastStatus: summary.last_status,
+    canDeliverToParent: state !== 'running' && ['completed', 'failed', 'timeout'].includes(summary.last_status ?? '') && !['pending', 'queued'].includes(summary.parent_notify_status ?? ''),
   }
 }
 
@@ -199,4 +221,14 @@ export function hubSubagentIdFromTool(argsText: string, resultText: string): str
     HUB_SUBAGENT_ID_RE.exec(argsText)?.[0] ??
     null
   )
+}
+
+export function subagentWaitingNotice(chips: readonly SubagentJumpChip[]) {
+  const running = chips.filter(chip => chip.state === 'running')
+  return {
+    running,
+    autoResumeExpected: running.some(chip => chip.notifyParent !== 'never'),
+    failedDeliveries: chips.filter(chip => chip.state !== 'running' && chip.parentNotifyStatus === 'failed'),
+    pendingDeliveries: chips.filter(chip => chip.state !== 'running' && chip.parentNotifyStatus === 'pending'),
+  }
 }

@@ -254,3 +254,33 @@ test('polling pauses outside terminal mode and refetches on return', async () =>
   harness.appStore.mode = 'workspace'
   await vue.nextTick()
 })
+
+test('manual delivery posts the turn, prevents concurrent submissions and refreshes', async () => {
+  makeHarness()
+  let release
+  const calls = []
+  globalThis.fetch = async (url, options) => {
+    calls.push([String(url), options])
+    if (options?.method === 'POST') {
+      await new Promise(resolve => { release = resolve })
+      return { ok: true }
+    }
+    return { ok: true, json: async () => [summaryRow({ last_status: 'completed' })] }
+  }
+  const controller = useParentSubagents(vue.ref('parent-tab'))
+  await controller.refresh()
+  const chip = controller.chips.value[0]
+  const first = controller.deliverToParent(chip)
+  assert.equal(controller.deliveringIds.value.has(chip.subagentId), true)
+  assert.equal((await controller.deliverToParent(chip)).ok, false)
+  release()
+  assert.deepEqual(await first, { ok: true })
+  assert.equal(calls[1][0], '/api/subagents/sa-0123456789ab/notify-parent?turn_id=turn-1')
+  assert.equal(calls[1][1].credentials, 'same-origin')
+  assert.equal(calls.length, 3)
+  assert.equal(controller.deliveringIds.value.size, 0)
+  globalThis.fetch = async () => ({ ok: false, status: 409, json: async () => ({ detail: 'Not ready' }) })
+  assert.deepEqual(await controller.deliverToParent(chip), { ok: false, error: 'Not ready' })
+  globalThis.fetch = async () => { throw new Error('offline') }
+  assert.deepEqual(await controller.deliverToParent(chip), { ok: false, error: 'offline' })
+})

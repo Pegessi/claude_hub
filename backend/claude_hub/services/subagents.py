@@ -52,6 +52,11 @@ from ..models.subagent import (
 )
 from .agent_stream.providers.spec import all_specs
 from .local_storage import read_document, write_document
+from .subagent_parent_notify import (
+    default_is_tab_busy,
+    default_notify_parent_tab,
+    format_parent_wakeup_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +141,10 @@ def _no_workspace_attribution(
     return None
 
 
+async def _tab_not_busy(tab_id: str) -> bool:
+    return False
+
+
 @dataclass
 class SubagentRuntime:
     """Tab/Chat operations the service needs; tests substitute fakes."""
@@ -149,6 +158,8 @@ class SubagentRuntime:
     resolve_workspace: ResolveWorkspace = _no_workspace_attribution
     detach_tab: Callable[[str], Optional[TerminalTab]] = lambda _tab_id: None
     delete_tab: Optional[Callable[[str], Awaitable[bool]]] = None
+    is_tab_busy: Callable[[str], Awaitable[bool]] = _tab_not_busy
+    notify_parent_tab: Optional[Callable[..., Awaitable[str]]] = None
 
 
 def _digest(payload: Dict[str, Any]) -> str:
@@ -159,12 +170,21 @@ def _digest(payload: Dict[str, Any]) -> str:
 def _create_digest(req: SubagentCreate) -> str:
     # Caller identity is context, not request content: a retry is the same call.
     return _digest(
-        req.model_dump(mode="json", exclude={"call_id", "caller_tab_id", "caller_subagent_id"})
+        req.model_dump(
+            mode="json",
+            exclude={"call_id", "caller_tab_id", "caller_subagent_id"}
+            | ({"notify_parent"} if req.notify_parent is None else set()),
+        )
     )
 
 
 def _turn_digest(req: SubagentTurnCreate) -> str:
-    return _digest(req.model_dump(mode="json", exclude={"call_id"}))
+    return _digest(
+        req.model_dump(
+            mode="json",
+            exclude={"call_id"} | ({"notify_parent"} if req.notify_parent is None else set()),
+        )
+    )
 
 
 def _error_text(exc: BaseException) -> str:
@@ -209,10 +229,12 @@ class SubagentService:
         runtime: SubagentRuntime,
         *,
         archive_grace_seconds: float = _ARCHIVE_GRACE_SECONDS,
+        notify_grace_seconds: float = 2.0,
     ) -> None:
         self.path = path
         self.runtime = runtime
         self.archive_grace_seconds = archive_grace_seconds
+        self.notify_grace_seconds = notify_grace_seconds
         self._subagents: Dict[str, Subagent] = {}
         self._tasks: Dict[str, asyncio.Task[None]] = {}  # running turn_id -> task
         self._done: Dict[str, asyncio.Event] = {}  # turn_id -> completion event
@@ -331,6 +353,7 @@ class SubagentService:
         self._shutting_down = False
         await asyncio.to_thread(self._load)
         interrupted: set[str] = set()
+        reconciled_notify = False
         now = utc_now()
         for record in self._subagents.values():
             for turn in record.turns:
@@ -339,7 +362,13 @@ class SubagentService:
                     turn.error = "Claude Hub restarted before this subagent turn finished"
                     turn.completed_at = now
                     interrupted.add(record.id)
-        if interrupted:
+                if turn.parent_notify_status == "pending":
+                    turn.parent_notify_status = "failed"
+                    turn.parent_notify_error = (
+                        "Claude Hub restarted before delivering the result to the parent Chat"
+                    )
+                    reconciled_notify = True
+        if interrupted or reconciled_notify:
             await self._save()
         self._remove_listener = add_tab_retired_listener(self._on_tab_retired)
         self._started = True
@@ -397,6 +426,19 @@ class SubagentService:
 
     # ── queries ──────────────────────────────────────────────────────────
 
+    def has_running_for_parent(self, parent_tab_id: str) -> bool:
+        if not self._tasks or not parent_tab_id:
+            return False
+        return any(
+            not record.closed
+            and record.parent_tab_id == parent_tab_id
+            and any(
+                turn.status == SubagentTurnStatus.RUNNING and turn.turn_id in self._tasks
+                for turn in record.turns
+            )
+            for record in self._subagents.values()
+        )
+
     def get(self, subagent_id: str) -> Subagent:
         record = self._subagents.get(subagent_id)
         if record is None:
@@ -427,7 +469,12 @@ class SubagentService:
         raise SubagentError(404, f"Turn {turn_id} not found on subagent {record.id}")
 
     async def wait_turn(
-        self, subagent_id: str, turn_id: Optional[str], wait_seconds: float = 0.0
+        self,
+        subagent_id: str,
+        turn_id: Optional[str],
+        wait_seconds: float = 0.0,
+        *,
+        collect: bool = True,
     ) -> Tuple[Subagent, SubagentTurn]:
         record = self.get(subagent_id)
         turn = self._turn(record, turn_id)
@@ -439,6 +486,13 @@ class SubagentService:
                     await asyncio.wait_for(event.wait(), timeout=wait)
                 except asyncio.TimeoutError:
                     pass
+        if (
+            collect
+            and turn.status in TERMINAL_SUBAGENT_TURN_STATUSES
+            and turn.caller_collected_at is None
+        ):
+            turn.caller_collected_at = utc_now()
+            await self._save()
         return self.get(subagent_id), turn
 
     # ── mutations ────────────────────────────────────────────────────────
@@ -783,6 +837,7 @@ class SubagentService:
             env_preset=req.env_preset,
             name=name,
             keep=req.keep,
+            notify_parent=req.notify_parent or "auto",
             solo_mode=solo_mode,
             created_at=utc_now(),
             created_by=created_by,
@@ -813,6 +868,7 @@ class SubagentService:
             if parent_id and (not current or current.archived):
                 raise SubagentError(409, f"Parent tab {parent_id} was closed")
             turn = self._new_turn(req.call_id, req.timeout_seconds, digest)
+            turn.notify_parent = req.notify_parent or record.notify_parent
             record.turns.append(turn)
             # Durable first, then visible: a record that was never saved must
             # not look running in memory (nor be returned to a call_id retry).
@@ -893,6 +949,7 @@ class SubagentService:
             if any(t.status == SubagentTurnStatus.RUNNING for t in record.turns):
                 raise SubagentError(409, f"Subagent {subagent_id} is still running a turn")
             turn = self._new_turn(req.call_id, req.timeout_seconds, digest)
+            turn.notify_parent = req.notify_parent or record.notify_parent
             record.turns.append(turn)
             try:
                 await self._save()
@@ -1046,6 +1103,14 @@ class SubagentService:
         turn.final_text_truncated = truncated
         turn.error = error
         turn.completed_at = utc_now()
+        should_notify = (
+            status
+            in {SubagentTurnStatus.COMPLETED, SubagentTurnStatus.FAILED, SubagentTurnStatus.TIMEOUT}
+            and bool(record.parent_tab_id)
+            and not self._shutting_down
+        )
+        if should_notify:
+            turn.parent_notify_status = "skipped" if turn.notify_parent == "never" else "pending"
         self._tasks.pop(turn.turn_id, None)
         try:
             await self._save()
@@ -1055,6 +1120,19 @@ class SubagentService:
             event = self._done.pop(turn.turn_id, None)
             if event is not None:
                 event.set()
+        if should_notify:
+            try:
+                if turn.notify_parent == "always":
+                    async with self._keyed(f"notify:{turn.turn_id}"):
+                        if turn.parent_notify_status == "pending":
+                            await self._deliver_parent_notification(record, turn)
+                elif turn.notify_parent == "auto":
+                    self._track(
+                        self._auto_notify_parent_after_grace(record, turn),
+                        f"subagent-notify-{turn.turn_id}",
+                    )
+            except Exception:
+                logger.exception("Failed to notify parent for subagent turn %s", turn.turn_id)
         if (
             not record.keep
             and not record.closed
@@ -1065,6 +1143,111 @@ class SubagentService:
                 self._close_after_grace(record, f"turn {status.value}"),
                 f"subagent-close-{record.id}",
             )
+
+    async def _auto_notify_parent_after_grace(self, record: Subagent, turn: SubagentTurn) -> None:
+        if self.notify_grace_seconds > 0:
+            await asyncio.sleep(self.notify_grace_seconds)
+        if self._shutting_down or not record.parent_tab_id:
+            return
+        async with self._keyed(f"notify:{turn.turn_id}"):
+            # A manual delivery during the grace period already satisfied this intent.
+            if turn.parent_notify_status != "pending":
+                return
+            try:
+                parent_busy = await self.runtime.is_tab_busy(record.parent_tab_id)
+            except Exception as exc:
+                turn.parent_notify_status = "failed"
+                turn.parent_notify_error = _error_text(exc)
+                await self._save()
+                return
+            if turn.caller_collected_at is not None and parent_busy:
+                turn.parent_notify_status = "skipped"
+                await self._save()
+                return
+            await self._deliver_parent_notification(record, turn)
+
+    async def _deliver_parent_notification(
+        self,
+        record: Subagent,
+        turn: SubagentTurn,
+        *,
+        call_id: Optional[str] = None,
+        raise_on_error: bool = False,
+    ) -> None:
+        failure_exc: Optional[SubagentError] = None
+        try:
+            if not record.parent_tab_id:
+                raise SubagentError(409, "Subagent has no parent Chat")
+            if self.runtime.notify_parent_tab is None:
+                raise SubagentError(409, "Parent Chat notification is unavailable")
+            message_id = await self.runtime.notify_parent_tab(
+                record.parent_tab_id,
+                subagent_id=record.id,
+                subagent_name=record.name,
+                turn_id=turn.turn_id,
+                source_tab_id=record.tab_id,
+                call_id=call_id or f"subagent-result:{record.id}:{turn.turn_id}",
+                message=format_parent_wakeup_message(record, turn),
+                label=f"Sub-agent result: {record.name}",
+            )
+        except Exception as exc:
+            raw_status = getattr(exc, "status", getattr(exc, "status_code", None))
+            http_status = raw_status if isinstance(raw_status, int) else 503
+            detail = _error_text(exc)
+            turn.parent_notify_status = "skipped" if http_status in {404, 409} else "failed"
+            turn.parent_notify_error = detail
+            failure_exc = SubagentError(http_status, detail)
+        else:
+            turn.parent_notify_status = "queued"
+            turn.parent_notify_message_id = message_id
+            turn.parent_notify_error = None
+            turn.parent_notified_at = utc_now()
+        await self._save()
+        if raise_on_error and failure_exc is not None:
+            raise failure_exc
+
+    async def notify_parent(
+        self, subagent_id: str, turn_id: Optional[str] = None
+    ) -> Tuple[Subagent, SubagentTurn]:
+        self._require_running_service()
+        record = self.get(subagent_id)
+        turn = self._turn(record, turn_id)
+        if turn.status == SubagentTurnStatus.RUNNING:
+            raise SubagentError(409, "Subagent turn is still running")
+        if not record.parent_tab_id:
+            raise SubagentError(409, "Subagent has no parent Chat")
+        async with self._keyed(f"notify:{turn.turn_id}"):
+            call_id = f"subagent-result:{record.id}:{turn.turn_id}"
+            if turn.parent_notify_status in {"failed", "skipped", "delivered"}:
+                call_id = (
+                    f"subagent-result-manual:{record.id}:{turn.turn_id}:{uuid.uuid4().hex[:8]}"
+                )
+            # Already queued: leave its receipt and terminal observer intact.
+            if turn.parent_notify_status != "queued":
+                await self._deliver_parent_notification(
+                    record, turn, call_id=call_id, raise_on_error=True
+                )
+        return record, turn
+
+    def observe_parent_notification_terminal(
+        self, message_id: str, state: str, error: Optional[str] = None
+    ) -> None:
+        if state not in {"completed", "failed", "cancelled"}:
+            return
+        for record in list(self._subagents.values()):
+            for turn in record.turns:
+                if turn.parent_notify_message_id == message_id:
+                    turn.parent_notify_status = "delivered" if state == "completed" else "failed"
+                    turn.parent_notify_error = (
+                        None if state == "completed" else (error or f"Parent notification {state}")
+                    )
+                    if not self._shutting_down:
+                        try:
+                            asyncio.get_running_loop()
+                        except RuntimeError:
+                            return
+                        self._track(self._save(), f"subagent-notify-terminal-{turn.turn_id}")
+                    return
 
     async def _close_after_grace(self, record: Subagent, reason: str) -> None:
         if self.archive_grace_seconds > 0:
@@ -1265,6 +1448,8 @@ def _default_runtime() -> SubagentRuntime:
         resolve_workspace=_resolve_subagent_workspace,
         detach_tab=ttyd_manager.detach_subagent_tab,
         delete_tab=ttyd_manager.delete_tab,
+        is_tab_busy=default_is_tab_busy,
+        notify_parent_tab=default_notify_parent_tab,
     )
 
 

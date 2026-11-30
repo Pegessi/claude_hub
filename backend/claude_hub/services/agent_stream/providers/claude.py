@@ -209,25 +209,37 @@ class ClaudeSession(ProcessSession):
         except Exception:
             self._runtime.logger().exception("claude idle process reap failed")
 
+    def idle_process_reap_due(self, *, now: Optional[float] = None) -> bool:
+        """O(1) lock-free pre-check of whether the persistent process passed its idle TTL."""
+        if self._turn_in_flight or self._process is None or self._idle_since is None:
+            return False
+        check_now = time.monotonic() if now is None else now
+        return check_now - self._idle_since >= self.idle_process_ttl_s
+
     async def reap_idle_process_if_expired(self, *, now: Optional[float] = None) -> bool:
         """Release the persistent Claude process if it has been idle past TTL.
 
         Serialized under ``_send_lock`` so an idle reap can never tear down a
         warm process while a concurrent ``send_message`` is inspecting or
-        writing to its ``stdin``. Does NOT fail the session or clear
-        ``_conversation_id``: the next turn seamlessly respawns ``claude``
-        with ``--resume <conversation_id>``.
+        writing to its ``stdin``. Defers reaping while background work or Hub
+        subagents linked to this parent Chat are still running so incoming
+        subagent wakeup results can reuse the warm persistent process. Does NOT
+        fail the session or clear ``_conversation_id``: the next turn seamlessly
+        respawns ``claude`` with ``--resume <conversation_id>``.
         """
-        if self._turn_in_flight or self._process is None or self._idle_since is None:
+        if not self.idle_process_reap_due(now=now):
+            return False
+        from ...subagent_parent_notify import has_running_hub_subagents
+
+        tab_id = getattr(self.session, "tab_id", "") or ""
+        if self.has_pending_background_work() or has_running_hub_subagents(tab_id):
             return False
         async with self._send_lock:
-            if self._turn_in_flight or self._process is None:
-                return False
-            idle_since = self._idle_since
-            if idle_since is None:
-                return False
-            check_now = time.monotonic() if now is None else now
-            if check_now - idle_since < self.idle_process_ttl_s:
+            if (
+                not self.idle_process_reap_due(now=now)
+                or self.has_pending_background_work()
+                or has_running_hub_subagents(tab_id)
+            ):
                 return False
             self._idle_reaping = True
             try:

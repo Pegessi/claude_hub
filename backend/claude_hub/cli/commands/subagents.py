@@ -66,7 +66,8 @@ The subagent is a native Hub Chat (visible in the UI) linked to the calling
 Chat ($CLAUDE_HUB_TAB_ID); archiving or deleting that Chat closes it. By
 default it runs in the current directory, blocks until done and is archived
 a few seconds afterwards. --keep leaves it open for `agent send`.
---background prints ids immediately; collect with `agent result ID --wait`.
+--background prints ids immediately and automatically wakes the parent Chat when done.
+--no-notify-parent disables auto-wakeup; collect with `agent result ID --wait`.
 
 \b
 Approvals: the subagent inherits the calling Chat's solo mode; without a
@@ -280,7 +281,31 @@ def _block(
     _finish(result, json_output)
 
 
+def _resolve_notify_parent(
+    notify_parent: Optional[str],
+    no_notify_parent: bool,
+    background: bool,
+) -> Optional[str]:
+    if notify_parent is not None and no_notify_parent:
+        raise click.UsageError("Pass only one of --notify-parent and --no-notify-parent.")
+    notification = "never" if no_notify_parent else notify_parent
+    if notification is None and background:
+        return "always"
+    return notification
+
+
 def _common_turn_options(func: Any) -> Any:
+    func = click.option(
+        "--notify-parent",
+        type=click.Choice(["auto", "always", "never"]),
+        default=None,
+        help="When to wake the parent Chat with the result.",
+    )(func)
+    func = click.option(
+        "--no-notify-parent",
+        is_flag=True,
+        help="Disable automatic parent Chat wakeup.",
+    )(func)
     func = click.option(
         "--json",
         "json_flag",
@@ -370,8 +395,11 @@ def agent_run(
     timeout: str,
     call_id: Optional[str],
     background: bool,
+    notify_parent: Optional[str],
+    no_notify_parent: bool,
     json_flag: bool,
 ) -> None:
+    notification = _resolve_notify_parent(notify_parent, no_notify_parent, background)
     timeout_seconds = _parse_duration(timeout)
     text = _read_prompt(prompt, prompt_file)
     settings = ctx.obj
@@ -387,6 +415,8 @@ def agent_run(
         "call_id": call_id or f"agent-run-{uuid.uuid4().hex}",
         "timeout_seconds": timeout_seconds,
     }
+    if notification is not None:
+        body["notify_parent"] = notification
     if provider:
         body["agent_type"] = provider
     if solo is not None:
@@ -449,15 +479,20 @@ def agent_send(
     timeout: str,
     call_id: Optional[str],
     background: bool,
+    notify_parent: Optional[str],
+    no_notify_parent: bool,
     json_flag: bool,
 ) -> None:
     """Send a follow-up turn to a subagent created with `agent run --keep`."""
+    notification = _resolve_notify_parent(notify_parent, no_notify_parent, background)
     timeout_seconds = _parse_duration(timeout)
-    body = {
+    body: Dict[str, Any] = {
         "prompt": _read_prompt(prompt, prompt_file),
         "call_id": call_id or f"agent-send-{uuid.uuid4().hex}",
         "timeout_seconds": timeout_seconds,
     }
+    if notification is not None:
+        body["notify_parent"] = notification
     json_output = json_flag or cli_main.as_json(ctx)
     try:
         with cli_main.get_client(ctx) as client:

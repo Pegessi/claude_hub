@@ -1778,105 +1778,111 @@ async def test_integrated_saved_settings_to_cli_delegation_and_cross_review(
     service = SubagentService(
         tmp_path / "subagents.json", chats.runtime(), archive_grace_seconds=10
     )
-    await service.start()
     monkeypatch.setattr(subagents_api, "get_subagent_service", lambda: service)
     monkeypatch.setattr(subagents_service, "get_subagent_service", lambda: service)
 
-    app = FastAPI()
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(app):
+        await service.start()
+        try:
+            yield
+        finally:
+            await service.stop()
+
+    app = FastAPI(lifespan=lifespan)
     app.include_router(subagents_api.router)
     app.include_router(goal_runs_api.router)
     app.dependency_overrides[get_current_user] = lambda: User(
         open_id="local", name="Local", email="local@example.test"
     )
 
-    try:
-        with TestClient(app) as sync_client:
-            # Save shared subagent priority via the real HTTP settings endpoint.
-            put_res = sync_client.put(
-                "/api/subagents/settings",
-                json={
-                    "preferred_candidates": [
-                        {"provider": "codex", "model": "gpt-5.4", "effort": "high"},
-                        {"provider": "claude", "model": "opus", "effort": None},
-                    ],
-                    "push_remote_branch": False,
-                },
-            )
-            assert put_res.status_code == 200, put_res.text
-
-            class _TestClientTransport(httpx.BaseTransport):
-                def handle_request(self, request: httpx.Request) -> httpx.Response:
-                    res = sync_client.request(
-                        request.method,
-                        str(request.url.raw_path, "ascii"),
-                        content=request.content,
-                        headers=dict(request.headers),
-                    )
-                    return httpx.Response(
-                        status_code=res.status_code,
-                        headers=dict(res.headers),
-                        content=res.content,
-                        request=request,
-                    )
-
-            monkeypatch.setattr(
-                cli_main,
-                "get_client",
-                lambda ctx: HubClient(
-                    base_url="http://testserver", transport=_TestClientTransport()
-                ),
-            )
-            monkeypatch.setattr(subagent_commands.time, "sleep", lambda seconds: None)
-            monkeypatch.setenv("CLAUDE_HUB_CONFIG", str(tmp_path / "missing.toml"))
-            monkeypatch.setenv("CLAUDE_HUB_TAB_ID", parent_tab.id)
-            monkeypatch.delenv("CLAUDE_HUB_SUBAGENT_ID", raising=False)
-            monkeypatch.chdir(tmp_path)
-
-            runner = CliRunner()
-            # (a) CLI `agent run` without --provider uses #1 saved priority (codex / gpt-5.4 / high).
-            r1 = runner.invoke(cli, ["agent", "run", "--prompt", "default delegation"])
-            assert r1.exit_code == 0, r1.output
-            assert r1.stdout == "CLI_DELEGATED_OK\n"
-            assert chats.create_calls[-1]["agent_type"] == AgentType.CODEX
-            assert chats.create_calls[-1]["env"]["CODEX_MODEL"] == "gpt-5.4"
-            assert chats.create_calls[-1]["env"]["CODEX_REASONING_EFFORT"] == "high"
-
-            # (b) CLI `agent run --provider claude` preserves provider and fills saved model `opus`.
-            r2 = runner.invoke(
-                cli,
-                [
-                    "agent",
-                    "run",
-                    "--provider",
-                    "claude",
-                    "--prompt",
-                    "claude delegation",
+    with TestClient(app) as sync_client:
+        # Save shared subagent priority via the real HTTP settings endpoint.
+        put_res = sync_client.put(
+            "/api/subagents/settings",
+            json={
+                "preferred_candidates": [
+                    {"provider": "codex", "model": "gpt-5.4", "effort": "high"},
+                    {"provider": "claude", "model": "opus", "effort": None},
                 ],
-            )
-            assert r2.exit_code == 0, r2.output
-            assert chats.create_calls[-1]["agent_type"] == AgentType.CLAUDE
-            assert chats.create_calls[-1]["env"]["ANTHROPIC_MODEL"] == "opus"
+                "push_remote_branch": False,
+            },
+        )
+        assert put_res.status_code == 200, put_res.text
 
-            # (c) CLI `agent run --provider codex --model custom-m --effort low` preserves all explicit flags.
-            r3 = runner.invoke(
-                cli,
-                [
-                    "agent",
-                    "run",
-                    "--provider",
-                    "codex",
-                    "--model",
-                    "custom-m",
-                    "--effort",
-                    "low",
-                    "--prompt",
-                    "explicit delegation",
-                ],
-            )
-            assert r3.exit_code == 0, r3.output
-            assert chats.create_calls[-1]["agent_type"] == AgentType.CODEX
-            assert chats.create_calls[-1]["env"]["CODEX_MODEL"] == "custom-m"
-            assert chats.create_calls[-1]["env"]["CODEX_REASONING_EFFORT"] == "low"
+        class _TestClientTransport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                res = sync_client.request(
+                    request.method,
+                    str(request.url.raw_path, "ascii"),
+                    content=request.content,
+                    headers=dict(request.headers),
+                )
+                return httpx.Response(
+                    status_code=res.status_code,
+                    headers=dict(res.headers),
+                    content=res.content,
+                    request=request,
+                )
+
+        monkeypatch.setattr(
+            cli_main,
+            "get_client",
+            lambda ctx: HubClient(base_url="http://testserver", transport=_TestClientTransport()),
+        )
+        monkeypatch.setattr(subagent_commands.time, "sleep", lambda seconds: None)
+        monkeypatch.setenv("CLAUDE_HUB_CONFIG", str(tmp_path / "missing.toml"))
+        monkeypatch.setenv("CLAUDE_HUB_TAB_ID", parent_tab.id)
+        monkeypatch.delenv("CLAUDE_HUB_SUBAGENT_ID", raising=False)
+        monkeypatch.chdir(tmp_path)
+
+        runner = CliRunner()
+        # (a) CLI `agent run` without --provider uses #1 saved priority (codex / gpt-5.4 / high).
+        r1 = runner.invoke(cli, ["agent", "run", "--prompt", "default delegation"])
+        assert r1.exit_code == 0, r1.output
+        assert r1.stdout == "CLI_DELEGATED_OK\n"
+        assert chats.create_calls[-1]["agent_type"] == AgentType.CODEX
+        assert chats.create_calls[-1]["env"]["CODEX_MODEL"] == "gpt-5.4"
+        assert chats.create_calls[-1]["env"]["CODEX_REASONING_EFFORT"] == "high"
+
+        # (b) CLI `agent run --provider claude` preserves provider and fills saved model `opus`.
+        r2 = runner.invoke(
+            cli,
+            [
+                "agent",
+                "run",
+                "--provider",
+                "claude",
+                "--prompt",
+                "claude delegation",
+            ],
+        )
+        assert r2.exit_code == 0, r2.output
+        assert chats.create_calls[-1]["agent_type"] == AgentType.CLAUDE
+        assert chats.create_calls[-1]["env"]["ANTHROPIC_MODEL"] == "opus"
+
+        # (c) CLI `agent run --provider codex --model custom-m --effort low` preserves all explicit flags.
+        r3 = runner.invoke(
+            cli,
+            [
+                "agent",
+                "run",
+                "--provider",
+                "codex",
+                "--model",
+                "custom-m",
+                "--effort",
+                "low",
+                "--prompt",
+                "explicit delegation",
+            ],
+        )
+        assert r3.exit_code == 0, r3.output
+        assert chats.create_calls[-1]["agent_type"] == AgentType.CODEX
+        assert chats.create_calls[-1]["env"]["CODEX_MODEL"] == "custom-m"
+        assert chats.create_calls[-1]["env"]["CODEX_REASONING_EFFORT"] == "low"
 
         # (d) Cross-review uses the exact same saved settings file via unmocked selection & SubagentService.
         goal = GoalRun(
@@ -1885,12 +1891,390 @@ async def test_integrated_saved_settings_to_cli_delegation_and_cross_review(
             strict_review=True,
             strict_review_preset="cross_review_slim",
         )
-        outcome = await sr.run_subagent_strict_review(goal, "Worker finished.", 1)
+        assert sync_client.portal is not None
+        outcome = sync_client.portal.call(
+            sr.run_subagent_strict_review, goal, "Worker finished.", 1
+        )
         assert outcome.verdict == "PASS"
         assert outcome.reviewer_provider == "codex"
         assert outcome.reviewer_model == "gpt-5.4"
         assert chats.create_calls[-1]["agent_type"] == AgentType.CODEX
         assert chats.create_calls[-1]["env"]["CODEX_MODEL"] == "gpt-5.4"
         assert chats.create_calls[-1]["env"]["CODEX_REASONING_EFFORT"] == "high"
-    finally:
-        await service.stop()
+
+
+@pytest.mark.parametrize(
+    ("policy", "collected", "busy", "expected"),
+    [
+        ("always", True, True, "queued"),
+        ("always", False, False, "queued"),
+        ("auto", True, True, "skipped"),
+        ("auto", True, False, "queued"),  # background shell printed after parent ended
+        ("auto", False, True, "queued"),  # inbox queues behind the active parent turn
+        ("auto", False, False, "queued"),
+        ("never", False, False, "skipped"),
+    ],
+)
+async def test_parent_wakeup_policy(env, policy, collected, busy, expected) -> None:
+    from unittest.mock import AsyncMock
+
+    chats, service, client, path = env
+    notify = AsyncMock(return_value="parent-message")
+    service.runtime.notify_parent_tab = notify
+    service.runtime.is_tab_busy = AsyncMock(return_value=busy)
+    # Gate the grace period on a real caller-collection result, not scheduling luck.
+    gate = asyncio.Event()
+
+    async def parent_busy(tab_id):
+        await gate.wait()
+        return busy
+
+    service.runtime.is_tab_busy = parent_busy
+    service.notify_grace_seconds = 0
+    response = await client.post(
+        "/api/subagents", json=_body(path, notify_parent=policy, keep=True)
+    )
+    data = response.json()
+    record = service.get(data["subagent_id"])
+    turn = record.turns[0]
+    assert service.has_running_for_parent("parent")
+    assert not service.has_running_for_parent("other")
+    await service.wait_turn(record.id, turn.turn_id, 5, collect=collected)
+    gate.set()
+    await _eventually(lambda: turn.parent_notify_status == expected)
+    assert (turn.caller_collected_at is not None) == collected
+    assert not service.has_running_for_parent("parent")
+    if expected == "queued":
+        notify.assert_awaited_once()
+        args = notify.await_args
+        assert args is not None
+        assert args.args == ("parent",)
+        assert args.kwargs["call_id"] == f"subagent-result:{record.id}:{turn.turn_id}"
+        assert "[Hub Sub-agent Result]" in args.kwargs["message"]
+        assert "Status: completed" in args.kwargs["message"]
+        assert "ANSWER:" in args.kwargs["message"]
+        assert turn.parent_notify_message_id == "parent-message"
+        assert turn.parent_notified_at is not None
+    else:
+        notify.assert_not_awaited()
+    summary = (await client.get("/api/subagents")).json()[0]
+    assert summary["notify_parent"] == policy
+    assert summary["last_caller_collected"] == collected
+    assert summary["parent_notify_status"] == expected
+
+
+@pytest.mark.parametrize("status", ["failed", "timeout", "cancelled"])
+async def test_always_notifies_failures_but_never_cancellation(env, status) -> None:
+    from unittest.mock import AsyncMock
+
+    chats, service, client, path = env
+    started = asyncio.Event()
+
+    async def behavior(*args):
+        started.set()
+        if status == "failed":
+            raise RuntimeError("Provider exploded")
+        if status == "timeout":
+            raise TimeoutError()
+        await asyncio.Event().wait()
+        return ""
+
+    chats.behavior = behavior
+    notify = AsyncMock(return_value="receipt")
+    service.runtime.notify_parent_tab = notify
+    result = (
+        await client.post("/api/subagents", json=_body(path, notify_parent="always", keep=True))
+    ).json()
+    await started.wait()
+    if status == "cancelled":
+        await service.cancel(result["subagent_id"])
+    record, turn = await service.wait_turn(result["subagent_id"], result["turn_id"], 5)
+    assert turn.status.value == status
+    if status == "cancelled":
+        assert turn.parent_notify_status is None
+        notify.assert_not_awaited()
+    else:
+        await _eventually(lambda: turn.parent_notify_status == "queued")
+        assert notify.await_args is not None
+        assert f"Status: {status}" in notify.await_args.kwargs["message"]
+        assert turn.error in notify.await_args.kwargs["message"]
+    assert not service.has_running_for_parent("parent")
+
+
+async def test_manual_notification_and_terminal_receipts(env) -> None:
+    from unittest.mock import AsyncMock
+
+    _, service, client, path = env
+    notify = AsyncMock(side_effect=["message-1", "message-2", "message-3"])
+    service.runtime.notify_parent_tab = notify
+    data = (
+        await client.post("/api/subagents", json=_body(path, notify_parent="never", keep=True))
+    ).json()
+    record, turn = await service.wait_turn(data["subagent_id"], data["turn_id"], 5)
+    await _eventually(lambda: turn.parent_notify_status == "skipped")
+    url = f"/api/subagents/{record.id}/notify-parent"
+    response = await client.post(url, params={"turn_id": turn.turn_id})
+    assert response.status_code == 200
+    assert response.json()["parent_notify_status"] == "queued"
+    assert notify.await_args is not None
+    assert notify.await_args.kwargs["call_id"].startswith("subagent-result-manual:")
+    # A duplicate click while queued does not start a second parent turn.
+    await client.post(url)
+    assert notify.await_count == 1
+    service.observe_parent_notification_terminal("message-1", "completed")
+    assert turn.parent_notify_status == "delivered"
+    await client.post(url)
+    assert notify.await_count == 2
+    service.observe_parent_notification_terminal("message-1", "failed", "stale receipt")
+    assert turn.parent_notify_status == "queued"
+    service.observe_parent_notification_terminal("message-2", "failed", "provider failed")
+    assert turn.parent_notify_status == "failed"
+    assert turn.parent_notify_error == "provider failed"
+    await client.post(url)
+    service.observe_parent_notification_terminal("message-3", "cancelled")
+    assert turn.parent_notify_status == "failed"
+    assert turn.parent_notify_error == "Parent notification cancelled"
+    assert (await client.post(url, params={"turn_id": "missing"})).status_code == 404
+    assert (await client.post("/api/subagents/missing/notify-parent")).status_code == 404
+
+
+async def test_manual_notification_rejects_running_and_unparented(env) -> None:
+    chats, service, client, path = env
+    gate = asyncio.Event()
+
+    async def behavior(*args):
+        await gate.wait()
+        return "done"
+
+    chats.behavior = behavior
+    data = (await client.post("/api/subagents", json=_body(path, keep=True))).json()
+    url = f"/api/subagents/{data['subagent_id']}/notify-parent"
+    response = await client.post(url)
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Subagent turn is still running"
+    gate.set()
+    record, _ = await service.wait_turn(data["subagent_id"], data["turn_id"], 5)
+    record.parent_tab_id = None
+    response = await client.post(url)
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Subagent has no parent Chat"
+
+
+@pytest.mark.parametrize(
+    ("error_status", "expected"),
+    [(404, "skipped"), (409, "skipped"), (429, "failed"), (503, "failed")],
+)
+async def test_notification_enqueue_failures_do_not_fail_child(env, error_status, expected) -> None:
+    from unittest.mock import AsyncMock
+
+    from claude_hub.services.chat_message_inbox import InboxError
+
+    _, service, client, path = env
+    service.runtime.notify_parent_tab = AsyncMock(
+        side_effect=InboxError(error_status, "unavailable")
+    )
+    data = (await client.post("/api/subagents", json=_body(path, notify_parent="always"))).json()
+    record, turn = await service.wait_turn(data["subagent_id"], data["turn_id"], 5)
+    await _eventually(lambda: turn.parent_notify_status == expected and record.closed)
+    assert turn.status.value == "completed"
+    assert turn.parent_notify_error == "unavailable"
+
+
+async def test_notify_policy_inheritance_legacy_load_and_bounded_message(env) -> None:
+    from claude_hub.models.subagent import SubagentCreate, SubagentTurnCreate
+
+    _, service, _, path = env
+    record, first = await service.create(
+        SubagentCreate(**_body(path, keep=True, notify_parent="never"))
+    )
+    await service.wait_turn(record.id, first.turn_id, 5)
+    _, second = await service.send(record.id, SubagentTurnCreate(prompt="follow up"))
+    assert second.notify_parent == "never"
+    await service.wait_turn(record.id, second.turn_id, 5)
+    _, third = await service.send(
+        record.id, SubagentTurnCreate(prompt="override", notify_parent="always")
+    )
+    assert third.notify_parent == "always"
+    await service.wait_turn(record.id, third.turn_id, 5)
+    # Legacy persisted rows have neither per-agent nor per-turn notification fields.
+    legacy = record.model_dump(mode="json")
+    legacy.pop("notify_parent")
+    for turn in legacy["turns"]:
+        for key in list(turn):
+            if key.startswith("parent_not") or key in {
+                "notify_parent",
+                "caller_collected_at",
+            }:
+                turn.pop(key)
+    legacy_path = path / "legacy-subagents.json"
+    write_document(legacy_path, {"version": 1, "subagents": {record.id: legacy}})
+    restored = SubagentService(legacy_path, service.runtime)
+    restored._load()
+    loaded = restored.get(record.id)
+    assert loaded.notify_parent == "auto"
+    assert loaded.turns[0].notify_parent == "auto"
+    assert loaded.turns[0].caller_collected_at is None
+    assert loaded.turns[0].parent_notify_status is None
+    loaded.turns[0].final_text = "😀" * 64_000
+    text = subagents_service.format_parent_wakeup_message(loaded, loaded.turns[0])
+    assert len(text.encode()) < 65536
+    assert f"claude-hub agent result {record.id}" in text
+
+
+@pytest.mark.parametrize("policy", ["always", "auto"])
+async def test_auto_notification_uses_real_inbox_fifo_and_terminal_observer(
+    env, monkeypatch, policy
+) -> None:
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.models.chat_message import ChatMessageCreate
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    _, service, client, path = env
+    delivered = []
+
+    async def submit(item, before_delivery):
+        before_delivery()
+        delivered.append(item)
+
+    async def evidence(item):
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(path / "inbox.json", lambda tab: InboxTarget("inc"), submit, evidence)
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+    service.notify_grace_seconds = 0.05
+    first = await inbox.enqueue(
+        "parent", "local", "Local", ChatMessageCreate(message="first", call_id="first")
+    )
+    await inbox.pump("parent")
+    assert len(delivered) == 1
+    data = (await client.post("/api/subagents", json=_body(path, notify_parent=policy))).json()
+    record, turn = await service.wait_turn(data["subagent_id"], data["turn_id"], 5)
+    await _eventually(lambda: turn.parent_notify_status == "queued" and record.closed)
+    # A non-kept child's automatic archival does not discard its queued result.
+    await inbox.pump("parent")
+    assert len(delivered) == 1
+    await inbox.completed("parent", first.turn_id, "completed")
+    await inbox.pump("parent")
+    assert len(delivered) == 2
+    assert delivered[-1].kind == "subagent_result"
+    assert delivered[-1].turn_metadata["hub_message"]["subagent_id"] == record.id
+    await inbox.completed("parent", delivered[-1].turn_id, "completed")
+    assert turn.parent_notify_status == "delivered"
+    await inbox.stop()
+
+
+@pytest.mark.parametrize("parent_state", ["missing", "archived", "terminal", "native"])
+async def test_default_runtime_parent_validation_and_enqueue(
+    env, monkeypatch, parent_state
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from claude_hub.api import agent_stream
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.services import ttyd_manager
+
+    chats, _, _, _ = env
+    parent = chats.tabs["parent"]
+    if parent_state == "archived":
+        parent = parent.model_copy(update={"archived": True})
+    elif parent_state == "terminal":
+        parent = parent.model_copy(update={"session_kind": SessionKind.TERMINAL})
+    monkeypatch.setattr(
+        ttyd_manager, "get_tab", lambda _: None if parent_state == "missing" else parent
+    )
+    monkeypatch.setattr(agent_stream, "_terminal_tab_stream_session", lambda _: SimpleNamespace())
+    monkeypatch.setattr(agent_stream, "_is_chat_native", lambda _: parent_state == "native")
+    enqueue = AsyncMock(return_value=SimpleNamespace(message_id="receipt"))
+    monkeypatch.setattr(
+        messages, "get_inbox", lambda: SimpleNamespace(enqueue_subagent_result=enqueue)
+    )
+    runtime = subagents_service._default_runtime()
+    assert runtime.notify_parent_tab is not None
+    kwargs = dict(
+        subagent_id="sa",
+        subagent_name="name",
+        turn_id="turn",
+        source_tab_id="child",
+        call_id="call",
+        message="answer",
+        label="result",
+    )
+    if parent_state == "native":
+        assert await runtime.notify_parent_tab("parent", **kwargs) == "receipt"
+        enqueue.assert_awaited_once_with("parent", **kwargs)
+    else:
+        with pytest.raises(subagents_service.SubagentError) as exc:
+            await runtime.notify_parent_tab("parent", **kwargs)
+        assert exc.value.status == (404 if parent_state == "missing" else 409)
+        enqueue.assert_not_awaited()
+
+
+async def test_default_runtime_busy_probe_never_spawns_runtime(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from claude_hub.api import agent_stream
+
+    runtime = subagents_service._default_runtime()
+    monkeypatch.setattr(agent_stream, "_terminal_tab_stream_session", lambda _: None)
+    assert not await runtime.is_tab_busy("missing")
+    monkeypatch.setattr(
+        agent_stream,
+        "_terminal_tab_stream_session",
+        lambda _: SimpleNamespace(id="parent"),
+    )
+    monkeypatch.setattr(agent_stream, "_tab_tailer_manager", None)
+    assert not await runtime.is_tab_busy("cold")
+    manager = SimpleNamespace(
+        get_tailer=lambda _: SimpleNamespace(native_transport=object()),
+        turn_in_flight=AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(agent_stream, "_tab_tailer_manager", manager)
+    assert await runtime.is_tab_busy("parent")
+    manager.turn_in_flight.assert_awaited_once()
+
+
+async def test_restart_reconciles_pending_parent_notification(env) -> None:
+    from claude_hub.models.subagent import SubagentCreate
+
+    chats, service1, _, path = env
+    record, turn = await service1.create(
+        SubagentCreate(**_body(path, keep=True, notify_parent="never"))
+    )
+    await service1.wait_turn(record.id, turn.turn_id, 5)
+    turn.parent_notify_status = "pending"
+    await service1._save()
+
+    service2 = SubagentService(service1.path, chats.runtime())
+    await service2.start()
+    reloaded = service2.get(record.id)
+    assert reloaded.turns[0].parent_notify_status == "failed"
+    assert reloaded.turns[0].parent_notify_error
+    await service2.stop()
+
+
+async def test_manual_notify_parent_propagates_delivery_error(env) -> None:
+    from unittest.mock import AsyncMock
+
+    _, service, client, path = env
+    data = (await client.post("/api/subagents", json=_body(path, notify_parent="never"))).json()
+    await service.wait_turn(data["subagent_id"], data["turn_id"], 5)
+    service.runtime.notify_parent_tab = AsyncMock(
+        side_effect=subagents_service.SubagentError(503, "Inbox unavailable")
+    )
+    response = await client.post(f"/api/subagents/{data['subagent_id']}/notify-parent")
+    assert response.status_code == 503
+    assert "Inbox unavailable" in response.json()["detail"]
+    turn = service.get(data["subagent_id"]).turns[0]
+    assert turn.parent_notify_status == "failed"
+    assert turn.parent_notify_error == "Inbox unavailable"

@@ -11,7 +11,11 @@ from fastapi import APIRouter, Depends, HTTPException
 
 from ....auth.dependencies import get_current_user
 from ....models import AgentStreamEvent, AgentStreamEventType, SessionKind, User
-from ....models.chat_message import ChatMessageCreate, ChatMessageEnvelope, ChatMessageReceipt
+from ....models.chat_message import (
+    ChatMessageCreate,
+    ChatMessageEnvelope,
+    ChatMessageReceipt,
+)
 from ....services.chat_message_inbox import (
     ChatMessageInbox,
     InboxError,
@@ -56,7 +60,9 @@ def _target(tab_id: str) -> InboxTarget:
     }
     incarnation = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return InboxTarget(
-        incarnation, tab.agent_session_id if tab.agent_session_id_verified else None, waiting
+        incarnation,
+        tab.agent_session_id if tab.agent_session_id_verified else None,
+        waiting,
     )
 
 
@@ -64,7 +70,12 @@ def _require_actor(item: ChatMessageEnvelope) -> None:
     from ....config import settings
 
     # Preserve local-network shared trust. This is not per-agent identity.
-    if item.scheduled_run_id or item.principal == "local" or not settings.auth_enabled:
+    if (
+        item.kind == "subagent_result"
+        or item.scheduled_run_id
+        or item.principal == "local"
+        or not settings.auth_enabled
+    ):
         return
     allowed_ids = settings.allowed_open_ids_list
     allowed_emails = [email.lower() for email in settings.allowed_emails_list]
@@ -151,7 +162,7 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             raise InboxError(503, "Waiting for the Chat runtime to start")
         metadata = (
             item.turn_metadata
-            if item.scheduled_run_id
+            if item.scheduled_run_id or (item.kind == "subagent_result" and item.turn_metadata)
             else {
                 "origin": "hub_message",
                 "hub_message": {
@@ -161,6 +172,15 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                 },
             }
         )
+
+        if item.kind == "subagent_result":
+            metadata = {
+                **metadata,
+                "hub_message": {
+                    **metadata.get("hub_message", {}),
+                    "message_id": item.message_id,
+                },
+            }
 
         # Check incarnation again inside the native send lock, then durably
         # mark possible submission immediately before touching the provider.
@@ -208,6 +228,15 @@ async def _evidence(item: ChatMessageEnvelope) -> InboxEvidence:
     return proof
 
 
+def _observe_terminal(item: ChatMessageEnvelope) -> None:
+    if item.kind == "subagent_result":
+        from ....services import subagents as subagent_service_module
+
+        service = subagent_service_module._service
+        if service is not None:
+            service.observe_parent_notification_terminal(item.message_id, item.state, item.error)
+
+
 def get_inbox() -> ChatMessageInbox:
     global _inbox
     if _inbox is None:
@@ -216,6 +245,7 @@ def get_inbox() -> ChatMessageInbox:
         )
     from ....services.agent_stream.question_answers import answers
 
+    _inbox.on_terminal = _observe_terminal
     _inbox.answer_submit = answers.submit
     _inbox.question_tick = answers.tick
     return _inbox

@@ -91,11 +91,7 @@ class PublicationMixin(SessionState):
             self._active_turn_id = None
             self._active_turn_metadata = None
             self._active_turn_summary = ""
-            self._active_tool_call_ids.clear()
-            self._active_tool_call_origins.clear()
-            self._blocking_approval_call_ids.clear()
-            self._waiting_for_model_capacity = False
-            self._goal_terminal_at = None
+            self._clear_turn_tracking_state()
             transport.acknowledge_turn_complete()
             if persisted:
                 self._notify_post_persist(observer_event)

@@ -175,3 +175,12 @@ test('user bubble separates Hub badge from Feishu avatar and inbox lifecycle cle
   assert.match(inbox, /onUnmounted\(stop\)/)
   assert.match(inbox, /identity !== generation/)
 })
+
+test('receipt labels are trimmed and legacy receipts retain a null label', () => {
+  const rows = pendingMessageReceipts({ messages: [
+    { message_id: 'a', state: 'queued', label: '  Sub-agent result: analyze parser  ' },
+    { message_id: 'b', state: 'waiting' },
+    { message_id: 'c', state: 'waiting', label: '  ' },
+  ] })
+  assert.deepEqual(rows.map(row => row.label), ['Sub-agent result: analyze parser', null, null])
+})

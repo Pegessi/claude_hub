@@ -46,6 +46,7 @@
             class="native-subagent-thread"
             :title="row.kind === 'hub' ? row.subagentId : row.threadId"
           >{{ row.kind === 'hub' ? row.shortId : row.threadId }}</span>
+          <span v-if="deliveryStatus">{{ deliveryStatus }}</span>
         </p>
 
         <div class="native-subagent-body">
@@ -79,6 +80,21 @@
             @click="openHubSession"
           >
             {{ liveHubChip.archived ? 'Restore & open' : 'Open session' }}
+          </button>
+          <span
+            v-if="deliveryError"
+            class="delivery-error"
+            role="alert"
+          >{{ deliveryError }}</span>
+          <button
+            v-if="liveHubChip && liveHubChip.canDeliverToParent"
+            type="button"
+            class="native-subagent-locate"
+            data-testid="hub-subagent-deliver"
+            :disabled="hubDock?.deliveringIds.value.has(liveHubChip.subagentId)"
+            @click="deliverHubResult"
+          >
+            {{ hubDock?.deliveringIds.value.has(liveHubChip.subagentId) ? 'Delivering…' : 'Deliver to chat' }}
           </button>
           <button
             type="button"
@@ -130,6 +146,24 @@ const displayName = computed(() => {
   if (!current) return ''
   return current.kind === 'hub' ? subagentDisplayName(current.name) : current.name
 })
+
+const deliveryError = ref('')
+watch(() => row.value?.key, () => { deliveryError.value = '' })
+const deliveryStatus = computed(() => {
+  const chip = liveHubChip.value
+  if (!chip) return ''
+  if (chip.parentNotifyStatus === 'queued') return 'Result queued for chat'
+  if (chip.parentNotifyStatus === 'delivered') return 'Result delivered'
+  if (chip.parentNotifyStatus === 'failed') return 'Delivery failed'
+  return chip.state === 'running' && chip.notifyParent !== 'never' ? 'Auto-resume' : ''
+})
+async function deliverHubResult() {
+  const chip = liveHubChip.value
+  if (!chip || !hubDock) return
+  deliveryError.value = ''
+  const result = await hubDock.deliverToParent(chip)
+  deliveryError.value = result.error ?? ''
+}
 
 const hubEvents = shallowRef<AgentStreamEvent[]>([])
 let hubFetchToken = 0
@@ -431,6 +465,7 @@ onBeforeUnmount(() => {
 }
 
 .native-subagent-foot {
+  flex-wrap: wrap;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -524,6 +559,11 @@ onBeforeUnmount(() => {
     }
   }
 }
+
+@media (max-width: 768px), (pointer: coarse) {
+  .native-subagent-close, .native-subagent-locate, .native-subagent-done { min-height: 44px; min-width: 44px; }
+}
+.delivery-error { color: var(--ch-color-danger-strong, var(--ch-color-text)); overflow-wrap: anywhere; }
 
 @media (prefers-reduced-motion: reduce) {
   .native-subagent-window {

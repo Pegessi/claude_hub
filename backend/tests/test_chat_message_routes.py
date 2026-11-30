@@ -211,8 +211,9 @@ async def test_goal_holds_without_steering_or_answering(setup, monkeypatch, goal
     send.assert_not_awaited()
 
 
+@pytest.mark.parametrize("subagent_result", [False, True])
 async def test_native_adapter_disables_approval_interception_and_records_metadata(
-    setup, monkeypatch
+    setup, monkeypatch, subagent_result
 ):
     _, inbox = setup
     row = await inbox.enqueue(
@@ -222,6 +223,18 @@ async def test_native_adapter_disables_approval_interception_and_records_metadat
         ChatMessageCreate(message="hello", call_id="q", source_tab_id="hint"),
     )
     item = inbox.messages[row.message_id]
+    if subagent_result:
+        item.kind = "subagent_result"
+        item.turn_metadata = {
+            "origin": "hub_message",
+            "hub_message": {
+                "message_id": "must-be-replaced",
+                "actor": item.actor,
+                "source_tab_id": item.source_tab_id,
+                "subagent_id": "sa-1",
+                "subagent_turn_id": "child-turn",
+            },
+        }
     monkeypatch.setattr(
         goal_run,
         "get_goal_manager",
@@ -245,6 +258,9 @@ async def test_native_adapter_disables_approval_interception_and_records_metadat
             "message_id": row.message_id,
             "actor": "local CLI",
             "source_tab_id": "hint",
+            **(
+                {"subagent_id": "sa-1", "subagent_turn_id": "child-turn"} if subagent_result else {}
+            ),
         },
     }
     assert "delivery" not in kwargs
@@ -532,3 +548,148 @@ async def test_both_entry_modes_use_one_native_adapter_and_submission_fence(setu
     ]
     assert sent[1][1]["yields_to_user"] is True
     assert all(item.submission_started for item in inbox.messages.values())
+
+
+async def test_internal_subagent_result_is_durable_idempotent_and_visible(setup, monkeypatch):
+    app, inbox = setup
+    from claude_hub.config import settings
+
+    kwargs = {
+        "subagent_id": "sa-1",
+        "subagent_name": "Reviewer",
+        "turn_id": "child-turn",
+        "source_tab_id": "child-tab",
+        "call_id": "subagent-result:sa-1:child-turn",
+        "message": "The answer",
+        "label": "Sub-agent result: Reviewer",
+    }
+    receipt = await inbox.enqueue_subagent_result("t", **kwargs)
+    assert inbox._wakeup.is_set()
+    assert receipt.label == "Sub-agent result: Reviewer"
+    assert await inbox.enqueue_subagent_result("t", **kwargs) == receipt
+    with pytest.raises(InboxError, match="different message"):
+        await inbox.enqueue_subagent_result("t", **{**kwargs, "message": "Changed"})
+    item = inbox.messages[receipt.message_id]
+    assert item.kind == "subagent_result"
+    assert item.principal == "subagent"
+    assert item.turn_metadata == {
+        "origin": "hub_message",
+        "hub_message": {
+            "message_id": receipt.message_id,
+            "actor": "Sub-agent: Reviewer",
+            "source_tab_id": "child-tab",
+            "subagent_id": "sa-1",
+            "subagent_turn_id": "child-turn",
+        },
+    }
+    restored = ChatMessageInbox(inbox.path, inbox.target, inbox.submit, inbox.evidence)
+    assert restored.messages[receipt.message_id] == item
+    monkeypatch.setattr(settings, "feishu_app_id", "fake-app")
+    monkeypatch.setattr(settings, "feishu_app_secret", "fake-secret")
+    monkeypatch.setattr(settings, "auth_allowed_open_ids", "bob")
+    messages._require_actor(item)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for viewer in ("alice", "bob"):
+            app.dependency_overrides[get_current_user] = lambda: User(
+                open_id=viewer, name=viewer, email=f"{viewer}@example.test"
+            )
+            rows = (await client.get("/api/workspaces/tabs/t/messages")).json()["messages"]
+            assert rows[0]["message_id"] == receipt.message_id
+            assert rows[0]["label"] == receipt.label
+        assert (await client.get("/api/workspaces/tabs/other/messages")).json()["messages"] == []
+    inbox.max_pending = 1
+    with pytest.raises(InboxError) as exc:
+        await inbox.enqueue_subagent_result("t", **{**kwargs, "call_id": "another"})
+    assert exc.value.status == 429
+    inbox.max_pending = 100
+    inbox.max_bytes = 1
+    with pytest.raises(InboxError) as exc:
+        await inbox.enqueue_subagent_result("t", **{**kwargs, "call_id": "another"})
+    assert exc.value.status == 429
+    inbox.target = lambda tab: InboxTarget("different-incarnation")
+    inbox.max_bytes = 1024 * 1024
+    await inbox.pump("t")
+    assert inbox.messages[receipt.message_id].state == "failed"
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
+async def test_subagent_terminal_callback_updates_service(setup, monkeypatch, terminal, tmp_path):
+    import asyncio
+
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services import subagents
+
+    _, inbox = setup
+    runtime = subagents.SubagentRuntime(
+        create_tab=AsyncMock(),
+        run_turn=AsyncMock(),
+        archive_tab=AsyncMock(),
+        get_tab=lambda tab: None,
+        list_tabs=lambda: [],
+        resolve_env=lambda preset, env: env,
+    )
+    service = subagents.SubagentService(tmp_path / "subagents.json", runtime)
+    now = datetime.now(timezone.utc)
+    turn = SubagentTurn(
+        turn_id="child-turn",
+        status=SubagentTurnStatus.COMPLETED,
+        started_at=now,
+        timeout_seconds=60,
+        parent_notify_status="queued",
+    )
+    record = Subagent(
+        id="sa-1",
+        name="Reviewer",
+        agent_type=AgentType.CLAUDE,
+        cwd=str(tmp_path),
+        parent_tab_id="t",
+        created_at=now,
+        turns=[turn],
+    )
+    service._subagents[record.id] = record
+    monkeypatch.setattr(subagents, "_service", service)
+    receipt = await messages.get_inbox().enqueue_subagent_result(
+        "t",
+        subagent_id=record.id,
+        subagent_name=record.name,
+        turn_id=turn.turn_id,
+        source_tab_id="child",
+        call_id="notify",
+        message="answer",
+        label="Result",
+    )
+    turn.parent_notify_message_id = receipt.message_id
+    await inbox.completed("t", receipt.turn_id, terminal)
+    assert turn.parent_notify_status == ("delivered" if terminal == "completed" else "failed")
+    await asyncio.gather(*list(service._background))
+    restored = subagents.SubagentService(service.path, runtime)
+    restored._load()
+    assert restored.get(record.id).turns[0].parent_notify_status == turn.parent_notify_status
+    await service.stop()
+
+
+async def test_on_terminal_observer_exception_does_not_abort_inbox_transition(setup):
+    _, inbox = setup
+    scheduled_seen: list[str] = []
+
+    def _boom(_item):
+        raise RuntimeError("observer failure")
+
+    inbox.on_terminal = _boom
+    inbox.scheduled_changed = lambda item: scheduled_seen.append(item.state)
+    receipt = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-boom",
+        subagent_name="Worker",
+        turn_id="turn-1",
+        source_tab_id="child",
+        call_id="notify-boom",
+        message="answer",
+        label="Result",
+    )
+    inbox.messages[receipt.message_id].scheduled_run_id = "sched-1"
+    await inbox.completed("t", receipt.turn_id, "completed")
+    assert inbox.messages[receipt.message_id].state == "completed"
+    assert scheduled_seen == ["completed"]

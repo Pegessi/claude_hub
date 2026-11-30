@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Awaitable, Callable, Literal, cast
+from typing import Any, Awaitable, Callable, Literal, cast
 
 from ..models.chat_message import (
     TERMINAL_STATES,
@@ -93,6 +93,7 @@ class ChatMessageInbox:
         max_pending: int = 100,
         max_bytes: int = 1024 * 1024,
     ) -> None:
+        self.on_terminal: Callable[[ChatMessageEnvelope], None] | None = None
         self.scheduled_prepare: Callable[[ChatMessageEnvelope], Awaitable[str | None]] | None = None
         self.scheduled_changed: Callable[[ChatMessageEnvelope], None] | None = None
         self.scheduled_liveness: Callable[[ChatMessageEnvelope], Awaitable[str]] | None = None
@@ -218,6 +219,13 @@ class ChatMessageInbox:
         item.waiting_reason = reason if state == "waiting" else None
         item.error = reason if state in {"failed", "uncertain"} else None
         self._save()
+        if state in TERMINAL_STATES and self.on_terminal:
+            try:
+                self.on_terminal(item)
+            except Exception:
+                logger.exception(
+                    "Chat inbox terminal observer failed for message %s", item.message_id
+                )
         if item.scheduled_run_id and self.scheduled_changed:
             self.scheduled_changed(item)
 
@@ -273,6 +281,37 @@ class ChatMessageInbox:
             target.waiting_reason,
         )
 
+    async def enqueue_subagent_result(
+        self,
+        tab_id: str,
+        *,
+        subagent_id: str,
+        subagent_name: str,
+        turn_id: str,
+        source_tab_id: str | None,
+        call_id: str,
+        message: str,
+        label: str,
+    ) -> ChatMessageReceipt:
+        actor = f"Sub-agent: {subagent_name}"
+        return await self._enqueue(
+            tab_id,
+            "subagent",
+            actor,
+            ChatMessageCreate(message=message, call_id=call_id, source_tab_id=source_tab_id),
+            kind="subagent_result",
+            label=label,
+            turn_metadata={
+                "origin": "hub_message",
+                "hub_message": {
+                    "actor": actor,
+                    "source_tab_id": source_tab_id,
+                    "subagent_id": subagent_id,
+                    "subagent_turn_id": turn_id,
+                },
+            },
+        )
+
     async def enqueue(
         self,
         tab_id: str,
@@ -282,11 +321,30 @@ class ChatMessageInbox:
         *,
         email: str | None = None,
     ) -> ChatMessageReceipt:
+        return await self._enqueue(tab_id, principal, actor, payload, email=email)
+
+    async def _enqueue(
+        self,
+        tab_id: str,
+        principal: str,
+        actor: str,
+        payload: ChatMessageCreate,
+        *,
+        email: str | None = None,
+        kind: Literal["message", "subagent_result"] = "message",
+        label: str | None = None,
+        turn_metadata: dict[str, Any] | None = None,
+    ) -> ChatMessageReceipt:
         async with self._lock:
             if self._closing:
                 raise InboxError(503, "Chat inbox unavailable or shutting down")
             target = self._target(tab_id)
-            fingerprint = hashlib.sha256(payload.model_dump_json().encode()).hexdigest()
+            fingerprint_payload = payload.model_dump_json()
+            if kind == "subagent_result":
+                fingerprint_payload += json.dumps(
+                    [kind, actor, label, turn_metadata], sort_keys=True
+                )
+            fingerprint = hashlib.sha256(fingerprint_payload.encode()).hexdigest()
             for item in self.messages.values():
                 if (item.principal, item.tab_id, item.incarnation, item.call_id) == (
                     principal,
@@ -309,7 +367,16 @@ class ChatMessageInbox:
             ):
                 raise InboxError(429, "Chat inbox backlog limit reached")
             message_id, now = str(uuid.uuid4()), utc_now()
+            metadata = dict(turn_metadata or {})
+            if kind == "subagent_result":
+                metadata["hub_message"] = {
+                    **metadata["hub_message"],
+                    "message_id": message_id,
+                }
             item = ChatMessageEnvelope(
+                kind=kind,
+                label=label,
+                turn_metadata=metadata,
                 message_id=message_id,
                 call_id=payload.call_id,
                 tab_id=tab_id,
@@ -349,7 +416,9 @@ class ChatMessageInbox:
         return [
             m.receipt()
             for m in sorted(snapshot, key=lambda m: m.sequence)
-            if m.tab_id == tab_id and m.principal == principal and not m.expired
+            if m.tab_id == tab_id
+            and (m.principal == principal or m.kind == "subagent_result")
+            and not m.expired
         ]
 
     async def cancel(self, tab_id: str, message_id: str, principal: str) -> ChatMessageReceipt:
@@ -586,7 +655,9 @@ class ChatMessageInbox:
                         (
                             m
                             for m in self.messages.values()
-                            if m.tab_id == tab_id and m.blocks_queue and m.kind == "message"
+                            if m.tab_id == tab_id
+                            and m.blocks_queue
+                            and m.kind in {"message", "subagent_result"}
                         ),
                         key=lambda m: m.sequence,
                     )
