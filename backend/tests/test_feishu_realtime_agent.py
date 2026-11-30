@@ -124,6 +124,17 @@ async def test_ephemeral_session_archived_on_every_outcome(
     assert all(s.archived for s in manager.sessions.values())
     prompt = turn.call_args.args[1]
     assert "Do not modify files" in prompt and "untrusted" in prompt
+    monkeypatch.setattr(
+        agent,
+        "local_setting",
+        lambda name, default="": (
+            "Prefer host unified CLI." if name == "CLAUDE_HUB_PATROL_CLI_HINTS" else default
+        ),
+    )
+    inv_prompt = agent.investigation_prompt()
+    assert "invoke relevant Skills first" in inv_prompt
+    assert "switch to the Skill-documented unified CLI" in inv_prompt
+    assert "Prefer host unified CLI." in inv_prompt
 
 
 @pytest.mark.asyncio
