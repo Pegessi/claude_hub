@@ -270,6 +270,47 @@ class ManagerStatusMixin(ManagerHost):
         summary = await self._stream_summary(process)
         return summary.excerpt if summary is not None else None
 
+    def _build_active_wait_index(self) -> Dict[str, Tuple[str, Optional[datetime]]]:
+        """Index tabs whose active Goal or auto-waking Hub subagent keeps them working."""
+        active: Dict[str, Tuple[str, Optional[datetime]]] = {}
+        try:
+            from ... import goal_run as goal_run_module
+
+            controller = getattr(goal_run_module, "goal_run_controller", None)
+            store = getattr(controller, "store", None)
+            if store is not None and hasattr(store, "active_wait_by_tab"):
+                active.update(store.active_wait_by_tab())
+        except Exception:
+            pass
+
+        try:
+            from ...subagent_parent_notify import active_parent_wait_by_tab
+
+            for tab_id, entry in active_parent_wait_by_tab().items():
+                active.setdefault(tab_id, entry)
+        except Exception:
+            pass
+
+        try:
+            from ....api.routes.agent_stream import messages as messages_module
+
+            inbox = getattr(messages_module, "_inbox", None)
+            if inbox is not None and not getattr(inbox, "_closing", False):
+                for msg in list(getattr(inbox, "messages", {}).values()):
+                    if (
+                        getattr(msg, "kind", None) == "subagent_result"
+                        and getattr(msg, "state", None) in {"queued", "dispatching", "accepted"}
+                        and msg.tab_id not in active
+                    ):
+                        active[msg.tab_id] = (
+                            "Delivering sub-agent result",
+                            getattr(msg, "updated_at", None) or getattr(msg, "created_at", None),
+                        )
+        except Exception:
+            pass
+
+        return active
+
     def _build_open_task_review_index(
         self,
     ) -> tuple[Dict[str, Tuple[bool, list[str]]], Dict[str, Tuple[bool, list[str]]]]:
@@ -512,6 +553,7 @@ class ManagerStatusMixin(ManagerHost):
         open_task_index: Optional[
             tuple[Dict[str, Tuple[bool, list[str]]], Dict[str, Tuple[bool, list[str]]]]
         ] = None,
+        active_wait_index: Optional[Dict[str, Tuple[str, Optional[datetime]]]] = None,
     ) -> Optional[TerminalAgentStatus]:
         """Get a best-effort terminal agent status for one tab.
 
@@ -569,6 +611,19 @@ class ManagerStatusMixin(ManagerHost):
             else:
                 native_runtime_status = native.status
                 native_detail = native.detail
+            if native_runtime_status == AgentRuntimeStatus.IDLE and not pending_question:
+                resolved_waits = (
+                    active_wait_index
+                    if active_wait_index is not None
+                    else self._build_active_wait_index()
+                )
+                active_wait = resolved_waits.get(tab_id)
+                if active_wait is not None:
+                    wait_label, wait_since = active_wait
+                    native_runtime_status = AgentRuntimeStatus.WORKING
+                    native_detail = wait_label
+                    activity = wait_label
+                    activity_since = wait_since
             native_status_text = {
                 AgentRuntimeStatus.IDLE: "Idle",
                 AgentRuntimeStatus.WORKING: "Working",
@@ -619,7 +674,7 @@ class ManagerStatusMixin(ManagerHost):
                 last_changed_at=None,
                 sampled_at=sampled_at,
                 pending_question=pending_question,
-                activity=activity if native is not None else None,
+                activity=activity,
                 activity_since=activity_since,
                 last_reply_excerpt=excerpt.text if excerpt else None,
                 last_reply_at=excerpt.written_at if excerpt else None,
@@ -773,6 +828,7 @@ class ManagerStatusMixin(ManagerHost):
         if can_batch_summaries:
             from ...agent_stream.store import AgentStreamStore
 
+        active_wait_index = self._build_active_wait_index()
         for tab_id in ordered_ids:
             proc = self.processes.get(tab_id)
             if proc is None:
@@ -786,7 +842,15 @@ class ManagerStatusMixin(ManagerHost):
                     pending_q = (
                         bool(getattr(native, "pending_question", False)) if native else False
                     )
-                    if native is None or native.status != AgentRuntimeStatus.WORKING or pending_q:
+                    promoted_working = (
+                        native is not None
+                        and native.status == AgentRuntimeStatus.IDLE
+                        and not pending_q
+                        and tab_id in active_wait_index
+                    )
+                    if (
+                        native is None or native.status != AgentRuntimeStatus.WORKING or pending_q
+                    ) and not promoted_working:
                         chat_summary_paths[tab_id] = AgentStreamStore(
                             *tab_stream_identity(
                                 proc.tab_id, proc.workspace_id, proc.managed_session_id
@@ -842,6 +906,7 @@ class ManagerStatusMixin(ManagerHost):
                     binary_available=binary_available,
                     capture_semaphore=capture_semaphore,
                     open_task_index=open_task_index,
+                    active_wait_index=active_wait_index,
                 )
                 for tab_id in ordered_ids
             )

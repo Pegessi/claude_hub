@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import threading
+from datetime import datetime
 from pathlib import Path
 
 from ...models.goal_run import (
+    GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS,
+    GOAL_STRICT_REVIEW_MAX_ROUNDS,
     TERMINAL_GOAL_STATUSES,
     GoalDispatchState,
     GoalRun,
@@ -163,6 +166,37 @@ class GoalRunStore:
             ):
                 return None
             return current.model_copy(deep=True)
+
+    def active_wait_by_tab(self) -> dict[str, tuple[str, datetime]]:
+        """Read-only map of tabs whose active Hub-managed Goal is progressing between turns."""
+        with self._lock:
+            latest_by_tab: dict[str, GoalRun] = {}
+            for goal in self._goals.values():
+                prev = latest_by_tab.get(goal.tab_id)
+                if prev is None or goal.created_at > prev.created_at:
+                    latest_by_tab[goal.tab_id] = goal
+
+            active: dict[str, tuple[str, datetime]] = {}
+            for tab_id, goal in latest_by_tab.items():
+                if (
+                    goal.execution_owner != "hub_managed"
+                    or goal.status != GoalRunStatus.ACTIVE
+                    or goal.dispatch_state == GoalDispatchState.UNCERTAIN
+                ):
+                    continue
+                if goal.strict_review_in_progress:
+                    next_round = goal.strict_review_rounds + 1
+                    effective_limit = min(
+                        GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS,
+                        max(goal.strict_review_max_rounds, GOAL_STRICT_REVIEW_MAX_ROUNDS),
+                    )
+                    active[tab_id] = (
+                        f"Cross-reviewing (round {next_round}/{effective_limit})",
+                        goal.updated_at,
+                    )
+                elif goal.dispatch_state == GoalDispatchState.PENDING or goal.resume_after_turn:
+                    active[tab_id] = ("Continuing Goal", goal.updated_at)
+            return active
 
     def review_steer_receipt(self, tab_id: str, request_id: str) -> GoalRun | None:
         """Find the original queue owner even after clearing/replacing its Goal."""

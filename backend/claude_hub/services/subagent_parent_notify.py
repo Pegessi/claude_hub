@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from datetime import datetime
+from typing import Dict, Optional, Tuple
 
 from ..models import SessionKind
-from ..models.subagent import Subagent, SubagentTurn
+from ..models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
 
 PARENT_WAKEUP_RESULT_MAX_CHARS = 12_000
 
@@ -51,6 +52,48 @@ def has_running_hub_subagents(tab_id: str) -> bool:
     if service is None:
         return False
     return bool(service.has_running_for_parent(tab_id))
+
+
+def active_parent_wait_by_tab() -> Dict[str, Tuple[str, datetime]]:
+    """Read-only map of parent tabs waiting on auto-notifying Hub subagents."""
+    from . import subagents as subagents_module
+
+    service = subagents_module._service
+    if service is None or service._shutting_down:
+        return {}
+    running_counts: Dict[str, int] = {}
+    running_since: Dict[str, datetime] = {}
+    pending_since: Dict[str, datetime] = {}
+    for record in list(service._subagents.values()):
+        parent_tab_id = record.parent_tab_id
+        if not parent_tab_id:
+            continue
+        for turn in record.turns:
+            if turn.notify_parent == "never":
+                continue
+            if (
+                not record.closed
+                and turn.status == SubagentTurnStatus.RUNNING
+                and turn.turn_id in service._tasks
+            ):
+                running_counts[parent_tab_id] = running_counts.get(parent_tab_id, 0) + 1
+                prev = running_since.get(parent_tab_id)
+                if prev is None or turn.started_at.timestamp() < prev.timestamp():
+                    running_since[parent_tab_id] = turn.started_at
+            elif turn.parent_notify_status == "pending":
+                stamp = turn.completed_at or turn.started_at
+                prev = pending_since.get(parent_tab_id)
+                if prev is None or stamp.timestamp() < prev.timestamp():
+                    pending_since[parent_tab_id] = stamp
+
+    result: Dict[str, Tuple[str, datetime]] = {}
+    for tab_id, count in running_counts.items():
+        noun = "sub-agent" if count == 1 else "sub-agents"
+        result[tab_id] = (f"Waiting on {count} {noun}", running_since[tab_id])
+    for tab_id, stamp in pending_since.items():
+        if tab_id not in result:
+            result[tab_id] = ("Delivering sub-agent result", stamp)
+    return result
 
 
 async def default_notify_parent_tab(

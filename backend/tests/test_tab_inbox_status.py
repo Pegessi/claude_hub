@@ -513,3 +513,351 @@ async def test_status_payload_reads_the_excerpt_again_after_the_stream_grows(
     second = await manager.get_tab_agent_status("tab-1", use_cache=False)
     assert second is not None
     assert second.last_reply_excerpt == "First pass. Then the rest."
+
+
+@pytest.mark.asyncio
+async def test_active_goal_wait_states_promote_idle_chat_to_working(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Active Hub-managed Goals in strict review or continuation dispatch stay Working."""
+    from datetime import timezone
+
+    from claude_hub.models.goal_run import GoalDispatchState, GoalRun, GoalRunStatus
+    from claude_hub.services import goal_run as goal_run_module
+    from claude_hub.services.goal_run.controller import GoalRunController
+    from claude_hub.services.goal_run.store import GoalRunStore
+
+    workspace_manager = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(workspace_manager, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(
+        ttyd_manager_module,
+        "get_tab_native_runtime_snapshot",
+        lambda _tab_id: SimpleNamespace(status=AgentRuntimeStatus.IDLE, detail=IDLE_DETAIL),
+    )
+    store = GoalRunStore(tmp_path / "goals.json")
+    monkeypatch.setattr(goal_run_module, "goal_run_controller", GoalRunController(store))
+    manager = _chat_manager(state_root=tmp_path)
+    manager._tab_order = ["tab-1"]
+
+    goal = store.create(
+        GoalRun(
+            tab_id="tab-1",
+            objective="Ship the fix cleanly",
+            strict_review=True,
+            strict_review_in_progress=True,
+            strict_review_rounds=0,
+            strict_review_max_rounds=3,
+            dispatch_state=GoalDispatchState.DISPATCHED,
+        ),
+        "req-strict-review",
+    )
+
+    single = await manager.get_tab_agent_status("tab-1", use_cache=False)
+    batched = await manager.list_tab_agent_statuses(["tab-1"])
+    assert single is not None
+    assert single.status == AgentRuntimeStatus.WORKING
+    assert single.status_text == "Working"
+    assert single.detail == "Cross-reviewing (round 1/3)"
+    assert single.activity == "Cross-reviewing (round 1/3)"
+    assert single.activity_since == goal.updated_at
+    assert single.review_state is None
+    assert len(batched) == 1
+    assert batched[0].status == AgentRuntimeStatus.WORKING
+    assert batched[0].activity == "Cross-reviewing (round 1/3)"
+
+    # Also works when no native tailer snapshot exists yet (binary available).
+    monkeypatch.setattr(
+        ttyd_manager_module, "get_tab_native_runtime_snapshot", lambda _tab_id: None
+    )
+    monkeypatch.setattr(
+        ttyd_manager_module, "native_provider_binary_available", lambda _agent_type: True
+    )
+    no_tailer = await manager.get_tab_agent_status("tab-1", use_cache=False)
+    assert no_tailer is not None
+    assert no_tailer.status == AgentRuntimeStatus.WORKING
+    assert no_tailer.activity == "Cross-reviewing (round 1/3)"
+
+    # Pending continuation dispatch and deferred resume also count as Working.
+    goal.strict_review_in_progress = False
+    goal.dispatch_state = GoalDispatchState.PENDING
+    store.put(goal)
+    pending = await manager.get_tab_agent_status("tab-1", use_cache=False)
+    assert pending is not None
+    assert pending.status == AgentRuntimeStatus.WORKING
+    assert pending.activity == "Continuing Goal"
+
+    goal.dispatch_state = GoalDispatchState.IDLE
+    goal.resume_after_turn = True
+    store.put(goal)
+    deferred = await manager.get_tab_agent_status("tab-1", use_cache=False)
+    assert deferred is not None
+    assert deferred.status == AgentRuntimeStatus.WORKING
+    assert deferred.activity == "Continuing Goal"
+
+    # Non-working Goal states (paused, blocked, uncertain, idle without pending work,
+    # provider-native) must stay Idle.
+    for updates in (
+        {"status": GoalRunStatus.PAUSED, "resume_after_turn": False},
+        {"status": GoalRunStatus.BLOCKED, "resume_after_turn": False},
+        {
+            "status": GoalRunStatus.ACTIVE,
+            "dispatch_state": GoalDispatchState.UNCERTAIN,
+            "strict_review_in_progress": True,
+            "resume_after_turn": False,
+        },
+        {
+            "status": GoalRunStatus.ACTIVE,
+            "dispatch_state": GoalDispatchState.IDLE,
+            "strict_review_in_progress": False,
+            "resume_after_turn": False,
+        },
+        {
+            "execution_owner": "provider_native",
+            "status": GoalRunStatus.ACTIVE,
+            "dispatch_state": GoalDispatchState.PENDING,
+            "strict_review_in_progress": False,
+            "resume_after_turn": False,
+        },
+    ):
+        updated = goal.model_copy(update=updates)
+        updated.updated_at = datetime(2026, 11, 30, 6, 15, tzinfo=timezone.utc)
+        store.put(updated)
+        idle_status = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert idle_status is not None
+        assert idle_status.status == AgentRuntimeStatus.IDLE
+
+
+@pytest.mark.asyncio
+async def test_waiting_auto_notify_subagents_and_inbox_promote_idle_parent_to_working(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Auto-notifying Hub subagents and live wakeup deliveries keep the parent Working."""
+    import asyncio
+    from datetime import timezone
+
+    from claude_hub.api.routes.agent_stream import messages as messages_module
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services import goal_run as goal_run_module
+    from claude_hub.services import subagents as subagents_module
+    from claude_hub.services.goal_run.controller import GoalRunController
+    from claude_hub.services.goal_run.store import GoalRunStore
+    from claude_hub.services.subagents import SubagentService
+
+    workspace_manager = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(workspace_manager, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(
+        goal_run_module,
+        "goal_run_controller",
+        GoalRunController(GoalRunStore(tmp_path / "goals.json")),
+    )
+    monkeypatch.setattr(
+        ttyd_manager_module,
+        "get_tab_native_runtime_snapshot",
+        lambda _tab_id: SimpleNamespace(status=AgentRuntimeStatus.IDLE, detail=IDLE_DETAIL),
+    )
+    monkeypatch.setattr(messages_module, "_inbox", None)
+
+    service = SubagentService(tmp_path / "subagents.json", subagents_module._default_runtime())
+    monkeypatch.setattr(subagents_module, "_service", service)
+    manager = _chat_manager(state_root=tmp_path)
+
+    t1 = datetime(2026, 11, 30, 6, 10, tzinfo=timezone.utc)
+    t2 = datetime(2026, 11, 30, 6, 12, tzinfo=timezone.utc)
+    never_task = asyncio.create_task(asyncio.sleep(60))
+    auto_task_1 = asyncio.create_task(asyncio.sleep(60))
+    auto_task_2 = asyncio.create_task(asyncio.sleep(60))
+    try:
+        # notify_parent="never" does not auto-wake the parent -> stays Idle.
+        never_sa = Subagent(
+            id="sa-never",
+            tab_id="child-never",
+            parent_tab_id="tab-1",
+            agent_type=AgentType.CODEX,
+            cwd=str(tmp_path),
+            name="standalone",
+            notify_parent="never",
+            created_at=t1,
+            turns=[
+                SubagentTurn(
+                    turn_id="turn-never",
+                    status=SubagentTurnStatus.RUNNING,
+                    notify_parent="never",
+                    started_at=t1,
+                    timeout_seconds=60.0,
+                )
+            ],
+        )
+        service._subagents[never_sa.id] = never_sa
+        service._tasks["turn-never"] = never_task
+
+        idle_never = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert idle_never is not None
+        assert idle_never.status == AgentRuntimeStatus.IDLE
+
+        # One running auto-notify subagent promotes to Working.
+        auto_sa_1 = Subagent(
+            id="sa-auto-1",
+            tab_id="child-1",
+            parent_tab_id="tab-1",
+            agent_type=AgentType.CURSOR,
+            cwd=str(tmp_path),
+            name="audit 1",
+            notify_parent="auto",
+            created_at=t2,
+            turns=[
+                SubagentTurn(
+                    turn_id="turn-auto-1",
+                    status=SubagentTurnStatus.RUNNING,
+                    notify_parent="auto",
+                    started_at=t2,
+                    timeout_seconds=60.0,
+                )
+            ],
+        )
+        service._subagents[auto_sa_1.id] = auto_sa_1
+        service._tasks["turn-auto-1"] = auto_task_1
+
+        one_running = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert one_running is not None
+        assert one_running.status == AgentRuntimeStatus.WORKING
+        assert one_running.activity == "Waiting on 1 sub-agent"
+        assert one_running.activity_since == t2
+
+        # Second running always-notify subagent with earlier start time updates count & anchor.
+        auto_sa_2 = Subagent(
+            id="sa-auto-2",
+            tab_id="child-2",
+            parent_tab_id="tab-1",
+            agent_type=AgentType.CLAUDE,
+            cwd=str(tmp_path),
+            name="audit 2",
+            notify_parent="always",
+            created_at=t1,
+            turns=[
+                SubagentTurn(
+                    turn_id="turn-auto-2",
+                    status=SubagentTurnStatus.RUNNING,
+                    notify_parent="always",
+                    started_at=t1,
+                    timeout_seconds=60.0,
+                )
+            ],
+        )
+        service._subagents[auto_sa_2.id] = auto_sa_2
+        service._tasks["turn-auto-2"] = auto_task_2
+
+        two_running = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert two_running is not None
+        assert two_running.status == AgentRuntimeStatus.WORKING
+        assert two_running.activity == "Waiting on 2 sub-agents"
+        assert two_running.activity_since == t1
+
+        # Pending wakeup grace window after completion stays Working.
+        service._tasks.pop("turn-auto-1")
+        service._tasks.pop("turn-auto-2")
+        auto_sa_1.turns[0].status = SubagentTurnStatus.COMPLETED
+        auto_sa_1.turns[0].completed_at = t2
+        auto_sa_1.turns[0].parent_notify_status = "pending"
+        auto_sa_2.turns[0].status = SubagentTurnStatus.COMPLETED
+        auto_sa_2.turns[0].parent_notify_status = "failed"
+
+        pending_delivery = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert pending_delivery is not None
+        assert pending_delivery.status == AgentRuntimeStatus.WORKING
+        assert pending_delivery.activity == "Delivering sub-agent result"
+
+        # Once failed/skipped/delivered (and nothing queued in inbox), parent returns to Idle.
+        auto_sa_1.turns[0].parent_notify_status = "failed"
+        failed_delivery = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert failed_delivery is not None
+        assert failed_delivery.status == AgentRuntimeStatus.IDLE
+
+        # Live queued subagent_result in ChatMessageInbox promotes to Working;
+        # waiting/uncertain/ordinary messages do not.
+        fake_inbox = SimpleNamespace(
+            _closing=False,
+            messages={
+                "m1": SimpleNamespace(
+                    tab_id="tab-1",
+                    kind="subagent_result",
+                    state="queued",
+                    updated_at=t2,
+                    created_at=t1,
+                )
+            },
+        )
+        monkeypatch.setattr(messages_module, "_inbox", fake_inbox)
+        queued_inbox = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert queued_inbox is not None
+        assert queued_inbox.status == AgentRuntimeStatus.WORKING
+        assert queued_inbox.activity == "Delivering sub-agent result"
+
+        fake_inbox.messages["m1"].state = "waiting"
+        waiting_inbox = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert waiting_inbox is not None
+        assert waiting_inbox.status == AgentRuntimeStatus.IDLE
+
+        fake_inbox.messages["m1"].state = "queued"
+        fake_inbox.messages["m1"].kind = "message"
+        ordinary_inbox = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert ordinary_inbox is not None
+        assert ordinary_inbox.status == AgentRuntimeStatus.IDLE
+    finally:
+        for task in (never_task, auto_task_1, auto_task_2):
+            task.cancel()
+        await asyncio.gather(never_task, auto_task_1, auto_task_2, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_active_wait_never_hides_pending_question_or_failure_states(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Pending questions, attention, and offline snapshots outrank active-wait projection."""
+    from claude_hub.models.goal_run import GoalDispatchState, GoalRun
+    from claude_hub.services import goal_run as goal_run_module
+    from claude_hub.services.goal_run.controller import GoalRunController
+    from claude_hub.services.goal_run.store import GoalRunStore
+
+    workspace_manager = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(workspace_manager, "STATE_ROOT", tmp_path)
+    store = GoalRunStore(tmp_path / "goals.json")
+    monkeypatch.setattr(goal_run_module, "goal_run_controller", GoalRunController(store))
+    store.create(
+        GoalRun(
+            tab_id="tab-1",
+            objective="Strict review active",
+            strict_review=True,
+            strict_review_in_progress=True,
+            dispatch_state=GoalDispatchState.DISPATCHED,
+        ),
+        "req-precedence",
+    )
+    manager = _chat_manager(state_root=tmp_path)
+
+    for snapshot, expected_status in (
+        (
+            SimpleNamespace(
+                status=AgentRuntimeStatus.IDLE,
+                detail=IDLE_DETAIL,
+                pending_question=True,
+                activity="Asking you",
+            ),
+            AgentRuntimeStatus.IDLE,
+        ),
+        (
+            SimpleNamespace(status=AgentRuntimeStatus.ATTENTION, detail="Delivery uncertain"),
+            AgentRuntimeStatus.ATTENTION,
+        ),
+        (
+            SimpleNamespace(status=AgentRuntimeStatus.OFFLINE, detail="provider down"),
+            AgentRuntimeStatus.OFFLINE,
+        ),
+    ):
+        monkeypatch.setattr(
+            ttyd_manager_module,
+            "get_tab_native_runtime_snapshot",
+            lambda _tab_id, snap=snapshot: snap,
+        )
+        result = await manager.get_tab_agent_status("tab-1", use_cache=False)
+        assert result is not None
+        assert result.status == expected_status

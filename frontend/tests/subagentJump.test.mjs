@@ -239,4 +239,25 @@ test('delivery projection defaults and terminal eligibility', async () => {
   assert.deepEqual(notice.failedDeliveries, [failed])
   assert.deepEqual(notice.pendingDeliveries, [pending])
   assert.equal(subagentWaitingNotice([{ ...running, notifyParent: 'never' }]).autoResumeExpected, false)
+
+  // Goal strict-review subagents use notifyParent='never' because the Goal
+  // controller owns resuming the parent Chat once the review completes.
+  const goalReviewChip = toSubagentJumpChip(
+    summary({ name: 'Goal Review R1 (cursor)', notify_parent: 'never' }),
+    liveSets(),
+  )
+  const duringGoalReview = subagentWaitingNotice([goalReviewChip], { goalStrictReviewActive: true })
+  assert.equal(duringGoalReview.autoResumeExpected, true)
+  assert.equal(duringGoalReview.goalReviewManaged, true)
+
+  const withoutActiveGoalReview = subagentWaitingNotice([goalReviewChip], { goalStrictReviewActive: false })
+  assert.equal(withoutActiveGoalReview.autoResumeExpected, false)
+  assert.equal(withoutActiveGoalReview.goalReviewManaged, false)
+
+  const standaloneNeverDuringReview = subagentWaitingNotice(
+    [{ ...running, notifyParent: 'never' }],
+    { goalStrictReviewActive: true },
+  )
+  assert.equal(standaloneNeverDuringReview.autoResumeExpected, false)
+  assert.equal(standaloneNeverDuringReview.goalReviewManaged, false)
 })
