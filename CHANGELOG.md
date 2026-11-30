@@ -7,6 +7,19 @@
 
 ## Released
 
+### feat(status): classify active Goal waits and auto-waking Hub subagents as Working
+
+- Project Hub-managed active Goal progression (`strict_review_in_progress`,
+  pending continuation dispatch, deferred resume) and auto-waking Hub subagent
+  waits (running `notify_parent != "never"` subagents, pending grace-window
+  deliveries, and live queued/dispatching/accepted `subagent_result` inbox
+  messages) as `working` in `/api/tabs/status` with descriptive activity labels
+  (`Cross-reviewing (round X/Y)`, `Continuing Goal`, `Waiting on N sub-agent(s)`,
+  `Delivering sub-agent result`) without mutating underlying `turn_in_flight`
+  busy semantics or overriding `pending_question`, `attention`, or `offline`.
+- Recognize active Goal strict-review subagents in `ChatSubagentWaitingFooter`
+  so the footer reports Goal auto-resume instead of `"Auto-resume off"`.
+
 ### feat(subagents): unify parent-Chat wakeup, runtime guardrails, and waiting status across providers
 
 - Add framework-level parent-Chat wakeup for Hub subagents (`notify_parent:

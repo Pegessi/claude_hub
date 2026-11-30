@@ -28,7 +28,7 @@
       v-if="notice.running.length"
       class="waiting-hint"
     >
-      {{ notice.autoResumeExpected ? 'Will resume automatically when done' : 'Auto-resume off · open a sub-agent to deliver its result' }}
+      {{ waitingHint }}
     </div>
     <div
       v-else-if="notice.pendingDeliveries.length"
@@ -59,9 +59,9 @@
   </div>
 </template>
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, inject, onUnmounted, ref, watch } from 'vue'
 import { formatStopwatch } from '@/utils/duration'
-import { chatDeliveryKey, chatIdentityKey, requireChatOwner } from '../owners'
+import { chatDeliveryKey, chatGoalKey, chatIdentityKey, requireChatOwner } from '../owners'
 import { useSubagentDock } from '../controllers/subagentDock'
 import { useNativeSubagentDock } from '../controllers/nativeSubagentDock'
 import { subagentDisplayName, subagentWaitingNotice, type SubagentJumpChip } from '../presentation/subagentJump'
@@ -70,7 +70,23 @@ const dock = useSubagentDock()
 const nativeDock = useNativeSubagentDock()
 const { turnInFlight } = requireChatOwner(chatDeliveryKey)
 const { isManagedChat } = requireChatOwner(chatIdentityKey)
-const notice = computed(() => subagentWaitingNotice(dock?.chips.value ?? []))
+const goalOwner = inject(chatGoalKey, null)
+const goalStrictReviewActive = computed(
+  () => Boolean(goalOwner?.goal.value?.status === 'active' && goalOwner.goal.value?.strict_review_in_progress),
+)
+const notice = computed(() =>
+  subagentWaitingNotice(dock?.chips.value ?? [], {
+    goalStrictReviewActive: goalStrictReviewActive.value,
+  }),
+)
+const waitingHint = computed(() => {
+  if (notice.value.goalReviewManaged && !notice.value.running.some(chip => chip.notifyParent !== 'never')) {
+    return 'Goal will resume automatically when review finishes'
+  }
+  return notice.value.autoResumeExpected
+    ? 'Will resume automatically when done'
+    : 'Auto-resume off · open a sub-agent to deliver its result'
+})
 const visible = computed(() => !isManagedChat.value && !turnInFlight.value && (notice.value.running.length > 0 || notice.value.pendingDeliveries.length > 0 || notice.value.failedDeliveries.length > 0))
 const clockActive = computed(() => visible.value && notice.value.running.length > 0)
 const now = ref(Date.now())

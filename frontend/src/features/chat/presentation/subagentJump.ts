@@ -223,11 +223,19 @@ export function hubSubagentIdFromTool(argsText: string, resultText: string): str
   )
 }
 
-export function subagentWaitingNotice(chips: readonly SubagentJumpChip[]) {
+export function subagentWaitingNotice(
+  chips: readonly SubagentJumpChip[],
+  options: { goalStrictReviewActive?: boolean } = {},
+) {
   const running = chips.filter(chip => chip.state === 'running')
+  const hasAutoNotifyRunning = running.some(chip => chip.notifyParent !== 'never')
+  const goalReviewManaged =
+    Boolean(options.goalStrictReviewActive) &&
+    running.some(chip => chip.notifyParent === 'never' && chip.name.startsWith('Goal Review '))
   return {
     running,
-    autoResumeExpected: running.some(chip => chip.notifyParent !== 'never'),
+    autoResumeExpected: hasAutoNotifyRunning || goalReviewManaged,
+    goalReviewManaged,
     failedDeliveries: chips.filter(chip => chip.state !== 'running' && chip.parentNotifyStatus === 'failed'),
     pendingDeliveries: chips.filter(chip => chip.state !== 'running' && chip.parentNotifyStatus === 'pending'),
   }
