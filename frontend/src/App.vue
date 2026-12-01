@@ -205,14 +205,21 @@ import ScheduledTasksPanel from '@/components/ScheduledTasksPanel.vue'
 import LoginView from '@/views/LoginView.vue'
 import { useAppStore } from '@/stores/appStore'
 import { useTerminalStore } from '@/stores/terminalStore'
+import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useAuthStore } from '@/stores/authStore'
-import { parseTabDeepLink, parseWorkspaceDeepLink, stripTabDeepLink } from '@/utils/deepLink'
+import {
+  parseTabDeepLink,
+  parseWorkspaceDeepLink,
+  stripTabDeepLink,
+  stripWorkspaceDeepLink,
+} from '@/utils/deepLink'
 import { hasActiveAttachmentPreview, isAttachmentNavigation } from '@/utils/attachmentHistory'
 import { isMobileOrCoarseViewport, MODAL_SURFACE_SELECTOR, syncModalViewportScroll } from '@/utils/mobileInputFocus'
 import { useViewport } from '@/composables/useViewport'
 
 const appStore = useAppStore()
 const store = useTerminalStore()
+const workspaceStore = useWorkspaceStore()
 const authStore = useAuthStore()
 const { tabs, activePane, activePaneIsChat } = storeToRefs(store)
 const {
@@ -235,6 +242,25 @@ function clearTabQueryParam() {
   const nextUrl = stripTabDeepLink(window.location)
   window.history.replaceState(window.history.state, '', nextUrl)
 }
+
+function clearWorkspaceQueryParam() {
+  if (typeof window === 'undefined') return
+  if (!parseWorkspaceDeepLink(window.location.search)) return
+  const nextUrl = stripWorkspaceDeepLink(window.location)
+  window.history.replaceState(window.history.state, '', nextUrl)
+}
+
+watch(
+  [() => workspaceStore.activeWorkspaceId, mode],
+  ([wsId, currentMode]) => {
+    if (!initialDeepLinkResolved || resolvingDeepLink || typeof window === 'undefined') return
+    if (hasActiveAttachmentPreview()) return
+    const wsLink = parseWorkspaceDeepLink(window.location.search)
+    if (wsLink && (currentMode !== 'workspace' || wsLink.workspaceId !== wsId)) {
+      clearWorkspaceQueryParam()
+    }
+  },
+)
 
 async function retryCheckAuth() {
   await authStore.checkAuth()
@@ -504,18 +530,19 @@ function cleanupMobileViewportSync() {
 async function handleDeepLink() {
   const wsLink = parseWorkspaceDeepLink(window.location.search)
   if (wsLink) {
-    try {
-      localStorage.setItem('claude_hub_active_workspace_id', wsLink.workspaceId)
-    } catch {
-      // Ignore storage access errors.
-    }
+    workspaceStore.setPendingDeepLinkTask(wsLink.taskId)
+    workspaceStore.setActiveWorkspace(wsLink.workspaceId)
     appStore.setMode('workspace')
+    if (workspaceStore.workspaces.length > 0) {
+      await workspaceStore.fetchBoard(wsLink.workspaceId, { reset: true })
+    }
     return
   }
   const tabId = parseTabDeepLink(window.location.search)
   if (!tabId) return
 
   if (store.tabs.some(tab => tab.id === tabId)) {
+    appStore.setMode('terminal')
     store.setActiveTab(tabId)
     return
   }
@@ -528,6 +555,7 @@ async function handleDeepLink() {
     // success here so a failed restore doesn't show a contradictory
     // "Restored archived session" notification.
     if (restored) {
+      appStore.setMode('terminal')
       store.pushNotification({
         type: 'success',
         message: 'Restored archived session',

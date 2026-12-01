@@ -1363,6 +1363,12 @@ watch(
   [orderedVisibleItems, activeWorkspaceId, scopeMode],
   ([items]) => {
     if (items.length === 0) return
+    const pendingDeepLinkId = workspaceStore.pendingDeepLinkTaskId
+    if (pendingDeepLinkId && items.some(i => i.id === pendingDeepLinkId)) {
+      selectedTaskId.value = pendingDeepLinkId
+      workspaceStore.setPendingDeepLinkTask?.(null)
+      return
+    }
     if (
       pendingCrossWorkspaceSelectionId &&
       items.some(i => i.id === pendingCrossWorkspaceSelectionId)

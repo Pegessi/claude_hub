@@ -51,6 +51,10 @@ function isObject(value: unknown): value is Record<string, unknown> {
 export const useWorkspaceStore = defineStore('workspace', () => {
   const workspaces = ref<Workspace[]>([])
   const activeWorkspaceId = ref<string | null>(localStorage.getItem(STORAGE_KEY_ACTIVE_WORKSPACE))
+  const pendingDeepLinkTaskId = ref<string | null>(null)
+  function setPendingDeepLinkTask(taskId: string | null) {
+    pendingDeepLinkTaskId.value = taskId
+  }
   const board = ref<WorkspaceBoard | null>(null)
   const feedbackLessons = ref<FeedbackLesson[]>([])
   let feedbackRequestSequence = 0
@@ -715,6 +719,8 @@ export const useWorkspaceStore = defineStore('workspace', () => {
   return {
     workspaces,
     activeWorkspaceId,
+    pendingDeepLinkTaskId,
+    setPendingDeepLinkTask,
     activeWorkspace,
     board,
     feedbackLessons,

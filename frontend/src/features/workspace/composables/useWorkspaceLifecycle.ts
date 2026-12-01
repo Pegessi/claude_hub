@@ -62,6 +62,12 @@ export function useWorkspaceLifecycle(inputs: WorkspaceLifecycleInputs) {
   let elapsedClockTimer: number | null = null
 
   watch(tasks, value => {
+    const pendingTaskId = workspaceStore.pendingDeepLinkTaskId
+    if (pendingTaskId && value.some(task => task.id === pendingTaskId)) {
+      selectedTaskId.value = pendingTaskId
+      workspaceStore.setPendingDeepLinkTask?.(null)
+      return
+    }
     if (selectedTaskId.value && !value.some(task => task.id === selectedTaskId.value)) {
       closeTaskDetail()
     }
@@ -90,7 +96,9 @@ export function useWorkspaceLifecycle(inputs: WorkspaceLifecycleInputs) {
     workspaceSubagentView.value = false
     taskCreateFlow.onWorkspaceChanged(value)
     workspaceStore.clearTaskReports()
-    closeTaskDetail()
+    if (!workspaceStore.pendingDeepLinkTaskId) {
+      closeTaskDetail()
+    }
   })
 
   onMounted(async () => {

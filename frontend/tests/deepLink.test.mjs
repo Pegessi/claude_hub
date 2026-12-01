@@ -19,6 +19,7 @@ const {
   parseTabDeepLink,
   parseWorkspaceDeepLink,
   stripTabDeepLink,
+  stripWorkspaceDeepLink,
 } = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 )
@@ -144,5 +145,9 @@ test('buildWorkspaceShareText includes deep link and agent CLI/API instructions'
     'http://localhost:8173/?workspace=ws-evals&task=task-99',
   )
   assert.match(taskShare, /claude-hub task status task-99 --workspace-id ws-evals/)
-  assert.match(taskShare, /\/api\/workspaces\/ws-evals\/tasks\/task-99/)
+  assert.match(taskShare, /\/api\/workspaces\/tasks\/task-99/)
+  assert.equal(
+    stripWorkspaceDeepLink({ pathname: '/', search: '?workspace=ws-1&task=task-99&foo=bar', hash: '#h' }),
+    '/?foo=bar#h',
+  )
 })

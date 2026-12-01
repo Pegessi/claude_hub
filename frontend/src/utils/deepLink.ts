@@ -75,6 +75,22 @@ export function parseWorkspaceDeepLink(
 }
 
 /**
+ * Return a relative URL with `workspace` and `task` query parameters removed,
+ * preserving other query parameters and any hash fragment.
+ */
+export function stripWorkspaceDeepLink(locationLike: {
+  pathname: string
+  search: string
+  hash?: string
+}): string {
+  const params = new URLSearchParams(locationLike.search)
+  params.delete('workspace')
+  params.delete('task')
+  const query = params.toString()
+  return `${locationLike.pathname}${query ? `?${query}` : ''}${locationLike.hash ?? ''}`
+}
+
+/**
  * Build the share text for a Workspace or Workspace Task: clean clickable deep
  * link on the first line, followed by CLI/REST instructions for AI agents to
  * inspect or dispatch work in that Workspace.
@@ -86,7 +102,7 @@ export function buildWorkspaceShareText(
   const wsId = workspace.id
   if (task?.id) {
     const link = buildWorkspaceLink(wsId, task.id)
-    const taskUrl = `${window.location.origin}/api/workspaces/${encodeURIComponent(wsId)}/tasks/${encodeURIComponent(task.id)}`
+    const taskUrl = `${window.location.origin}/api/workspaces/tasks/${encodeURIComponent(task.id)}`
     return [
       link,
       '',
