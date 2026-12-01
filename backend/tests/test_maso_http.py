@@ -3651,6 +3651,177 @@ async def test_steer_with_pending_confirmation_keeps_subagent_approval_answerabl
             method == "POST" and path.endswith("/control") and body == {"action": "abort"}
             for method, path, body in server.calls
         )
+        stored_events = list(tailer._store.iter_events())
+        assert any(
+            ev.type == AgentStreamEventType.APPROVAL_RESOLVED
+            and ev.call_id == "call-root-confirm"
+            and ev.turn_id == "turn-3"
+            for ev in stored_events
+        )
     finally:
         tailer.unsubscribe(queue)
         await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_question_answers_observe_and_orphan_stop_across_steered_maso_turns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.models import User
+    from claude_hub.services.agent_stream.question_answers import QuestionAnswers
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    server = MasoServer()
+    record = session(id="terminal-tab-tab-qa", tab_id="tab-qa")
+    provider = transport(server, record)
+
+    async def no_submit(*_args: Any) -> None:
+        return None
+
+    async def no_evidence(_item: Any) -> InboxEvidence:
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda _tab: InboxTarget("inc"),
+        no_submit,
+        no_evidence,
+    )
+    qa = QuestionAnswers()
+    monkeypatch.setattr(qa, "inbox", lambda: inbox)
+
+    class _DummyManager:
+        def __init__(self, t: SessionTailer) -> None:
+            self._t = t
+
+        def get_tailer(self, _sid: str) -> SessionTailer:
+            return self._t
+
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+        task_activity_observer=qa.observe,
+    )
+    monkeypatch.setattr(qa, "context", lambda _sid: (record, _DummyManager(tailer), tailer))
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Start sub-agent with confirm", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "worker-1"})
+        stream.emit("turn_start", {"agent_id": "worker-1", "turn": 0})
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "worker-1",
+                "tool_call_id": "call-qa-confirm",
+                "tool": "Bash",
+                "args": {"command": "ls"},
+            },
+        )
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "worker-1",
+                "tool_call_id": "call-qa-orphan",
+                "tool": "Bash",
+                "args": {"command": "pwd"},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        while len(inbox.questions) < 2:
+            await asyncio.wait_for(queue.get(), 2)
+            await asyncio.sleep(0.01)
+
+        by_call = {q.call_id: q for q in inbox.questions.values()}
+        captured_q = by_call["call-qa-confirm"]
+        orphan_q = by_call["call-qa-orphan"]
+        assert captured_q.turn_id == "turn-1"
+        assert captured_q.state == "open"
+        assert orphan_q.state == "open"
+
+        # Steer turn-1 -> turn-2: QuestionAnswers.observe must keep both questions "open" (not "stale").
+        await tailer.send_message("Steer while confirm open", [], "turn-2", delivery="steer")
+        saw_turn2_start = False
+        while not saw_turn2_start:
+            ev = await asyncio.wait_for(queue.get(), 2)
+            if ev.type == AgentStreamEventType.TURN_STARTED and ev.turn_id == "turn-2":
+                saw_turn2_start = True
+        assert captured_q.state == "open"
+        assert orphan_q.state == "open"
+        assert qa.live(captured_q)[2] is tailer
+
+        # Web answer admission (qa.web) on turn-1's question while turn-2 is active must succeed (not 409).
+        web_payload = SimpleNamespace(
+            text=json.dumps(
+                {
+                    "type": "ask_question_response",
+                    "answers": [
+                        {
+                            "questionId": "maso-confirm:call-qa-confirm",
+                            "selected": ["Approve"],
+                        }
+                    ],
+                }
+            ),
+            attachments=[],
+            question_turn_id="turn-1",
+            question_call_id="call-qa-confirm",
+            client_turn_id="answer-turn-1",
+        )
+        web_res = await qa.web(
+            record.id,
+            web_payload,
+            User(open_id="u-1", name="Tester", email="tester@example.com"),
+        )
+        assert web_res["ok"] is True
+        assert web_res["answered_question"] is True
+        assert captured_q.state == "claimed"
+        # Simulate an abrupt process crash before turn-2 completes so turn-2
+        # remains an unfinished orphan in the durable store.
+        provider._end_turn()
+        tailer._pending_approvals.clear()
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+    # Cold restart mid-steered-turn: orphan recovery on turn-2 must also retire
+    # the unresolved confirmation card (call-qa-orphan) from earlier steered turn-1.
+    cold_provider = transport(
+        server,
+        record.model_copy(
+            update={"agent_session_id": "opaque-sid", "agent_session_id_verified": True}
+        ),
+    )
+    cold_tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=cold_provider,
+        task_activity_observer=qa.observe,
+    )
+    monkeypatch.setattr(
+        qa, "context", lambda _sid: (record, _DummyManager(cold_tailer), cold_tailer)
+    )
+    try:
+        assert await cold_tailer._recover_orphaned_turn_locked("turn-2") is True
+        stored_events = list(cold_tailer._store.iter_events())
+        assert any(
+            ev.type == AgentStreamEventType.APPROVAL_RESOLVED
+            and ev.call_id == "call-qa-orphan"
+            and ev.turn_id == "turn-1"
+            for ev in stored_events
+        )
+        assert orphan_q.state == "resolved"
+    finally:
+        await cold_tailer.stop()

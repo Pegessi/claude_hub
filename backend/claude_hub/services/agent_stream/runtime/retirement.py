@@ -150,14 +150,33 @@ class RetirementMixin(SessionState):
             or getattr(transport, "_needs_abort", False)
         )
         if orphan.agent_type == AgentType.MASO:
-            # A fresh tailer has no in-memory cards. Rebuild only the orphan's
-            # pending confirmations from durable events before retiring them.
-            sequence = orphan.stream_sequence
+            # A fresh tailer has no in-memory cards. Rebuild pending
+            # confirmations from the orphan and any contiguous preceding
+            # steered turns in the same chain before retiring them.
+            sequence = -1
+            last_turn_steered = False
+            current_turn_id: Optional[str] = None
             while True:
                 page = await self._store.read_since(sequence, 500, compact=False)
                 for event in page.events:
-                    if event.turn_id == orphan.turn_id and event.run_epoch == orphan.run_epoch:
+                    if event.type == AgentStreamEventType.TURN_STARTED:
+                        if current_turn_id is not None and not last_turn_steered:
+                            self._pending_approvals.clear()
+                            self._blocking_approval_call_ids.clear()
+                        current_turn_id = event.turn_id
+                        last_turn_steered = False
+                    elif event.type in {
+                        AgentStreamEventType.APPROVAL_REQUIRED,
+                        AgentStreamEventType.APPROVAL_RESOLVED,
+                    }:
                         self._record_approval_card(event)
+                    elif event.type == AgentStreamEventType.TURN_COMPLETED:
+                        if event.payload.get("steered") is True:
+                            last_turn_steered = True
+                        else:
+                            last_turn_steered = False
+                            self._pending_approvals.clear()
+                            self._blocking_approval_call_ids.clear()
                 if not page.has_more:
                     break
                 sequence = page.next_sequence

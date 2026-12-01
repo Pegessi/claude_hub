@@ -138,6 +138,15 @@ class QuestionAnswers:
             raise InboxError(409, "Question no longer pending")
         return session, manager, tailer
 
+    def _question_still_live(self, q: ChatQuestion) -> bool:
+        if q.mode != "native":
+            return False
+        try:
+            self.live(q)
+            return True
+        except (InboxError, HTTPException):
+            return False
+
     async def admit(
         self,
         q: ChatQuestion,
@@ -483,6 +492,7 @@ class QuestionAnswers:
                     q.session_id == event.session_id
                     and q.turn_id != event.turn_id
                     and q.state == "open"
+                    and not self._question_still_live(q)
                 ):
                     q.state = "stale"
             inbox._save()
@@ -506,6 +516,15 @@ class QuestionAnswers:
                     if isinstance(text, str) and text.strip():
                         q.reply_text, q.reply_state = text, "pending"
                 if (q.session_id, q.turn_id) != (event.session_id, event.turn_id):
+                    if (
+                        event.type == AgentStreamEventType.TURN_COMPLETED
+                        and event.payload.get("steered") is not True
+                        and q.session_id == event.session_id
+                        and q.mode == "native"
+                        and q.state == "open"
+                        and not self._question_still_live(q)
+                    ):
+                        q.state = "stale"
                     continue
                 if (
                     event.type == AgentStreamEventType.APPROVAL_RESOLVED
@@ -517,6 +536,8 @@ class QuestionAnswers:
                         if item and item.state == "uncertain":
                             inbox._change(item.message_id, "completed")
                 elif event.type == AgentStreamEventType.TURN_COMPLETED:
+                    if event.payload.get("steered") is True and self._question_still_live(q):
+                        continue
                     if q.mode == "native" or event.payload.get("status") not in {
                         "completed",
                         "success",

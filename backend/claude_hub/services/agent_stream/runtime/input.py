@@ -633,6 +633,8 @@ class InputMixin(SessionState):
                     # over from the interrupted turn, and submitting as a new
                     # provider turn.
                     await transport.cancel_active_turn()
+                    if self._pending_approvals:
+                        await self._emit_approval_resolved([])
                     self._pending_approvals.clear()
                     self._reset_turn_watchdog_state()
                     self.adapter.clear_turn_state(
