@@ -58,9 +58,12 @@ from .token_usage_helpers import (
 _STREAM_USAGE_CACHE: Dict[Tuple[str, str], Tuple[int, int, _StreamUsageData]] = {}
 _WS_STATE_ROW_CACHE: Dict[Tuple[str, str], Tuple[str, List[Any], List[Any], Dict[str, Any]]] = {}
 _MASO_HTTP_CACHE: Dict[Tuple[str, ...], Tuple[float, Dict[str, Any], Dict[str, str], str]] = {}
+_MASO_URL_SNAPSHOT_CACHE: Dict[str, Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]] = {}
 _MASO_DEAD_URL_CACHE: Dict[str, float] = {}
+_MASO_LAST_RUNTIME_HOME: Optional[str] = None
 _MASO_HTTP_TTL_SECONDS = 5.0
 _MASO_DEAD_TTL_SECONDS = 30.0
+_MASO_HTTP_TIMEOUT_SECONDS = 1.5
 _RESPONSE_SNAPSHOT_CACHE: Dict[Tuple[Any, ...], Tuple[str, _tu.TokenUsageResponse]] = {}
 
 
@@ -197,6 +200,14 @@ def _safe_parse_jsonl_turn(line: str) -> Optional[_TurnUsageRecord]:
 async def _fetch_maso_session_usage(
     base_urls: Iterable[str],
 ) -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str], str]:
+    global _MASO_LAST_RUNTIME_HOME
+    r_home_key = str(resolve_runtime_home())
+    if _MASO_LAST_RUNTIME_HOME != r_home_key:
+        _MASO_LAST_RUNTIME_HOME = r_home_key
+        _MASO_HTTP_CACHE.clear()
+        _MASO_URL_SNAPSHOT_CACHE.clear()
+        _MASO_DEAD_URL_CACHE.clear()
+
     url_tuple = tuple(
         sorted({u.rstrip("/") for u in base_urls if isinstance(u, str) and u.strip()})
     )
@@ -211,60 +222,112 @@ async def _fetch_maso_session_usage(
     session_models: Dict[str, str] = {}
 
     async def _probe_one(base_url: str) -> None:
+        prev_snap = _MASO_URL_SNAPSHOT_CACHE.get(base_url)
         dead_ts = _MASO_DEAD_URL_CACHE.get(base_url)
-        if dead_ts is not None and (now_mono - dead_ts) < _MASO_DEAD_TTL_SECONDS:
+        if (
+            prev_snap is None
+            and dead_ts is not None
+            and (now_mono - dead_ts) < _MASO_DEAD_TTL_SECONDS
+        ):
             return
+        url_usage: Dict[str, Dict[str, Any]] = {}
+        url_models: Dict[str, str] = {}
+        url_ts: Dict[str, str] = {}
+        tu_ok = False
+        sess_ok = False
+        both_exc = False
         try:
-            async with httpx.AsyncClient(timeout=0.4, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=_MASO_HTTP_TIMEOUT_SECONDS, trust_env=False
+            ) as client:
                 u1, u2 = f"{base_url}/api/token-usage", f"{base_url}/api/sessions"
                 tu_resp, sess_resp = await asyncio.gather(
                     client.get(u1), client.get(u2), return_exceptions=True
                 )
-                if isinstance(tu_resp, Exception) and isinstance(sess_resp, Exception):
-                    _MASO_DEAD_URL_CACHE[base_url] = now_mono
-                    return
-                _MASO_DEAD_URL_CACHE.pop(base_url, None)
+                both_exc = isinstance(tu_resp, Exception) and isinstance(sess_resp, Exception)
                 if isinstance(tu_resp, httpx.Response) and tu_resp.status_code == 200:
-                    b = tu_resp.json()
-                    d = (
-                        b.get("data")
-                        if isinstance(b, dict) and isinstance(b.get("data"), dict)
-                        else (b if isinstance(b, dict) else {})
-                    )
-                    bs = d.get("by_session") if isinstance(d, dict) else None
-                    for sid, ent in bs.items() if isinstance(bs, dict) else []:
-                        norm = (
-                            normalize_provider_usage(ent, "maso")
-                            if isinstance(sid, str) and sid and isinstance(ent, dict)
-                            else None
+                    try:
+                        b = tu_resp.json()
+                        d = (
+                            b.get("data")
+                            if isinstance(b, dict) and isinstance(b.get("data"), dict)
+                            else (b if isinstance(b, dict) else {})
                         )
-                        if norm is not None:
-                            merged_usage[sid] = norm
+                        bs = d.get("by_session") if isinstance(d, dict) else None
+                        if isinstance(bs, dict):
+                            tu_ok = True
+                            for sid, ent in bs.items():
+                                norm = (
+                                    normalize_provider_usage(ent, "maso")
+                                    if isinstance(sid, str) and sid and isinstance(ent, dict)
+                                    else None
+                                )
+                                if norm is not None:
+                                    url_usage[sid] = norm
+                    except Exception:
+                        tu_ok = False
                 if isinstance(sess_resp, httpx.Response) and sess_resp.status_code == 200:
-                    sb = sess_resp.json()
-                    sl = (
-                        sb.get("sessions")
-                        if isinstance(sb, dict)
-                        else (sb if isinstance(sb, list) else [])
-                    )
-                    for it in (
-                        x for x in (sl if isinstance(sl, list) else []) if isinstance(x, dict)
-                    ):
-                        msid, mmod = it.get("session_id"), it.get("model")
-                        if isinstance(msid, str) and msid:
-                            if isinstance(mmod, str) and mmod.strip():
-                                session_models[msid] = mmod.strip()
-                            raw_ts = it.get("updated_at") or it.get("created_at")
-                            if isinstance(raw_ts, (int, float)) and raw_ts > 0:
-                                ts_iso = datetime.fromtimestamp(raw_ts, tz=timezone.utc).isoformat()
-                                if msid in merged_usage and "updated_at" not in merged_usage[msid]:
-                                    merged_usage[msid]["updated_at"] = ts_iso
-                            elif isinstance(raw_ts, str) and raw_ts.strip():
-                                if msid in merged_usage and "updated_at" not in merged_usage[msid]:
-                                    merged_usage[msid]["updated_at"] = raw_ts.strip()
+                    try:
+                        sb = sess_resp.json()
+                        sl = (
+                            sb.get("sessions")
+                            if isinstance(sb, dict)
+                            else (sb if isinstance(sb, list) else None)
+                        )
+                        if isinstance(sl, list):
+                            sess_ok = True
+                            for it in (x for x in sl if isinstance(x, dict)):
+                                msid, mmod = it.get("session_id"), it.get("model")
+                                if isinstance(msid, str) and msid:
+                                    if isinstance(mmod, str) and mmod.strip():
+                                        url_models[msid] = mmod.strip()
+                                    raw_ts = it.get("updated_at") or it.get("created_at")
+                                    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+                                        url_ts[msid] = datetime.fromtimestamp(
+                                            raw_ts, tz=timezone.utc
+                                        ).isoformat()
+                                    elif isinstance(raw_ts, str) and raw_ts.strip():
+                                        url_ts[msid] = raw_ts.strip()
+                    except Exception:
+                        sess_ok = False
         except Exception:
-            _MASO_DEAD_URL_CACHE[base_url] = now_mono
+            both_exc = True
+
+        if not tu_ok and not sess_ok:
+            if prev_snap is not None:
+                _MASO_DEAD_URL_CACHE.pop(base_url, None)
+                merged_usage.update({k: dict(v) for k, v in prev_snap[0].items()})
+                session_models.update(prev_snap[1])
+            elif both_exc:
+                _MASO_DEAD_URL_CACHE[base_url] = now_mono
             return
+
+        _MASO_DEAD_URL_CACHE.pop(base_url, None)
+        if not tu_ok and prev_snap is not None:
+            url_usage = {k: dict(v) for k, v in prev_snap[0].items()}
+        elif tu_ok and prev_snap is not None:
+            url_usage = {**{k: dict(v) for k, v in prev_snap[0].items()}, **url_usage}
+        if not sess_ok and prev_snap is not None:
+            url_models = dict(prev_snap[1])
+            for msid, prev_u in prev_snap[0].items():
+                if (
+                    msid in url_usage
+                    and "updated_at" not in url_usage[msid]
+                    and "updated_at" in prev_u
+                ):
+                    url_usage[msid]["updated_at"] = prev_u["updated_at"]
+        elif sess_ok:
+            if prev_snap is not None:
+                url_models = {**prev_snap[1], **url_models}
+            for msid, ts_iso in url_ts.items():
+                if msid in url_usage and "updated_at" not in url_usage[msid]:
+                    url_usage[msid]["updated_at"] = ts_iso
+        _MASO_URL_SNAPSHOT_CACHE[base_url] = (
+            {k: dict(v) for k, v in url_usage.items()},
+            dict(url_models),
+        )
+        merged_usage.update({k: dict(v) for k, v in url_usage.items()})
+        session_models.update(url_models)
 
     await asyncio.gather(*(_probe_one(u) for u in url_tuple))
     mh = hashlib.blake2b(digest_size=8)

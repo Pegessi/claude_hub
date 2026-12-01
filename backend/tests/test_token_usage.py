@@ -4291,3 +4291,143 @@ async def test_legacy_turn_completed_without_message_ids_and_cross_day_subagent_
             "claude-sonnet-4-5": 4000,
         }
         assert sum(m_map.values()) == 18200
+
+
+@pytest.mark.asyncio
+async def test_fetch_maso_session_usage_timeout_and_stale_while_error_snapshot_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `_fetch_maso_session_usage()` uses a 1.5s timeout and retains the last
+    successful `(maso_session_usage, maso_session_models)` snapshot per `base_url`:
+    1. Uses `timeout=1.5` on `httpx.AsyncClient`.
+    2. When both `/api/token-usage` and `/api/sessions` time out or error on a previously
+       healthy `base_url`, falls back to the last good snapshot without overwriting
+       `_MASO_HTTP_CACHE` with empty dicts or blacklisting `base_url` in `_MASO_DEAD_URL_CACHE`.
+    3. When `/api/token-usage` times out while `/api/sessions` succeeds (or vice versa),
+       merges the fresh endpoint response with the cached snapshot for the failed endpoint
+       (including preserving `updated_at` for daily bucket attribution).
+    4. Still caches genuinely unreachable candidate URLs (`prev_snap is None`) in
+       `_MASO_DEAD_URL_CACHE`.
+    """
+    import importlib
+
+    import httpx
+
+    import claude_hub.services.token_usage as tu_mod
+
+    runtime_home = tmp_path / "runtime_maso_stale"
+    state_root = runtime_home / "workspaces"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+
+    live_url = "http://127.0.0.1:18788"
+    dead_url = "http://127.0.0.1:18799"
+    monkeypatch.setattr(
+        "claude_hub.services.token_usage.local_maso_candidates",
+        lambda: [live_url, dead_url],
+    )
+    monkeypatch.setattr("claude_hub.services.token_usage.maso_base_url", lambda _env: live_url)
+
+    observed_timeouts: list[object] = []
+    mode = "both_ok"
+
+    class _StatefulMasoClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            observed_timeouts.append(kwargs.get("timeout"))
+
+        async def __aenter__(self) -> "_StatefulMasoClient":
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            pass
+
+        async def get(self, url: str) -> httpx.Response:
+            if url.startswith(dead_url):
+                raise httpx.ConnectError("Connection refused")
+            if mode == "both_timeout":
+                raise httpx.ReadTimeout("Read timed out")
+            if url.endswith("/api/token-usage"):
+                if mode == "tu_timeout_sess_ok":
+                    raise httpx.ReadTimeout("token-usage timed out")
+                prompt_tok = 40000 if mode == "tu_ok_sess_timeout" else 30000
+                total_tok = 15000 if mode == "tu_ok_sess_timeout" else 10000
+                return httpx.Response(
+                    200,
+                    json={
+                        "by_session": {
+                            "maso-stale-sid": {
+                                "prompt_tokens": prompt_tok,
+                                "cached_tokens": 25000,
+                                "completion_tokens": 5000,
+                                "total_tokens": total_tok,
+                            }
+                        }
+                    },
+                )
+            if url.endswith("/api/sessions"):
+                if mode == "tu_ok_sess_timeout":
+                    raise httpx.ReadTimeout("sessions timed out")
+                model_name = (
+                    "maso:model-beta" if mode == "tu_timeout_sess_ok" else "maso:model-alpha"
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "sessions": [
+                            {
+                                "session_id": "maso-stale-sid",
+                                "model": model_name,
+                                # 2026-11-29 06:00:00 UTC
+                                "updated_at": 1795932000.0,
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(404)
+
+    monkeypatch.setattr("claude_hub.services.token_usage.httpx.AsyncClient", _StatefulMasoClient)
+
+    clock = [1000.0]
+    monkeypatch.setattr("claude_hub.services.token_usage.time.monotonic", lambda: clock[0])
+
+    # 1. Initial successful poll
+    u1, m1, sig1 = await tu_mod._fetch_maso_session_usage([live_url, dead_url])
+    assert observed_timeouts and all(t == 1.5 for t in observed_timeouts)
+    assert "maso-stale-sid" in u1
+    assert u1["maso-stale-sid"]["total"] == 10000
+    assert "updated_at" in u1["maso-stale-sid"]
+    assert m1["maso-stale-sid"] == "maso:model-alpha"
+    assert dead_url in tu_mod._MASO_DEAD_URL_CACHE
+    assert live_url not in tu_mod._MASO_DEAD_URL_CACHE
+
+    # 2. Both endpoints time out after TTL expiry -> fallback to snapshot, never blacklist live_url
+    clock[0] += 10.0
+    mode = "both_timeout"
+    u2, m2, sig2 = await tu_mod._fetch_maso_session_usage([live_url, dead_url])
+    assert u2 == u1
+    assert m2 == m1
+    assert sig2 == sig1
+    assert live_url not in tu_mod._MASO_DEAD_URL_CACHE
+
+    # 3. /api/token-usage times out while /api/sessions succeeds with updated model
+    clock[0] += 10.0
+    mode = "tu_timeout_sess_ok"
+    u3, m3, _ = await tu_mod._fetch_maso_session_usage([live_url, dead_url])
+    assert u3["maso-stale-sid"]["total"] == 10000
+    assert m3["maso-stale-sid"] == "maso:model-beta"
+    assert live_url not in tu_mod._MASO_DEAD_URL_CACHE
+
+    # 4. /api/token-usage succeeds with higher tokens while /api/sessions times out
+    clock[0] += 10.0
+    mode = "tu_ok_sess_timeout"
+    u4, m4, _ = await tu_mod._fetch_maso_session_usage([live_url, dead_url])
+    assert u4["maso-stale-sid"]["input"] == 40000
+    assert u4["maso-stale-sid"]["total"] == 20000  # (40000 - 25000) + 5000
+    assert u4["maso-stale-sid"].get("updated_at") == u1["maso-stale-sid"]["updated_at"]
+    assert m4["maso-stale-sid"] == "maso:model-beta"
+    assert live_url not in tu_mod._MASO_DEAD_URL_CACHE
