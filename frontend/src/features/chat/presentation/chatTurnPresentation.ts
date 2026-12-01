@@ -93,7 +93,9 @@ export function presentTurnParts(
       ? foldTurnParts(turn, isExpanded)
       : turn.parts
   const terminal: Exclude<ThinkingState, 'active'> | null =
-    turn.errors.length > 0 || ['failed', 'cancelled', 'interrupted'].includes(turn.completionStatus ?? '')
+    turn.errors.length > 0 ||
+    (turn.completionStatus === 'cancelled' && !turn.steered) ||
+    ['failed', 'interrupted'].includes(turn.completionStatus ?? '')
       ? 'interrupted' : turn.completed ? 'done' : null
   // Group first, reorder second. One reading order for every shape of the turn —
   // folded, expanded or live: the answer is the reasoning and the card is the

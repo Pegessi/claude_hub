@@ -13,7 +13,7 @@ function resolveTurn(state: ReducerState, event: AgentStreamEvent): TimelineTurn
     let turn = state.byTurnId.get(event.turn_id)
     if (!turn) {
       const previous = state.turns[state.turns.length - 1]
-      if (previous) closeTurnSubthreads(state, previous)
+      if (previous && !previous.steered) closeTurnSubthreads(state, previous)
       turn = createTurn(`turn-${event.turn_id}`, event.turn_id)
       state.byTurnId.set(event.turn_id, turn)
       state.turns.push(turn)
@@ -22,7 +22,7 @@ function resolveTurn(state: ReducerState, event: AgentStreamEvent): TimelineTurn
   }
   if (event.type === 'turn_started' || !state.legacyCurrent) {
     const previous = state.turns[state.turns.length - 1]
-    if (previous) closeTurnSubthreads(state, previous)
+    if (previous && !previous.steered) closeTurnSubthreads(state, previous)
     state.legacyCurrent = createTurn(`legacy-turn-${event.stream_sequence}`, null)
     state.turns.push(state.legacyCurrent)
   }
@@ -92,7 +92,10 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
   // out of the main assistant bubble/process counts and into the child's own
   // expandable group. Returns before any main bookkeeping, so the main thread
   // retains only the main agent's own content and its final conclusion.
-  const routedThreadId = subThreadIdOf(event)
+  const routedThreadId =
+    event.type === 'approval_required' || event.type === 'approval_resolved'
+      ? null
+      : subThreadIdOf(event)
   if (routedThreadId !== null) {
     if (applySubthreadEvent(state, turn, routedThreadId, event, toolMapKey)) {
       const child = state.threadsByTurn.get(toolMapKey)?.get(routedThreadId)
@@ -187,11 +190,15 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
         turn.completed = true
         turn.completedAt = event.created_at
         turn.completionStatus = payloadString(event, 'status') || 'completed'
+        const steered = event.payload.steered === true
+        turn.steered = steered
         if (parsedUsage !== null) {
           turn.usage = parsedUsage
         }
-        for (const tool of turn.tools) {
-          if (tool.status === 'running') tool.status = 'completed'
+        if (!steered) {
+          for (const tool of turn.tools) {
+            if (tool.status === 'running') tool.status = 'completed'
+          }
         }
         mutated = true
       }
@@ -411,6 +418,18 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
       if (approval && !approval.resolved) {
         approval.resolved = true
         mutated = true
+      } else if (!approval) {
+        const turnIdx = state.turns.indexOf(turn)
+        for (let i = turnIdx - 1; i >= 0; i -= 1) {
+          const prev = state.turns[i]
+          if (!prev.steered) break
+          const prevApproval = prev.approvals.find(item => item.key === approvalKey)
+          if (prevApproval && !prevApproval.resolved) {
+            prevApproval.resolved = true
+            prev.renderRevision += 1
+            break
+          }
+        }
       }
       break
     }

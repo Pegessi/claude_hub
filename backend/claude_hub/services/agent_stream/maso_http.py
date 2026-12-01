@@ -318,6 +318,7 @@ class MasoHttpSession(ProviderSession):
             self.session.workspace_id, self.session.id
         ).path.with_suffix(".maso-delivery.json")
         self._message_id: Optional[str] = None
+        self._pending_message_ids: List[str] = []
         self._delivery_uncertain = False
         self._post_acknowledged = False
         self._staged_images: List[bytes] = []
@@ -345,6 +346,13 @@ class MasoHttpSession(ProviderSession):
                     ):
                         raise ValueError("delivery identity mismatch")
                     self._message_id = str(uuid.UUID(delivery["message_id"]))
+                    raw_pending = delivery.get("pending_message_ids")
+                    if isinstance(raw_pending, list):
+                        self._pending_message_ids = [
+                            str(uuid.UUID(item)) for item in raw_pending if isinstance(item, str)
+                        ]
+                    if self._message_id not in self._pending_message_ids:
+                        self._pending_message_ids.append(self._message_id)
                     self._delivery_uncertain = delivery.get("uncertain") is True
                     self._post_acknowledged = (
                         delivery.get("post_acknowledged") is True or not self._delivery_uncertain
@@ -504,8 +512,12 @@ class MasoHttpSession(ProviderSession):
             return False
         if not self._status_is_idle(first_status):
             return False
-        if not await self._pending_message_is_absent(self._message_id):
-            return False
+        pending_ids = list(self._pending_message_ids)
+        if self._message_id and self._message_id not in pending_ids:
+            pending_ids.append(self._message_id)
+        for pending_id in pending_ids:
+            if not await self._pending_message_is_absent(pending_id):
+                return False
         try:
             second_status = await self._request("GET", self._path("status"))
         except RuntimeError:
@@ -715,6 +727,7 @@ class MasoHttpSession(ProviderSession):
         retire_adopted_session(journal)
         self._adoption_journal = None
         self._message_id = None
+        self._pending_message_ids.clear()
         self._delivery_uncertain = False
         self._post_acknowledged = False
         self._quarantined_turn_id = None
@@ -793,8 +806,11 @@ class MasoHttpSession(ProviderSession):
         # MASO abort leaves broker messages queued and can re-wake them. Remove
         # this Hub-owned message before aborting; UUID correlation is not POST
         # idempotency. Retain the delivery sidecar until both steps succeed.
-        if self._message_id:
-            await self._delete_pending_message(self._message_id)
+        pending_ids = list(self._pending_message_ids)
+        if self._message_id and self._message_id not in pending_ids:
+            pending_ids.append(self._message_id)
+        for pending_id in pending_ids:
+            await self._delete_pending_message(pending_id)
         await self._request("POST", self._path("control"), json={"action": "abort"})
         # MASO sets registry IDLE before its deferred cancellation finalizer
         # emits agent_end. Polling status (including indicator.running) cannot
@@ -860,6 +876,8 @@ class MasoHttpSession(ProviderSession):
     ) -> None:
         acknowledged = (not uncertain) if post_acknowledged is None else post_acknowledged
         resolved_turn_id = self._quarantined_turn_id if turn_id is None else turn_id
+        if message_id not in self._pending_message_ids:
+            self._pending_message_ids.append(message_id)
         payload: Dict[str, Any] = {
             "base_url": self._base,
             "session_id": self._conversation_id,
@@ -868,6 +886,8 @@ class MasoHttpSession(ProviderSession):
             "post_acknowledged": acknowledged,
             "abort_required": self._needs_abort,
         }
+        if len(self._pending_message_ids) > 1:
+            payload["pending_message_ids"] = list(self._pending_message_ids)
         if resolved_turn_id:
             payload["turn_id"] = resolved_turn_id
         self._delivery_path.parent.mkdir(parents=True, exist_ok=True)
@@ -882,6 +902,7 @@ class MasoHttpSession(ProviderSession):
     def _clear_delivery(self) -> None:
         self._delivery_path.unlink(missing_ok=True)
         self._message_id = None
+        self._pending_message_ids.clear()
         self._delivery_uncertain = False
         self._post_acknowledged = False
         self._quarantined_turn_id = None
@@ -967,10 +988,53 @@ class MasoHttpSession(ProviderSession):
         finally:
             self._submission_in_progress = False
 
-    async def _deliver_text(self, text: str) -> None:
-        images, self._staged_images = self._staged_images, []
+    def _has_active_subagents(self) -> bool:
+        return any(agent_id != self._root_agent_id for agent_id in self._active_agents) or any(
+            agent_id != self._root_agent_id for agent_id in self._pending_confirmations.values()
+        )
+
+    async def _steer_text(self, text: str) -> bool:
+        if (
+            not self.turn_in_flight
+            or not self._conversation_id
+            or not self._conversation_id_verified
+            or self._reader_task is None
+            or self._reader_task.done()
+            or self._delivery_uncertain
+            or self._needs_abort
+            or self._stream_failed_generation == self._stdout_generation
+            or (self._pending_confirmations and not self._has_active_subagents())
+        ):
+            return False
+        prior_tree_end = self._tree_end
+        prior_serial = self._submission_serial
+        self._submission_serial += 1
+        self._submission_in_progress = True
+        self._tree_end = None
         try:
-            await self._ensure_session()
+            await self._deliver_text(
+                text,
+                steering=True,
+                prior_tree_end=prior_tree_end,
+                prior_serial=prior_serial,
+            )
+            return True
+        finally:
+            self._submission_in_progress = False
+
+    async def _deliver_text(
+        self,
+        text: str,
+        *,
+        steering: bool = False,
+        prior_tree_end: Optional[Dict[str, Any]] = None,
+        prior_serial: Optional[int] = None,
+    ) -> None:
+        images, self._staged_images = self._staged_images, []
+        generation = self._stdout_generation
+        try:
+            if not steering or not self._conversation_id_verified or not self._root_agent_id:
+                await self._ensure_session()
             selected = self.session.env.get("MASO_MODEL")
             if selected and selected != self._effective_model:
                 await self._request("PATCH", self._path("model"), json={"model": selected})
@@ -986,7 +1050,14 @@ class MasoHttpSession(ProviderSession):
         except BaseException:
             # No prompt was posted, including when cancellation interrupts an
             # upload. Release the guard and retry first-turn guidance later.
-            self._end_turn()
+            if steering and self.turn_in_flight and generation == self._stdout_generation:
+                if self._tree_end is None:
+                    self._tree_end = prior_tree_end
+                if prior_serial is not None:
+                    self._submission_serial = prior_serial
+                self._submission_outcome_uncertain = True
+            else:
+                self._end_turn()
             if self._guidance_in_this_send:
                 self._hub_runtime_guidance_injected = False
             raise
@@ -1028,14 +1099,22 @@ class MasoHttpSession(ProviderSession):
             if not self.turn_in_flight:
                 self._clear_delivery()
         except (Exception, asyncio.CancelledError):
-            await self._close_stream()
+            if post_started or not steering:
+                await self._close_stream()
             if post_started:
                 # A failed POST can still enqueue later. Quarantine its
                 # identity, never abort unrelated native children as cleanup.
                 self._submission_delivery_uncertain = True
                 self._end_turn()
                 raise RuntimeError(_UNCERTAIN_MESSAGE) from None
-            self._end_turn()
+            if steering and self.turn_in_flight and generation == self._stdout_generation:
+                if self._tree_end is None:
+                    self._tree_end = prior_tree_end
+                if prior_serial is not None:
+                    self._submission_serial = prior_serial
+                self._submission_outcome_uncertain = True
+            else:
+                self._end_turn()
             if self._guidance_in_this_send:
                 self._hub_runtime_guidance_injected = False
             raise
@@ -1134,20 +1213,29 @@ class MasoHttpSession(ProviderSession):
                                     self._stream_ready.set_result(None)
                             elif baseline and self._accept_events:
                                 root = data.get("agent_id") == self._root_agent_id
-                                if (
-                                    root
-                                    and kind == "message_injected"
-                                    and any(
-                                        item.get("id") == self._awaiting_message_id
+                                if root and kind == "message_injected":
+                                    injected_ids = {
+                                        item.get("id")
                                         for item in data.get("injected", [])
                                         if isinstance(item, dict)
-                                        and self._awaiting_message_id is not None
-                                    )
-                                ):
-                                    # Only this echo proves that a later end
-                                    # includes our queued user input.
-                                    self._awaiting_message_id = None
-                                    self._tree_end = None
+                                        and isinstance(item.get("id"), str)
+                                    }
+                                    if injected_ids:
+                                        self._pending_message_ids = [
+                                            mid
+                                            for mid in self._pending_message_ids
+                                            if mid not in injected_ids
+                                        ]
+                                    if (
+                                        self._awaiting_message_id is not None
+                                        and self._awaiting_message_id in injected_ids
+                                    ):
+                                        # Only this echo proves that a later end
+                                        # includes our queued user input.
+                                        self._awaiting_message_id = None
+                                        self._tree_end = None
+                                        if isinstance(self._root_agent_id, str):
+                                            self._active_agents.add(self._root_agent_id)
                                 if root and kind in {
                                     "agent_start",
                                     "turn_start",
@@ -1164,9 +1252,19 @@ class MasoHttpSession(ProviderSession):
                                             self._queue_event(generation, "hub_tree_started", {})
                                         if root:
                                             self._tree_end = None
+                                    elif kind == "turn_start" and isinstance(agent_id, str):
+                                        self._active_agents.add(agent_id)
+                                        if root:
+                                            self._tree_end = None
                                     elif kind == "agent_end" and isinstance(agent_id, str):
                                         self._active_agents.discard(agent_id)
-                                        if root or self._tree_end is None:
+                                        if self._awaiting_message_id is None and (
+                                            root
+                                            or (
+                                                self._tree_end is None
+                                                and self._root_agent_id not in self._active_agents
+                                            )
+                                        ):
                                             self._tree_end = {
                                                 **data,
                                                 "agent_id": self._root_agent_id,

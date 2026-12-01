@@ -165,6 +165,26 @@ export function subthreadReportHeadline(part: SubthreadPart): string | null {
   return null
 }
 
+export const SUBTHREAD_WAITING_HEADLINE = 'Waiting for sub-agent activity'
+
+const TERMINAL_FALLBACK_HEADLINES: Record<
+  Exclude<SubthreadPart['lifecycleStatus'], 'unknown' | 'active'>,
+  string
+> = {
+  completed: 'Sub-agent completed',
+  failed: 'Sub-agent failed',
+  cancelled: 'Sub-agent cancelled',
+}
+
+export function isFallbackSubthreadHeadline(headline: string): boolean {
+  return (
+    headline === SUBTHREAD_WAITING_HEADLINE ||
+    headline === TERMINAL_FALLBACK_HEADLINES.completed ||
+    headline === TERMINAL_FALLBACK_HEADLINES.failed ||
+    headline === TERMINAL_FALLBACK_HEADLINES.cancelled
+  )
+}
+
 /** Collapsed-row headline: the child's latest report or instruction, then the
  *  original delegated prompt, without using either as lifecycle evidence. */
 export function subthreadHeadline(part: SubthreadPart): string {
@@ -186,13 +206,23 @@ export function subthreadHeadline(part: SubthreadPart): string {
         const line = firstNonEmptyLine(msg)
         if (line) return line
       }
+    } else if (child.kind === 'status' && child.isError) {
+      const line = firstNonEmptyLine(child.text)
+      if (line) return line
     }
   }
   const promptLine = firstNonEmptyLine(part.launchTool?.subagent?.prompt ?? '')
   if (promptLine) return promptLine
   const descriptionLine = firstNonEmptyLine(part.launchTool?.subagent?.description ?? '')
   if (descriptionLine) return descriptionLine
-  return 'Waiting for sub-agent activity'
+  if (
+    part.lifecycleStatus === 'completed' ||
+    part.lifecycleStatus === 'failed' ||
+    part.lifecycleStatus === 'cancelled'
+  ) {
+    return TERMINAL_FALLBACK_HEADLINES[part.lifecycleStatus]
+  }
+  return SUBTHREAD_WAITING_HEADLINE
 }
 
 /** Prompt carried by a spawn/sendInput directive tool. */

@@ -572,6 +572,7 @@ REGISTRY: Mapping[AgentType, ProviderSpec] = MappingProxyType(
             # A broken SSE stream fails the turn in the transport; EOF itself
             # is not fatal the way a persistent app-server death is.
             eof_is_fatal=False,
+            supports_active_steering=True,
             supports_conversation_rotation=True,
             edit_resend=False,
             images=ImageTransport.HTTP_CHUNKED,

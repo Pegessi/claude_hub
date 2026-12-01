@@ -466,7 +466,7 @@ def test_maso_transport_flags_match_spec() -> None:
     spec = get_spec(AgentType.MASO)
     assert transport.supports_images is True
     assert transport.supports_tool_timeline is True
-    assert transport.supports_active_steering is False
+    assert transport.supports_active_steering is True
     assert transport.supports_approval_ui is True
     assert transport.supports_goals is True
     assert transport.goal_execution_owner == "hub_managed"

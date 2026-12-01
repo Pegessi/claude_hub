@@ -111,6 +111,7 @@ class MasoServer:
         self.ignore_cron_policy = False
         self.fail_status = False
         self.fail_pending_get = False
+        self.fail_model_patch = False
         self.malformed_status = False
         self.children: list[dict[str, Any]] = []
         self.indicator: dict[str, Any] = {"running": [], "condensing": {}}
@@ -214,6 +215,8 @@ class MasoServer:
                 },
             )
         if path.endswith("/model"):
+            if self.fail_model_patch:
+                return httpx.Response(503, json={"error": "model patch unavailable"})
             self.model = body["model"]
             return httpx.Response(200, json={"model": self.model})
         if path.endswith("/control"):
@@ -3235,3 +3238,590 @@ async def test_legacy_target_ignores_rejected_turns_and_never_accepts_arbitrary_
         assert await tailer.cancel_turn()
     finally:
         await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_steer_during_running_subagent_preserves_subagent_and_settles_across_turns() -> None:
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Launch background trial runner", [], "delegation-turn")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "trial_runner-9ba873d6"})
+        stream.emit("turn_start", {"agent_id": "trial_runner-9ba873d6", "turn": 0})
+        stream.emit(
+            "llm_token",
+            {
+                "agent_id": "trial_runner-9ba873d6",
+                "content": "Running trial step 1",
+                "content_offset": 0,
+            },
+        )
+        stream.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "call-main-1",
+                "model": "gpt55",
+                "content": "Dispatched trial_runner-9ba873d6, waiting for report.",
+                "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+            },
+        )
+        # Root enters IDLE waiting on sub-agent while trial_runner-9ba873d6 stays active.
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        saw_child_active = False
+        while not saw_child_active:
+            event = await asyncio.wait_for(queue.get(), 2)
+            if (
+                event.type == AgentStreamEventType.STATUS
+                and event.payload.get("subagent_thread") == "trial_runner-9ba873d6"
+                and event.payload.get("subagent_status") == "active"
+            ):
+                saw_child_active = True
+
+        assert provider.turn_in_flight is True
+        assert "trial_runner-9ba873d6" in provider._active_agents
+        assert "trial_runner-9ba873d6" in tailer._active_subagent_threads
+
+        # Steer the main agent while the sub-agent is still running.
+        await tailer.send_message(
+            "Also check GPU utilization while waiting",
+            [],
+            "steered-turn",
+            delivery="steer",
+        )
+
+        # Must NOT have aborted or exited the MASO session, and must reuse the open SSE stream.
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert len(server.streams) == 1
+        assert "trial_runner-9ba873d6" in provider._active_agents
+        assert "trial_runner-9ba873d6" in tailer._active_subagent_threads
+
+        # Drain until delegation-turn is marked cancelled(steered=True) and steered-turn starts.
+        steered_completed = None
+        steered_started = None
+        while steered_completed is None or steered_started is None:
+            event = await asyncio.wait_for(queue.get(), 2)
+            if (
+                event.type == AgentStreamEventType.TURN_COMPLETED
+                and event.turn_id == "delegation-turn"
+            ):
+                steered_completed = event
+            elif (
+                event.type == AgentStreamEventType.TURN_STARTED and event.turn_id == "steered-turn"
+            ):
+                steered_started = event
+
+        assert steered_completed.payload.get("status") == "cancelled"
+        assert steered_completed.payload.get("steered") is True
+        assert steered_started.run_epoch == 2
+
+        # Root answers the steered message and goes back to waiting while the child is still running.
+        stream.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "call-main-2",
+                "model": "gpt55",
+                "content": "Checked GPU utilization; still waiting for trial_runner-9ba873d6.",
+                "usage": {"input_tokens": 150, "output_tokens": 30, "total_tokens": 180},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        # Wait past two settlement poll intervals: steered-turn must stay open while child runs.
+        await asyncio.sleep(0.6)
+        assert provider.turn_in_flight is True
+
+        # Sub-agent continues streaming from offset 20 (migrated across epoch 1 -> 2),
+        # sends its final report, and finishes; root wakes to summarize and settles.
+        stream.emit(
+            "llm_token",
+            {
+                "agent_id": "trial_runner-9ba873d6",
+                "content": " and step 2 done",
+                "content_offset": 20,
+            },
+        )
+        stream.emit(
+            "post_llm_response",
+            {
+                "agent_id": "trial_runner-9ba873d6",
+                "id": "call-child-1",
+                "model": "gpt55",
+                "content": "Running trial step 1 and step 2 done",
+                "usage": {"input_tokens": 80, "output_tokens": 40, "total_tokens": 120},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "trial_runner-9ba873d6", "stop_reason": "completed"})
+        stream.emit("agent_start", {"agent_id": "main"})
+        stream.emit("turn_start", {"agent_id": "main", "turn": 2})
+        stream.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "call-main-3",
+                "model": "gpt55",
+                "content": "Trial runner finished cleanly.",
+                "usage": {"input_tokens": 200, "output_tokens": 25, "total_tokens": 225},
+            },
+        )
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        child_deltas: list[str] = []
+        child_completed = False
+        final_completed = None
+        while final_completed is None:
+            event = await asyncio.wait_for(queue.get(), 2)
+            if (
+                event.type == AgentStreamEventType.TEXT_DELTA
+                and event.payload.get("subagent_thread") == "trial_runner-9ba873d6"
+            ):
+                child_deltas.append(str(event.payload.get("text", "")))
+            elif (
+                event.type == AgentStreamEventType.STATUS
+                and event.payload.get("subagent_thread") == "trial_runner-9ba873d6"
+                and event.payload.get("subagent_status") == "completed"
+            ):
+                child_completed = True
+            elif (
+                event.type == AgentStreamEventType.TURN_COMPLETED
+                and event.turn_id == "steered-turn"
+            ):
+                final_completed = event
+
+        assert "".join(child_deltas) == " and step 2 done"
+        assert child_completed is True
+        assert final_completed.payload["status"] == "completed"
+        usage = final_completed.payload.get("usage")
+        assert isinstance(usage, dict)
+        assert usage.get("total") == 120 + 180 + 225
+        assert usage["children"]["total"] == 120
+        assert usage["by_model"]["gpt55"]["total"] == 120 + 180 + 120 + 225
+        assert provider.turn_in_flight is False
+        assert not provider._delivery_path.exists()
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_steer_uncertain_delivery_and_explicit_stop_converge_subagent_and_pending_messages() -> (
+    None
+):
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Start child work", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "worker-1"})
+        stream.emit("turn_start", {"agent_id": "worker-1", "turn": 0})
+        while "worker-1" not in tailer._active_subagent_threads:
+            await asyncio.wait_for(queue.get(), 2)
+
+        # If a steer POST fails ambiguously, it must enter uncertain-delivery quarantine
+        # for the steered turn rather than falling back to cancel_active_turn + send_message.
+        server.fail_send = True
+        with pytest.raises(RuntimeError, match="acceptance is uncertain"):
+            await tailer.send_message("Steer with timeout", [], "turn-2", delivery="steer")
+
+        assert provider._delivery_uncertain is True
+        assert provider._quarantined_turn_id == "turn-2"
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+
+        # Explicit Stop after uncertain steer aborts, deletes pending messages, and rotates cleanly.
+        assert await tailer.cancel_turn("turn-2") is True
+        assert provider._delivery_uncertain is False
+        assert tailer._active_subagent_threads == set()
+        assert any(
+            method == "POST" and path.endswith("/control") and body == {"action": "abort"}
+            for method, path, body in server.calls
+        )
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_steer_pre_post_model_patch_failure_preserves_subagents_and_settlement_serial() -> (
+    None
+):
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Start child work", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "worker-1"})
+        stream.emit("turn_start", {"agent_id": "worker-1", "turn": 0})
+        while "worker-1" not in tailer._active_subagent_threads:
+            await asyncio.wait_for(queue.get(), 2)
+
+        initial_serial = provider._submission_serial
+        provider._tree_end = {"agent_id": "main", "stop_reason": "completed"}
+
+        # Change MASO_MODEL and force PATCH /model to fail with HTTP 503 before POST /messages.
+        record.env["MASO_MODEL"] = "seed-high"
+        server.fail_model_patch = True
+        with pytest.raises(
+            RuntimeError, match="MASO PATCH /api/sessions/opaque-sid/model returned HTTP 503"
+        ):
+            await tailer.send_message(
+                "Steer with failing model patch", [], "turn-2", delivery="steer"
+            )
+
+        # Must NOT have fallen back to cancel_active_turn() (no /control or /exit),
+        # and must restore _submission_serial and _tree_end so settlement still works.
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert provider.turn_in_flight is True
+        assert "worker-1" in provider._active_agents
+        assert provider._submission_serial == initial_serial
+        assert provider._tree_end == {"agent_id": "main", "stop_reason": "completed"}
+        assert provider.accepts_notification(
+            {
+                "type": "hub_tree_settled",
+                "generation": provider._stdout_generation,
+                "submission_serial": initial_serial,
+                "data": {"agent_id": "main", "stop_reason": "completed"},
+            }
+        )
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_steer_with_pending_confirmation_keeps_subagent_approval_answerable_and_aborts_root_only_confirmation() -> (
+    None
+):
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe()
+    try:
+        # 1) Sub-agent is active and requests a tool confirmation in turn-1.
+        await tailer.send_message("Run sub-agent with confirmation", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "worker-1"})
+        stream.emit("turn_start", {"agent_id": "worker-1", "turn": 0})
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "worker-1",
+                "tool_call_id": "call-sub-confirm",
+                "tool": "Bash",
+                "args": {"command": "rm -rf /tmp/test"},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        while "call-sub-confirm" not in tailer._pending_approvals:
+            await asyncio.wait_for(queue.get(), 2)
+
+        # Steer the main agent while worker-1 and its confirmation card are pending.
+        await tailer.send_message(
+            "Steer main while subagent awaits confirm", [], "turn-2", delivery="steer"
+        )
+
+        # Steer must NOT abort/exit the session or wipe the pending approval card!
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert "call-sub-confirm" in tailer._pending_approvals
+        assert tailer.question_snapshot("turn-1", "call-sub-confirm") is not None
+
+        # User answers the confirmation card from turn-1 while turn-2 is active.
+        answer_text = json.dumps(
+            {
+                "type": "ask_question_response",
+                "answers": [
+                    {
+                        "questionId": "maso-confirm:call-sub-confirm",
+                        "selected": ["Approve"],
+                    }
+                ],
+            }
+        )
+        assert (
+            await tailer.answer_pending_question(
+                answer_text, "turn-1", expected_call_id="call-sub-confirm"
+            )
+            is True
+        )
+        assert any(
+            method == "POST"
+            and path.endswith("/confirm")
+            and body
+            == {
+                "tool_call_id": "call-sub-confirm",
+                "confirmed": True,
+                "agent_id": "worker-1",
+            }
+            for method, path, body in server.calls
+        )
+        assert "call-sub-confirm" not in tailer._pending_approvals
+
+        # Drain until APPROVAL_RESOLVED is emitted with turn_id == "turn-1".
+        resolved_event = None
+        while resolved_event is None:
+            ev = await asyncio.wait_for(queue.get(), 2)
+            if (
+                ev.type == AgentStreamEventType.APPROVAL_RESOLVED
+                and ev.call_id == "call-sub-confirm"
+            ):
+                resolved_event = ev
+        assert resolved_event.turn_id == "turn-1"
+
+        # Finish worker-1 and main for turn-2.
+        stream.emit("agent_end", {"agent_id": "worker-1", "stop_reason": "completed"})
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+        while True:
+            ev = await asyncio.wait_for(queue.get(), 2)
+            if ev.type == AgentStreamEventType.TURN_COMPLETED and ev.turn_id == "turn-2":
+                assert ev.payload["status"] == "completed"
+                break
+
+        # 2) When NO sub-agent is active and root itself is blocked on confirmation_required,
+        # steering falls back to cancelling the blocked root turn and starting the new turn.
+        await tailer.send_message("Root-only confirmation turn", [], "turn-3")
+        stream = server.streams[-1]
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "main",
+                "tool_call_id": "call-root-confirm",
+                "tool": "Bash",
+                "args": {"command": "echo hi"},
+            },
+        )
+        while "call-root-confirm" not in tailer._pending_approvals:
+            await asyncio.wait_for(queue.get(), 2)
+
+        await tailer.send_message(
+            "Steer past blocked root confirmation", [], "turn-4", delivery="steer"
+        )
+        assert "call-root-confirm" not in tailer._pending_approvals
+        assert any(
+            method == "POST" and path.endswith("/control") and body == {"action": "abort"}
+            for method, path, body in server.calls
+        )
+        stored_events = list(tailer._store.iter_events())
+        assert any(
+            ev.type == AgentStreamEventType.APPROVAL_RESOLVED
+            and ev.call_id == "call-root-confirm"
+            and ev.turn_id == "turn-3"
+            for ev in stored_events
+        )
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_question_answers_observe_and_orphan_stop_across_steered_maso_turns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.models import User
+    from claude_hub.services.agent_stream.question_answers import QuestionAnswers
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    server = MasoServer()
+    record = session(id="terminal-tab-tab-qa", tab_id="tab-qa")
+    provider = transport(server, record)
+
+    async def no_submit(*_args: Any) -> None:
+        return None
+
+    async def no_evidence(_item: Any) -> InboxEvidence:
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda _tab: InboxTarget("inc"),
+        no_submit,
+        no_evidence,
+    )
+    qa = QuestionAnswers()
+    monkeypatch.setattr(qa, "inbox", lambda: inbox)
+
+    class _DummyManager:
+        def __init__(self, t: SessionTailer) -> None:
+            self._t = t
+
+        def get_tailer(self, _sid: str) -> SessionTailer:
+            return self._t
+
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+        task_activity_observer=qa.observe,
+    )
+    monkeypatch.setattr(qa, "context", lambda _sid: (record, _DummyManager(tailer), tailer))
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Start sub-agent with confirm", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "worker-1"})
+        stream.emit("turn_start", {"agent_id": "worker-1", "turn": 0})
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "worker-1",
+                "tool_call_id": "call-qa-confirm",
+                "tool": "Bash",
+                "args": {"command": "ls"},
+            },
+        )
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "worker-1",
+                "tool_call_id": "call-qa-orphan",
+                "tool": "Bash",
+                "args": {"command": "pwd"},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        while len(inbox.questions) < 2:
+            await asyncio.wait_for(queue.get(), 2)
+            await asyncio.sleep(0.01)
+
+        by_call = {q.call_id: q for q in inbox.questions.values()}
+        captured_q = by_call["call-qa-confirm"]
+        orphan_q = by_call["call-qa-orphan"]
+        assert captured_q.turn_id == "turn-1"
+        assert captured_q.state == "open"
+        assert orphan_q.state == "open"
+
+        # Steer turn-1 -> turn-2: QuestionAnswers.observe must keep both questions "open" (not "stale").
+        await tailer.send_message("Steer while confirm open", [], "turn-2", delivery="steer")
+        saw_turn2_start = False
+        while not saw_turn2_start:
+            ev = await asyncio.wait_for(queue.get(), 2)
+            if ev.type == AgentStreamEventType.TURN_STARTED and ev.turn_id == "turn-2":
+                saw_turn2_start = True
+        assert captured_q.state == "open"
+        assert orphan_q.state == "open"
+        assert qa.live(captured_q)[2] is tailer
+
+        # Web answer admission (qa.web) on turn-1's question while turn-2 is active must succeed (not 409).
+        web_payload = SimpleNamespace(
+            text=json.dumps(
+                {
+                    "type": "ask_question_response",
+                    "answers": [
+                        {
+                            "questionId": "maso-confirm:call-qa-confirm",
+                            "selected": ["Approve"],
+                        }
+                    ],
+                }
+            ),
+            attachments=[],
+            question_turn_id="turn-1",
+            question_call_id="call-qa-confirm",
+            client_turn_id="answer-turn-1",
+        )
+        web_res = await qa.web(
+            record.id,
+            web_payload,
+            User(open_id="u-1", name="Tester", email="tester@example.com"),
+        )
+        assert web_res["ok"] is True
+        assert web_res["answered_question"] is True
+        assert captured_q.state == "claimed"
+        # Simulate an abrupt process crash before turn-2 completes so turn-2
+        # remains an unfinished orphan in the durable store.
+        provider._end_turn()
+        tailer._pending_approvals.clear()
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+    # Cold restart mid-steered-turn: orphan recovery on turn-2 must also retire
+    # the unresolved confirmation card (call-qa-orphan) from earlier steered turn-1.
+    cold_provider = transport(
+        server,
+        record.model_copy(
+            update={"agent_session_id": "opaque-sid", "agent_session_id_verified": True}
+        ),
+    )
+    cold_tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=cold_provider,
+        task_activity_observer=qa.observe,
+    )
+    monkeypatch.setattr(
+        qa, "context", lambda _sid: (record, _DummyManager(cold_tailer), cold_tailer)
+    )
+    try:
+        assert await cold_tailer._recover_orphaned_turn_locked("turn-2") is True
+        stored_events = list(cold_tailer._store.iter_events())
+        assert any(
+            ev.type == AgentStreamEventType.APPROVAL_RESOLVED
+            and ev.call_id == "call-qa-orphan"
+            and ev.turn_id == "turn-1"
+            for ev in stored_events
+        )
+        assert orphan_q.state == "resolved"
+    finally:
+        await cold_tailer.stop()

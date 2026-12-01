@@ -41,11 +41,7 @@ export function createNativeSubagentDock(): NativeSubagentDock {
       const current = openRow.value
       if (current && current.kind === 'native') {
         const exact = next.find(row => row.key === current.key)
-        const moved =
-          exact ??
-          (current.agentType === 'MASO sub-agent'
-            ? next.find(row => row.threadId === current.threadId)
-            : undefined)
+        const moved = exact ?? next.find(row => row.threadId === current.threadId)
         if (!moved) {
           openRow.value = null
           opener = null

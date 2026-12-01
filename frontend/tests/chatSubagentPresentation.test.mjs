@@ -109,6 +109,17 @@ test('child headline uses latest report or instruction without modifying nested 
   child.parts = []
   assert.equal(subthreadHeadline(child), 'original prompt')
   assert.equal(subthreadHeadline(thread()), 'Waiting for sub-agent activity')
+  assert.equal(subthreadHeadline(thread('completed')), 'Sub-agent completed')
+  assert.equal(subthreadHeadline(thread('failed')), 'Sub-agent failed')
+  assert.equal(subthreadHeadline(thread('cancelled')), 'Sub-agent cancelled')
+  assert.equal(
+    subthreadHeadline(
+      thread('failed', {
+        parts: [{ kind: 'status', key: 'err-1', text: 'Worker crashed with exit 137', isError: true }],
+      }),
+    ),
+    'Worker crashed with exit 137',
+  )
   assert.equal(subthreadInstructionText(tool({ prompt: '' })), '')
   assert.equal(subthreadInstructionText(tool({}, { subagent: undefined })), 'raw arguments')
 })

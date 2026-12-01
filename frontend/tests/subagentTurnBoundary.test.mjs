@@ -128,3 +128,132 @@ test('explicit child wake-up remains possible in the current unfinished turn', (
   const events = [event(1, 'turn_started'), lifecycle(2, 'completed'), lifecycle(3)]
   assert.deepEqual(running(groupEventsIntoTurns(events)), ['child'])
 })
+
+test('in-turn steer keeps active sub-agents and tools running across turns and syncs terminal outcomes', () => {
+  const events = [
+    event(1, 'turn_started', {}, 'turn-1'),
+    event(2, 'tool_call_started', {
+      tool_call_id: 'task-1',
+      name: 'Task',
+      args: {
+        description: 'Run trial suite',
+        tasks: [
+          { subagent_name: 'trial_runner', subagent_type: 'GeneralPurpose', prompt: 'Execute A100 trial' },
+          { subagent_name: 'log_watcher', subagent_type: 'Explorer', prompt: 'Watch trial logs' },
+        ],
+      },
+    }, 'turn-1'),
+    event(3, 'tool_call_completed', {
+      tool_call_id: 'task-1',
+      name: 'Task',
+      status: 'completed',
+      result: 'Spawned agents: trial_runner-9ba873d6, log_watcher-11223344',
+    }, 'turn-1'),
+    lifecycle(4, 'active', 'trial_runner-9ba873d6', 'turn-1'),
+    lifecycle(5, 'active', 'log_watcher-11223344', 'turn-1'),
+    event(6, 'tool_call_started', {
+      tool_call_id: 'parent-bash-1',
+      name: 'Bash',
+      args: { command: 'nvidia-smi' },
+    }, 'turn-1'),
+    // User steers turn-1 in-place: turn-1 completes with status='cancelled', steered=true, and turn-2 starts.
+    event(7, 'turn_completed', { status: 'cancelled', steered: true }, 'turn-1'),
+    event(8, 'turn_started', { summary: 'Check progress without killing sub-agents' }, 'turn-2'),
+  ]
+
+  const reducer = new IncrementalTimelineReducer()
+  const memo = new Map()
+  let turns = reducer.reduce(events)
+  assert.equal(turns.length, 2)
+  assert.equal(turns[0].steered, true)
+
+  // Both sub-agents and the in-flight tool in turn-1 must remain active/running while turn-2 is in flight.
+  assert.deepEqual(running(turns), ['log_watcher-11223344', 'trial_runner-9ba873d6'])
+  const parentTool = turns[0].tools.find(t => t.callId === 'parent-bash-1')
+  assert.equal(parentTool?.status, 'running')
+
+  let dockRows = nativeSubagentRows(turns, memo)
+  assert.equal(dockRows.length, 2)
+  assert.deepEqual(
+    dockRows.filter(row => row.state === 'running').map(row => row.threadId),
+    ['log_watcher-11223344', 'trial_runner-9ba873d6'],
+  )
+
+  // trial_runner-9ba873d6 emits activity and completes during turn-2.
+  const turn1RevBefore = turns[0].renderRevision
+  events.push(
+    event(9, 'text_delta', {
+      subagent_thread: 'trial_runner-9ba873d6',
+      text: 'Trial completed with 99.4% accuracy.',
+    }, 'turn-2'),
+    lifecycle(10, 'completed', 'trial_runner-9ba873d6', 'turn-2'),
+  )
+  turns = reducer.reduce(events)
+  assert.ok(turns[0].renderRevision > turn1RevBefore, 'turn-1 renderRevision bumps when child finishes in turn-2')
+  const turn1Runner = threads([turns[0]]).find(t => t.threadId === 'trial_runner-9ba873d6')
+  const turn2Runner = threads([turns[1]]).find(t => t.threadId === 'trial_runner-9ba873d6')
+  assert.equal(turn1Runner?.lifecycleStatus, 'completed')
+  assert.equal(turn2Runner?.lifecycleStatus, 'completed')
+  // log_watcher-11223344 is still running in turn-1 even though it emitted no events in turn-2 yet.
+  assert.deepEqual(running(turns), ['log_watcher-11223344'])
+
+  dockRows = nativeSubagentRows(turns, memo)
+  const runnerRow = dockRows.find(row => row.threadId === 'trial_runner-9ba873d6')
+  assert.equal(runnerRow?.state, 'completed')
+  assert.equal(runnerRow?.summary, 'Trial completed with 99.4% accuracy.')
+
+  // Explicit user Stop on turn-2 (cancelled without steered=true) converges log_watcher-11223344 to cancelled
+  // without overwriting trial_runner-9ba873d6's completed status.
+  events.push(event(11, 'turn_completed', { status: 'cancelled' }, 'turn-2'))
+  turns = reducer.reduce(events)
+  assert.deepEqual(running(turns), [])
+  const turn1Watcher = threads([turns[0]]).find(t => t.threadId === 'log_watcher-11223344')
+  assert.equal(turn1Watcher?.lifecycleStatus, 'cancelled')
+  assert.equal(turn1Runner?.lifecycleStatus, 'completed')
+  assert.equal(parentTool?.status, 'cancelled')
+
+  dockRows = nativeSubagentRows(turns, memo)
+  assert.equal(dockRows.find(row => row.threadId === 'log_watcher-11223344')?.state, 'cancelled')
+  assert.equal(dockRows.find(row => row.threadId === 'trial_runner-9ba873d6')?.state, 'completed')
+})
+
+test('sub-agent approval cards render on the turn and resolve across steered turns', () => {
+  const events = [
+    event(1, 'turn_started', {}, 'turn-1'),
+    lifecycle(2, 'active', 'worker-1', 'turn-1'),
+    event(3, 'approval_required', {
+      subagent_thread: 'worker-1',
+      tool_call_id: 'call-confirm-1',
+      kind: 'ask_question',
+      title: 'MASO tool confirmation',
+      questions: [
+        {
+          id: 'maso-confirm:call-confirm-1',
+          prompt: 'Allow Bash?',
+          options: [
+            { id: 'Approve', label: 'Approve' },
+            { id: 'Reject', label: 'Reject' },
+          ],
+          allow_multiple: false,
+        },
+      ],
+    }, 'turn-1'),
+    event(4, 'turn_completed', { status: 'cancelled', steered: true }, 'turn-1'),
+    event(5, 'turn_started', { summary: 'Steered follow-up' }, 'turn-2'),
+  ]
+  const reducer = new IncrementalTimelineReducer()
+  let turns = reducer.reduce(events)
+  assert.equal(turns[0].approvals.length, 1)
+  assert.equal(turns[0].approvals[0].callId, 'call-confirm-1')
+  assert.equal(turns[0].approvals[0].resolved, false)
+
+  // Resolution arriving stamped with turn-2 still resolves the card on steered turn-1.
+  events.push(
+    event(6, 'approval_resolved', {
+      subagent_thread: 'worker-1',
+      tool_call_id: 'call-confirm-1',
+    }, 'turn-2'),
+  )
+  turns = reducer.reduce(events)
+  assert.equal(turns[0].approvals[0].resolved, true)
+})

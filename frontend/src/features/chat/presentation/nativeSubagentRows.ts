@@ -1,6 +1,11 @@
 import { subagentProviderLabel } from '@/utils/subagentTool'
 import type { TimelineSubagentLifecycle, TimelineSubthread, TimelineTurn } from '../timeline/types'
-import { subthreadHeadline, subthreadReportHeadline } from './chatSubagentPresentation'
+import {
+  SUBTHREAD_WAITING_HEADLINE,
+  isFallbackSubthreadHeadline,
+  subthreadHeadline,
+  subthreadReportHeadline,
+} from './chatSubagentPresentation'
 
 /**
  * Dock rows for provider-native sub-agents (Claude ``Agent``, Cursor ``Task``,
@@ -255,13 +260,20 @@ export function nativeSubagentRows(
         const nextAgentType =
           current.agentType !== 'Native sub-agent' ? current.agentType : candidate.agentType
         const nextName =
-          current.agentType !== 'Native sub-agent' ? current.name : candidate.name
+          current.agentType !== 'Native sub-agent' &&
+          !(current.name.startsWith('Thread ') && !candidate.name.startsWith('Thread '))
+            ? current.name
+            : candidate.name
         const currentHasReport = hasReportByThreadId.get(candidate.threadId) === true
         let nextSummary = current.summary
         if (!currentHasReport && candidateReport !== null && nextState !== 'running') {
           nextSummary = candidateReport
           hasReportByThreadId.set(candidate.threadId, true)
-        } else if (current.summary === 'Waiting for sub-agent activity') {
+        } else if (
+          isFallbackSubthreadHeadline(current.summary) &&
+          (!isFallbackSubthreadHeadline(candidate.summary) ||
+            current.summary === SUBTHREAD_WAITING_HEADLINE)
+        ) {
           nextSummary = candidate.summary
         }
         if (

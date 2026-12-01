@@ -5,12 +5,30 @@ import type { TimelineTurn, TimelineSubthread, TimelineSubagentLifecycle, Timeli
 import type { ReducerState, SubthreadState } from './state'
 import { payloadString, payloadRecord, statusText, toolResultText } from './eventValues'
 
-/** Provider child lifecycles can omit their terminal event. A closed parent
- *  bounds activity, including late replay, without rewriting explicit outcomes. */
-export function closeTurnSubthreads(state: ReducerState, turn: TimelineTurn): void {
-  const status = turn.completionStatus === 'failed' ? 'failed'
-    : !turn.completed || ['cancelled', 'interrupted'].includes(turn.completionStatus ?? '')
-      ? 'cancelled' : 'completed'
+/** Whether ``turn`` was superseded in-place by an active steer whose
+ *  continuation chain has not yet reached a non-steered terminal boundary. */
+export function isTurnSteeredIntoActiveChain(
+  state: ReducerState,
+  turn: TimelineTurn,
+): boolean {
+  if (!turn.steered) return false
+  const index = state.turns.indexOf(turn)
+  if (index < 0) return false
+  for (let i = index + 1; i < state.turns.length; i += 1) {
+    const next = state.turns[i]
+    if (i === state.turns.length - 1) {
+      return !next.completed || Boolean(next.steered)
+    }
+    if (!next.steered) return false
+  }
+  return true
+}
+
+function closeSingleTurnSubthreads(
+  state: ReducerState,
+  turn: TimelineTurn,
+  status: 'completed' | 'failed' | 'cancelled',
+): void {
   let changed = false
   for (const child of state.threadsByTurn.get(turn.turnId ?? turn.key)?.values() ?? []) {
     let childChanged = false
@@ -29,12 +47,31 @@ export function closeTurnSubthreads(state: ReducerState, turn: TimelineTurn): vo
     }
   }
   for (const tool of turn.tools) {
-    if (tool.subagent && tool.status === 'running') {
-      tool.status = status
+    if (tool.status === 'running') {
+      tool.status = tool.subagent ? status : (status === 'completed' ? 'completed' : status)
       changed = true
     }
   }
   if (changed) turn.renderRevision += 1
+}
+
+/** Provider child lifecycles can omit their terminal event. A closed parent
+ *  bounds activity, including late replay, without rewriting explicit outcomes.
+ *  When a turn was steered in-place, its running subthreads remain open until
+ *  either the child emits its own terminal lifecycle or the steered continuation
+ *  chain itself finishes. */
+export function closeTurnSubthreads(state: ReducerState, turn: TimelineTurn): void {
+  if (isTurnSteeredIntoActiveChain(state, turn)) return
+  const status = turn.completionStatus === 'failed' ? 'failed'
+    : !turn.completed || ['cancelled', 'interrupted'].includes(turn.completionStatus ?? '')
+      ? 'cancelled' : 'completed'
+  closeSingleTurnSubthreads(state, turn, status)
+  const index = state.turns.indexOf(turn)
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const prev = state.turns[i]
+    if (!prev.steered) break
+    closeSingleTurnSubthreads(state, prev, status)
+  }
 }
 
 /** Create a per-thread TimelineTool view for a MASO Task/Fork call whose live
@@ -169,13 +206,45 @@ export function ensureSubthread(
   }
   let child = byThread.get(threadId)
   if (!child) {
+    let inheritedLifecycle: TimelineSubagentLifecycle = 'unknown'
+    let inheritedProvider: TimelineSubthread['provider']
+    const turnIdx = state.turns.indexOf(turn)
+    if (turnIdx >= 0) {
+      for (let i = turnIdx - 1; i >= 0; i -= 1) {
+        const prev = state.turns[i]
+        if (!prev.steered) break
+        const prevChild = state.threadsByTurn.get(prev.turnId ?? prev.key)?.get(threadId)
+        if (prevChild) {
+          if (!inheritedProvider && prevChild.thread.provider) {
+            inheritedProvider = prevChild.thread.provider
+          }
+          if (inheritedLifecycle === 'unknown' && prevChild.thread.lifecycleStatus !== 'unknown') {
+            inheritedLifecycle = prevChild.thread.lifecycleStatus
+          }
+        }
+      }
+      for (let i = turnIdx + 1; i < state.turns.length; i += 1) {
+        if (!state.turns[i - 1].steered) break
+        const next = state.turns[i]
+        const nextChild = state.threadsByTurn.get(next.turnId ?? next.key)?.get(threadId)
+        if (nextChild) {
+          if (!inheritedProvider && nextChild.thread.provider) {
+            inheritedProvider = nextChild.thread.provider
+          }
+          if (nextChild.thread.lifecycleStatus !== 'unknown') {
+            inheritedLifecycle = nextChild.thread.lifecycleStatus
+          }
+        }
+      }
+    }
     const thread: TimelineSubthread = {
       key: `subthread-${threadId}`,
       threadId,
       parts: [],
       launchTool: null,
-      lifecycleStatus: 'unknown',
+      lifecycleStatus: inheritedLifecycle,
       renderRevision: 0,
+      ...(inheritedProvider ? { provider: inheritedProvider } : {}),
     }
     attachPendingLaunchTool(turn, thread)
     child = { thread, tools: [], toolMap: new Map() }
@@ -271,7 +340,8 @@ export function applySubthreadEvent(
     attachPendingLaunchTool(turn, child.thread, launchCallId, subagentName)
   }
   let lifecycleChanged = false
-  const canRun = !turn.completed && turn === state.turns[state.turns.length - 1]
+  const canRun = (!turn.completed && turn === state.turns[state.turns.length - 1]) ||
+    isTurnSteeredIntoActiveChain(state, turn)
   if (lifecycle !== null && (lifecycle !== 'active' || canRun) && child.thread.lifecycleStatus !== lifecycle) {
     child.thread.lifecycleStatus = lifecycle
     lifecycleChanged = true
@@ -279,6 +349,42 @@ export function applySubthreadEvent(
              child.thread.lifecycleStatus !== 'active') {
     child.thread.lifecycleStatus = 'active'
     lifecycleChanged = true
+  }
+  if (lifecycleChanged) {
+    const nextLifecycle = child.thread.lifecycleStatus
+    const isTerminal =
+      nextLifecycle === 'completed' || nextLifecycle === 'failed' || nextLifecycle === 'cancelled'
+    const turnIdx = state.turns.indexOf(turn)
+    for (let i = turnIdx - 1; i >= 0; i -= 1) {
+      const prev = state.turns[i]
+      if (!prev.steered) break
+      const prevChild = state.threadsByTurn.get(prev.turnId ?? prev.key)?.get(threadId)
+      if (!prevChild) continue
+      let prevChanged = false
+      if (!prevChild.thread.provider && child.thread.provider) {
+        prevChild.thread.provider = child.thread.provider
+        prevChanged = true
+      }
+      if (
+        (isTerminal && prevChild.thread.lifecycleStatus !== nextLifecycle) ||
+        (nextLifecycle === 'active' && prevChild.thread.lifecycleStatus === 'unknown')
+      ) {
+        prevChild.thread.lifecycleStatus = nextLifecycle
+        prevChanged = true
+      }
+      if (isTerminal) {
+        for (const tool of prevChild.tools) {
+          if (tool.status === 'running') {
+            tool.status = nextLifecycle
+            prevChanged = true
+          }
+        }
+      }
+      if (prevChanged) {
+        prevChild.thread.renderRevision += 1
+        prev.renderRevision += 1
+      }
+    }
   }
   switch (event.type) {
     case 'thinking_delta': {
