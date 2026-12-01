@@ -15,12 +15,14 @@ from claude_hub.api.routes.feishu_bot.bindings import FeishuPoolRouteBindings
 from claude_hub.models import ExecutionTarget, SessionKind, User
 from claude_hub.services.bot_pool.common import (
     _MAX_ID_CHARS,
+    _MAX_SYSTEM_PROMPT_CHARS,
     BOT_MODE_SINGLE,
     BOT_MODES,
     MAX_CHANNELS_PER_BOT,
     FeishuBotInvalidValue,
     FeishuBotModeSwitchBlocked,
 )
+from claude_hub.services.bot_pool.store import _UNSET
 from claude_hub.services.feishu_auto_chat import (
     AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
     format_group_tab_name,
@@ -66,6 +68,7 @@ class FeishuPairingView(BaseModel):
     # "p2p" for a private pairing, "group" for a group bound from the Hub.
     chat_type: str = "p2p"
     chat_name: str | None = None
+    member_open_id: str | None = None
     owner_kind: str
     is_mine: bool
     created_at: datetime
@@ -96,6 +99,7 @@ class FeishuBotSummary(BaseModel):
     app_id: str
     source: str
     mode: str = BOT_MODE_SINGLE
+    system_prompt: str | None = None
     enabled: bool
     credentials_editable: bool
     deletable: bool
@@ -187,6 +191,7 @@ def pairing_view(
         chat_id=pairing.chat_id if is_mine else None,
         chat_type=getattr(pairing, "chat_type", "p2p"),
         chat_name=getattr(pairing, "chat_name", None),
+        member_open_id=getattr(pairing, "member_open_id", None) if is_mine else None,
         owner_kind=pairing.owner.kind,
         is_mine=is_mine,
         created_at=created,
@@ -225,6 +230,7 @@ def summary(
         app_id=entry.app_id,
         source=entry.source,
         mode=entry.mode,
+        system_prompt=entry.system_prompt,
         enabled=entry.enabled,
         credentials_editable=entry.credentials_editable,
         deletable=entry.deletable,
@@ -308,6 +314,16 @@ def parse_mode(value: dict[str, Any], key: str) -> str:
     if not isinstance(raw, str) or raw not in BOT_MODES:
         raise HTTPException(status_code=400, detail="invalid_bot_request")
     return raw
+
+
+def parse_system_prompt(value: dict[str, Any], key: str) -> str | None:
+    raw = value.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw) > _MAX_SYSTEM_PROMPT_CHARS:
+        raise HTTPException(status_code=400, detail="invalid_bot_request")
+    stripped = raw.strip()
+    return stripped or None
 
 
 def normalize_chat_name(value: str | None) -> str | None:
@@ -705,7 +721,7 @@ def register_pool_routes(
     ) -> FeishuBotPoolResponse:
         value = await read_json(request)
         if (
-            not set(value) <= {"name", "enabled", "mode", "expected_revision"}
+            not set(value) <= {"name", "enabled", "mode", "system_prompt", "expected_revision"}
             or "expected_revision" not in value
         ):
             raise HTTPException(status_code=400, detail="invalid_bot_request")
@@ -715,6 +731,9 @@ def register_pool_routes(
         if enabled is not None and not isinstance(enabled, bool):
             raise HTTPException(status_code=400, detail="invalid_bot_request")
         mode = parse_mode(value, "mode") if "mode" in value else None
+        system_prompt = (
+            parse_system_prompt(value, "system_prompt") if "system_prompt" in value else _UNSET
+        )
         if get_pool_snapshot(bindings).get(bot_id) is None:
             raise HTTPException(status_code=404, detail="bot_not_found")
         async with bindings.gate(bot_id):
@@ -725,6 +744,7 @@ def register_pool_routes(
                     name=name,
                     enabled=enabled,
                     mode=mode,
+                    system_prompt=system_prompt,
                 )
             )
         await reconcile_ws(bindings)

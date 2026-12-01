@@ -898,24 +898,123 @@ async def _handle_pairing_code(
 def _route_binding(bot_id: str, event: FeishuMessageEvent) -> BotBinding | None:
     """Which binding owns this inbound message.
 
-    A group binding is addressed by the whole group, so any member's mention
-    routes to the Chat bound to that group. In ``single`` mode, a Bot bound to
-    a private chat keeps the legacy rule where a group mention from that same
-    paired sender routes to their private Chat; ``per_channel`` mode isolates
-    each channel and never falls back from a group to a sender's private DM.
+    In ``single`` mode, a group binding is shared by the whole group and an
+    unbound group mention from a paired sender falls back to their private Chat.
+    In ``per_channel`` mode, each group member gets their own isolated channel
+    inside a bound group (the first speaker claims the group's initial tab, and
+    subsequent distinct speakers auto-provision dedicated tabs) and never falls
+    back from an unbound group to a private DM.
     """
 
     if event.chat_type == "p2p":
         return _pool.routed_binding(
             bot_id, sender_open_id=event.sender_open_id, chat_id=event.chat_id
         )
-    group_binding = _pool.routed_binding_for_chat(bot_id, chat_id=event.chat_id)
+    group_binding = _pool.routed_binding_for_chat(
+        bot_id, chat_id=event.chat_id, sender_open_id=event.sender_open_id
+    )
     if group_binding is not None:
         return group_binding
     entry = _pool.snapshot().get(bot_id)
     if entry is not None and entry.mode != BOT_MODE_SINGLE:
         return None
     return _pool.routed_binding_for_sender(bot_id, sender_open_id=event.sender_open_id)
+
+
+async def _provision_per_channel_group_binding(
+    bot_id: str,
+    event: FeishuMessageEvent,
+    effective: EffectiveBot,
+) -> tuple[BotBinding | None, EffectiveBot, str | None, str | None]:
+    """Claim an unclaimed group tab or auto-provision a member tab in a bound ``per_channel`` group."""
+
+    async with _gate(bot_id):
+        if not _pool.is_current_for_delivery(effective):
+            return None, effective, None, None
+        existing = _route_binding(bot_id, event)
+        if existing is not None:
+            if existing.member_open_id is None:
+                claimed = _pool.claim_group_member(
+                    bot_id,
+                    pairing_id=existing.pairing_id,
+                    sender_open_id=event.sender_open_id,
+                )
+                if claimed is not None:
+                    return claimed, _pool.effective(bot_id), None, None
+            else:
+                return existing, _pool.effective(bot_id), None, None
+        snapshot = _pool.snapshot()
+        entry = snapshot.get(bot_id)
+        if entry is None or not entry.enabled or entry.mode != BOT_MODE_PER_CHANNEL:
+            return None, effective, None, None
+        group_bindings = _pool.group_bindings_for_chat(bot_id, chat_id=event.chat_id)
+        if not group_bindings:
+            return (
+                None,
+                effective,
+                "binding_missing",
+                "This group is not bound to a Claude Hub session yet; please bind it in Claude Hub first.",
+            )
+        anchor = group_bindings[0]
+        now_val = _now()
+        try:
+            _auto_chat.check_group_member_limits(
+                entry, event.chat_id, event.sender_open_id, now=now_val, pool_key=id(_pool)
+            )
+            tab_name = _auto_chat.group_member_tab_name(
+                anchor.chat_name, event.chat_id, event.sender_open_id
+            )
+            tab_id = await asyncio.wait_for(
+                _auto_chat.create_tab(
+                    tab_name,
+                    manager=ttyd_manager,
+                    timeout_seconds=_AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
+                ),
+                timeout=_AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
+            )
+        except FeishuAutoChatError as exc:
+            return None, effective, exc.reason, exc.user_message
+        except Exception as exc:
+            logger.warning("Feishu per_channel group tab creation failed: %s", type(exc).__name__)
+            return (
+                None,
+                effective,
+                "tab_create_failed",
+                "This bot could not open a new session right now; please try again later.",
+            )
+        try:
+            workspace_id = _validate_bind_target(tab_id, None)
+            activated_at = min(now_val, max(0.0, event.message_created_at_ms / 1000.0))
+            binding = _pool.bind_group_member(
+                bot_id,
+                owner=anchor.owner,
+                tab_id=tab_id,
+                workspace_id=workspace_id,
+                chat_id=event.chat_id,
+                chat_name=anchor.chat_name,
+                sender_open_id=event.sender_open_id,
+                created_at=activated_at,
+            )
+            _auto_chat.record_auto_create(bot_id, now=now_val, pool_key=id(_pool))
+            refreshed = _pool.effective(bot_id)
+            return binding, refreshed, None, None
+        except FeishuPoolFull:
+            await _auto_chat.delete_tab(tab_id, manager=ttyd_manager)
+            return (
+                None,
+                effective,
+                "channel_limit_reached",
+                "This bot could not open a new session because its channel limit has been reached.",
+            )
+        except Exception as exc:
+            await _auto_chat.delete_tab(tab_id, manager=ttyd_manager)
+            logger.warning("Feishu per_channel group member bind failed: %s", type(exc).__name__)
+            return (
+                None,
+                effective,
+                "bind_failed",
+                "This bot could not open a new session right now; please try again later.",
+            )
 
 
 async def _provision_per_channel_binding(
@@ -1024,21 +1123,35 @@ async def _handle_message_event(
                 status_value = "completed"
             return
         binding = _route_binding(bot_id, event)
-        if binding is None:
-            entry = _pool.snapshot().get(bot_id)
-            if event.chat_type == "group":
-                if entry is not None and entry.enabled and entry.mode == BOT_MODE_PER_CHANNEL:
-                    if await _reply_if_current(
-                        client,
-                        event,
-                        effective,
-                        "This group is not bound to a Claude Hub session yet; please bind it in Claude Hub first.",
-                    ):
-                        status_value = "pre_dispatch_rejected"
-                    else:
-                        status_value = "reply_failed"
-                else:
+        entry = _pool.snapshot().get(bot_id)
+        if (
+            event.chat_type == "group"
+            and entry is not None
+            and entry.enabled
+            and entry.mode == BOT_MODE_PER_CHANNEL
+            and (binding is None or binding.member_open_id is None)
+        ):
+            (
+                binding,
+                effective,
+                reject_reason,
+                reject_notice,
+            ) = await _provision_per_channel_group_binding(bot_id, event, effective)
+            if binding is None:
+                if reject_notice is None:
+                    return
+                if await _reply_if_current(client, event, effective, reject_notice):
                     status_value = "pre_dispatch_rejected"
+                else:
+                    status_value = "reply_failed"
+                status_stage = "pre_dispatch"
+                status_reason = reject_reason or "binding_missing"
+                return
+            if claimed_retry_context is None:
+                claimed_retry_context = _dedup_retry_context(bot_id, event, binding)
+        elif binding is None:
+            if event.chat_type == "group":
+                status_value = "pre_dispatch_rejected"
                 status_stage = "pre_dispatch"
                 status_reason = "binding_missing"
                 return

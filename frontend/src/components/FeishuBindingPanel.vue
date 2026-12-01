@@ -670,13 +670,21 @@ const groupPathHint = computed(() => {
 const groupWarningCopy = computed(() => (isPerChannelMode.value
   ? 'Binding this group creates a new Chat. Anyone in the group can talk to it.'
   : 'Anyone in this group can talk to this Chat.'))
+function shortOpenIdLabel(openId: string): string {
+  const clean = openId.trim()
+  if (!clean) return ''
+  if (clean.length <= 6) return clean
+  const prefix = clean.startsWith('ou') ? 'ou' : clean.slice(0, 2)
+  return `${prefix}…${clean.slice(-4)}`
+}
 function channelSourceLabel(item: FeishuActiveBinding): string {
   if (item.chat_type === 'group') {
     const groupName = item.chat_name
       || (item.chat_id ? groups.value.find(chat => chat.chat_id === item.chat_id)?.name : null)
       || item.chat_id
       || 'unnamed group'
-    return `Group · ${groupName}`
+    const memberTag = item.member_open_id ? shortOpenIdLabel(item.member_open_id) : ''
+    return memberTag ? `Group · ${groupName} · ${memberTag}` : `Group · ${groupName}`
   }
   const senderTag = item.chat_name || item.chat_id || item.pairing_id
   return senderTag ? `DM · ${senderTag}` : 'Private chat'

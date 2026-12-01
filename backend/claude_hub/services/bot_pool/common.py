@@ -75,6 +75,7 @@ MAX_BOTS = 32
 _TOMBSTONE_RETENTION_SECONDS = 30 * 24 * 60 * 60.0
 _MAX_NAME_CHARS = 64
 _MAX_SECRET_CHARS = 4096
+_MAX_SYSTEM_PROMPT_CHARS = 16_384
 _MAX_ID_CHARS = 128
 _MIN_TIMESTAMP = 0.0
 _MAX_TIMESTAMP = 4_102_444_800.0
@@ -200,6 +201,17 @@ def binding_chat_type(value: Any) -> str:
     return raw
 
 
+def binding_member_open_id(value: Mapping[str, Any]) -> str | None:
+    """Read an optional per-member sender open_id on a group binding."""
+
+    raw = value.get("member_open_id")
+    if raw is None:
+        return None
+    if binding_chat_type(value) != BINDING_CHAT_TYPE_GROUP:
+        raise FeishuBotPoolStateError("binding.member_open_id is only valid on group bindings")
+    return _as_text(raw, "binding.member_open_id", limit=_MAX_ID_CHARS)
+
+
 def bot_mode(value: Mapping[str, Any]) -> str:
     """Read a persisted Bot's serving mode, defaulting legacy entries to single."""
 
@@ -209,6 +221,18 @@ def bot_mode(value: Mapping[str, Any]) -> str:
     if not isinstance(raw, str) or raw not in BOT_MODES:
         raise _state_error("bot.mode")
     return raw
+
+
+def bot_system_prompt(value: Mapping[str, Any]) -> str | None:
+    """Read an optional Bot-level shared initialization system prompt."""
+
+    raw = value.get("system_prompt")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw) > _MAX_SYSTEM_PROMPT_CHARS:
+        raise _state_error("bot.system_prompt")
+    stripped = raw.strip()
+    return stripped or None
 
 
 def bot_transport_revision(value: Mapping[str, Any]) -> int:
@@ -249,6 +273,7 @@ class BotBinding:
     generation: int
     chat_type: str = "p2p"
     chat_name: str | None = None
+    member_open_id: str | None = None
 
     @property
     def is_group(self) -> bool:
@@ -276,6 +301,7 @@ class BotEntry:
     claims: tuple[PairingClaim, ...]
     bindings: tuple[BotBinding, ...] = ()
     mode: str = BOT_MODE_SINGLE
+    system_prompt: str | None = None
     callback_enabled: bool = False
     verification_token: str | None = field(default=None, repr=False)
     encrypt_key: str | None = field(default=None, repr=False)
@@ -315,6 +341,7 @@ class EffectiveBot:
     feishu_name: str | None
     feishu_avatar_url: str | None
     feishu_open_id: str | None
+    system_prompt: str | None = None
     callback_enabled: bool = False
     verification_token: str | None = field(default=None, repr=False)
     encrypt_key: str | None = field(default=None, repr=False)
@@ -384,6 +411,7 @@ def _validate_pool_numbers(bots: dict[str, Any], rate_limits: dict[str, Any]) ->
         _as_int(raw.get("revision"), "bot.revision")
         _as_int(raw.get("generation"), "bot.generation")
         bot_transport_revision(raw)
+        bot_system_prompt(raw)
         for field in ("created_at", "updated_at", "revoked_at"):
             value = raw.get(field)
             if value is not None:

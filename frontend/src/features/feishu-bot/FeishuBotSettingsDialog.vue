@@ -596,6 +596,17 @@
               {{ modeSwitchDisabledReason }}
             </p>
           </div>
+          <label class="field">
+            <span class="field-label">Shared system prompt (optional)</span>
+            <textarea
+              v-model="editSystemPrompt"
+              class="ch-input"
+              rows="3"
+              :disabled="busy"
+              placeholder="Shared initialization instructions injected into every Feishu channel of this Bot…"
+              data-testid="feishu-bot-system-prompt"
+            />
+          </label>
           <label class="toggle-row">
             <span>
               <strong>Enabled</strong>
@@ -841,6 +852,7 @@ const selectedRevision = ref<number | null>(null)
 const busy = ref(false), error = ref<string | null>(null), success = ref<string | null>(null)
 const confirmDelete = ref(false), editName = ref(''), editEnabled = ref(true)
 const editMode = ref<FeishuBotMode>('single')
+const editSystemPrompt = ref('')
 const appSecret = ref('')
 const create = reactive({ name: '', app_id: '', app_secret: '' })
 const aiCommandActive = ref(false)
@@ -1053,6 +1065,7 @@ function fillSelection(bot: FeishuBotSummary | null, clear = true) {
   editName.value = bot?.name ?? ''
   editEnabled.value = bot?.enabled ?? true
   editMode.value = botMode(bot)
+  editSystemPrompt.value = bot?.system_prompt ?? ''
   confirmDelete.value = false
   if (clear) clearSecrets()
 }
@@ -1438,10 +1451,14 @@ async function saveMetadata() {
   const botId = selectedId.value, revision = selectedRevision.value
   if (!botId || revision === null) return false
   const switchingMode = !!selected.value && editMode.value !== botMode(selected.value)
+  const nextPrompt = editSystemPrompt.value.trim()
+  const currentPrompt = (selected.value?.system_prompt ?? '').trim()
+  const promptChanged = nextPrompt !== currentPrompt
   const input = {
     name: editName.value.trim(),
     enabled: editEnabled.value,
     ...(switchingMode ? { mode: editMode.value } : {}),
+    ...(promptChanged ? { system_prompt: nextPrompt || null } : {}),
     expected_revision: revision,
   }
   return mutate(() => updateFeishuBot(botId, input), 'Bot details saved.', () => undefined, { switchingMode })

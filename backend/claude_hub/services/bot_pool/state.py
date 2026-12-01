@@ -45,7 +45,9 @@ from claude_hub.services.bot_pool.common import (
     _state_error,
     _validate_pool_numbers,
     binding_chat_type,
+    binding_member_open_id,
     bot_mode,
+    bot_system_prompt,
     bot_transport_revision,
     deprecated_env_present,
     environment_config,
@@ -272,6 +274,7 @@ class FeishuBotPoolStateStore(object):
             # Legacy bindings predate groups and are all private pairings.
             chat_type=binding_chat_type(value),
             chat_name=_as_optional_text(value.get("chat_name"), "binding.chat_name"),
+            member_open_id=binding_member_open_id(value),
         )
 
     @staticmethod
@@ -281,6 +284,7 @@ class FeishuBotPoolStateStore(object):
             "name": name,
             "app_id": app_id,
             "mode": BOT_MODE_SINGLE,
+            "system_prompt": None,
             "credentials": None,
             "revision": 0,
             "generation": 0,
@@ -406,6 +410,7 @@ class FeishuBotPoolStateStore(object):
             claims=tuple(claims),
             bindings=bindings,
             mode=mode,
+            system_prompt=bot_system_prompt(raw),
             callback_enabled=callback_enabled,
             verification_token=verification_token,
             encrypt_key=encrypt_key,
@@ -460,6 +465,7 @@ class FeishuBotPoolStateStore(object):
             feishu_name=entry.feishu_name,
             feishu_avatar_url=entry.feishu_avatar_url,
             feishu_open_id=entry.feishu_open_id,
+            system_prompt=entry.system_prompt,
             callback_enabled=entry.callback_enabled,
             verification_token=entry.verification_token,
             encrypt_key=entry.encrypt_key,
@@ -670,6 +676,17 @@ class FeishuBotPoolStateStore(object):
     def _require_chat_free(cls, state: dict[str, Any], chat_id: str) -> None:
         for _other_id, raw in state["bots"].items():
             if not isinstance(raw, dict) or raw.get("revoked_at"):
+                continue
+            for binding in cls._active_raw_bindings(raw):
+                if binding.get("chat_id") == chat_id:
+                    raise FeishuChatOccupied(chat_id)
+
+    @classmethod
+    def _require_chat_free_on_other_bots(
+        cls, state: dict[str, Any], bot_id: str, chat_id: str
+    ) -> None:
+        for other_id, raw in state["bots"].items():
+            if other_id == bot_id or not isinstance(raw, dict) or raw.get("revoked_at"):
                 continue
             for binding in cls._active_raw_bindings(raw):
                 if binding.get("chat_id") == chat_id:

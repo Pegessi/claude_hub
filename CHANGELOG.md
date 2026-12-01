@@ -7,6 +7,21 @@
 
 ## Released
 
+### feat(feishu): add Bot-level shared system prompt and per-member group channel isolation
+
+- Add an optional `system_prompt` field (up to 16,384 chars) to Feishu Bot pool
+  entries (`BotEntry`, `EffectiveBot`, `FeishuBotSummary`, `PATCH /api/feishu/bot/bots/{bot_id}`)
+  and expose it in `FeishuBotSettingsDialog.vue` so a Bot can inject shared
+  `<feishu_bot_instructions>` initialization guidance into every Feishu channel's
+  `feishu-v3` provider text while keeping the visible Chat message clean and
+  preserving exact `provider_text_for_stored_turn` edit-resend reconstruction.
+- Extend `per_channel` group bindings (`BotBinding.member_open_id`,
+  `claim_group_member`, `bind_group_member`, `FeishuAutoChatCreator.check_group_member_limits`,
+  and `format_group_member_tab_name`) so the first speaker in a bound group
+  claims the group's initial Chat tab and subsequent distinct group members
+  automatically provision isolated Chat tabs (`Feishu · <group> · ou…xxxx`)
+  alongside private DM channels on the same Bot.
+
 ### fix(agent_stream,chat): enable lossless MASO in-turn steering during subagent execution and sync cross-turn subagent lifecycles
 
 - Enable `supports_active_steering=True` for `AgentType.MASO` (`providers/spec.py`), implement `MasoHttpSession._steer_text` (`agent_stream/maso_http.py`) to deliver steered prompts via `POST /api/sessions/{id}/messages` (`send_timing="next_turn"`) over the open SSE stream without calling `abort`+`exit` or killing running subagents, track `_pending_message_ids` across steers while preserving `.maso-delivery.json` uncertain-delivery quarantine and explicit Stop teardown, and implement `MasoEventAdapter.migrate_turn_state` (`agent_stream/maso_events.py`) to carry streaming message accumulators and turn token usage across steered epochs.

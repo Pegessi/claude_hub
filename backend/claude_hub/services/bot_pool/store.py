@@ -12,10 +12,12 @@ from claude_hub.services.bot_pool.common import (
     _MAX_CLAIMS_PER_BOT,
     _MAX_ID_CHARS,
     _MAX_PENDING_PER_BOT,
+    _MAX_SYSTEM_PROMPT_CHARS,
     _RATE_MAX,
     _RESERVED_BOT_IDS,
     BINDING_CHAT_TYPE_GROUP,
     BINDING_CHAT_TYPE_P2P,
+    BOT_MODE_PER_CHANNEL,
     BOT_MODE_SINGLE,
     BOT_MODES,
     ENV_BOT_ID,
@@ -77,6 +79,18 @@ def _write_float(value: Any, name: str) -> float:
         return _as_float(value, name)
     except FeishuBotPoolStateError as exc:
         raise FeishuBotInvalidValue(str(exc)) from exc
+
+
+_UNSET = object()
+
+
+def _write_system_prompt(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > _MAX_SYSTEM_PROMPT_CHARS:
+        raise FeishuBotInvalidValue("Invalid Feishu Bot pool field 'bot.system_prompt'")
+    stripped = value.strip()
+    return stripped or None
 
 
 def _write_owner(owner: Any, name: str) -> dict[str, Any]:
@@ -251,10 +265,14 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
         name: str | None = None,
         enabled: bool | None = None,
         mode: str | None = None,
+        system_prompt: Any = _UNSET,
         environ: Mapping[str, str] | None = None,
     ) -> None:
         if mode is not None and mode not in BOT_MODES:
             raise ValueError(f"invalid bot mode: {mode!r}")
+        validated_system_prompt = (
+            _write_system_prompt(system_prompt) if system_prompt is not _UNSET else _UNSET
+        )
         now = self._now()
         with self._lock:
             state = self._load()
@@ -273,6 +291,8 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
                 raw["mode"] = mode
             if name is not None:
                 raw["name"] = name
+            if validated_system_prompt is not _UNSET:
+                raw["system_prompt"] = validated_system_prompt
             enabled_changed = enabled is not None and enabled != raw.get("enabled")
             if enabled_changed:
                 raw["enabled"] = enabled
@@ -628,14 +648,17 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
         bot_id: str,
         *,
         chat_id: str,
+        sender_open_id: str | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> BotBinding | None:
         """Resolve a group binding for one verified inbound group chat.
 
-        A group binding carries no single sender: every member of the bound
-        group may address the Bot, and Feishu itself has already proven
-        membership by delivering the event. Private bindings never match here,
-        so their exact-sender rule stays intact.
+        In ``single`` mode (or when ``sender_open_id`` is omitted), any group
+        binding for ``chat_id`` matches. In ``per_channel`` mode with a caller
+        ``sender_open_id``, prefer the member-specific binding for that sender,
+        falling back to an unclaimed group binding (``member_open_id is None``)
+        so the first speaker in a newly bound group claims its initial tab while
+        later distinct members auto-provision their own isolated tabs.
         """
 
         now = self._now()
@@ -650,12 +673,181 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
         )
         if not entry.enabled:
             return None
-        for binding in entry.bindings:
-            if not binding.is_group:
-                continue
-            if hmac.compare_digest(binding.chat_id, chat_id):
+        group_matches = [
+            binding
+            for binding in entry.bindings
+            if binding.is_group and hmac.compare_digest(binding.chat_id, chat_id)
+        ]
+        if not group_matches:
+            return None
+        if sender_open_id is None or entry.mode != BOT_MODE_PER_CHANNEL:
+            return group_matches[0]
+        for binding in group_matches:
+            if binding.member_open_id is not None and hmac.compare_digest(
+                binding.member_open_id, sender_open_id
+            ):
+                return binding
+        for binding in group_matches:
+            if binding.member_open_id is None:
                 return binding
         return None
+
+    def group_bindings_for_chat(
+        self,
+        bot_id: str,
+        *,
+        chat_id: str,
+        environ: Mapping[str, str] | None = None,
+    ) -> tuple[BotBinding, ...]:
+        """Return all active group bindings for ``chat_id`` on ``bot_id``."""
+
+        now = self._now()
+        env_config = environment_config(environ)
+        with self._lock:
+            state = self._load_synced(environ, now)
+            raw = state["bots"].get(bot_id)
+        if not isinstance(raw, dict) or raw.get("revoked_at"):
+            return ()
+        entry = self._entry_view(
+            bot_id, raw, env_config, now, env_seen=environment_present(environ)
+        )
+        if not entry.enabled:
+            return ()
+        return tuple(
+            binding
+            for binding in entry.bindings
+            if binding.is_group and hmac.compare_digest(binding.chat_id, chat_id)
+        )
+
+    def claim_group_member(
+        self,
+        bot_id: str,
+        *,
+        pairing_id: str,
+        sender_open_id: str,
+        environ: Mapping[str, str] | None = None,
+    ) -> BotBinding | None:
+        """Associate an unclaimed ``per_channel`` group binding with its first speaker."""
+
+        now = self._now()
+        with self._lock:
+            state = self._load()
+            self._prune(state, now)
+            self._sync_env_entry(state, environ, now)
+            raw = self._live_entry(state, bot_id)
+            if not raw.get("enabled") or bot_mode(raw) != BOT_MODE_PER_CHANNEL:
+                return None
+            validated_sender = _write_text(
+                sender_open_id, "binding.member_open_id", limit=_MAX_ID_CHARS
+            )
+            active = self._active_raw_bindings(raw)
+            target = next(
+                (item for item in active if item.get("pairing_id") == pairing_id),
+                None,
+            )
+            if target is None or binding_chat_type(target) != BINDING_CHAT_TYPE_GROUP:
+                return None
+            chat_id = str(target.get("chat_id") or "")
+            existing_member = next(
+                (
+                    item
+                    for item in active
+                    if binding_chat_type(item) == BINDING_CHAT_TYPE_GROUP
+                    and item.get("chat_id") == chat_id
+                    and item.get("member_open_id") == validated_sender
+                ),
+                None,
+            )
+            if existing_member is not None:
+                return self._binding_from_dict(bot_id, existing_member)
+            current_member = target.get("member_open_id")
+            if current_member is not None and current_member != validated_sender:
+                return None
+            if current_member is None:
+                target["member_open_id"] = validated_sender
+                raw["bindings"] = active
+                self._save(state)
+            return self._binding_from_dict(bot_id, target)
+
+    def bind_group_member(
+        self,
+        bot_id: str,
+        *,
+        owner: OwnerIdentity,
+        tab_id: str,
+        workspace_id: str | None,
+        chat_id: str,
+        chat_name: str | None,
+        sender_open_id: str,
+        created_at: float | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> BotBinding:
+        """Bind an additional group member channel in an already-bound ``per_channel`` group."""
+
+        now = self._now()
+        with self._lock:
+            state = self._load()
+            self._prune(state, now)
+            self._sync_env_entry(state, environ, now)
+            raw = self._live_entry(state, bot_id)
+            if not raw.get("enabled"):
+                raise FeishuBotRevoked(bot_id)
+            if bot_mode(raw) != BOT_MODE_PER_CHANNEL:
+                raise FeishuBotOccupied(bot_id)
+            self._require_bot_binding_slot(raw, bot_id)
+            validated_owner = _write_owner(owner, "binding")
+            validated_tab = _write_text(tab_id, "binding.tab_id", limit=_MAX_ID_CHARS)
+            validated_workspace = _write_optional_text(workspace_id, "binding.workspace_id")
+            validated_chat = _write_text(chat_id, "binding.chat_id", limit=_MAX_ID_CHARS)
+            validated_owner_sender = _write_text(
+                owner.open_id, "binding.sender_open_id", limit=_MAX_ID_CHARS
+            )
+            validated_member = _write_text(
+                sender_open_id, "binding.member_open_id", limit=_MAX_ID_CHARS
+            )
+            validated_chat_name = (
+                _write_text(chat_name, "binding.chat_name", limit=_MAX_ID_CHARS)
+                if chat_name is not None
+                else None
+            )
+            active = self._active_raw_bindings(raw)
+            if not any(
+                binding_chat_type(item) == BINDING_CHAT_TYPE_GROUP
+                and item.get("chat_id") == validated_chat
+                for item in active
+            ):
+                raise FeishuBotInvalidValue(
+                    "Group must be bound before provisioning member channels"
+                )
+            if any(
+                binding_chat_type(item) == BINDING_CHAT_TYPE_GROUP
+                and item.get("chat_id") == validated_chat
+                and item.get("member_open_id") == validated_member
+                for item in active
+            ):
+                raise FeishuChatOccupied(validated_member)
+            self._require_tab_free(state, validated_tab)
+            self._require_chat_free_on_other_bots(state, bot_id, validated_chat)
+            binding_id = secrets.token_hex(16)
+            stamp = now if created_at is None else _write_float(created_at, "binding.created_at")
+            new_binding = {
+                **validated_owner,
+                "pairing_id": binding_id,
+                "tab_id": validated_tab,
+                "workspace_id": validated_workspace,
+                "sender_open_id": validated_owner_sender,
+                "member_open_id": validated_member,
+                "chat_id": validated_chat,
+                "chat_name": validated_chat_name,
+                "chat_type": BINDING_CHAT_TYPE_GROUP,
+                "created_at": stamp,
+                "generation": raw["generation"],
+            }
+            binding = self._binding_from_dict(bot_id, new_binding)
+            raw["bindings"] = [*active, new_binding]
+            self._touch(raw, now)
+            self._save(state)
+            return binding
 
     def bind_p2p(
         self,

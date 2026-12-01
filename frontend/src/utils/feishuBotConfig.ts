@@ -28,6 +28,8 @@ export interface FeishuActiveBinding {
   chat_type?: FeishuChatType
   /** Group name recorded at bind time, so a bound view can name its target without a group read. */
   chat_name?: string | null
+  /** Group member open_id owning this isolated per_channel group binding, when claimed/provisioned. */
+  member_open_id?: string | null
 }
 
 /**
@@ -81,6 +83,7 @@ export interface FeishuBotSummary {
   connection_status: FeishuBotConnectionStatus
   updated_at: string | null
   mode?: FeishuBotMode
+  system_prompt?: string | null
   binding: FeishuActiveBinding | null
   bindings?: FeishuActiveBinding[]
   my_claims: FeishuPairingClaim[]
@@ -124,6 +127,7 @@ export interface FeishuBotPatchInput {
   name?: string
   enabled?: boolean
   mode?: FeishuBotMode
+  system_prompt?: string | null
   expected_revision: number
 }
 export interface FeishuPairStartInput {

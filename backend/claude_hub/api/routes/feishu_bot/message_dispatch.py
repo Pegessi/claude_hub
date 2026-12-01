@@ -145,25 +145,28 @@ class FeishuMessageDispatcher:
     ) -> dict[str, Any]:
         """Snapshot the resolved channel for immutable provider-text reconstruction."""
 
+        feishu_meta: dict[str, Any] = {
+            "bot_id": effective.bot_id,
+            "app_id": event.app_id,
+            "bot_name": effective.feishu_name,
+            "bot_avatar_url": effective.feishu_avatar_url,
+            "chat_id": event.chat_id,
+            "message_id": event.message_id,
+            "sender_open_id": event.sender_open_id,
+            "chat_type": event.chat_type,
+            # A legacy group fallback resolves to the sender's DM binding;
+            # that binding's name must never be presented as the group name.
+            "chat_name": binding.chat_name if binding.chat_id == event.chat_id else None,
+            "thread_id": event.thread_id,
+            "parent_id": event.parent_id,
+            "root_id": event.root_id,
+        }
+        if effective.system_prompt:
+            feishu_meta["system_prompt"] = effective.system_prompt
         return {
             "origin": "feishu",
             "provider_text_format": FEISHU_PROVIDER_TEXT_FORMAT_V3,
-            "feishu": {
-                "bot_id": effective.bot_id,
-                "app_id": event.app_id,
-                "bot_name": effective.feishu_name,
-                "bot_avatar_url": effective.feishu_avatar_url,
-                "chat_id": event.chat_id,
-                "message_id": event.message_id,
-                "sender_open_id": event.sender_open_id,
-                "chat_type": event.chat_type,
-                # A legacy group fallback resolves to the sender's DM binding;
-                # that binding's name must never be presented as the group name.
-                "chat_name": binding.chat_name if binding.chat_id == event.chat_id else None,
-                "thread_id": event.thread_id,
-                "parent_id": event.parent_id,
-                "root_id": event.root_id,
-            },
+            "feishu": feishu_meta,
         }
 
     def _image_mime(self, content: bytes) -> str | None:
@@ -385,15 +388,22 @@ class FeishuMessageDispatcher:
         """
 
         pool = self.bindings.pool()
-        current = (
-            pool.routed_binding_for_chat(effective.bot_id, chat_id=binding.chat_id)
-            if binding.is_group
-            else pool.routed_binding(
+        if binding.is_group:
+            current = (
+                pool.routed_binding_for_chat(
+                    effective.bot_id,
+                    chat_id=binding.chat_id,
+                    sender_open_id=binding.member_open_id,
+                )
+                if binding.member_open_id is not None
+                else pool.routed_binding_for_chat(effective.bot_id, chat_id=binding.chat_id)
+            )
+        else:
+            current = pool.routed_binding(
                 effective.bot_id,
                 sender_open_id=binding.sender_open_id,
                 chat_id=binding.chat_id,
             )
-        )
         if current is None or current.pairing_id != binding.pairing_id:
             return False
         return self.bindings.owner_is_authorized(current.owner)
@@ -913,6 +923,7 @@ class FeishuMessageDispatcher:
                         parent_id=leader.event.parent_id,
                         root_id=leader.event.root_id,
                         messages=turn_metadata["feishu"].get("messages"),
+                        system_prompt=turn_metadata["feishu"].get("system_prompt"),
                     ),
                     turn_id_for(leader.bot_id, leader.event.message_id),
                     visible_text=visible_text,

@@ -95,6 +95,7 @@ def format_feishu_provider_text_v3(
     parent_id: str | None = None,
     root_id: str | None = None,
     messages: list[dict[str, str | None]] | None = None,
+    system_prompt: str | None = None,
 ) -> str:
     """Build immutable v3 text with the resolved room, topic and sender context.
 
@@ -120,7 +121,16 @@ def format_feishu_provider_text_v3(
         fields["root_id"] = root_id
     if messages is not None:
         fields["messages"] = messages
+    clean_sp = system_prompt.strip() if isinstance(system_prompt, str) else ""
     source = json.dumps(fields, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    if clean_sp:
+        safe_sp = clean_sp.replace("</feishu_bot_instructions>", "</feishu_bot_instructions_")
+        return (
+            f"{_FEISHU_PROVIDER_INTRO_V3}{source}\n"
+            f"{_FEISHU_OUTPUT_GUIDANCE_V2}\n"
+            f"<feishu_bot_instructions>\n{safe_sp}\n</feishu_bot_instructions>\n\n"
+            f"{text}"
+        )
     return f"{_FEISHU_PROVIDER_INTRO_V3}{source}\n{_FEISHU_OUTPUT_GUIDANCE_V2}\n\n{text}"
 
 
@@ -150,11 +160,16 @@ def provider_text_for_stored_turn(
         thread_id = feishu.get("thread_id")
         chat_name = feishu.get("chat_name")
         messages = feishu.get("messages")
+        system_prompt = feishu.get("system_prompt")
         if (
             chat_type not in ("p2p", "group")
             or "thread_id" not in feishu
             or (thread_id is not None and not isinstance(thread_id, str))
             or (chat_name is not None and not isinstance(chat_name, str))
+            or (
+                system_prompt is not None
+                and (not isinstance(system_prompt, str) or not system_prompt.strip())
+            )
             or (
                 messages is not None
                 and (
@@ -189,6 +204,7 @@ def provider_text_for_stored_turn(
             parent_id=feishu.get("parent_id"),
             root_id=feishu.get("root_id"),
             messages=messages,
+            system_prompt=system_prompt,
         )
     formatter = (
         format_feishu_provider_text_v1

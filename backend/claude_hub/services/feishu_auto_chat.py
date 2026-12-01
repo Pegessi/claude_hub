@@ -90,11 +90,35 @@ def format_dm_tab_name(sender_open_id: str) -> str:
     return f"Feishu · DM {prefix}…{clean[-4:]}"[:_MAX_TAB_NAME_CHARS]
 
 
+def _short_sender_label(sender_open_id: str) -> str:
+    clean = sender_open_id.strip()
+    if not clean:
+        return ""
+    if len(clean) <= 6:
+        return clean
+    prefix = "ou" if clean.startswith("ou") else clean[:2]
+    return f"{prefix}…{clean[-4:]}"
+
+
 def format_group_tab_name(chat_name: str | None, chat_id: str | None = None) -> str:
     """Format a new Chat tab name for a Feishu group."""
 
     label = (chat_name or "").strip() or (chat_id or "").strip() or "Group"
     return f"Feishu · {label}"[:_MAX_TAB_NAME_CHARS]
+
+
+def format_group_member_tab_name(
+    chat_name: str | None, chat_id: str | None, sender_open_id: str
+) -> str:
+    """Format a new Chat tab name for a member's isolated channel in a Feishu group."""
+
+    group_label = (chat_name or "").strip() or (chat_id or "").strip() or "Group"
+    sender_label = _short_sender_label(sender_open_id)
+    if not sender_label:
+        return f"Feishu · {group_label}"[:_MAX_TAB_NAME_CHARS]
+    suffix = f" · {sender_label}"
+    budget = max(1, _MAX_TAB_NAME_CHARS - len("Feishu · ") - len(suffix))
+    return f"Feishu · {group_label[:budget]}{suffix}"[:_MAX_TAB_NAME_CHARS]
 
 
 class FeishuAutoChatCreator:
@@ -139,6 +163,12 @@ class FeishuAutoChatCreator:
     def group_tab_name(chat_name: str | None, chat_id: str | None = None) -> str:
         return format_group_tab_name(chat_name, chat_id)
 
+    @staticmethod
+    def group_member_tab_name(
+        chat_name: str | None, chat_id: str | None, sender_open_id: str
+    ) -> str:
+        return format_group_member_tab_name(chat_name, chat_id, sender_open_id)
+
     def check_dm_limits(
         self,
         entry: BotEntry,
@@ -151,6 +181,34 @@ class FeishuAutoChatCreator:
             raise FeishuChannelLimitError()
         if any(
             not binding.is_group and hmac.compare_digest(binding.sender_open_id, sender_open_id)
+            for binding in entry.bindings
+        ):
+            raise FeishuSenderChannelLimitError()
+        current_now = self._now() if now is None else now
+        last = self._last_auto_create_at.get((pool_key, entry.bot_id))
+        if (
+            last is not None
+            and entry.bindings
+            and 0.0 <= current_now - last < self.min_interval_seconds
+        ):
+            raise FeishuAutoChatCooldownError()
+
+    def check_group_member_limits(
+        self,
+        entry: BotEntry,
+        chat_id: str,
+        sender_open_id: str,
+        *,
+        now: float | None = None,
+        pool_key: int = 0,
+    ) -> None:
+        if len(entry.bindings) >= self.max_channels_per_bot:
+            raise FeishuChannelLimitError()
+        if any(
+            binding.is_group
+            and hmac.compare_digest(binding.chat_id, chat_id)
+            and binding.member_open_id is not None
+            and hmac.compare_digest(binding.member_open_id, sender_open_id)
             for binding in entry.bindings
         ):
             raise FeishuSenderChannelLimitError()

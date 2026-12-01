@@ -356,3 +356,33 @@ test('group binding error leaves reload available and refreshes the selected Bot
   assert.equal(reads, 2)
   assert.doesNotMatch(textOf(mounted.root), /cannot see that group/)
 })
+
+test('per_channel group member bindings display abbreviated member_open_id in channel rows', async t => {
+  const member1 = activeBinding('tab-1', {
+    pairing_id: 'pair-g1', chat_type: 'group', chat_id: 'oc-group-1', chat_name: 'Evals room', member_open_id: 'ou_11112222abcd',
+  })
+  const member2 = activeBinding('tab-2', {
+    pairing_id: 'pair-g2', chat_type: 'group', chat_id: 'oc-group-1', chat_name: 'Evals room', member_open_id: 'ou_33334444ef01',
+  })
+  const h = harness(t)
+  const snapshot = pool(2, [
+    bot('a', {
+      revision: 2,
+      mode: 'per_channel',
+      binding: member1,
+      bindings: [member1, member2],
+    }),
+  ])
+  h.store.applyPool(snapshot)
+  h.setServer(snapshot)
+  h.setTransport(async url => {
+    if (url.endsWith('/chats')) return response(chatList([groupChat('oc-group-1', { name: 'Evals room' })], 2))
+    return response(h.server())
+  })
+  const mounted = await mountBindingPanel(t, h, 'tab-1')
+  await clickNode(findByTestId(mounted.root, 'feishu-binding-trigger'))
+  const rows = findAllByTestId(mounted.root, 'feishu-binding-channel-item')
+  assert.equal(rows.length, 2)
+  assert.match(textOf(rows[0]), /Group · Evals room · ou…abcd/)
+  assert.match(textOf(rows[1]), /Group · Evals room · ou…ef01/)
+})

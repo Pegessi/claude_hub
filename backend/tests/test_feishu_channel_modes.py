@@ -2630,3 +2630,296 @@ def test_credential_or_callback_aba_roundtrip_fences_inflight_delivery_while_cur
         assert env_api.wire.reply_texts() == ["current-epoch-answer"]
 
     asyncio.run(scenario())
+
+
+def test_bot_system_prompt_crud_validation_and_dispatch_injection(
+    env_api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bot-level shared system_prompt persists across PATCH updates (including when
+    channels are active), advances CAS revision without advancing transport_revision,
+    injects <feishu_bot_instructions> into provider_text while keeping visible_text
+    clean, and round-trips through provider_text_for_stored_turn."""
+    from claude_hub.services.agent_stream.turn_source import provider_text_for_stored_turn
+    from claude_hub.services.bot_pool.common import _MAX_SYSTEM_PROMPT_CHARS
+
+    bot_id = env_api.pool.create_bot(
+        name="EvalsBot",
+        config=_config("app-evals"),
+        feishu_name="Evals Bot",
+        feishu_open_id="ou-current-bot",
+        environ={},
+    )
+    env_api.pool.update_bot(bot_id, expected_revision=0, mode=BOT_MODE_PER_CHANNEL, environ={})
+    eff0 = env_api.pool.effective(bot_id, {})
+    assert eff0.system_prompt is None
+
+    # Set system_prompt via HTTP PATCH.
+    sp_text = "你是 Evals 启动助手，默认使用 run-llmserver-trial 技能并在提交前确认参数。"
+    res = env_api.client.patch(
+        f"/api/feishu/bot/bots/{bot_id}",
+        json={"system_prompt": f"  {sp_text}  ", "expected_revision": eff0.revision},
+    )
+    assert res.status_code == 200
+    bot_summary = res.json()["bots"][0]
+    assert bot_summary["system_prompt"] == sp_text
+    eff1 = env_api.pool.effective(bot_id, {})
+    assert eff1.system_prompt == sp_text
+    assert eff1.revision == eff0.revision + 1
+    assert eff1.transport_revision == eff0.transport_revision
+
+    # Reject invalid system_prompt types or over-long strings with 400.
+    for bad_sp in (123, ["list"], {"dict": 1}, "x" * (_MAX_SYSTEM_PROMPT_CHARS + 1)):
+        bad_res = env_api.client.patch(
+            f"/api/feishu/bot/bots/{bot_id}",
+            json={"system_prompt": bad_sp, "expected_revision": eff1.revision},
+        )
+        assert bad_res.status_code == 400
+
+    captured: list[dict[str, Any]] = []
+
+    async def fake_dispatch(
+        tab_id: str,
+        text: str,
+        _turn_id: str,
+        *,
+        admission_guard: Any,
+        visible_text: str,
+        turn_metadata: dict[str, Any],
+        **_kwargs: Any,
+    ) -> str:
+        async with admission_guard():
+            captured.append(
+                {
+                    "tab_id": tab_id,
+                    "text": text,
+                    "visible": visible_text,
+                    "metadata": turn_metadata,
+                }
+            )
+        return f"evals-ack:{visible_text}"
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", fake_dispatch)
+
+    async def scenario() -> None:
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_dm(
+                "app-evals",
+                "帮我跑一下 m13 基线评测",
+                clock.value,
+                message_id="om-evals-1",
+                chat_id="oc-evals-dm",
+                sender_open_id="ou_evals_user",
+            ),
+        )
+        assert len(captured) == 1
+        call = captured[0]
+        assert call["visible"] == "帮我跑一下 m13 基线评测"
+        assert sp_text not in call["visible"]
+        assert f"<feishu_bot_instructions>\n{sp_text}\n</feishu_bot_instructions>" in call["text"]
+        assert call["metadata"]["feishu"]["system_prompt"] == sp_text
+        assert provider_text_for_stored_turn(call["visible"], call["metadata"]) == call["text"]
+
+        # Updating/clearing system_prompt while an active channel is bound succeeds.
+        rev_now = env_api.pool.effective(bot_id, {}).revision
+        clear_res = env_api.client.patch(
+            f"/api/feishu/bot/bots/{bot_id}",
+            json={"system_prompt": "   ", "expected_revision": rev_now},
+        )
+        assert clear_res.status_code == 200
+        assert clear_res.json()["bots"][0]["system_prompt"] is None
+        assert env_api.pool.effective(bot_id, {}).system_prompt is None
+
+    asyncio.run(scenario())
+
+
+def test_per_channel_group_members_and_dms_get_isolated_tabs_with_shared_sp(
+    env_api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In per_channel mode:
+    1. Binding a group creates the initial group tab (auto-tab-1).
+    2. The first group member (Alice) speaking in that group claims auto-tab-1.
+    3. A second group member (Bob) speaking in the same group auto-provisions a
+       dedicated tab (auto-tab-2, named 'Feishu · Evals Group · ou…2222') so
+       Alice and Bob have completely isolated contexts inside the same group.
+    4. Alice can also DM the same Bot and get a separate private tab (auto-tab-3),
+       proving group per-member channels and private DM channels coexist on one Bot.
+    5. Releasing Bob's group channel by pairing_id leaves Alice's group channel
+       and DM channel intact, and allows Bob to re-provision on his next mention."""
+
+    env_api.wire.chats["oc-evals-grp"] = {
+        "chat_id": "oc-evals-grp",
+        "name": "Evals Group",
+        "chat_mode": "topic",
+        "chat_type": "public",
+    }
+    sp = "Shared Evals Bot System Prompt"
+    bot_id = env_api.pool.create_bot(
+        name="EvalsBot",
+        config=_config("app-evals-grp"),
+        feishu_name="Evals Bot",
+        feishu_open_id="ou-current-bot",
+        environ={},
+    )
+    env_api.pool.update_bot(
+        bot_id,
+        expected_revision=0,
+        mode=BOT_MODE_PER_CHANNEL,
+        system_prompt=sp,
+        environ={},
+    )
+
+    # Bind the group in per_channel mode (creates auto-tab-1).
+    entry = env_api.pool.snapshot({}).get(bot_id)
+    assert entry is not None
+    bind_res = env_api.client.post(
+        f"/api/feishu/bot/bots/{bot_id}/bindings/group",
+        json={"chat_id": "oc-evals-grp", "expected_revision": entry.revision},
+    )
+    assert bind_res.status_code == 200
+    assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1"]
+    assert env_api.tabs.created[0]["name"] == "Feishu · Evals Group"
+
+    dispatched: list[tuple[str, str, str | None]] = []
+
+    async def fake_dispatch(
+        tab_id: str,
+        _text: str,
+        _turn_id: str,
+        *,
+        admission_guard: Any,
+        visible_text: str,
+        turn_metadata: dict[str, Any],
+        **_kwargs: Any,
+    ) -> str:
+        async with admission_guard():
+            dispatched.append((tab_id, visible_text, turn_metadata["feishu"].get("system_prompt")))
+        return f"ack:{tab_id}:{visible_text}"
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", fake_dispatch)
+
+    async def scenario() -> None:
+        # 1. Alice speaks in the group -> claims auto-tab-1.
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-evals-grp",
+                "alice eval task 1",
+                clock.value,
+                message_id="om-grp-alice-1",
+                chat_id="oc-evals-grp",
+                sender_open_id="ou_alice_1111",
+            ),
+        )
+        assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1"]
+        assert dispatched[-1] == ("auto-tab-1", "alice eval task 1", sp)
+        snap = env_api.pool.snapshot({}).get(bot_id)
+        assert snap is not None and len(snap.bindings) == 1
+        assert snap.bindings[0].member_open_id == "ou_alice_1111"
+
+        # 2. Bob speaks in the same group -> auto-provisions auto-tab-2 (no cooldown wait needed since auto-tab-1 was manual group bind).
+        clock.advance(1.0)
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-evals-grp",
+                "bob eval task 1",
+                clock.value,
+                message_id="om-grp-bob-1",
+                chat_id="oc-evals-grp",
+                sender_open_id="ou_bob_2222",
+            ),
+        )
+        assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1", "auto-tab-2"]
+        assert env_api.tabs.created[1]["name"] == "Feishu · Evals Group · ou…2222"
+        assert dispatched[-1] == ("auto-tab-2", "bob eval task 1", sp)
+
+        # 3. Follow-ups from Alice and Bob in the group stay on their respective tabs.
+        clock.advance(1.0)
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-evals-grp",
+                "alice eval followup",
+                clock.value,
+                message_id="om-grp-alice-2",
+                chat_id="oc-evals-grp",
+                sender_open_id="ou_alice_1111",
+            ),
+        )
+        assert dispatched[-1] == ("auto-tab-1", "alice eval followup", sp)
+
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-evals-grp",
+                "bob eval followup",
+                clock.value,
+                message_id="om-grp-bob-2",
+                chat_id="oc-evals-grp",
+                sender_open_id="ou_bob_2222",
+            ),
+        )
+        assert dispatched[-1] == ("auto-tab-2", "bob eval followup", sp)
+        assert len(env_api.tabs.created) == 2
+
+        # 4. Alice also DMs the same Bot -> after 5s cooldown, gets her own DM tab (auto-tab-3).
+        clock.advance(6.0)
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_dm(
+                "app-evals-grp",
+                "alice private dm",
+                clock.value,
+                message_id="om-dm-alice-1",
+                chat_id="oc-alice-private",
+                sender_open_id="ou_alice_1111",
+            ),
+        )
+        assert [t["id"] for t in env_api.tabs.created] == [
+            "auto-tab-1",
+            "auto-tab-2",
+            "auto-tab-3",
+        ]
+        assert env_api.tabs.created[2]["name"] == "Feishu · DM ou…1111"
+        assert dispatched[-1] == ("auto-tab-3", "alice private dm", sp)
+
+        # 5. Release Bob's group channel by pairing_id; Alice's group channel remains active.
+        snap = env_api.pool.snapshot({}).get(bot_id)
+        assert snap is not None and len(snap.bindings) == 3
+        bob_grp_binding = next(
+            b for b in snap.bindings if b.is_group and b.member_open_id == "ou_bob_2222"
+        )
+        del_res = env_api.client.request(
+            "DELETE",
+            f"/api/feishu/bot/bots/{bot_id}/pairing",
+            json={
+                "expected_revision": snap.revision,
+                "pairing_id": bob_grp_binding.pairing_id,
+            },
+        )
+        assert del_res.status_code == 200
+        assert len(del_res.json()["bots"][0]["bindings"]) == 2
+
+        # Bob speaking again in the group after cooldown gets a fresh auto-tab-4.
+        clock.advance(6.0)
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-evals-grp",
+                "bob new session in group",
+                clock.value,
+                message_id="om-grp-bob-reopen",
+                chat_id="oc-evals-grp",
+                sender_open_id="ou_bob_2222",
+            ),
+        )
+        assert [t["id"] for t in env_api.tabs.created] == [
+            "auto-tab-1",
+            "auto-tab-2",
+            "auto-tab-3",
+            "auto-tab-4",
+        ]
+        assert dispatched[-1] == ("auto-tab-4", "bob new session in group", sp)
+
+    asyncio.run(scenario())

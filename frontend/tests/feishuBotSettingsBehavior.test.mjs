@@ -193,6 +193,67 @@ test('renaming or toggling enabled on a Bot with active channels omits mode from
   assert.equal(state.success, 'Bot details saved.')
 })
 
+test('editing or clearing shared system_prompt submits system_prompt in PATCH even with active channels', async t => {
+  const h = harness(t)
+  const active = activeBinding('tab-1')
+  const initial = pool(1, [bot('a', { mode: 'per_channel', bindings: [active] }), bot('b')])
+  const withPrompt = pool(2, [
+    bot('a', {
+      mode: 'per_channel',
+      system_prompt: 'You are the Evals Bot.',
+      revision: 2,
+      bindings: [active],
+    }),
+    bot('b'),
+  ], 'a')
+  const clearedPrompt = pool(3, [
+    bot('a', {
+      mode: 'per_channel',
+      system_prompt: null,
+      revision: 3,
+      bindings: [active],
+    }),
+    bot('b'),
+  ], 'a')
+  h.store.applyPool(initial)
+  h.setServer(initial)
+  let step = 0
+  h.setTransport(async (_url, init) => {
+    if (init.method === 'PATCH') {
+      step += 1
+      return response(step === 1 ? withPrompt : clearedPrompt)
+    }
+    return response(h.server())
+  })
+  const state = await mountSettings(t, h)
+  state.select(h.store.botById('a'))
+  assert.equal(state.editSystemPrompt, '')
+  state.editSystemPrompt = '  You are the Evals Bot.  '
+  assert.equal(await state.saveMetadata(), true)
+  const patches = h.calls.filter(call => call.init.method === 'PATCH')
+  assert.equal(patches.length, 1)
+  assert.deepEqual(JSON.parse(patches[0].init.body), {
+    name: 'Bot a',
+    enabled: true,
+    system_prompt: 'You are the Evals Bot.',
+    expected_revision: 1,
+  })
+  assert.equal(state.editSystemPrompt, 'You are the Evals Bot.')
+
+  // Clearing the prompt sends system_prompt: null.
+  state.editSystemPrompt = '   '
+  assert.equal(await state.saveMetadata(), true)
+  const patchesAfterClear = h.calls.filter(call => call.init.method === 'PATCH')
+  assert.equal(patchesAfterClear.length, 2)
+  assert.deepEqual(JSON.parse(patchesAfterClear[1].init.body), {
+    name: 'Bot a',
+    enabled: true,
+    system_prompt: null,
+    expected_revision: 2,
+  })
+  assert.equal(state.editSystemPrompt, '')
+})
+
 test('Personal /ai Assistant panel loads status, updates provider/model/reasoning_effort, and imports ~/.lark-cli token', async t => {
   const h = harness(t)
   const aiStatus = (overrides = {}) => ({
