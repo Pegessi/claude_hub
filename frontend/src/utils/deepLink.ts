@@ -53,3 +53,60 @@ export function buildTabShareText(tabId: string): string {
     '(authenticated GET; returns paged JSON — follow next_sequence until has_more=false)',
   ].join('\n')
 }
+
+/**
+ * Build a deep link URL that points at a specific Workspace (and optional Task).
+ */
+export function buildWorkspaceLink(workspaceId: string, taskId?: string | null): string {
+  const base = `${window.location.origin}${window.location.pathname}?workspace=${encodeURIComponent(workspaceId)}`
+  return taskId ? `${base}&task=${encodeURIComponent(taskId)}` : base
+}
+
+/**
+ * Extract a workspace (and optional task) deep link from a URL query string.
+ */
+export function parseWorkspaceDeepLink(
+  search: string,
+): { workspaceId: string; taskId: string | null } | null {
+  const params = new URLSearchParams(search)
+  const workspaceId = params.get('workspace')
+  if (!workspaceId) return null
+  return { workspaceId, taskId: params.get('task') }
+}
+
+/**
+ * Build the share text for a Workspace or Workspace Task: clean clickable deep
+ * link on the first line, followed by CLI/REST instructions for AI agents to
+ * inspect or dispatch work in that Workspace.
+ */
+export function buildWorkspaceShareText(
+  workspace: { id: string; name?: string | null; path?: string | null },
+  task?: { id: string; title?: string | null; status?: string | null } | null,
+): string {
+  const wsId = workspace.id
+  if (task?.id) {
+    const link = buildWorkspaceLink(wsId, task.id)
+    const taskUrl = `${window.location.origin}/api/workspaces/${encodeURIComponent(wsId)}/tasks/${encodeURIComponent(task.id)}`
+    return [
+      link,
+      '',
+      `Claude Hub Workspace Task deep link (${task.title || task.id}).`,
+      'To inspect or update this task from an AI agent:',
+      `  claude-hub task status ${task.id} --workspace-id ${wsId}`,
+      `  GET ${taskUrl}`,
+    ].join('\n')
+  }
+  const link = buildWorkspaceLink(wsId)
+  const boardUrl = `${window.location.origin}/api/workspaces/${encodeURIComponent(wsId)}/board`
+  const header = workspace.name
+    ? `Claude Hub Workspace deep link (${workspace.name}${workspace.path ? ` · ${workspace.path}` : ''}).`
+    : 'Claude Hub Workspace deep link.'
+  return [
+    link,
+    '',
+    header,
+    'To inspect or dispatch tasks in this workspace from an AI agent:',
+    `  claude-hub task context --workspace-id ${wsId}`,
+    `  GET ${boardUrl}`,
+  ].join('\n')
+}

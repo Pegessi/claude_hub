@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import inspect
 import logging
+import math
 import time
 from typing import Any, Callable
 
@@ -121,6 +122,25 @@ def format_group_member_tab_name(
     return f"Feishu · {group_label[:budget]}{suffix}"[:_MAX_TAB_NAME_CHARS]
 
 
+def format_bot_workspace_name(bot_name: str | None, bot_id: str | None = None) -> str:
+    """Format a default Agent Workspace name for a Feishu Bot."""
+
+    label = (bot_name or "").strip() or (bot_id or "").strip() or "Bot"
+    return f"Feishu · {label}"[:_MAX_TAB_NAME_CHARS]
+
+
+def floor_message_created_at_seconds(message_created_at_ms: int) -> float:
+    """Return the largest finite float64 ``sec >= 0.0`` with exact ``sec * 1000 <= ms``."""
+    if message_created_at_ms <= 0:
+        return 0.0
+    sec = message_created_at_ms / 1000.0
+    num, den = sec.as_integer_ratio()
+    while sec > 0.0 and message_created_at_ms * den < num * 1000:
+        sec = math.nextafter(sec, 0.0)
+        num, den = sec.as_integer_ratio()
+    return sec
+
+
 class FeishuAutoChatCreator:
     """Create new Chat tabs and enforce ``per_channel`` provisioning limits."""
 
@@ -128,6 +148,7 @@ class FeishuAutoChatCreator:
         self,
         manager: Any = None,
         *,
+        workspace_manager: Any = None,
         tab_creator: Callable[..., Any] | None = None,
         default_agent_type: AgentType = DEFAULT_CHAT_AGENT_TYPE,
         default_cwd: str | None = DEFAULT_CHAT_CWD,
@@ -137,6 +158,7 @@ class FeishuAutoChatCreator:
         now: Callable[[], float] = time.time,
     ) -> None:
         self._manager = manager
+        self._workspace_manager = workspace_manager
         self._tab_creator = tab_creator
         self.default_agent_type = default_agent_type
         self.default_cwd = default_cwd
@@ -233,16 +255,110 @@ class FeishuAutoChatCreator:
     def reset(self) -> None:
         self._last_auto_create_at.clear()
 
+    def _resolve_workspace_manager(self, workspace_manager: Any = None) -> Any:
+        if workspace_manager is not None:
+            return workspace_manager
+        if self._workspace_manager is not None:
+            return self._workspace_manager
+        if self._manager is not None or self._tab_creator is not None:
+            return None
+        try:
+            from claude_hub.services.workspace_manager import workspace_manager as default_ws_mgr
+
+            return default_ws_mgr
+        except Exception:
+            return None
+
+    def resolve_workspace(
+        self,
+        entry: BotEntry | None,
+        *,
+        preferred_workspace_id: str | None = None,
+        workspace_manager: Any = None,
+        create_if_missing: bool = True,
+    ) -> tuple[str | None, str | None, str | None]:
+        """Resolve (or create on demand) the Workspace for a Feishu Bot channel.
+
+        Returns ``(workspace_id, workspace_name, workspace_path)``.
+        """
+        ws_mgr = self._resolve_workspace_manager(workspace_manager)
+        requested = (preferred_workspace_id or "").strip() or (
+            (entry.workspace_id or "").strip() if entry is not None else ""
+        )
+        if ws_mgr is None:
+            return (requested or None), None, self.default_cwd
+        if requested:
+            get_fn = getattr(ws_mgr, "get_workspace", None)
+            ws = (
+                get_fn(requested)
+                if callable(get_fn)
+                else getattr(ws_mgr, "workspaces", {}).get(requested)
+            )
+            if ws is not None:
+                return (
+                    str(getattr(ws, "id", requested)),
+                    getattr(ws, "name", None),
+                    getattr(ws, "path", None) or self.default_cwd,
+                )
+        if not create_if_missing or entry is None:
+            return None, None, self.default_cwd
+        ws_name = format_bot_workspace_name(entry.name, entry.bot_id)
+        list_fn = getattr(ws_mgr, "list_workspaces", None)
+        existing_list = (
+            list_fn() if callable(list_fn) else list(getattr(ws_mgr, "workspaces", {}).values())
+        )
+        for candidate in existing_list:
+            if getattr(candidate, "name", None) == ws_name:
+                return (
+                    str(getattr(candidate, "id", "")),
+                    getattr(candidate, "name", None),
+                    getattr(candidate, "path", None) or self.default_cwd,
+                )
+        create_fn = getattr(ws_mgr, "create_workspace", None)
+        if not callable(create_fn):
+            return None, None, self.default_cwd
+        try:
+            import os
+            from pathlib import Path
+
+            from claude_hub.models import WorkspaceCreate
+
+            cwd = self.default_cwd or os.getcwd()
+            if not cwd or not os.path.isdir(cwd):
+                cwd = str(Path.home())
+            created = create_fn(WorkspaceCreate(name=ws_name, path=cwd, allow_duplicate=True))
+            return (
+                str(getattr(created, "id", "")) or None,
+                getattr(created, "name", None),
+                getattr(created, "path", None) or cwd,
+            )
+        except Exception as exc:
+            logger.warning("Feishu auto-chat workspace creation failed: %s", type(exc).__name__)
+            return None, None, self.default_cwd
+
     async def create_tab(
         self,
         name: str,
         *,
         manager: Any = None,
         timeout_seconds: float | None = None,
+        cwd: str | None = None,
+        entry: BotEntry | None = None,
+        preferred_workspace_id: str | None = None,
+        workspace_manager: Any = None,
     ) -> str:
         effective_timeout = (
             self.create_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
+        effective_cwd = cwd if cwd is not None else self.default_cwd
+        if cwd is None and (entry is not None or preferred_workspace_id is not None):
+            _ws_id, _ws_name, resolved_cwd = self.resolve_workspace(
+                entry,
+                preferred_workspace_id=preferred_workspace_id,
+                workspace_manager=workspace_manager,
+            )
+            if resolved_cwd is not None:
+                effective_cwd = resolved_cwd
         try:
             if self._tab_creator is not None:
                 result = self._tab_creator(name)
@@ -254,7 +370,7 @@ class FeishuAutoChatCreator:
                     name=name,
                     session_kind=SessionKind.CHAT,
                     agent_type=self.default_agent_type,
-                    cwd=self.default_cwd,
+                    cwd=effective_cwd,
                 )
                 if inspect.isawaitable(result):
                     result = await asyncio.wait_for(result, timeout=effective_timeout)

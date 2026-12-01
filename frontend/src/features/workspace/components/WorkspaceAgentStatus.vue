@@ -118,6 +118,16 @@
           v-if="agent.role !== 'dispatcher'"
           class="agent-status-actions"
         >
+          <button
+            v-if="agent.tab_id"
+            type="button"
+            class="agent-status-copy-link"
+            data-testid="workspace-session-copy-link"
+            title="Copy session deep link for reference or agent dispatch"
+            @click.stop="copySessionLink(agent)"
+          >
+            {{ copiedSessionId === agent.id ? 'Copied' : 'Copy Link' }}
+          </button>
           <LoadingButton
             v-if="canSwitchAgentEnv(agent)"
             type="button"
@@ -214,14 +224,37 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onUnmounted, ref } from 'vue'
 import LoadingButton from '@/components/LoadingButton.vue'
 import AgentAvatar from '@/components/AgentAvatar.vue'
+import { writeClipboard } from '@/utils/clipboard'
+import { buildTabShareText } from '@/utils/deepLink'
+import type { ManagedSession } from '@/types'
 import {
   useWorkspaceRuntimeContext,
   useWorkspaceEditorContext,
   useWorkspaceAgentManagerContext,
 } from '../context'
+
+const copiedSessionId = ref<string | null>(null)
+let copiedSessionTimer: ReturnType<typeof setTimeout> | null = null
+onUnmounted(() => {
+  if (copiedSessionTimer !== null) clearTimeout(copiedSessionTimer)
+})
+
+async function copySessionLink(agent: ManagedSession) {
+  if (!agent.tab_id) return
+  try {
+    await writeClipboard(buildTabShareText(agent.tab_id))
+    copiedSessionId.value = agent.id
+    if (copiedSessionTimer !== null) clearTimeout(copiedSessionTimer)
+    copiedSessionTimer = setTimeout(() => {
+      copiedSessionId.value = null
+    }, 1800)
+  } catch {
+    // Ignore clipboard rejection.
+  }
+}
 const {
   activeWorkspaceId,
   workspaceSubagentView,
@@ -692,6 +725,7 @@ const showSubagents = computed(() =>
   padding: 0 9px;
 }
 
+.agent-status-copy-link,
 .agent-status-switch-env {
   height: 26px;
   border: 1px solid var(--ch-color-border);

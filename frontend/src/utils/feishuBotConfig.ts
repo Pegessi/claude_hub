@@ -84,6 +84,7 @@ export interface FeishuBotSummary {
   updated_at: string | null
   mode?: FeishuBotMode
   system_prompt?: string | null
+  workspace_id?: string | null
   binding: FeishuActiveBinding | null
   bindings?: FeishuActiveBinding[]
   my_claims: FeishuPairingClaim[]
@@ -128,6 +129,7 @@ export interface FeishuBotPatchInput {
   enabled?: boolean
   mode?: FeishuBotMode
   system_prompt?: string | null
+  workspace_id?: string | null
   expected_revision: number
 }
 export interface FeishuPairStartInput {

@@ -30,6 +30,15 @@ When building an evaluation-launching Feishu Bot in `per_channel` mode:
     `bind_group_member` under the Bot's channel cap and cooldown guards.
   - `FeishuBindingPanel.vue` displays abbreviated member open IDs on claimed
     group channel rows (`Group · <name> · ou…xxxx`) with per-row release.
+  - Added optional `workspace_id` on `BotEntry` / `FeishuBotSummary` /
+    `PATCH /api/feishu/bot/bots/{bot_id}` and `FeishuAutoChatCreator.resolve_workspace`
+    so `per_channel` auto-provisioned tabs run inside the Bot's configured
+    Workspace (or auto-create and persist a dedicated `Feishu · <bot.name>`
+    Workspace when unspecified).
+  - Added `Copy Link` actions across the Agent Workspace UI
+    (`WorkspaceHeader.vue`, `WorkspaceAgentStatus.vue`, `WorkspaceTriagePro.vue`,
+    and `TaskDetailActions.vue`) using `buildWorkspaceShareText` and
+    `buildTabShareText`.
 
 ## Verification
 

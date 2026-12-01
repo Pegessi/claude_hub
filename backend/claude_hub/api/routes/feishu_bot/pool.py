@@ -101,6 +101,7 @@ class FeishuBotSummary(BaseModel):
     source: str
     mode: str = BOT_MODE_SINGLE
     system_prompt: str | None = None
+    workspace_id: str | None = None
     enabled: bool
     credentials_editable: bool
     deletable: bool
@@ -232,6 +233,7 @@ def summary(
         source=entry.source,
         mode=entry.mode,
         system_prompt=entry.system_prompt,
+        workspace_id=entry.workspace_id,
         enabled=entry.enabled,
         credentials_editable=entry.credentials_editable,
         deletable=entry.deletable,
@@ -322,6 +324,16 @@ def parse_system_prompt(value: dict[str, Any], key: str) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or len(raw) > _MAX_SYSTEM_PROMPT_CHARS:
+        raise HTTPException(status_code=400, detail="invalid_bot_request")
+    stripped = raw.strip()
+    return stripped or None
+
+
+def parse_workspace_id(value: dict[str, Any], key: str) -> str | None:
+    raw = value.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw.strip()) > _MAX_ID_CHARS:
         raise HTTPException(status_code=400, detail="invalid_bot_request")
     stripped = raw.strip()
     return stripped or None
@@ -675,11 +687,13 @@ def register_pool_routes(
                 ):
                     raise HTTPException(status_code=409, detail="chat_already_bound")
                 auto_chat = bindings.auto_chat()
+                resolved_ws_id, _ws_name, resolved_cwd = auto_chat.resolve_workspace(gated_entry)
                 try:
                     created_tab_id = await asyncio.wait_for(
                         auto_chat.create_tab(
                             format_group_tab_name(chat_name, chat_id),
                             manager=bindings.ttyd_manager(),
+                            cwd=resolved_cwd,
                         ),
                         timeout=AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
                     )
@@ -696,6 +710,7 @@ def register_pool_routes(
                             chat_id=chat_id,
                             chat_name=chat_name,
                             expected_revision=expected_revision,
+                            default_workspace_id=resolved_ws_id,
                         )
                     )
                 except Exception as exc:
@@ -722,7 +737,8 @@ def register_pool_routes(
     ) -> FeishuBotPoolResponse:
         value = await read_json(request, max_bytes=PATCH_BOT_BODY_BYTES)
         if (
-            not set(value) <= {"name", "enabled", "mode", "system_prompt", "expected_revision"}
+            not set(value)
+            <= {"name", "enabled", "mode", "system_prompt", "workspace_id", "expected_revision"}
             or "expected_revision" not in value
         ):
             raise HTTPException(status_code=400, detail="invalid_bot_request")
@@ -735,6 +751,9 @@ def register_pool_routes(
         system_prompt = (
             parse_system_prompt(value, "system_prompt") if "system_prompt" in value else _UNSET
         )
+        workspace_id = (
+            parse_workspace_id(value, "workspace_id") if "workspace_id" in value else _UNSET
+        )
         if get_pool_snapshot(bindings).get(bot_id) is None:
             raise HTTPException(status_code=404, detail="bot_not_found")
         async with bindings.gate(bot_id):
@@ -746,6 +765,7 @@ def register_pool_routes(
                     enabled=enabled,
                     mode=mode,
                     system_prompt=system_prompt,
+                    workspace_id=workspace_id,
                 )
             )
         await reconcile_ws(bindings)

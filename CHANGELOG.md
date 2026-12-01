@@ -20,7 +20,14 @@
   and `format_group_member_tab_name`) so the first speaker in a bound group
   claims the group's initial Chat tab and subsequent distinct group members
   automatically provision isolated Chat tabs (`Feishu · <group> · ou…xxxx`)
-  alongside private DM channels on the same Bot.
+  alongside private DM channels on the same Bot, resolving or auto-creating
+  a corresponding Workspace (`workspace_id` on `BotEntry`, defaulting to
+  `Feishu · <bot.name>`).
+- Add `Copy Link` buttons (`buildWorkspaceShareText` / `buildTabShareText`)
+  to `WorkspaceHeader.vue`, `WorkspaceAgentStatus.vue`, `WorkspaceTriagePro.vue`,
+  and `TaskDetailActions.vue` (with `?workspace=<id>` deep-link routing in
+  `App.vue`) for referencing and dispatching Workspace/Task/Session contexts
+  to other agents.
 
 ### fix(agent_stream,chat): enable lossless MASO in-turn steering during subagent execution and sync cross-turn subagent lifecycles
 

@@ -235,6 +235,18 @@ def bot_system_prompt(value: Mapping[str, Any]) -> str | None:
     return stripped or None
 
 
+def bot_workspace_id(value: Mapping[str, Any]) -> str | None:
+    """Read an optional Bot-level default Workspace ID."""
+
+    raw = value.get("workspace_id")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or len(raw.strip()) > _MAX_ID_CHARS:
+        raise _state_error("bot.workspace_id")
+    stripped = raw.strip()
+    return stripped or None
+
+
 def bot_transport_revision(value: Mapping[str, Any]) -> int:
     """Read a persisted Bot's credential/callback/generation watermark.
 
@@ -302,6 +314,7 @@ class BotEntry:
     bindings: tuple[BotBinding, ...] = ()
     mode: str = BOT_MODE_SINGLE
     system_prompt: str | None = None
+    workspace_id: str | None = None
     callback_enabled: bool = False
     verification_token: str | None = field(default=None, repr=False)
     encrypt_key: str | None = field(default=None, repr=False)
@@ -342,6 +355,7 @@ class EffectiveBot:
     feishu_avatar_url: str | None
     feishu_open_id: str | None
     system_prompt: str | None = None
+    workspace_id: str | None = None
     callback_enabled: bool = False
     verification_token: str | None = field(default=None, repr=False)
     encrypt_key: str | None = field(default=None, repr=False)

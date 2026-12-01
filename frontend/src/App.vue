@@ -206,7 +206,7 @@ import LoginView from '@/views/LoginView.vue'
 import { useAppStore } from '@/stores/appStore'
 import { useTerminalStore } from '@/stores/terminalStore'
 import { useAuthStore } from '@/stores/authStore'
-import { parseTabDeepLink, stripTabDeepLink } from '@/utils/deepLink'
+import { parseTabDeepLink, parseWorkspaceDeepLink, stripTabDeepLink } from '@/utils/deepLink'
 import { hasActiveAttachmentPreview, isAttachmentNavigation } from '@/utils/attachmentHistory'
 import { isMobileOrCoarseViewport, MODAL_SURFACE_SELECTOR, syncModalViewportScroll } from '@/utils/mobileInputFocus'
 import { useViewport } from '@/composables/useViewport'
@@ -502,6 +502,16 @@ function cleanupMobileViewportSync() {
 // active (just load it), the tab is archived (restore then load), or the id is
 // unknown (toast + clean the URL). Runs on mount and on browser back/forward.
 async function handleDeepLink() {
+  const wsLink = parseWorkspaceDeepLink(window.location.search)
+  if (wsLink) {
+    try {
+      localStorage.setItem('claude_hub_active_workspace_id', wsLink.workspaceId)
+    } catch {
+      // Ignore storage access errors.
+    }
+    appStore.setMode('workspace')
+    return
+  }
   const tabId = parseTabDeepLink(window.location.search)
   if (!tabId) return
 

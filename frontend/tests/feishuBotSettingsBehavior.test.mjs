@@ -252,6 +252,33 @@ test('editing or clearing shared system_prompt submits system_prompt in PATCH ev
     expected_revision: 2,
   })
   assert.equal(state.editSystemPrompt, '')
+
+  // Updating workspace_id sends workspace_id in PATCH and updates editWorkspaceId.
+  const wsSaved = pool(
+    4,
+    [
+      bot('a', {
+        mode: 'per_channel',
+        system_prompt: null,
+        workspace_id: 'ws-evals-1',
+        revision: 4,
+      }),
+      bot('b'),
+    ],
+    'a',
+  )
+  h.setTransport(async (_url, init) =>
+    init.method === 'PATCH' ? response(wsSaved) : response(h.server()),
+  )
+  const wsInput = findByTestId(state.$root, 'feishu-bot-workspace')
+  assert.ok(wsInput)
+  state.editWorkspaceId = '  ws-evals-1  '
+  assert.equal(await state.saveMetadata(), true)
+  const wsPatch = JSON.parse(
+    h.calls.filter(call => call.init.method === 'PATCH').at(-1).init.body,
+  )
+  assert.equal(wsPatch.workspace_id, 'ws-evals-1')
+  assert.equal(state.editWorkspaceId, 'ws-evals-1')
 })
 
 test('Personal /ai Assistant panel loads status, updates provider/model/reasoning_effort, and imports ~/.lark-cli token', async t => {

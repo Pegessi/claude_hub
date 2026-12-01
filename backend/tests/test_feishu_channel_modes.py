@@ -3102,3 +3102,179 @@ def test_per_channel_group_concurrent_first_speakers_and_pre_binding_or_unauthor
         assert snap_after is not None and snap_after.bindings == ()
 
     asyncio.run(scenario())
+
+
+def test_per_channel_non_dyadic_millisecond_timestamps_and_workspace_auto_provisioning(
+    env_api, clock: Clock, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression coverage for Round 2 P1 (IEEE-754 float64 upward rounding on
+    event.message_created_at_ms / 1000.0) and Bot-level Workspace provisioning:
+    1. A non-dyadic millisecond timestamp like 1764500002002 (where 1764500002002 / 1000.0
+       rounds up in float64) with now=1764500002.102 must NOT be rejected by
+       feishu_message_time_status as message_before_binding when auto-provisioning
+       either a per_channel group member tab or a per_channel DM tab.
+    2. When a Bot has no workspace_id configured, auto-provisioning creates a
+       dedicated Workspace ('Feishu · <bot.name>'), persists its id on the Bot,
+       and sets new Chat tabs' cwd to that Workspace's path; when workspace_id
+       is configured via PATCH, auto-provisioning uses that Workspace's path."""
+
+    non_dyadic_ms = 1_764_500_002_002
+    assert (non_dyadic_ms / 1000.0).as_integer_ratio()[0] * 1000 > (
+        non_dyadic_ms / 1000.0
+    ).as_integer_ratio()[1] * non_dyadic_ms
+    floored = bot_api._floor_message_created_at_seconds(non_dyadic_ms)
+    num, den = floored.as_integer_ratio()
+    assert non_dyadic_ms * den >= num * 1000
+
+    # Set up a fake workspace manager on auto_chat to verify workspace auto-creation & selection.
+    ws_default_dir = str(tmp_path / "default_ws")
+    ws_custom_dir = str(tmp_path / "custom_ws")
+    (tmp_path / "default_ws").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "custom_ws").mkdir(parents=True, exist_ok=True)
+
+    class FakeWorkspaceManager:
+        def __init__(self) -> None:
+            self.workspaces: dict[str, Any] = {
+                "ws-custom": SimpleNamespace(
+                    id="ws-custom", name="Custom Eval WS", path=ws_custom_dir
+                )
+            }
+            self.created: list[Any] = []
+
+        def get_workspace(self, ws_id: str) -> Any:
+            return self.workspaces.get(ws_id)
+
+        def list_workspaces(self) -> list[Any]:
+            return list(self.workspaces.values())
+
+        def create_workspace(self, payload: Any) -> Any:
+            ws = SimpleNamespace(
+                id=f"ws-auto-{len(self.created) + 1}",
+                name=payload.name,
+                path=ws_default_dir,
+            )
+            self.created.append(ws)
+            self.workspaces[ws.id] = ws
+            return ws
+
+    fake_ws_mgr = FakeWorkspaceManager()
+    env_api.auto_chat._workspace_manager = fake_ws_mgr
+    env_api.auto_chat.default_cwd = ws_default_dir
+
+    clock.value = 1_764_500_000.0
+    env_api.wire.chats["oc-nd-grp"] = {
+        "chat_id": "oc-nd-grp",
+        "name": "ND Group",
+        "chat_mode": "topic",
+        "chat_type": "public",
+    }
+    bot_id = env_api.pool.create_bot(
+        name="WorkspaceBot",
+        config=_config("app-ws-bot"),
+        feishu_name="WS Bot",
+        feishu_open_id="ou-current-bot",
+        environ={},
+    )
+    env_api.pool.update_bot(
+        bot_id,
+        expected_revision=0,
+        mode=BOT_MODE_PER_CHANNEL,
+        environ={},
+    )
+
+    # Binding the group with workspace_id=None auto-creates 'Feishu · WorkspaceBot'
+    # and sets auto-tab-1's cwd to ws_default_dir, while persisting workspace_id on the Bot.
+    entry = env_api.pool.snapshot({}).get(bot_id)
+    assert entry is not None and entry.workspace_id is None
+    bind_res = env_api.client.post(
+        f"/api/feishu/bot/bots/{bot_id}/bindings/group",
+        json={"chat_id": "oc-nd-grp", "expected_revision": entry.revision},
+    )
+    assert bind_res.status_code == 200
+    assert len(fake_ws_mgr.created) == 1
+    assert fake_ws_mgr.created[0].name == "Feishu · WorkspaceBot"
+    assert env_api.tabs.created[0]["cwd"] == ws_default_dir
+    assert bind_res.json()["bots"][0]["workspace_id"] == "ws-auto-1"
+
+    dispatched: list[tuple[str, str]] = []
+
+    async def fake_dispatch(
+        tab_id: str,
+        _text: str,
+        _turn_id: str,
+        *,
+        admission_guard: Any,
+        visible_text: str,
+        **_kwargs: Any,
+    ) -> str:
+        async with admission_guard():
+            dispatched.append((tab_id, visible_text))
+        return f"ack:{tab_id}:{visible_text}"
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", fake_dispatch)
+
+    async def scenario() -> None:
+        # 1. First member Alice claims auto-tab-1 at t=1764500001.0.
+        clock.value = 1_764_500_001.0
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-ws-bot",
+                "alice msg",
+                clock.value,
+                message_id="om-nd-alice",
+                chat_id="oc-nd-grp",
+                sender_open_id="ou_nd_alice",
+            ),
+        )
+        assert dispatched == [("auto-tab-1", "alice msg")]
+
+        # 2. Switch Bot workspace_id to 'ws-custom' via PATCH.
+        eff_now = env_api.pool.effective(bot_id, {})
+        patch_res = env_api.client.patch(
+            f"/api/feishu/bot/bots/{bot_id}",
+            json={"workspace_id": "ws-custom", "expected_revision": eff_now.revision},
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["bots"][0]["workspace_id"] == "ws-custom"
+
+        # 3. Second member Bob sends a message with non-dyadic create_time='1764500002002'
+        # arriving at now=1764500002.102 -> must NOT be rejected as message_before_binding,
+        # and auto-tab-2 uses ws_custom_dir!
+        clock.value = 1_764_500_002.102
+        bob_event = _sdk_group_mention(
+            "app-ws-bot",
+            "bob non-dyadic msg",
+            clock.value,
+            message_id="om-nd-bob",
+            chat_id="oc-nd-grp",
+            sender_open_id="ou_nd_bob",
+        )
+        bob_event.event.message.create_time = str(non_dyadic_ms)
+        await bot_api._handle_sdk_event(bot_id, bob_event)
+        assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1", "auto-tab-2"]
+        assert env_api.tabs.created[1]["cwd"] == ws_custom_dir
+        assert dispatched[-1] == ("auto-tab-2", "bob non-dyadic msg")
+
+        # 4. Private DM sender Carol with non-dyadic create_time='1764500008002'
+        # arriving at now=1764500008.102 -> also succeeds and uses ws_custom_dir!
+        clock.value = 1_764_500_008.102
+        dm_event = _sdk_dm(
+            "app-ws-bot",
+            "carol non-dyadic dm",
+            clock.value,
+            message_id="om-nd-carol",
+            chat_id="oc-nd-carol",
+            sender_open_id="ou_nd_carol",
+        )
+        dm_event.event.message.create_time = "1764500008002"
+        await bot_api._handle_sdk_event(bot_id, dm_event)
+        assert [t["id"] for t in env_api.tabs.created] == [
+            "auto-tab-1",
+            "auto-tab-2",
+            "auto-tab-3",
+        ]
+        assert env_api.tabs.created[2]["cwd"] == ws_custom_dir
+        assert dispatched[-1] == ("auto-tab-3", "carol non-dyadic dm")
+
+    asyncio.run(scenario())

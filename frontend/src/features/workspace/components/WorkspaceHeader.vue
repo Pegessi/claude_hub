@@ -61,6 +61,15 @@
       </button>
       <button
         type="button"
+        class="tool-button workspace-desktop-action"
+        data-testid="workspace-copy-link"
+        :disabled="!activeWorkspaceId"
+        @click="handleCopyWorkspaceLink"
+      >
+        {{ workspaceLinkCopied ? 'Link copied' : 'Copy Link' }}
+      </button>
+      <button
+        type="button"
         class="tool-button workspace-desktop-action workspace-layout-toggle"
         @click="toggleWorkspaceLayoutMode"
       >
@@ -131,6 +140,14 @@
           >
             Lessons
           </button>
+          <button
+            type="button"
+            class="workspace-mobile-menu-item"
+            :disabled="!activeWorkspaceId"
+            @click="handleCopyWorkspaceLink(); closeWorkspaceMobileMenu()"
+          >
+            {{ workspaceLinkCopied ? 'Link copied' : 'Copy Link' }}
+          </button>
           <LoadingButton
             type="button"
             class="workspace-mobile-menu-item"
@@ -156,9 +173,12 @@
 </template>
 
 <script setup lang="ts">
+import { onUnmounted, ref } from 'vue'
 import LoadingButton from '@/components/LoadingButton.vue'
 import AppExtensionActions from '@/components/AppExtensionActions.vue'
 import ThemeChromeIcon from '@/features/app-shell/components/ThemeChromeIcon.vue'
+import { writeClipboard } from '@/utils/clipboard'
+import { buildWorkspaceShareText } from '@/utils/deepLink'
 import WorkspacePicker from './WorkspacePicker.vue'
 import {
   useWorkspaceRuntimeContext,
@@ -197,6 +217,31 @@ const {
   openAppearanceFromMenu,
   workspaceMobileMenuRef,
 } = useWorkspaceNavigationContext()
+
+const workspaceLinkCopied = ref(false)
+let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+onUnmounted(() => {
+  if (copyTimer !== null) clearTimeout(copyTimer)
+})
+
+async function handleCopyWorkspaceLink() {
+  const wsId = activeWorkspaceId.value
+  if (!wsId) return
+  const ws = activeWorkspace.value
+  try {
+    await writeClipboard(
+      buildWorkspaceShareText({ id: wsId, name: ws?.name, path: ws?.path }),
+    )
+    workspaceLinkCopied.value = true
+    if (copyTimer !== null) clearTimeout(copyTimer)
+    copyTimer = setTimeout(() => {
+      workspaceLinkCopied.value = false
+    }, 1800)
+  } catch {
+    // Ignore clipboard rejection.
+  }
+}
 
 // The picker reports intent only; mirror the former native <select> by
 // updating the single selectedWorkspaceId owner before switching boards.

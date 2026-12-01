@@ -43,6 +43,9 @@ from claude_hub.services.feishu_auto_chat import (
     FeishuAutoChatCreator,
     FeishuAutoChatError,
 )
+from claude_hub.services.feishu_auto_chat import (
+    floor_message_created_at_seconds as _floor_message_created_at_seconds,
+)
 from claude_hub.services.feishu_bot import (
     FeishuBotClient,
     FeishuBotConfig,
@@ -881,9 +884,6 @@ async def _handle_pairing_code(
                 sender_open_id=event.sender_open_id,
                 chat_id=event.chat_id,
             )
-            # Consuming the code advances this Bot's revision, so the pre-claim
-            # snapshot is now deliberately stale. Re-read it instead of
-            # weakening the staleness check that protects every other reply.
             refreshed = _pool.effective(bot_id)
     except FeishuBindingCodeError as exc:
         reason = str(exc) if str(exc) in _PAIRING_FAILURE_TEXT else "unknown"
@@ -904,15 +904,7 @@ async def _handle_pairing_code(
 
 
 def _route_binding(bot_id: str, event: FeishuMessageEvent) -> BotBinding | None:
-    """Which binding owns this inbound message.
-
-    In ``single`` mode, a group binding is shared by the whole group and an
-    unbound group mention from a paired sender falls back to their private Chat.
-    In ``per_channel`` mode, each group member gets their own isolated channel
-    inside a bound group (the first speaker claims the group's initial tab, and
-    subsequent distinct speakers auto-provision dedicated tabs) and never falls
-    back from an unbound group to a private DM.
-    """
+    """Resolve the binding for ``event`` (``single`` vs ``per_channel`` group/DM)."""
 
     if event.chat_type == "p2p":
         return _pool.routed_binding(
@@ -985,11 +977,15 @@ async def _provision_per_channel_group_binding(
             tab_name = _auto_chat.group_member_tab_name(
                 anchor.chat_name, event.chat_id, event.sender_open_id
             )
+            _resolved_ws_id, _ws_name, resolved_cwd = _auto_chat.resolve_workspace(
+                entry, preferred_workspace_id=anchor.workspace_id
+            )
             tab_id = await asyncio.wait_for(
                 _auto_chat.create_tab(
                     tab_name,
                     manager=ttyd_manager,
                     timeout_seconds=_AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
+                    cwd=resolved_cwd,
                 ),
                 timeout=_AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
             )
@@ -1007,7 +1003,7 @@ async def _provision_per_channel_group_binding(
             workspace_id = _validate_bind_target(tab_id, None)
             activated_at = max(
                 anchor.created_at,
-                min(now_val, max(0.0, event.message_created_at_ms / 1000.0)),
+                min(now_val, _floor_message_created_at_seconds(event.message_created_at_ms)),
             )
             binding = _pool.bind_group_member(
                 bot_id,
@@ -1018,6 +1014,7 @@ async def _provision_per_channel_group_binding(
                 chat_name=anchor.chat_name,
                 sender_open_id=event.sender_open_id,
                 created_at=activated_at,
+                default_workspace_id=_resolved_ws_id,
             )
             _auto_chat.record_auto_create(bot_id, now=now_val, pool_key=id(_pool))
             refreshed = _pool.effective(bot_id)
@@ -1069,11 +1066,13 @@ async def _provision_per_channel_binding(
         try:
             _auto_chat.check_dm_limits(entry, event.sender_open_id, now=now_val, pool_key=id(_pool))
             tab_name = _auto_chat.dm_tab_name(event.sender_open_id)
+            _resolved_ws_id, _ws_name, resolved_cwd = _auto_chat.resolve_workspace(entry)
             tab_id = await asyncio.wait_for(
                 _auto_chat.create_tab(
                     tab_name,
                     manager=ttyd_manager,
                     timeout_seconds=_AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
+                    cwd=resolved_cwd,
                 ),
                 timeout=_AUTO_CHAT_CREATE_TIMEOUT_SECONDS,
             )
@@ -1092,7 +1091,9 @@ async def _provision_per_channel_binding(
             # Anchor created_at to the triggering message timestamp when earlier
             # than now_val so feishu_message_time_status admits the message that
             # opened this session (note: BotEntry.bindings sorts by created_at).
-            activated_at = min(now_val, max(0.0, event.message_created_at_ms / 1000.0))
+            activated_at = min(
+                now_val, _floor_message_created_at_seconds(event.message_created_at_ms)
+            )
             binding = _pool.bind_p2p(
                 bot_id,
                 owner=OwnerIdentity(open_id="local", email="", kind=OWNER_KIND_LOCAL),
@@ -1101,6 +1102,7 @@ async def _provision_per_channel_binding(
                 sender_open_id=event.sender_open_id,
                 chat_id=event.chat_id,
                 created_at=activated_at,
+                default_workspace_id=_resolved_ws_id,
             )
             _auto_chat.record_auto_create(bot_id, now=now_val, pool_key=id(_pool))
             refreshed = _pool.effective(bot_id)

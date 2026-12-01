@@ -11,7 +11,15 @@ const source = readFileSync(
 const { outputText } = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2020 },
 })
-const { buildTabLink, buildTabShareText, parseTabDeepLink, stripTabDeepLink } = await import(
+const {
+  buildTabLink,
+  buildTabShareText,
+  buildWorkspaceLink,
+  buildWorkspaceShareText,
+  parseTabDeepLink,
+  parseWorkspaceDeepLink,
+  stripTabDeepLink,
+} = await import(
   `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 )
 
@@ -92,4 +100,49 @@ test('stripTabDeepLink removes only the tab query param while preserving other p
     stripTabDeepLink({ pathname: '/', search: '?foo=1', hash: '#keep' }),
     '/?foo=1#keep',
   )
+})
+
+test('buildWorkspaceLink and parseWorkspaceDeepLink round-trip workspace and task ids', () => {
+  globalThis.window = {
+    location: { origin: 'http://localhost:8173', pathname: '/' },
+  }
+  assert.equal(buildWorkspaceLink('ws-1'), 'http://localhost:8173/?workspace=ws-1')
+  assert.equal(
+    buildWorkspaceLink('ws-1', 'task-42'),
+    'http://localhost:8173/?workspace=ws-1&task=task-42',
+  )
+  assert.deepEqual(parseWorkspaceDeepLink('?workspace=ws-1'), {
+    workspaceId: 'ws-1',
+    taskId: null,
+  })
+  assert.deepEqual(parseWorkspaceDeepLink('?workspace=ws-1&task=task-42'), {
+    workspaceId: 'ws-1',
+    taskId: 'task-42',
+  })
+  assert.equal(parseWorkspaceDeepLink('?tab=abc'), null)
+})
+
+test('buildWorkspaceShareText includes deep link and agent CLI/API instructions', () => {
+  globalThis.window = {
+    location: { origin: 'http://localhost:8173', pathname: '/' },
+  }
+  const wsShare = buildWorkspaceShareText({
+    id: 'ws-evals',
+    name: 'Feishu · EvalsBot',
+    path: '/home/tiger/evo_workspace',
+  })
+  assert.equal(wsShare.split('\n')[0], 'http://localhost:8173/?workspace=ws-evals')
+  assert.match(wsShare, /claude-hub task context --workspace-id ws-evals/)
+  assert.match(wsShare, /\/api\/workspaces\/ws-evals\/board/)
+
+  const taskShare = buildWorkspaceShareText(
+    { id: 'ws-evals', name: 'Feishu · EvalsBot' },
+    { id: 'task-99', title: 'Run m13 evals' },
+  )
+  assert.equal(
+    taskShare.split('\n')[0],
+    'http://localhost:8173/?workspace=ws-evals&task=task-99',
+  )
+  assert.match(taskShare, /claude-hub task status task-99 --workspace-id ws-evals/)
+  assert.match(taskShare, /\/api\/workspaces\/ws-evals\/tasks\/task-99/)
 })

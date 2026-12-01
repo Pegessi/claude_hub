@@ -32,6 +32,14 @@
           Start
         </LoadingButton>
         <button
+          type="button"
+          class="tool-button"
+          data-testid="classic-task-copy-link"
+          @click="handleCopyTaskLink"
+        >
+          {{ taskLinkCopied ? 'Link copied' : 'Copy Link' }}
+        </button>
+        <button
           v-if="canEditTask(selectedTask)"
           type="button"
           class="tool-button"
@@ -143,14 +151,17 @@
 </template>
 
 <script setup lang="ts">
+import { onUnmounted, ref } from 'vue'
 import LoadingButton from '@/components/LoadingButton.vue'
+import { writeClipboard } from '@/utils/clipboard'
+import { buildWorkspaceShareText } from '@/utils/deepLink'
 import {
   handleAttachmentPaste,
   formatAttachmentSize,
   removeDraftAttachment,
 } from '@/utils/draftAttachments'
 import type { WorkspaceTask } from '@/types'
-defineProps<{ selectedTask: WorkspaceTask }>()
+const props = defineProps<{ selectedTask: WorkspaceTask }>()
 import {
   useWorkspaceTaskPresentationContext,
   useWorkspaceTaskActionsContext,
@@ -183,7 +194,35 @@ const {
   taskActionKey,
   sessionActionKey,
   openSession,
+  activeWorkspace,
 } = useWorkspaceRuntimeContext()
+
+const taskLinkCopied = ref(false)
+let copyTaskTimer: ReturnType<typeof setTimeout> | null = null
+onUnmounted(() => {
+  if (copyTaskTimer !== null) clearTimeout(copyTaskTimer)
+})
+
+async function handleCopyTaskLink() {
+  const task = props.selectedTask
+  if (!task) return
+  try {
+    const ws = activeWorkspace?.value
+    await writeClipboard(
+      buildWorkspaceShareText(
+        { id: task.workspace_id, name: ws?.name, path: ws?.path },
+        task,
+      ),
+    )
+    taskLinkCopied.value = true
+    if (copyTaskTimer !== null) clearTimeout(copyTaskTimer)
+    copyTaskTimer = setTimeout(() => {
+      taskLinkCopied.value = false
+    }, 1800)
+  } catch {
+    // Ignore clipboard rejection.
+  }
+}
 </script>
 
 <style scoped src="../styles/shared-controls.css"></style>

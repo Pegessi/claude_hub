@@ -597,6 +597,17 @@
             </p>
           </div>
           <label class="field">
+            <span class="field-label">Workspace ID (optional)</span>
+            <input
+              v-model="editWorkspaceId"
+              class="ch-input"
+              maxlength="128"
+              :disabled="busy"
+              placeholder="Leave blank to auto-create/reuse a dedicated Workspace for this Bot…"
+              data-testid="feishu-bot-workspace"
+            >
+          </label>
+          <label class="field">
             <span class="field-label">Shared system prompt (optional)</span>
             <textarea
               v-model="editSystemPrompt"
@@ -854,6 +865,7 @@ const busy = ref(false), error = ref<string | null>(null), success = ref<string 
 const confirmDelete = ref(false), editName = ref(''), editEnabled = ref(true)
 const editMode = ref<FeishuBotMode>('single')
 const editSystemPrompt = ref('')
+const editWorkspaceId = ref('')
 const appSecret = ref('')
 const create = reactive({ name: '', app_id: '', app_secret: '' })
 const aiCommandActive = ref(false)
@@ -1067,6 +1079,7 @@ function fillSelection(bot: FeishuBotSummary | null, clear = true) {
   editEnabled.value = bot?.enabled ?? true
   editMode.value = botMode(bot)
   editSystemPrompt.value = bot?.system_prompt ?? ''
+  editWorkspaceId.value = bot?.workspace_id ?? ''
   confirmDelete.value = false
   if (clear) clearSecrets()
 }
@@ -1455,11 +1468,15 @@ async function saveMetadata() {
   const nextPrompt = editSystemPrompt.value.trim()
   const currentPrompt = (selected.value?.system_prompt ?? '').trim()
   const promptChanged = nextPrompt !== currentPrompt
+  const nextWorkspaceId = editWorkspaceId.value.trim()
+  const currentWorkspaceId = (selected.value?.workspace_id ?? '').trim()
+  const workspaceChanged = nextWorkspaceId !== currentWorkspaceId
   const input = {
     name: editName.value.trim(),
     enabled: editEnabled.value,
     ...(switchingMode ? { mode: editMode.value } : {}),
     ...(promptChanged ? { system_prompt: nextPrompt || null } : {}),
+    ...(workspaceChanged ? { workspace_id: nextWorkspaceId || null } : {}),
     expected_revision: revision,
   }
   return mutate(() => updateFeishuBot(botId, input), 'Bot details saved.', () => undefined, { switchingMode })

@@ -226,6 +226,14 @@
               <button
                 type="button"
                 class="tp-ghost-btn tp-mono"
+                data-testid="workspace-task-copy-link"
+                @click="copyTaskLink(activeItem)"
+              >
+                {{ copiedKey === `link:${activeItem.id}` ? 'Link copied' : 'Copy Link' }}
+              </button>
+              <button
+                type="button"
+                class="tp-ghost-btn tp-mono"
                 :disabled="briefCopying"
                 @click="copyAiTaskBrief(activeItem)"
               >
@@ -978,6 +986,7 @@ import type {
 } from '@/types'
 import { createComposerDraftId } from '@/utils/chatComposerInteraction'
 import { writeClipboard } from '@/utils/clipboard'
+import { buildWorkspaceShareText } from '@/utils/deepLink'
 import {
   formatAttachmentSize,
   handleAttachmentPaste,
@@ -1716,6 +1725,28 @@ async function fetchOrBuildTaskBrief(item: TriageTaskViewModel): Promise<{
   return {
     markdown: lines.join('\n'),
     workspacePath: wsObj?.path || '',
+  }
+}
+
+async function copyTaskLink(item: TriageTaskViewModel) {
+  try {
+    const wsObj = workspaces.value.find(w => w.id === item.task.workspace_id) || activeWorkspace.value
+    const text = buildWorkspaceShareText(
+      { id: item.task.workspace_id, name: item.workspaceName || wsObj?.name, path: wsObj?.path },
+      item.task,
+    )
+    await writeClipboard(text)
+    const key = `link:${item.id}`
+    copiedKey.value = key
+    if (copyResetTimer !== null) clearTimeout(copyResetTimer)
+    copyResetTimer = setTimeout(() => {
+      copiedKey.value = null
+    }, 1800)
+  } catch {
+    gateActionNotice.value = {
+      tone: 'error',
+      text: 'Could not copy task link to clipboard.',
+    }
   }
 }
 

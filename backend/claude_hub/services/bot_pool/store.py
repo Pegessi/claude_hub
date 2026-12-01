@@ -93,6 +93,15 @@ def _write_system_prompt(value: Any) -> str | None:
     return stripped or None
 
 
+def _write_workspace_id(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value.strip()) > _MAX_ID_CHARS:
+        raise FeishuBotInvalidValue("Invalid Feishu Bot pool field 'bot.workspace_id'")
+    stripped = value.strip()
+    return stripped or None
+
+
 def _write_owner(owner: Any, name: str) -> dict[str, Any]:
     if not isinstance(owner, OwnerIdentity):
         raise FeishuBotInvalidValue(f"Invalid Feishu Bot pool field {name!r}")
@@ -266,12 +275,16 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
         enabled: bool | None = None,
         mode: str | None = None,
         system_prompt: Any = _UNSET,
+        workspace_id: Any = _UNSET,
         environ: Mapping[str, str] | None = None,
     ) -> None:
         if mode is not None and mode not in BOT_MODES:
             raise ValueError(f"invalid bot mode: {mode!r}")
         validated_system_prompt = (
             _write_system_prompt(system_prompt) if system_prompt is not _UNSET else _UNSET
+        )
+        validated_workspace_id = (
+            _write_workspace_id(workspace_id) if workspace_id is not _UNSET else _UNSET
         )
         now = self._now()
         with self._lock:
@@ -293,6 +306,8 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
                 raw["name"] = name
             if validated_system_prompt is not _UNSET:
                 raw["system_prompt"] = validated_system_prompt
+            if validated_workspace_id is not _UNSET:
+                raw["workspace_id"] = validated_workspace_id
             enabled_changed = enabled is not None and enabled != raw.get("enabled")
             if enabled_changed:
                 raw["enabled"] = enabled
@@ -780,6 +795,7 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
         chat_name: str | None,
         sender_open_id: str,
         created_at: float | None = None,
+        default_workspace_id: str | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> BotBinding:
         """Bind an additional group member channel in an already-bound ``per_channel`` group."""
@@ -845,6 +861,8 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
             }
             binding = self._binding_from_dict(bot_id, new_binding)
             raw["bindings"] = [*active, new_binding]
+            if not raw.get("workspace_id") and default_workspace_id is not None:
+                raw["workspace_id"] = _write_workspace_id(default_workspace_id)
             self._touch(raw, now)
             self._save(state)
             return binding
@@ -861,6 +879,7 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
         chat_name: str | None = None,
         created_at: float | None = None,
         expected_revision: int | None = None,
+        default_workspace_id: str | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> BotBinding:
         """Bind one private (p2p) conversation directly to a Chat tab."""
@@ -907,6 +926,8 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
             }
             binding = self._binding_from_dict(bot_id, new_binding)
             raw["bindings"] = [*self._active_raw_bindings(raw), new_binding]
+            if not raw.get("workspace_id") and default_workspace_id is not None:
+                raw["workspace_id"] = _write_workspace_id(default_workspace_id)
             if bot_mode(raw) == BOT_MODE_SINGLE:
                 raw["claims"] = {}
                 raw["pending"] = {}
@@ -924,6 +945,7 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
         chat_id: str,
         chat_name: str | None,
         expected_revision: int,
+        default_workspace_id: str | None = None,
         environ: Mapping[str, str] | None = None,
     ) -> BotBinding:
         """Bind one group chat without a pairing code.
@@ -977,6 +999,8 @@ class FeishuBotPoolStore(FeishuBotPoolStateStore):
             }
             binding = self._binding_from_dict(bot_id, new_binding)
             raw["bindings"] = [*self._active_raw_bindings(raw), new_binding]
+            if not raw.get("workspace_id") and default_workspace_id is not None:
+                raw["workspace_id"] = _write_workspace_id(default_workspace_id)
             if bot_mode(raw) == BOT_MODE_SINGLE:
                 raw["claims"] = {}
                 raw["pending"] = {}
