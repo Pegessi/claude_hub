@@ -48,7 +48,8 @@ class InputMixin(SessionState):
         if mode == "followup" and card.run_epoch != self._run_epoch:
             return None
         if mode == "native" and (
-            self._active_turn_id != turn_id
+            (self._active_turn_id != turn_id and call_id not in self._blocking_approval_call_ids)
+            or self._active_turn_id is None
             or not self._native_transport
             or not self._native_transport.turn_in_flight
         ):
@@ -80,7 +81,7 @@ class InputMixin(SessionState):
         if (
             answers is None
             or transport is None
-            or self._active_turn_id != expected_turn_id
+            or self._active_turn_id is None
             or not transport.turn_in_flight
         ):
             return False
@@ -88,7 +89,17 @@ class InputMixin(SessionState):
             card = self._pending_approvals.get(expected_call_id)
             if (
                 card is None
-                or card.turn_id != expected_turn_id
+                or (
+                    card.turn_id != expected_turn_id
+                    and not (
+                        expected_turn_id == self._active_turn_id
+                        and expected_call_id in self._blocking_approval_call_ids
+                    )
+                )
+                or (
+                    self._active_turn_id != card.turn_id
+                    and expected_call_id not in self._blocking_approval_call_ids
+                )
                 or not self._answer_covers_card(answers, card)
             ):
                 return False
@@ -96,14 +107,21 @@ class InputMixin(SessionState):
                 answers,
                 expected_call_id=expected_call_id,
             )
-        else:
-            consumed = await transport.answer_pending_question(answers)
+            if consumed:
+                await self._emit_approval_resolved(
+                    answers,
+                    expected_turn_id=card.turn_id,
+                    expected_call_id=expected_call_id,
+                )
+            return consumed
+        if self._active_turn_id != expected_turn_id and not any(
+            c.turn_id == expected_turn_id and cid in self._blocking_approval_call_ids
+            for cid, c in self._pending_approvals.items()
+        ):
+            return False
+        consumed = await transport.answer_pending_question(answers)
         if consumed:
-            await self._emit_approval_resolved(
-                answers,
-                expected_turn_id=expected_turn_id if expected_call_id is not None else None,
-                expected_call_id=expected_call_id,
-            )
+            await self._emit_approval_resolved(answers)
         return consumed
 
     async def resolve_answered_questions(

@@ -92,7 +92,10 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
   // out of the main assistant bubble/process counts and into the child's own
   // expandable group. Returns before any main bookkeeping, so the main thread
   // retains only the main agent's own content and its final conclusion.
-  const routedThreadId = subThreadIdOf(event)
+  const routedThreadId =
+    event.type === 'approval_required' || event.type === 'approval_resolved'
+      ? null
+      : subThreadIdOf(event)
   if (routedThreadId !== null) {
     if (applySubthreadEvent(state, turn, routedThreadId, event, toolMapKey)) {
       const child = state.threadsByTurn.get(toolMapKey)?.get(routedThreadId)
@@ -415,6 +418,18 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
       if (approval && !approval.resolved) {
         approval.resolved = true
         mutated = true
+      } else if (!approval) {
+        const turnIdx = state.turns.indexOf(turn)
+        for (let i = turnIdx - 1; i >= 0; i -= 1) {
+          const prev = state.turns[i]
+          if (!prev.steered) break
+          const prevApproval = prev.approvals.find(item => item.key === approvalKey)
+          if (prevApproval && !prevApproval.resolved) {
+            prevApproval.resolved = true
+            prev.renderRevision += 1
+            break
+          }
+        }
       }
       break
     }

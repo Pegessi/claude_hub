@@ -988,6 +988,11 @@ class MasoHttpSession(ProviderSession):
         finally:
             self._submission_in_progress = False
 
+    def _has_active_subagents(self) -> bool:
+        return any(agent_id != self._root_agent_id for agent_id in self._active_agents) or any(
+            agent_id != self._root_agent_id for agent_id in self._pending_confirmations.values()
+        )
+
     async def _steer_text(self, text: str) -> bool:
         if (
             not self.turn_in_flight
@@ -998,14 +1003,21 @@ class MasoHttpSession(ProviderSession):
             or self._delivery_uncertain
             or self._needs_abort
             or self._stream_failed_generation == self._stdout_generation
+            or (self._pending_confirmations and not self._has_active_subagents())
         ):
             return False
         prior_tree_end = self._tree_end
+        prior_serial = self._submission_serial
         self._submission_serial += 1
         self._submission_in_progress = True
         self._tree_end = None
         try:
-            await self._deliver_text(text, steering=True, prior_tree_end=prior_tree_end)
+            await self._deliver_text(
+                text,
+                steering=True,
+                prior_tree_end=prior_tree_end,
+                prior_serial=prior_serial,
+            )
             return True
         finally:
             self._submission_in_progress = False
@@ -1016,8 +1028,10 @@ class MasoHttpSession(ProviderSession):
         *,
         steering: bool = False,
         prior_tree_end: Optional[Dict[str, Any]] = None,
+        prior_serial: Optional[int] = None,
     ) -> None:
         images, self._staged_images = self._staged_images, []
+        generation = self._stdout_generation
         try:
             if not steering or not self._conversation_id_verified or not self._root_agent_id:
                 await self._ensure_session()
@@ -1039,6 +1053,8 @@ class MasoHttpSession(ProviderSession):
             if steering and self.turn_in_flight and generation == self._stdout_generation:
                 if self._tree_end is None:
                     self._tree_end = prior_tree_end
+                if prior_serial is not None:
+                    self._submission_serial = prior_serial
                 self._submission_outcome_uncertain = True
             else:
                 self._end_turn()
@@ -1094,6 +1110,8 @@ class MasoHttpSession(ProviderSession):
             if steering and self.turn_in_flight and generation == self._stdout_generation:
                 if self._tree_end is None:
                     self._tree_end = prior_tree_end
+                if prior_serial is not None:
+                    self._submission_serial = prior_serial
                 self._submission_outcome_uncertain = True
             else:
                 self._end_turn()

@@ -216,3 +216,44 @@ test('in-turn steer keeps active sub-agents and tools running across turns and s
   assert.equal(dockRows.find(row => row.threadId === 'log_watcher-11223344')?.state, 'cancelled')
   assert.equal(dockRows.find(row => row.threadId === 'trial_runner-9ba873d6')?.state, 'completed')
 })
+
+test('sub-agent approval cards render on the turn and resolve across steered turns', () => {
+  const events = [
+    event(1, 'turn_started', {}, 'turn-1'),
+    lifecycle(2, 'active', 'worker-1', 'turn-1'),
+    event(3, 'approval_required', {
+      subagent_thread: 'worker-1',
+      tool_call_id: 'call-confirm-1',
+      kind: 'ask_question',
+      title: 'MASO tool confirmation',
+      questions: [
+        {
+          id: 'maso-confirm:call-confirm-1',
+          prompt: 'Allow Bash?',
+          options: [
+            { id: 'Approve', label: 'Approve' },
+            { id: 'Reject', label: 'Reject' },
+          ],
+          allow_multiple: false,
+        },
+      ],
+    }, 'turn-1'),
+    event(4, 'turn_completed', { status: 'cancelled', steered: true }, 'turn-1'),
+    event(5, 'turn_started', { summary: 'Steered follow-up' }, 'turn-2'),
+  ]
+  const reducer = new IncrementalTimelineReducer()
+  let turns = reducer.reduce(events)
+  assert.equal(turns[0].approvals.length, 1)
+  assert.equal(turns[0].approvals[0].callId, 'call-confirm-1')
+  assert.equal(turns[0].approvals[0].resolved, false)
+
+  // Resolution arriving stamped with turn-2 still resolves the card on steered turn-1.
+  events.push(
+    event(6, 'approval_resolved', {
+      subagent_thread: 'worker-1',
+      tool_call_id: 'call-confirm-1',
+    }, 'turn-2'),
+  )
+  turns = reducer.reduce(events)
+  assert.equal(turns[0].approvals[0].resolved, true)
+})

@@ -245,7 +245,12 @@ class PublicationMixin(SessionState):
             )
             self._blocking_approval_call_ids.add(event.call_id)
         elif event.type == AgentStreamEventType.APPROVAL_RESOLVED and event.call_id:
-            self._pending_approvals.pop(event.call_id, None)
+            card = self._pending_approvals.pop(event.call_id, None)
+            if card is not None:
+                if card.turn_id is not None and event.turn_id != card.turn_id:
+                    event.turn_id = card.turn_id
+                if card.run_epoch is not None and event.run_epoch != card.run_epoch:
+                    event.run_epoch = card.run_epoch
             self._blocking_approval_call_ids.discard(event.call_id)
             # Codex/TraeX blocking questions are announced as a synthetic
             # TOOL_CALL_STARTED that never gets a matching completed event.
@@ -414,7 +419,7 @@ class PublicationMixin(SessionState):
         if event.type == AgentStreamEventType.TURN_COMPLETED:
             if self._native_transport is not None:
                 self._last_native_turn_completed_at = time.monotonic()
-            if event.agent_type == AgentType.MASO:
+            if event.agent_type == AgentType.MASO and event.payload.get("steered") is not True:
                 # Reload must not present actionable service confirmations after Stop or failure.
                 await self._emit_approval_resolved([])
         if await self._coalescer.handle(event):

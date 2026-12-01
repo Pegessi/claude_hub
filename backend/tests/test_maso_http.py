@@ -111,6 +111,7 @@ class MasoServer:
         self.ignore_cron_policy = False
         self.fail_status = False
         self.fail_pending_get = False
+        self.fail_model_patch = False
         self.malformed_status = False
         self.children: list[dict[str, Any]] = []
         self.indicator: dict[str, Any] = {"running": [], "condensing": {}}
@@ -214,6 +215,8 @@ class MasoServer:
                 },
             )
         if path.endswith("/model"):
+            if self.fail_model_patch:
+                return httpx.Response(503, json={"error": "model patch unavailable"})
             self.model = body["model"]
             return httpx.Response(200, json={"model": self.model})
         if path.endswith("/control"):
@@ -3456,6 +3459,194 @@ async def test_steer_uncertain_delivery_and_explicit_stop_converge_subagent_and_
         assert await tailer.cancel_turn("turn-2") is True
         assert provider._delivery_uncertain is False
         assert tailer._active_subagent_threads == set()
+        assert any(
+            method == "POST" and path.endswith("/control") and body == {"action": "abort"}
+            for method, path, body in server.calls
+        )
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_steer_pre_post_model_patch_failure_preserves_subagents_and_settlement_serial() -> (
+    None
+):
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Start child work", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "worker-1"})
+        stream.emit("turn_start", {"agent_id": "worker-1", "turn": 0})
+        while "worker-1" not in tailer._active_subagent_threads:
+            await asyncio.wait_for(queue.get(), 2)
+
+        initial_serial = provider._submission_serial
+        provider._tree_end = {"agent_id": "main", "stop_reason": "completed"}
+
+        # Change MASO_MODEL and force PATCH /model to fail with HTTP 503 before POST /messages.
+        record.env["MASO_MODEL"] = "seed-high"
+        server.fail_model_patch = True
+        with pytest.raises(
+            RuntimeError, match="MASO PATCH /api/sessions/opaque-sid/model returned HTTP 503"
+        ):
+            await tailer.send_message(
+                "Steer with failing model patch", [], "turn-2", delivery="steer"
+            )
+
+        # Must NOT have fallen back to cancel_active_turn() (no /control or /exit),
+        # and must restore _submission_serial and _tree_end so settlement still works.
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert provider.turn_in_flight is True
+        assert "worker-1" in provider._active_agents
+        assert provider._submission_serial == initial_serial
+        assert provider._tree_end == {"agent_id": "main", "stop_reason": "completed"}
+        assert provider.accepts_notification(
+            {
+                "type": "hub_tree_settled",
+                "generation": provider._stdout_generation,
+                "submission_serial": initial_serial,
+                "data": {"agent_id": "main", "stop_reason": "completed"},
+            }
+        )
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_steer_with_pending_confirmation_keeps_subagent_approval_answerable_and_aborts_root_only_confirmation() -> (
+    None
+):
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe()
+    try:
+        # 1) Sub-agent is active and requests a tool confirmation in turn-1.
+        await tailer.send_message("Run sub-agent with confirmation", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "worker-1"})
+        stream.emit("turn_start", {"agent_id": "worker-1", "turn": 0})
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "worker-1",
+                "tool_call_id": "call-sub-confirm",
+                "tool": "Bash",
+                "args": {"command": "rm -rf /tmp/test"},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        while "call-sub-confirm" not in tailer._pending_approvals:
+            await asyncio.wait_for(queue.get(), 2)
+
+        # Steer the main agent while worker-1 and its confirmation card are pending.
+        await tailer.send_message(
+            "Steer main while subagent awaits confirm", [], "turn-2", delivery="steer"
+        )
+
+        # Steer must NOT abort/exit the session or wipe the pending approval card!
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert "call-sub-confirm" in tailer._pending_approvals
+        assert tailer.question_snapshot("turn-1", "call-sub-confirm") is not None
+
+        # User answers the confirmation card from turn-1 while turn-2 is active.
+        answer_text = json.dumps(
+            {
+                "type": "ask_question_response",
+                "answers": [
+                    {
+                        "questionId": "maso-confirm:call-sub-confirm",
+                        "selected": ["Approve"],
+                    }
+                ],
+            }
+        )
+        assert (
+            await tailer.answer_pending_question(
+                answer_text, "turn-1", expected_call_id="call-sub-confirm"
+            )
+            is True
+        )
+        assert any(
+            method == "POST"
+            and path.endswith("/confirm")
+            and body
+            == {
+                "tool_call_id": "call-sub-confirm",
+                "confirmed": True,
+                "agent_id": "worker-1",
+            }
+            for method, path, body in server.calls
+        )
+        assert "call-sub-confirm" not in tailer._pending_approvals
+
+        # Drain until APPROVAL_RESOLVED is emitted with turn_id == "turn-1".
+        resolved_event = None
+        while resolved_event is None:
+            ev = await asyncio.wait_for(queue.get(), 2)
+            if (
+                ev.type == AgentStreamEventType.APPROVAL_RESOLVED
+                and ev.call_id == "call-sub-confirm"
+            ):
+                resolved_event = ev
+        assert resolved_event.turn_id == "turn-1"
+
+        # Finish worker-1 and main for turn-2.
+        stream.emit("agent_end", {"agent_id": "worker-1", "stop_reason": "completed"})
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+        while True:
+            ev = await asyncio.wait_for(queue.get(), 2)
+            if ev.type == AgentStreamEventType.TURN_COMPLETED and ev.turn_id == "turn-2":
+                assert ev.payload["status"] == "completed"
+                break
+
+        # 2) When NO sub-agent is active and root itself is blocked on confirmation_required,
+        # steering falls back to cancelling the blocked root turn and starting the new turn.
+        await tailer.send_message("Root-only confirmation turn", [], "turn-3")
+        stream = server.streams[-1]
+        stream.emit(
+            "confirmation_required",
+            {
+                "agent_id": "main",
+                "tool_call_id": "call-root-confirm",
+                "tool": "Bash",
+                "args": {"command": "echo hi"},
+            },
+        )
+        while "call-root-confirm" not in tailer._pending_approvals:
+            await asyncio.wait_for(queue.get(), 2)
+
+        await tailer.send_message(
+            "Steer past blocked root confirmation", [], "turn-4", delivery="steer"
+        )
+        assert "call-root-confirm" not in tailer._pending_approvals
         assert any(
             method == "POST" and path.endswith("/control") and body == {"action": "abort"}
             for method, path, body in server.calls
