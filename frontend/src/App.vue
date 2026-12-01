@@ -530,6 +530,11 @@ function cleanupMobileViewportSync() {
 async function handleDeepLink() {
   const wsLink = parseWorkspaceDeepLink(window.location.search)
   if (wsLink) {
+    try {
+      localStorage.setItem('claude-hub.triage-scope-mode.v1', 'current')
+    } catch {
+      // Ignore storage access errors.
+    }
     workspaceStore.setPendingDeepLinkTask(wsLink.taskId)
     workspaceStore.setActiveWorkspace(wsLink.workspaceId)
     appStore.setMode('workspace')

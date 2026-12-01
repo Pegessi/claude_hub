@@ -1035,7 +1035,9 @@ interface TaskBriefPayload {
 
 function readInitialScopeMode(): TriageScopeMode {
   if (typeof window !== 'undefined') {
-    const param = new URLSearchParams(window.location.search).get('ws_scope')
+    const params = new URLSearchParams(window.location.search)
+    if (params.has('workspace')) return 'current'
+    const param = params.get('ws_scope')
     if (param === 'all' || param === 'current') return param
     try {
       const saved = window.localStorage.getItem(SCOPE_MODE_STORAGE_KEY)
@@ -1280,13 +1282,26 @@ const triageItems = computed<TriageTaskViewModel[]>(() => {
       arr.push(r)
       reportsByTask.set(r.task_id, arr)
     }
-    const lifecycles = overviewData.value.task_lifecycles ?? {}
-    return overviewData.value.tasks.map(task => {
-      const ws = wsById.get(task.workspace_id)
+    const lifecycles = {
+      ...(board.value?.task_lifecycles ?? {}),
+      ...(overviewData.value.task_lifecycles ?? {}),
+    }
+    const seenTaskIds = new Set(overviewData.value.tasks.map(t => t.id))
+    const mergedOverviewTasks = [
+      ...overviewData.value.tasks,
+      ...tasks.value.filter(t => !seenTaskIds.has(t.id)),
+    ]
+    return mergedOverviewTasks.map(task => {
+      const ws =
+        wsById.get(task.workspace_id) ??
+        (activeWorkspace.value?.id === task.workspace_id ? activeWorkspace.value : undefined)
       const isSelected = selectedTaskId.value === task.id
       const fullReports =
         isSelected && activeWorkspaceId.value === task.workspace_id ? selectedReports.value : []
-      const reports = fullReports.length > 0 ? fullReports : reportsByTask.get(task.id) ?? []
+      const reports =
+        fullReports.length > 0
+          ? fullReports
+          : reportsByTask.get(task.id) ?? workspaceStore.reportsForTask(task)
       const docs =
         isSelected && activeWorkspaceId.value === task.workspace_id
           ? selectedMarkdownDocuments.value
@@ -1364,9 +1379,11 @@ watch(
   ([items]) => {
     if (items.length === 0) return
     const pendingDeepLinkId = workspaceStore.pendingDeepLinkTaskId
-    if (pendingDeepLinkId && items.some(i => i.id === pendingDeepLinkId)) {
-      selectedTaskId.value = pendingDeepLinkId
-      workspaceStore.setPendingDeepLinkTask?.(null)
+    if (pendingDeepLinkId) {
+      if (items.some(i => i.id === pendingDeepLinkId)) {
+        selectedTaskId.value = pendingDeepLinkId
+        workspaceStore.setPendingDeepLinkTask?.(null)
+      }
       return
     }
     if (
