@@ -863,21 +863,65 @@ def feishu_realtime(ctx: click.Context, **options: Any) -> None:
 # -- Feishu Bot pool management (AI-friendly CLI) ---------------------------
 
 
+_MAX_BOT_NAME_CHARS = 64
+_MAX_BOT_ID_CHARS = 128
+_MAX_BOT_SECRET_CHARS = 4096
+_MAX_BOT_SYSTEM_PROMPT_CHARS = 16_384
+
+
 def _find_pool_bot(
     bots: List[Dict[str, Any]],
     *,
     bot_id: Optional[str] = None,
     app_id: Optional[str] = None,
     name: Optional[str] = None,
+    allow_rename: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    if bot_id:
-        return next((b for b in bots if b.get("bot_id") == bot_id), None)
-    if app_id:
-        return next((b for b in bots if b.get("app_id") == app_id), None)
-    if name:
-        return next((b for b in bots if b.get("name") == name), None)
+    clean_bot_id = bot_id.strip() if bot_id is not None else None
+    clean_app_id = app_id.strip() if app_id is not None else None
+    clean_name = name.strip() if name is not None else None
+
+    if clean_bot_id:
+        matched = next((b for b in bots if b.get("bot_id") == clean_bot_id), None)
+        if matched is None:
+            raise click.ClickException(f"Bot {clean_bot_id!r} not found in pool.")
+        if clean_app_id and matched.get("app_id") != clean_app_id:
+            raise click.ClickException(
+                f"Bot {clean_bot_id!r} has app_id {matched.get('app_id')!r}, which conflicts with --app-id {clean_app_id!r}."
+            )
+        if clean_name and not allow_rename and matched.get("name") != clean_name:
+            raise click.ClickException(
+                f"Bot {clean_bot_id!r} has name {matched.get('name')!r}, which conflicts with --name {clean_name!r}."
+            )
+        return matched
+
+    if clean_app_id:
+        matched = next((b for b in bots if b.get("app_id") == clean_app_id), None)
+        if (
+            matched is not None
+            and clean_name
+            and not allow_rename
+            and matched.get("name") != clean_name
+        ):
+            raise click.ClickException(
+                f"Bot with app_id {clean_app_id!r} has name {matched.get('name')!r}, which conflicts with --name {clean_name!r}."
+            )
+        return matched
+
+    if clean_name:
+        matches = [b for b in bots if b.get("name") == clean_name]
+        if len(matches) > 1:
+            raise click.ClickException(
+                f"Multiple Bots match name {clean_name!r}; specify --bot-id or --app-id."
+            )
+        return matches[0] if matches else None
+
     if len(bots) == 1:
         return bots[0]
+    if len(bots) > 1:
+        raise click.ClickException(
+            "Multiple Bots exist in pool; specify --bot-id, --app-id, or --name."
+        )
     return None
 
 
@@ -914,7 +958,7 @@ def feishu_bot_groups(
     try:
         pool_payload = client._request("GET", "/api/feishu/bot/bots")
         bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
-        target = _find_pool_bot(bots, bot_id=bot_id, app_id=app_id, name=name)
+        target = _find_pool_bot(bots, bot_id=bot_id, app_id=app_id, name=name, allow_rename=False)
         if target is None:
             raise click.ClickException(
                 "Could not uniquely identify Bot; specify --bot-id, --app-id, or --name."
@@ -986,7 +1030,7 @@ def feishu_bot_groups(
 @click.option(
     "--tab-id",
     default=None,
-    help="Optional Chat tab_id when binding a group in single mode.",
+    help="Target Chat tab_id when binding a group in single mode (required for single mode; omitted in per_channel mode).",
 )
 @click.pass_context
 def feishu_bot_configure(
@@ -1023,6 +1067,25 @@ def feishu_bot_configure(
     if workspace_id is not None and clear_workspace_id:
         raise click.ClickException("Pass at most one of --workspace-id or --clear-workspace-id.")
 
+    if name is not None and (not name.strip() or len(name.strip()) > _MAX_BOT_NAME_CHARS):
+        raise click.ClickException(f"--name must be 1..{_MAX_BOT_NAME_CHARS} non-blank characters.")
+    if app_id is not None and (not app_id.strip() or len(app_id.strip()) > _MAX_BOT_ID_CHARS):
+        raise click.ClickException(f"--app-id must be 1..{_MAX_BOT_ID_CHARS} non-blank characters.")
+    if app_secret is not None and (
+        not app_secret.strip() or len(app_secret.strip()) > _MAX_BOT_SECRET_CHARS
+    ):
+        raise click.ClickException(
+            f"--app-secret must be 1..{_MAX_BOT_SECRET_CHARS} non-blank characters."
+        )
+    if bind_group_chat_id is not None and (
+        not bind_group_chat_id.strip() or len(bind_group_chat_id.strip()) > _MAX_BOT_ID_CHARS
+    ):
+        raise click.ClickException(
+            f"--bind-group must be 1..{_MAX_BOT_ID_CHARS} non-blank characters."
+        )
+    if tab_id is not None and (not tab_id.strip() or len(tab_id.strip()) > _MAX_BOT_ID_CHARS):
+        raise click.ClickException(f"--tab-id must be 1..{_MAX_BOT_ID_CHARS} non-blank characters.")
+
     resolved_sp: Any = None
     has_sp_change = False
     if clear_system_prompt:
@@ -1043,6 +1106,10 @@ def feishu_bot_configure(
     elif system_prompt is not None:
         resolved_sp = system_prompt.strip() or None
         has_sp_change = True
+    if isinstance(resolved_sp, str) and len(resolved_sp) > _MAX_BOT_SYSTEM_PROMPT_CHARS:
+        raise click.ClickException(
+            f"system_prompt exceeds maximum length of {_MAX_BOT_SYSTEM_PROMPT_CHARS} characters."
+        )
 
     resolved_ws: Any = None
     has_ws_change = False
@@ -1052,16 +1119,86 @@ def feishu_bot_configure(
     elif workspace_id is not None:
         resolved_ws = workspace_id.strip() or None
         has_ws_change = True
+    if isinstance(resolved_ws, str) and len(resolved_ws) > _MAX_BOT_ID_CHARS:
+        raise click.ClickException(
+            f"--workspace-id must be at most {_MAX_BOT_ID_CHARS} characters."
+        )
 
     client = cli_main.get_client(ctx)
+    completed_steps: List[str] = []
+    resolved_id: Optional[str] = None
     try:
         pool_payload = client._request("GET", "/api/feishu/bot/bots")
         bots: List[Dict[str, Any]] = (
             pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
         )
-        target = _find_pool_bot(bots, bot_id=bot_id, app_id=app_id, name=name)
-        created_now = False
+        target = _find_pool_bot(
+            bots,
+            bot_id=bot_id,
+            app_id=app_id,
+            name=name,
+            allow_rename=True,
+        )
 
+        if (
+            target is None
+            and bot_id is None
+            and app_id is None
+            and name is not None
+            and not app_secret
+        ):
+            raise click.ClickException(
+                f"Bot named {name.strip()!r} not found in pool; pass --app-id and --app-secret to create it, or specify --bot-id."
+            )
+
+        # Preflight mode and group-binding invariants BEFORE any create/secret/patch mutation!
+        current_mode = str(target.get("mode") or "single") if target is not None else "single"
+        effective_mode = mode.lower() if mode is not None else current_mode
+        existing_bindings = (
+            target.get("bindings") or ([target["binding"]] if target.get("binding") else [])
+            if target is not None
+            else []
+        )
+        if (
+            mode is not None
+            and target is not None
+            and mode.lower() != current_mode
+            and existing_bindings
+        ):
+            raise click.ClickException(
+                "Cannot switch Bot mode while channels are active; release active bindings first."
+            )
+
+        clean_chat_id = bind_group_chat_id.strip() if bind_group_chat_id else None
+        clean_tab_id = tab_id.strip() if tab_id else None
+        needs_group_bind = False
+        if clean_chat_id:
+            existing_group = next(
+                (
+                    b
+                    for b in existing_bindings
+                    if isinstance(b, dict) and b.get("chat_id") == clean_chat_id
+                ),
+                None,
+            )
+            if existing_group is not None:
+                if clean_tab_id is not None and existing_group.get("tab_id") != clean_tab_id:
+                    raise click.ClickException(
+                        f"Group {clean_chat_id!r} is already bound to tab {existing_group.get('tab_id')!r} "
+                        f"(requested --tab-id {clean_tab_id!r}); release the existing binding before rebinding."
+                    )
+            else:
+                if effective_mode == "single" and not clean_tab_id:
+                    raise click.ClickException(
+                        "Binding a group in 'single' mode requires --tab-id (or pass --mode per_channel to auto-provision group channels)."
+                    )
+                if effective_mode == "single" and existing_bindings:
+                    raise click.ClickException(
+                        "Bot already has an active binding in 'single' mode; release it or switch to 'per_channel' mode."
+                    )
+                needs_group_bind = True
+
+        created_now = False
         if target is None:
             if not (app_id and app_secret):
                 raise click.ClickException(
@@ -1075,10 +1212,13 @@ def feishu_bot_configure(
             pool_payload = client._request("POST", "/api/feishu/bot/bots", json=create_body)
             bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
             focus_id = pool_payload.get("focus_bot_id") if isinstance(pool_payload, dict) else None
-            target = _find_pool_bot(bots, bot_id=focus_id, app_id=app_id, name=name)
+            target = _find_pool_bot(
+                bots, bot_id=focus_id, app_id=app_id, name=name, allow_rename=True
+            )
             if target is None:
                 raise click.ClickException("Created Bot was not returned in pool snapshot.")
             created_now = True
+            completed_steps.append("created")
 
         resolved_id = str(target["bot_id"])
 
@@ -1092,7 +1232,8 @@ def feishu_bot_configure(
                 },
             )
             bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
-            target = _find_pool_bot(bots, bot_id=resolved_id) or target
+            target = _find_pool_bot(bots, bot_id=resolved_id, allow_rename=True) or target
+            completed_steps.append("secret_rotated")
 
         patch_body: Dict[str, Any] = {}
         if name is not None and (not created_now or name.strip() != target.get("name")):
@@ -1114,31 +1255,29 @@ def feishu_bot_configure(
                 json=patch_body,
             )
             bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
-            target = _find_pool_bot(bots, bot_id=resolved_id) or target
+            target = _find_pool_bot(bots, bot_id=resolved_id, allow_rename=True) or target
+            completed_steps.append("metadata_updated")
 
-        if bind_group_chat_id:
-            clean_chat_id = bind_group_chat_id.strip()
-            existing_bindings = target.get("bindings") or (
-                [target["binding"]] if target.get("binding") else []
+        if needs_group_bind and clean_chat_id:
+            bind_body: Dict[str, Any] = {
+                "chat_id": clean_chat_id,
+                "expected_revision": int(target["revision"]),
+            }
+            if clean_tab_id:
+                bind_body["tab_id"] = clean_tab_id
+            pool_payload = client._request(
+                "POST",
+                f"/api/feishu/bot/bots/{resolved_id}/bindings/group",
+                json=bind_body,
             )
-            already_bound = any(
-                isinstance(b, dict) and b.get("chat_id") == clean_chat_id for b in existing_bindings
-            )
-            if not already_bound:
-                bind_body: Dict[str, Any] = {
-                    "chat_id": clean_chat_id,
-                    "expected_revision": int(target["revision"]),
-                }
-                if tab_id:
-                    bind_body["tab_id"] = tab_id.strip()
-                pool_payload = client._request(
-                    "POST",
-                    f"/api/feishu/bot/bots/{resolved_id}/bindings/group",
-                    json=bind_body,
-                )
-                bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
-                target = _find_pool_bot(bots, bot_id=resolved_id) or target
+            bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
+            target = _find_pool_bot(bots, bot_id=resolved_id, allow_rename=True) or target
+            completed_steps.append("group_bound")
     except HubError as exc:
+        if completed_steps:
+            raise click.ClickException(
+                f"{exc} (bot_id={resolved_id}, completed_steps={','.join(completed_steps)})"
+            ) from exc
         raise click.ClickException(str(exc)) from exc
 
     emit(

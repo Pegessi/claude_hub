@@ -666,3 +666,74 @@ def test_feishu_bot_cli_list_configure_and_groups(monkeypatch: pytest.MonkeyPatc
     res_list = runner.invoke(cli, ["feishu", "bot", "list"])
     assert res_list.exit_code == 0, res_list.output
     assert len(json.loads(res_list.output)["bots"]) == 1
+
+    # 4. Conflicting --tab-id on an already-bound group is rejected before any write.
+    before_calls = len(calls)
+    res_conflict_tab = runner.invoke(
+        cli,
+        ["feishu", "bot", "configure", "--bind-group", "oc_evals_grp", "--tab-id", "other-tab"],
+    )
+    assert res_conflict_tab.exit_code != 0
+    assert "already bound to tab" in res_conflict_tab.output
+    assert len(calls) == before_calls + 1  # only GET /bots
+
+    # 5. Missing explicit --bot-id is rejected even when --app-id and --app-secret are passed.
+    res_missing_id = runner.invoke(
+        cli,
+        [
+            "feishu",
+            "bot",
+            "configure",
+            "--bot-id",
+            "does-not-exist",
+            "--app-id",
+            "cli_new",
+            "--app-secret",
+            "sec_new",
+        ],
+    )
+    assert res_missing_id.exit_code != 0
+    assert "not found in pool" in res_missing_id.output
+
+    # 6. Single-mode group bind without --tab-id or over-long SP is rejected before creating or rotating secrets.
+    before_calls = len(calls)
+    res_single_no_tab = runner.invoke(
+        cli,
+        [
+            "feishu",
+            "bot",
+            "configure",
+            "--app-id",
+            "cli_single",
+            "--app-secret",
+            "sec_single",
+            "--bind-group",
+            "oc_grp_2",
+        ],
+    )
+    assert res_single_no_tab.exit_code != 0
+    assert "requires --tab-id" in res_single_no_tab.output
+    assert len(calls) == before_calls + 1  # only GET /bots, no POST /bots
+
+    # 7. Ambiguous duplicate --name is rejected before any mutation.
+    state["bots"].append(
+        {
+            "bot_id": "bot-evals-2",
+            "name": "Evals Bot",
+            "app_id": "cli_evals_999",
+            "mode": "per_channel",
+            "system_prompt": None,
+            "workspace_id": None,
+            "enabled": True,
+            "revision": 0,
+            "generation": 0,
+            "bindings": [],
+            "binding": None,
+        }
+    )
+    res_ambig = runner.invoke(
+        cli,
+        ["feishu", "bot", "configure", "--name", "Evals Bot", "--disabled"],
+    )
+    assert res_ambig.exit_code != 0
+    assert "Multiple Bots match name" in res_ambig.output
