@@ -359,7 +359,7 @@
     },
     "solo": "none",
     "stream_source": "sse",
-    "supports_active_steering": false,
+    "supports_active_steering": true,
     "supports_conversation_rotation": true,
     "surfaces": [
       "direct_chat",

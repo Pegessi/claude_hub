@@ -74,7 +74,7 @@
                cancelled round instead of leaving its thinking/working
                placeholder spinning. -->
     <div
-      v-if="turn.completed && turn.completionStatus === 'cancelled'"
+      v-if="turn.completed && turn.completionStatus === 'cancelled' && !turn.steered"
       class="turn-cancelled-marker"
       role="status"
     >

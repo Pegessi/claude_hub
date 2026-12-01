@@ -125,6 +125,38 @@ class MasoEventAdapter(AgentStreamAdapter):
     def clear_turn_state(self, ctx: NormalizeContext) -> None:
         super().clear_turn_state(ctx)
         self._turn_usage.pop(ctx.session_id, None)
+        for item in list(self._messages):
+            if item[0] == ctx.session_id:
+                self._messages.pop(item, None)
+
+    def migrate_turn_state(
+        self,
+        session_id: str,
+        *,
+        from_epoch: int,
+        to_epoch: int,
+        from_turn_id: Optional[str] = None,
+        to_turn_id: Optional[str] = None,
+    ) -> None:
+        super().migrate_turn_state(
+            session_id,
+            from_epoch=from_epoch,
+            to_epoch=to_epoch,
+            from_turn_id=from_turn_id,
+            to_turn_id=to_turn_id,
+        )
+        if from_epoch != to_epoch:
+            matching = [
+                key for key in list(self._messages) if key[0] == session_id and key[1] == from_epoch
+            ]
+            for key in matching:
+                msg_state = self._messages.pop(key, None)
+                if msg_state is not None:
+                    self._messages[(session_id, to_epoch, key[2])] = msg_state
+        usage_state = self._turn_usage.get(session_id)
+        if usage_state is not None and usage_state.epoch == from_epoch:
+            usage_state.epoch = to_epoch
+            usage_state.turn_id = to_turn_id
 
     def _get_turn_usage(self, ctx: NormalizeContext) -> _MasoTurnUsage:
         state = self._turn_usage.get(ctx.session_id)

@@ -13,7 +13,7 @@ function resolveTurn(state: ReducerState, event: AgentStreamEvent): TimelineTurn
     let turn = state.byTurnId.get(event.turn_id)
     if (!turn) {
       const previous = state.turns[state.turns.length - 1]
-      if (previous) closeTurnSubthreads(state, previous)
+      if (previous && !previous.steered) closeTurnSubthreads(state, previous)
       turn = createTurn(`turn-${event.turn_id}`, event.turn_id)
       state.byTurnId.set(event.turn_id, turn)
       state.turns.push(turn)
@@ -22,7 +22,7 @@ function resolveTurn(state: ReducerState, event: AgentStreamEvent): TimelineTurn
   }
   if (event.type === 'turn_started' || !state.legacyCurrent) {
     const previous = state.turns[state.turns.length - 1]
-    if (previous) closeTurnSubthreads(state, previous)
+    if (previous && !previous.steered) closeTurnSubthreads(state, previous)
     state.legacyCurrent = createTurn(`legacy-turn-${event.stream_sequence}`, null)
     state.turns.push(state.legacyCurrent)
   }
@@ -187,11 +187,15 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
         turn.completed = true
         turn.completedAt = event.created_at
         turn.completionStatus = payloadString(event, 'status') || 'completed'
+        const steered = event.payload.steered === true
+        turn.steered = steered
         if (parsedUsage !== null) {
           turn.usage = parsedUsage
         }
-        for (const tool of turn.tools) {
-          if (tool.status === 'running') tool.status = 'completed'
+        if (!steered) {
+          for (const tool of turn.tools) {
+            if (tool.status === 'running') tool.status = 'completed'
+          }
         }
         mutated = true
       }

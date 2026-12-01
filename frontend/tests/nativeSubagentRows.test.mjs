@@ -296,3 +296,73 @@ test('MASO sub-agents keep readable thread ids, use child SendMessage reports, a
     'Agent',
   )
 })
+
+test('stopped or steered sub-agents without child prose never leave Waiting for sub-agent activity', () => {
+  // Forked MASO sub-agent with no launchTool and no text parts that was cancelled by Stop:
+  const stoppedForkTurn = turn({
+    key: 'turn-fork',
+    turnId: 't-fork',
+    parts: [
+      region([
+        thread({
+          key: 'subthread-evo1468_a100_trial_runner-9ba873d6',
+          threadId: 'evo1468_a100_trial_runner-9ba873d6',
+          provider: 'maso',
+          launchTool: null,
+          lifecycleStatus: 'cancelled',
+          parts: [],
+        }),
+      ]),
+    ],
+  })
+  const stoppedRows = nativeSubagentRows([stoppedForkTurn])
+  assert.equal(stoppedRows.length, 1)
+  assert.equal(stoppedRows[0].name, 'evo1468_a100_trial_runner-9ba873d6')
+  assert.equal(stoppedRows[0].state, 'cancelled')
+  assert.equal(stoppedRows[0].summary, 'Sub-agent cancelled')
+
+  // Sub-agent launched with a prompt in turn-1, then cancelled in turn-2 without a report:
+  // deduplicated dock row keeps turn-1's delegated prompt over the generic terminal fallback.
+  const turn1 = turn({
+    key: 'turn-1',
+    turnId: 't-1',
+    parts: [
+      region([
+        thread({
+          key: 'subthread-worker-a1b2',
+          threadId: 'worker-a1b2',
+          provider: 'maso',
+          launchTool: launchTool({
+            provider: 'maso',
+            agentType: 'worker',
+            prompt: 'Run full benchmark validation',
+            description: 'Benchmark validation',
+            threadIds: ['worker-a1b2'],
+          }),
+          lifecycleStatus: 'cancelled',
+          parts: [],
+        }),
+      ], 'subagents-1'),
+    ],
+  })
+  const turn2 = turn({
+    key: 'turn-2',
+    turnId: 't-2',
+    parts: [
+      region([
+        thread({
+          key: 'subthread-worker-a1b2',
+          threadId: 'worker-a1b2',
+          provider: 'maso',
+          launchTool: null,
+          lifecycleStatus: 'cancelled',
+          parts: [],
+        }),
+      ], 'subagents-2'),
+    ],
+  })
+  const dedupedRows = nativeSubagentRows([turn1, turn2])
+  assert.equal(dedupedRows.length, 1)
+  assert.equal(dedupedRows[0].state, 'cancelled')
+  assert.equal(dedupedRows[0].summary, 'Run full benchmark validation')
+})

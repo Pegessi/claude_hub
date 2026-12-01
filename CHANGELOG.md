@@ -7,6 +7,11 @@
 
 ## Released
 
+### fix(agent_stream,chat): enable lossless MASO in-turn steering during subagent execution and sync cross-turn subagent lifecycles
+
+- Enable `supports_active_steering=True` for `AgentType.MASO` (`providers/spec.py`), implement `MasoHttpSession._steer_text` (`agent_stream/maso_http.py`) to deliver steered prompts via `POST /api/sessions/{id}/messages` (`send_timing="next_turn"`) over the open SSE stream without calling `abort`+`exit` or killing running subagents, track `_pending_message_ids` across steers while preserving `.maso-delivery.json` uncertain-delivery quarantine and explicit Stop teardown, and implement `MasoEventAdapter.migrate_turn_state` (`agent_stream/maso_events.py`) to carry streaming message accumulators and turn token usage across steered epochs.
+- Keep subagent threads and running tools open across `steered` turns (`frontend/src/features/chat/timeline/subthreads.ts`, `reducer.ts`, `types.ts`, `eventValues.ts`), synchronize child lifecycle transitions (`active` -> `completed` / `failed` / `cancelled`) back to earlier turns in the steered chain and settle remaining subthreads on final turn completion or explicit user Stop, suppress `■ Stopped` / `interrupted` badges on steered turns (`ChatTurn.vue`, `chatTurnPresentation.ts`), and replace `'Waiting for sub-agent activity'` on terminal prose-less subthreads with terminal status headlines (`chatSubagentPresentation.ts`, `nativeSubagentRows.ts`, `nativeSubagentDock.ts`).
+
 ### feat(status): classify active Goal waits and auto-waking Hub subagents as Working
 
 - Project Hub-managed active Goal progression (`strict_review_in_progress`,

@@ -211,6 +211,9 @@ export interface TimelineTurn {
   approvals: TimelineApproval[]
   completed: boolean
   completionStatus: string | null
+  /** True when this turn was superseded in-place by an active-steer message
+   *  without stopping the underlying provider execution or sub-agent tree. */
+  steered?: boolean
   /** Normalized per-turn token usage from ``turn_completed`` (``null`` when
    *  the provider omitted usage counters or the turn is still in flight). */
   usage: TimelineTurnUsage | null
