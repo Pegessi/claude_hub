@@ -282,21 +282,38 @@ class FeishuAutoChatCreator:
         Returns ``(workspace_id, workspace_name, workspace_path)``.
         """
         ws_mgr = self._resolve_workspace_manager(workspace_manager)
-        requested = (preferred_workspace_id or "").strip() or (
-            (entry.workspace_id or "").strip() if entry is not None else ""
-        )
+        configured = (entry.workspace_id or "").strip() if entry is not None else ""
+        fallback_pref = (preferred_workspace_id or "").strip()
+        requested = configured or fallback_pref
         if ws_mgr is None:
             return (requested or None), None, self.default_cwd
-        if requested:
+        if configured:
             get_fn = getattr(ws_mgr, "get_workspace", None)
             ws = (
-                get_fn(requested)
+                get_fn(configured)
                 if callable(get_fn)
-                else getattr(ws_mgr, "workspaces", {}).get(requested)
+                else getattr(ws_mgr, "workspaces", {}).get(configured)
+            )
+            if ws is None:
+                raise FeishuAutoChatError(
+                    "workspace_missing",
+                    "This bot could not open a new session because its configured Workspace was not found.",
+                )
+            return (
+                str(getattr(ws, "id", configured)),
+                getattr(ws, "name", None),
+                getattr(ws, "path", None) or self.default_cwd,
+            )
+        if fallback_pref:
+            get_fn = getattr(ws_mgr, "get_workspace", None)
+            ws = (
+                get_fn(fallback_pref)
+                if callable(get_fn)
+                else getattr(ws_mgr, "workspaces", {}).get(fallback_pref)
             )
             if ws is not None:
                 return (
-                    str(getattr(ws, "id", requested)),
+                    str(getattr(ws, "id", fallback_pref)),
                     getattr(ws, "name", None),
                     getattr(ws, "path", None) or self.default_cwd,
                 )

@@ -55,7 +55,7 @@ from claude_hub.services.feishu_bot_pool import (
 
 logger = logging.getLogger(__name__)
 BODY_BYTES = 16 * 1024
-PATCH_BOT_BODY_BYTES = 128 * 1024
+PATCH_BOT_BODY_BYTES = 256 * 1024
 
 
 class FeishuPairingView(BaseModel):
@@ -687,8 +687,10 @@ def register_pool_routes(
                 ):
                     raise HTTPException(status_code=409, detail="chat_already_bound")
                 auto_chat = bindings.auto_chat()
-                resolved_ws_id, _ws_name, resolved_cwd = auto_chat.resolve_workspace(gated_entry)
                 try:
+                    resolved_ws_id, _ws_name, resolved_cwd = auto_chat.resolve_workspace(
+                        gated_entry
+                    )
                     created_tab_id = await asyncio.wait_for(
                         auto_chat.create_tab(
                             format_group_tab_name(chat_name, chat_id),
@@ -754,6 +756,18 @@ def register_pool_routes(
         workspace_id = (
             parse_workspace_id(value, "workspace_id") if "workspace_id" in value else _UNSET
         )
+        if isinstance(workspace_id, str):
+            ws_mgr = (
+                bindings.auto_chat()._resolve_workspace_manager() or bindings.workspace_manager()
+            )
+            get_fn = getattr(ws_mgr, "get_workspace", None)
+            ws = (
+                get_fn(workspace_id)
+                if callable(get_fn)
+                else getattr(ws_mgr, "workspaces", {}).get(workspace_id)
+            )
+            if ws is None:
+                raise HTTPException(status_code=400, detail="invalid_bot_request")
         if get_pool_snapshot(bindings).get(bot_id) is None:
             raise HTTPException(status_code=404, detail="bot_not_found")
         async with bindings.gate(bot_id):

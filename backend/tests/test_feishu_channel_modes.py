@@ -2685,6 +2685,22 @@ def test_bot_system_prompt_crud_validation_and_dispatch_injection(
     assert utf8_res.status_code == 200
     assert utf8_res.json()["bots"][0]["system_prompt"] == utf8_chinese_sp
 
+    # Accept 16,384 supplementary-plane emoji characters serialized with ensure_ascii=True (196 KiB).
+    eff_emoji_prev = env_api.pool.effective(bot_id, {})
+    emoji_sp = "😀" * _MAX_SYSTEM_PROMPT_CHARS
+    escaped_body = json.dumps(
+        {"system_prompt": emoji_sp, "expected_revision": eff_emoji_prev.revision},
+        ensure_ascii=True,
+    )
+    assert len(escaped_body.encode("utf-8")) > 190_000
+    emoji_res = env_api.client.patch(
+        f"/api/feishu/bot/bots/{bot_id}",
+        content=escaped_body,
+        headers={"Content-Type": "application/json"},
+    )
+    assert emoji_res.status_code == 200
+    assert emoji_res.json()["bots"][0]["system_prompt"] == emoji_sp
+
     # Restore sp_text for dispatch check below.
     eff_utf8 = env_api.pool.effective(bot_id, {})
     restore_res = env_api.client.patch(
@@ -3229,8 +3245,21 @@ def test_per_channel_non_dyadic_millisecond_timestamps_and_workspace_auto_provis
         )
         assert dispatched == [("auto-tab-1", "alice msg")]
 
-        # 2. Switch Bot workspace_id to 'ws-custom' via PATCH.
+        # 2. Switch Bot workspace_id to 'ws-custom' via PATCH (while anchor binding has workspace_id='ws-auto-1').
+        # Also verify that an unknown workspace_id is rejected with 400.
         eff_now = env_api.pool.effective(bot_id, {})
+        bad_ws_res = env_api.client.patch(
+            f"/api/feishu/bot/bots/{bot_id}",
+            json={"workspace_id": "ws-does-not-exist", "expected_revision": eff_now.revision},
+        )
+        assert bad_ws_res.status_code == 400
+
+        # Simulate a non-null anchor.workspace_id ('ws-auto-1') on the claimed initial group binding
+        # to verify that the Bot's configured workspace_id ('ws-custom') takes precedence over anchor.workspace_id.
+        raw_state = read_document(env_api.pool.path)
+        raw_state["bots"][bot_id]["bindings"][0]["workspace_id"] = "ws-auto-1"
+        write_document(env_api.pool.path, raw_state)
+
         patch_res = env_api.client.patch(
             f"/api/feishu/bot/bots/{bot_id}",
             json={"workspace_id": "ws-custom", "expected_revision": eff_now.revision},

@@ -299,6 +299,7 @@ export const useWorkspaceStore = defineStore('workspace', () => {
       }
       applyBoardPayload(workspaceId, payload, false, !reset)
       boardLoadMoreError.value = null
+      await resolvePendingDeepLinkTask(workspaceId, generation)
       await fetchFeedbackLessons(workspaceId)
     })()
 
@@ -360,6 +361,60 @@ export const useWorkspaceStore = defineStore('workspace', () => {
         applyBoardPayload(workspaceId, payload, true)
       },
     )
+  }
+
+  async function resolvePendingDeepLinkTask(workspaceId: string, generation: number) {
+    const targetId = pendingDeepLinkTaskId.value
+    if (!targetId || activeWorkspaceId.value !== workspaceId) return
+    if (tasks.value.some(task => task.id === targetId)) return
+
+    try {
+      const response = await fetch(`${API_BASE}/workspaces/tasks/${encodeURIComponent(targetId)}`)
+      if (isStaleBoardFetch(workspaceId, generation) || activeWorkspaceId.value !== workspaceId) {
+        return
+      }
+      if (response.ok) {
+        const value: unknown = await response.json()
+        if (
+          isObject(value) &&
+          value.id === targetId &&
+          value.workspace_id === workspaceId &&
+          board.value &&
+          board.value.workspace.id === workspaceId
+        ) {
+          if (!board.value.tasks.some(task => task.id === targetId)) {
+            board.value = {
+              ...board.value,
+              tasks: [...board.value.tasks, value as unknown as WorkspaceTask],
+            }
+          }
+          return
+        }
+      }
+    } catch {
+      // Fall back to paging through older tasks when direct task lookup is unavailable.
+    }
+
+    let pages = 0
+    while (
+      pages < 20 &&
+      pendingDeepLinkTaskId.value === targetId &&
+      activeWorkspaceId.value === workspaceId &&
+      !tasks.value.some(task => task.id === targetId) &&
+      board.value?.tasks_pagination?.has_more &&
+      board.value?.tasks_pagination?.next_cursor
+    ) {
+      pages += 1
+      await loadMoreBoardTasks(workspaceId)
+    }
+
+    if (
+      pendingDeepLinkTaskId.value === targetId &&
+      activeWorkspaceId.value === workspaceId &&
+      !tasks.value.some(task => task.id === targetId)
+    ) {
+      pendingDeepLinkTaskId.value = null
+    }
   }
 
   async function fetchTaskReports(
