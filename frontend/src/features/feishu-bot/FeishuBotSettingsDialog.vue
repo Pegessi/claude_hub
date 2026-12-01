@@ -602,8 +602,9 @@
               v-model="editSystemPrompt"
               class="ch-input"
               rows="3"
+              maxlength="16384"
               :disabled="busy"
-              placeholder="Shared initialization instructions injected into every Feishu channel of this Bot…"
+              placeholder="Shared initialization instructions injected into every Feishu channel of this Bot (up to 16,384 chars)…"
               data-testid="feishu-bot-system-prompt"
             />
           </label>

@@ -668,7 +668,7 @@ const groupPathHint = computed(() => {
   return 'Pick a group this Bot can see, then bind it to this Chat.'
 })
 const groupWarningCopy = computed(() => (isPerChannelMode.value
-  ? 'Binding this group creates a new Chat. Anyone in the group can talk to it.'
+  ? 'Binding this group creates a new Chat; each member who talks to the Bot gets their own isolated Chat.'
   : 'Anyone in this group can talk to this Chat.'))
 function shortOpenIdLabel(openId: string): string {
   const clean = openId.trim()

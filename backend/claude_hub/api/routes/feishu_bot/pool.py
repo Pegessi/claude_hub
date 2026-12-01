@@ -55,6 +55,7 @@ from claude_hub.services.feishu_bot_pool import (
 
 logger = logging.getLogger(__name__)
 BODY_BYTES = 16 * 1024
+PATCH_BOT_BODY_BYTES = 128 * 1024
 
 
 class FeishuPairingView(BaseModel):
@@ -273,12 +274,12 @@ def pool_response(
     )
 
 
-async def read_json(request: Request) -> dict[str, Any]:
+async def read_json(request: Request, *, max_bytes: int = BODY_BYTES) -> dict[str, Any]:
     chunks: list[bytes] = []
     total = 0
     async for chunk in request.stream():
         total += len(chunk)
-        if total > BODY_BYTES:
+        if total > max_bytes:
             raise HTTPException(status_code=400, detail="invalid_bot_request")
         chunks.append(chunk)
     try:
@@ -719,7 +720,7 @@ def register_pool_routes(
     async def update_feishu_bot(
         bot_id: str, request: Request, user: User = Depends(require_hub_user)
     ) -> FeishuBotPoolResponse:
-        value = await read_json(request)
+        value = await read_json(request, max_bytes=PATCH_BOT_BODY_BYTES)
         if (
             not set(value) <= {"name", "enabled", "mode", "system_prompt", "expected_revision"}
             or "expected_revision" not in value

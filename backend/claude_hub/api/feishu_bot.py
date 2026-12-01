@@ -845,6 +845,14 @@ _CLAIM_CONTEXT_NOT_PROVIDED = object()
 def _current_dedup_retry_context(bot_id: str, event: FeishuMessageEvent) -> dict[str, str] | None:
     try:
         binding = _route_binding(bot_id, event)
+        if (
+            binding is not None
+            and binding.is_group
+            and binding.member_open_id is None
+            and (_entry := _pool.snapshot().get(bot_id)) is not None
+            and _entry.mode == BOT_MODE_PER_CHANNEL
+        ):
+            return None
     except FeishuBotPoolError:
         return None
     return _dedup_retry_context(bot_id, event, binding)
@@ -931,18 +939,6 @@ async def _provision_per_channel_group_binding(
     async with _gate(bot_id):
         if not _pool.is_current_for_delivery(effective):
             return None, effective, None, None
-        existing = _route_binding(bot_id, event)
-        if existing is not None:
-            if existing.member_open_id is None:
-                claimed = _pool.claim_group_member(
-                    bot_id,
-                    pairing_id=existing.pairing_id,
-                    sender_open_id=event.sender_open_id,
-                )
-                if claimed is not None:
-                    return claimed, _pool.effective(bot_id), None, None
-            else:
-                return existing, _pool.effective(bot_id), None, None
         snapshot = _pool.snapshot()
         entry = snapshot.get(bot_id)
         if entry is None or not entry.enabled or entry.mode != BOT_MODE_PER_CHANNEL:
@@ -955,7 +951,32 @@ async def _provision_per_channel_group_binding(
                 "binding_missing",
                 "This group is not bound to a Claude Hub session yet; please bind it in Claude Hub first.",
             )
-        anchor = group_bindings[0]
+        existing = _route_binding(bot_id, event)
+        anchor = existing if existing is not None else group_bindings[0]
+        if not _owner_is_authorized(anchor.owner):
+            for bound in group_bindings:
+                if not _owner_is_authorized(bound.owner):
+                    _pool.drop_binding(bot_id, bound.pairing_id)
+            return None, effective, "owner_unauthorized", None
+        time_status = _message_time_status(event, anchor)
+        if time_status != FeishuMessageTimeStatus.VALID:
+            return (
+                None,
+                effective,
+                time_status.value,
+                feishu_message_time_notice(time_status),
+            )
+        if existing is not None:
+            if existing.member_open_id is None:
+                claimed = _pool.claim_group_member(
+                    bot_id,
+                    pairing_id=existing.pairing_id,
+                    sender_open_id=event.sender_open_id,
+                )
+                if claimed is not None:
+                    return claimed, _pool.effective(bot_id), None, None
+            else:
+                return existing, _pool.effective(bot_id), None, None
         now_val = _now()
         try:
             _auto_chat.check_group_member_limits(
@@ -984,7 +1005,10 @@ async def _provision_per_channel_group_binding(
             )
         try:
             workspace_id = _validate_bind_target(tab_id, None)
-            activated_at = min(now_val, max(0.0, event.message_created_at_ms / 1000.0))
+            activated_at = max(
+                anchor.created_at,
+                min(now_val, max(0.0, event.message_created_at_ms / 1000.0)),
+            )
             binding = _pool.bind_group_member(
                 bot_id,
                 owner=anchor.owner,
@@ -1139,6 +1163,10 @@ async def _handle_message_event(
             ) = await _provision_per_channel_group_binding(bot_id, event, effective)
             if binding is None:
                 if reject_notice is None:
+                    if reject_reason is not None:
+                        status_value = "pre_dispatch_rejected"
+                        status_stage = "pre_dispatch"
+                        status_reason = reject_reason
                     return
                 if await _reply_if_current(client, event, effective, reject_notice):
                     status_value = "pre_dispatch_rejected"

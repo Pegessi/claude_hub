@@ -2667,6 +2667,33 @@ def test_bot_system_prompt_crud_validation_and_dispatch_injection(
     assert eff1.revision == eff0.revision + 1
     assert eff1.transport_revision == eff0.transport_revision
 
+    # Accept max-length ASCII (16,384 chars) and multi-byte UTF-8 Chinese (>=6,000 chars) via HTTP PATCH.
+    max_ascii_sp = "A" * _MAX_SYSTEM_PROMPT_CHARS
+    ascii_res = env_api.client.patch(
+        f"/api/feishu/bot/bots/{bot_id}",
+        json={"system_prompt": max_ascii_sp, "expected_revision": eff1.revision},
+    )
+    assert ascii_res.status_code == 200
+    assert ascii_res.json()["bots"][0]["system_prompt"] == max_ascii_sp
+
+    eff_ascii = env_api.pool.effective(bot_id, {})
+    utf8_chinese_sp = "测" * 8000
+    utf8_res = env_api.client.patch(
+        f"/api/feishu/bot/bots/{bot_id}",
+        json={"system_prompt": utf8_chinese_sp, "expected_revision": eff_ascii.revision},
+    )
+    assert utf8_res.status_code == 200
+    assert utf8_res.json()["bots"][0]["system_prompt"] == utf8_chinese_sp
+
+    # Restore sp_text for dispatch check below.
+    eff_utf8 = env_api.pool.effective(bot_id, {})
+    restore_res = env_api.client.patch(
+        f"/api/feishu/bot/bots/{bot_id}",
+        json={"system_prompt": sp_text, "expected_revision": eff_utf8.revision},
+    )
+    assert restore_res.status_code == 200
+    eff1 = env_api.pool.effective(bot_id, {})
+
     # Reject invalid system_prompt types or over-long strings with 400.
     for bad_sp in (123, ["list"], {"dict": 1}, "x" * (_MAX_SYSTEM_PROMPT_CHARS + 1)):
         bad_res = env_api.client.patch(
@@ -2921,5 +2948,157 @@ def test_per_channel_group_members_and_dms_get_isolated_tabs_with_shared_sp(
             "auto-tab-4",
         ]
         assert dispatched[-1] == ("auto-tab-4", "bob new session in group", sp)
+
+    asyncio.run(scenario())
+
+
+def test_per_channel_group_concurrent_first_speakers_and_pre_binding_or_unauthorized_guards(
+    env_api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression coverage for P1-2 and P1-3:
+    1. A pre-binding message (timestamp < group bind created_at) must be rejected
+       BEFORE claiming the initial unclaimed group tab or creating a member tab.
+    2. Two group members speaking concurrently when the initial group binding is
+       still unclaimed (member_open_id=None) must both succeed without a
+       retry_context_changed drop (first speaker claims auto-tab-1, second speaker
+       auto-provisions auto-tab-2).
+    3. A pre-binding message from a third speaker after initial claim must not
+       backdate or create a new tab.
+    4. When the group binding owner is unauthorized, a group mention drops the
+       unauthorized group bindings without creating or leaking any Chat tab."""
+
+    env_api.wire.chats["oc-conc-grp"] = {
+        "chat_id": "oc-conc-grp",
+        "name": "Concurrent Group",
+        "chat_mode": "topic",
+        "chat_type": "public",
+    }
+    bot_id = env_api.pool.create_bot(
+        name="ConcBot",
+        config=_config("app-conc-grp"),
+        feishu_name="Conc Bot",
+        feishu_open_id="ou-current-bot",
+        environ={},
+    )
+    env_api.pool.update_bot(
+        bot_id,
+        expected_revision=0,
+        mode=BOT_MODE_PER_CHANNEL,
+        environ={},
+    )
+    entry = env_api.pool.snapshot({}).get(bot_id)
+    assert entry is not None
+    bind_res = env_api.client.post(
+        f"/api/feishu/bot/bots/{bot_id}/bindings/group",
+        json={"chat_id": "oc-conc-grp", "expected_revision": entry.revision},
+    )
+    assert bind_res.status_code == 200
+    assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1"]
+
+    dispatched: list[tuple[str, str]] = []
+
+    async def fake_dispatch(
+        tab_id: str,
+        _text: str,
+        _turn_id: str,
+        *,
+        admission_guard: Any,
+        visible_text: str,
+        **_kwargs: Any,
+    ) -> str:
+        async with admission_guard():
+            dispatched.append((tab_id, visible_text))
+        return f"ack:{tab_id}:{visible_text}"
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", fake_dispatch)
+
+    async def scenario() -> None:
+        # 1. Pre-binding message (clock.value - 60s) on unclaimed group binding:
+        # must NOT claim auto-tab-1 and must NOT dispatch.
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-conc-grp",
+                "stale pre-bind msg",
+                clock.value - 60.0,
+                message_id="om-prebind-unclaimed",
+                chat_id="oc-conc-grp",
+                sender_open_id="ou_stale_user",
+            ),
+        )
+        assert dispatched == []
+        snap = env_api.pool.snapshot({}).get(bot_id)
+        assert snap is not None and len(snap.bindings) == 1
+        assert snap.bindings[0].member_open_id is None
+
+        # 2. Concurrent first two speakers (Alice and Bob) while initial binding is unclaimed:
+        # both enter _handle_sdk_event before _gate(bot_id) is acquired.
+        clock.advance(1.0)
+        await asyncio.gather(
+            bot_api._handle_sdk_event(
+                bot_id,
+                _sdk_group_mention(
+                    "app-conc-grp",
+                    "alice concurrent 1",
+                    clock.value,
+                    message_id="om-conc-alice",
+                    chat_id="oc-conc-grp",
+                    sender_open_id="ou_alice_conc",
+                ),
+            ),
+            bot_api._handle_sdk_event(
+                bot_id,
+                _sdk_group_mention(
+                    "app-conc-grp",
+                    "bob concurrent 1",
+                    clock.value,
+                    message_id="om-conc-bob",
+                    chat_id="oc-conc-grp",
+                    sender_open_id="ou_bob_conc",
+                ),
+            ),
+        )
+        assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1", "auto-tab-2"]
+        assert sorted(dispatched) == sorted(
+            [
+                ("auto-tab-1", "alice concurrent 1"),
+                ("auto-tab-2", "bob concurrent 1"),
+            ]
+        )
+
+        # 3. Pre-binding message from a third speaker (Carol) after initial claim:
+        # must NOT create auto-tab-3 and must NOT dispatch.
+        clock.advance(6.0)
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-conc-grp",
+                "carol pre-bind msg",
+                clock.value - 120.0,
+                message_id="om-prebind-carol",
+                chat_id="oc-conc-grp",
+                sender_open_id="ou_carol_conc",
+            ),
+        )
+        assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1", "auto-tab-2"]
+        assert len(dispatched) == 2
+
+        # 4. Unauthorized owner: when _owner_is_authorized returns False, a mention
+        # from Carol drops the unauthorized group bindings without creating a tab.
+        monkeypatch.setattr(bot_api, "_owner_is_authorized", lambda _owner: False)
+        await bot_api._handle_sdk_event(
+            bot_id,
+            _sdk_group_mention(
+                "app-conc-grp",
+                "carol after owner revoked",
+                clock.value,
+                message_id="om-unauth-carol",
+                chat_id="oc-conc-grp",
+                sender_open_id="ou_carol_conc",
+            ),
+        )
+        assert [t["id"] for t in env_api.tabs.created] == ["auto-tab-1", "auto-tab-2"]
+        snap_after = env_api.pool.snapshot({}).get(bot_id)
+        assert snap_after is not None and snap_after.bindings == ()
 
     asyncio.run(scenario())
