@@ -374,7 +374,7 @@ def test_parse_action_empty_errors() -> None:
 def test_feishu_group_commands() -> None:
     from claude_hub.cli.commands.feishu import feishu
 
-    assert set(feishu.commands) == {"build-card", "parse-action", "ai-command", "realtime"}
+    assert set(feishu.commands) == {"build-card", "parse-action", "ai-command", "realtime", "bot"}
 
 
 def test_feishu_ai_command_cli_subcommands(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -505,3 +505,164 @@ def test_realtime_execution_cli_reads_and_updates(monkeypatch) -> None:
         "reasoning_effort": "high",
         "workspace_id": "ws-test",
     }
+
+
+def test_feishu_bot_cli_list_configure_and_groups(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify that an AI agent can create/configure a Feishu Bot (credentials,
+    per_channel mode, shared system_prompt via flag or stdin file, workspace_id,
+    and group binding) without manually tracking CAS expected_revision."""
+    state: dict[str, Any] = {"pool_revision": 1, "bots": []}
+    calls: list[tuple[str, str, Any]] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8")) if req.content else None
+        calls.append((req.method, req.url.path, body))
+        if req.method == "GET" and req.url.path == "/api/feishu/bot/bots":
+            return httpx.Response(
+                200,
+                json={
+                    "pool_revision": state["pool_revision"],
+                    "bots": state["bots"],
+                    "pool_editable": True,
+                    "deprecated_env": [],
+                    "focus_bot_id": state["bots"][0]["bot_id"] if state["bots"] else None,
+                },
+            )
+        if req.method == "POST" and req.url.path == "/api/feishu/bot/bots":
+            assert body is not None
+            bot = {
+                "bot_id": "bot-evals-1",
+                "name": body["name"],
+                "app_id": body["app_id"],
+                "mode": "single",
+                "system_prompt": None,
+                "workspace_id": None,
+                "enabled": True,
+                "revision": 0,
+                "generation": 0,
+                "bindings": [],
+                "binding": None,
+            }
+            state["bots"] = [bot]
+            state["pool_revision"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "pool_revision": state["pool_revision"],
+                    "bots": state["bots"],
+                    "pool_editable": True,
+                    "deprecated_env": [],
+                    "focus_bot_id": "bot-evals-1",
+                },
+            )
+        if req.method == "PATCH" and req.url.path == "/api/feishu/bot/bots/bot-evals-1":
+            assert body is not None
+            bot = state["bots"][0]
+            assert body["expected_revision"] == bot["revision"]
+            for key in ("name", "enabled", "mode", "system_prompt", "workspace_id"):
+                if key in body:
+                    bot[key] = body[key]
+            bot["revision"] += 1
+            state["pool_revision"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "pool_revision": state["pool_revision"],
+                    "bots": state["bots"],
+                    "pool_editable": True,
+                    "deprecated_env": [],
+                    "focus_bot_id": "bot-evals-1",
+                },
+            )
+        if (
+            req.method == "POST"
+            and req.url.path == "/api/feishu/bot/bots/bot-evals-1/bindings/group"
+        ):
+            assert body is not None
+            bot = state["bots"][0]
+            assert body["expected_revision"] == bot["revision"]
+            binding = {
+                "pairing_id": "pair-grp-1",
+                "tab_id": "auto-tab-1",
+                "chat_id": body["chat_id"],
+                "chat_type": "group",
+                "chat_name": "Evals Group",
+            }
+            bot["bindings"].append(binding)
+            bot["binding"] = bot["bindings"][0]
+            bot["revision"] += 1
+            state["pool_revision"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "pool_revision": state["pool_revision"],
+                    "bots": state["bots"],
+                    "pool_editable": True,
+                    "deprecated_env": [],
+                    "focus_bot_id": "bot-evals-1",
+                },
+            )
+        if req.method == "GET" and req.url.path == "/api/feishu/bot/bots/bot-evals-1/chats":
+            return httpx.Response(
+                200,
+                json={
+                    "chats": [{"chat_id": "oc_evals_grp", "name": "Evals Group"}],
+                    "revision": state["bots"][0]["revision"],
+                },
+            )
+        return httpx.Response(404, json={"detail": "not_found"})
+
+    patch_get_client(monkeypatch, handler)
+    runner = CliRunner()
+
+    # 1. One-shot create + set per_channel + set system_prompt + set workspace_id + bind group!
+    res = runner.invoke(
+        cli,
+        [
+            "feishu",
+            "bot",
+            "configure",
+            "--name",
+            "Evals Bot",
+            "--app-id",
+            "cli_evals_123",
+            "--app-secret",
+            "sec_evals_456",
+            "--mode",
+            "per_channel",
+            "--sp",
+            "你是 Evals 启动助手，默认使用 run-llmserver-trial。",
+            "--workspace-id",
+            "ws-evals",
+            "--bind-group",
+            "oc_evals_grp",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    out = json.loads(res.output)
+    assert out["bot"]["bot_id"] == "bot-evals-1"
+    assert out["bot"]["mode"] == "per_channel"
+    assert out["bot"]["system_prompt"] == "你是 Evals 启动助手，默认使用 run-llmserver-trial。"
+    assert out["bot"]["workspace_id"] == "ws-evals"
+    assert out["bot"]["bindings"][0]["chat_id"] == "oc_evals_grp"
+
+    # 2. Update system_prompt from stdin (--sp-file -) on the existing Bot without passing --bot-id.
+    res_sp = runner.invoke(
+        cli,
+        ["feishu", "bot", "configure", "--sp-file", "-"],
+        input="Updated multi-line Evals SP from stdin\n",
+    )
+    assert res_sp.exit_code == 0, res_sp.output
+    assert (
+        json.loads(res_sp.output)["bot"]["system_prompt"]
+        == "Updated multi-line Evals SP from stdin"
+    )
+
+    # 3. List groups and list bots.
+    res_groups = runner.invoke(cli, ["feishu", "bot", "groups"])
+    assert res_groups.exit_code == 0, res_groups.output
+    assert json.loads(res_groups.output)["chats"][0]["chat_id"] == "oc_evals_grp"
+
+    res_list = runner.invoke(cli, ["feishu", "bot", "list"])
+    assert res_list.exit_code == 0, res_list.output
+    assert len(json.loads(res_list.output)["bots"]) == 1

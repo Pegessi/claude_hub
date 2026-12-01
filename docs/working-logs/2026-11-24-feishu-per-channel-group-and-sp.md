@@ -39,6 +39,10 @@ When building an evaluation-launching Feishu Bot in `per_channel` mode:
     (`WorkspaceHeader.vue`, `WorkspaceAgentStatus.vue`, `WorkspaceTriagePro.vue`,
     and `TaskDetailActions.vue`) using `buildWorkspaceShareText` and
     `buildTabShareText`.
+  - Added `claude-hub feishu bot list|configure|groups` CLI subcommands in
+    `backend/claude_hub/cli/commands/feishu.py` so an AI agent can create or
+    update a Feishu Bot's credentials, serving mode, `system_prompt`,
+    `workspace_id`, and group binding in one idempotent command.
 
 ## Verification
 

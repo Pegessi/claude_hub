@@ -858,3 +858,295 @@ def feishu_realtime(ctx: click.Context, **options: Any) -> None:
     except HubError as exc:
         raise click.ClickException(str(exc)) from exc
     emit(payload, as_json=True)
+
+
+# -- Feishu Bot pool management (AI-friendly CLI) ---------------------------
+
+
+def _find_pool_bot(
+    bots: List[Dict[str, Any]],
+    *,
+    bot_id: Optional[str] = None,
+    app_id: Optional[str] = None,
+    name: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    if bot_id:
+        return next((b for b in bots if b.get("bot_id") == bot_id), None)
+    if app_id:
+        return next((b for b in bots if b.get("app_id") == app_id), None)
+    if name:
+        return next((b for b in bots if b.get("name") == name), None)
+    if len(bots) == 1:
+        return bots[0]
+    return None
+
+
+@feishu.group("bot")
+def feishu_bot_group() -> None:
+    """List, create, configure, and bind Feishu Bots in the Hub Bot Pool."""
+
+
+@feishu_bot_group.command("list")
+@click.pass_context
+def feishu_bot_list(ctx: click.Context) -> None:
+    """List all Feishu Bots in the pool with their mode, system_prompt, workspace_id, and bindings."""
+    client = cli_main.get_client(ctx)
+    try:
+        payload = client._request("GET", "/api/feishu/bot/bots")
+    except HubError as exc:
+        raise click.ClickException(str(exc)) from exc
+    emit(payload, as_json=True)
+
+
+@feishu_bot_group.command("groups")
+@click.option("--bot-id", default=None, help="Target Bot ID.")
+@click.option("--app-id", default=None, help="Target Bot Feishu App ID (cli_...).")
+@click.option("--name", default=None, help="Target Bot display name.")
+@click.pass_context
+def feishu_bot_groups(
+    ctx: click.Context,
+    bot_id: Optional[str],
+    app_id: Optional[str],
+    name: Optional[str],
+) -> None:
+    """List Feishu group chats the Bot is a member of."""
+    client = cli_main.get_client(ctx)
+    try:
+        pool_payload = client._request("GET", "/api/feishu/bot/bots")
+        bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
+        target = _find_pool_bot(bots, bot_id=bot_id, app_id=app_id, name=name)
+        if target is None:
+            raise click.ClickException(
+                "Could not uniquely identify Bot; specify --bot-id, --app-id, or --name."
+            )
+        resolved_id = str(target["bot_id"])
+        chats = client._request("GET", f"/api/feishu/bot/bots/{resolved_id}/chats")
+    except HubError as exc:
+        raise click.ClickException(str(exc)) from exc
+    emit(chats, as_json=True)
+
+
+@feishu_bot_group.command("configure")
+@click.option("--bot-id", default=None, help="Existing Bot ID to update.")
+@click.option("--name", default=None, help="Bot display name (for create or rename).")
+@click.option("--app-id", default=None, help="Feishu App ID (cli_...).")
+@click.option(
+    "--app-secret",
+    default=None,
+    help="Feishu App Secret (creates Bot when new, or rotates secret when existing).",
+)
+@click.option(
+    "--mode",
+    type=click.Choice(["single", "per_channel"], case_sensitive=False),
+    default=None,
+    help="Bot serving mode: single or per_channel.",
+)
+@click.option(
+    "--system-prompt",
+    "--sp",
+    "system_prompt",
+    default=None,
+    help="Shared initialization system prompt injected into every Feishu channel of this Bot.",
+)
+@click.option(
+    "--system-prompt-file",
+    "--sp-file",
+    "system_prompt_file",
+    default=None,
+    help="Read shared system prompt from file path (or '-' for stdin).",
+)
+@click.option(
+    "--clear-system-prompt",
+    is_flag=True,
+    default=False,
+    help="Clear the Bot's shared system prompt.",
+)
+@click.option(
+    "--workspace-id",
+    default=None,
+    help="Default Agent Workspace ID for this Bot's auto-provisioned channels.",
+)
+@click.option(
+    "--clear-workspace-id",
+    is_flag=True,
+    default=False,
+    help="Clear the Bot's configured workspace_id (auto-create/reuse default Workspace).",
+)
+@click.option(
+    "--enabled/--disabled",
+    default=None,
+    help="Enable or disable the Bot.",
+)
+@click.option(
+    "--bind-group",
+    "bind_group_chat_id",
+    default=None,
+    help="Feishu group chat_id (oc_...) to bind to this Bot.",
+)
+@click.option(
+    "--tab-id",
+    default=None,
+    help="Optional Chat tab_id when binding a group in single mode.",
+)
+@click.pass_context
+def feishu_bot_configure(
+    ctx: click.Context,
+    bot_id: Optional[str],
+    name: Optional[str],
+    app_id: Optional[str],
+    app_secret: Optional[str],
+    mode: Optional[str],
+    system_prompt: Optional[str],
+    system_prompt_file: Optional[str],
+    clear_system_prompt: bool,
+    workspace_id: Optional[str],
+    clear_workspace_id: bool,
+    enabled: Optional[bool],
+    bind_group_chat_id: Optional[str],
+    tab_id: Optional[str],
+) -> None:
+    """Create or update a Feishu Bot (credentials, mode, system_prompt, workspace_id, group binding) with automatic CAS revision handling."""
+    if (
+        sum(
+            bool(x)
+            for x in (
+                system_prompt is not None,
+                system_prompt_file is not None,
+                clear_system_prompt,
+            )
+        )
+        > 1
+    ):
+        raise click.ClickException(
+            "Pass at most one of --system-prompt, --system-prompt-file, or --clear-system-prompt."
+        )
+    if workspace_id is not None and clear_workspace_id:
+        raise click.ClickException("Pass at most one of --workspace-id or --clear-workspace-id.")
+
+    resolved_sp: Any = None
+    has_sp_change = False
+    if clear_system_prompt:
+        resolved_sp = None
+        has_sp_change = True
+    elif system_prompt_file is not None:
+        if system_prompt_file == "-":
+            raw_sp = click.get_text_stream("stdin").read()
+        else:
+            from pathlib import Path
+
+            try:
+                raw_sp = Path(system_prompt_file).read_text(encoding="utf-8")
+            except OSError as exc:
+                raise click.ClickException(f"Failed to read {system_prompt_file}: {exc}") from exc
+        resolved_sp = raw_sp.strip() or None
+        has_sp_change = True
+    elif system_prompt is not None:
+        resolved_sp = system_prompt.strip() or None
+        has_sp_change = True
+
+    resolved_ws: Any = None
+    has_ws_change = False
+    if clear_workspace_id:
+        resolved_ws = None
+        has_ws_change = True
+    elif workspace_id is not None:
+        resolved_ws = workspace_id.strip() or None
+        has_ws_change = True
+
+    client = cli_main.get_client(ctx)
+    try:
+        pool_payload = client._request("GET", "/api/feishu/bot/bots")
+        bots: List[Dict[str, Any]] = (
+            pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
+        )
+        target = _find_pool_bot(bots, bot_id=bot_id, app_id=app_id, name=name)
+        created_now = False
+
+        if target is None:
+            if not (app_id and app_secret):
+                raise click.ClickException(
+                    "Bot not found in pool; pass --app-id and --app-secret to create it, or specify --bot-id."
+                )
+            create_body = {
+                "name": (name or app_id).strip(),
+                "app_id": app_id.strip(),
+                "app_secret": app_secret.strip(),
+            }
+            pool_payload = client._request("POST", "/api/feishu/bot/bots", json=create_body)
+            bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
+            focus_id = pool_payload.get("focus_bot_id") if isinstance(pool_payload, dict) else None
+            target = _find_pool_bot(bots, bot_id=focus_id, app_id=app_id, name=name)
+            if target is None:
+                raise click.ClickException("Created Bot was not returned in pool snapshot.")
+            created_now = True
+
+        resolved_id = str(target["bot_id"])
+
+        if app_secret and not created_now:
+            pool_payload = client._request(
+                "PUT",
+                f"/api/feishu/bot/bots/{resolved_id}/secrets",
+                json={
+                    "app_secret": app_secret.strip(),
+                    "expected_revision": int(target["revision"]),
+                },
+            )
+            bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
+            target = _find_pool_bot(bots, bot_id=resolved_id) or target
+
+        patch_body: Dict[str, Any] = {}
+        if name is not None and (not created_now or name.strip() != target.get("name")):
+            patch_body["name"] = name.strip()
+        if enabled is not None:
+            patch_body["enabled"] = enabled
+        if mode is not None:
+            patch_body["mode"] = mode.lower()
+        if has_sp_change:
+            patch_body["system_prompt"] = resolved_sp
+        if has_ws_change:
+            patch_body["workspace_id"] = resolved_ws
+
+        if patch_body:
+            patch_body["expected_revision"] = int(target["revision"])
+            pool_payload = client._request(
+                "PATCH",
+                f"/api/feishu/bot/bots/{resolved_id}",
+                json=patch_body,
+            )
+            bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
+            target = _find_pool_bot(bots, bot_id=resolved_id) or target
+
+        if bind_group_chat_id:
+            clean_chat_id = bind_group_chat_id.strip()
+            existing_bindings = target.get("bindings") or (
+                [target["binding"]] if target.get("binding") else []
+            )
+            already_bound = any(
+                isinstance(b, dict) and b.get("chat_id") == clean_chat_id for b in existing_bindings
+            )
+            if not already_bound:
+                bind_body: Dict[str, Any] = {
+                    "chat_id": clean_chat_id,
+                    "expected_revision": int(target["revision"]),
+                }
+                if tab_id:
+                    bind_body["tab_id"] = tab_id.strip()
+                pool_payload = client._request(
+                    "POST",
+                    f"/api/feishu/bot/bots/{resolved_id}/bindings/group",
+                    json=bind_body,
+                )
+                bots = pool_payload.get("bots", []) if isinstance(pool_payload, dict) else []
+                target = _find_pool_bot(bots, bot_id=resolved_id) or target
+    except HubError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    emit(
+        {
+            "bot": target,
+            "pool_revision": (
+                pool_payload.get("pool_revision") if isinstance(pool_payload, dict) else None
+            ),
+        },
+        as_json=True,
+    )

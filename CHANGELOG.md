@@ -28,6 +28,10 @@
   and `TaskDetailActions.vue` (with `?workspace=<id>` deep-link routing in
   `App.vue`) for referencing and dispatching Workspace/Task/Session contexts
   to other agents.
+- Add AI-friendly `claude-hub feishu bot list|configure|groups` CLI subcommands
+  so agents can create/update Feishu Bots (credentials, `single`/`per_channel`
+  mode, `system_prompt` via flag or file/stdin, `workspace_id`, and group
+  binding) in a single command with automatic CAS `expected_revision` handling.
 
 ### fix(agent_stream,chat): enable lossless MASO in-turn steering during subagent execution and sync cross-turn subagent lifecycles
 
