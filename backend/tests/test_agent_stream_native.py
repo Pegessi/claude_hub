@@ -8350,3 +8350,247 @@ else:
         await tailer_bp.stop()
         for p in spawned_procs:
             assert p.returncode is not None
+
+
+def test_cursor_preload_sanitizes_no_proxy_and_logs_init_shared_services_diagnostic() -> None:
+    import os
+    import shutil
+    import subprocess
+
+    from claude_hub.services.agent_stream.providers.cursor_helpers import _inject_acp_preload_env
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node required for the Cursor preload")
+    script = r"""
+    const assert = require('node:assert/strict');
+    const hooks = globalThis.__claudeHubCursorAcpPreload;
+    assert.equal(process.env.NO_PROXY, 'localhost,127.0.0.1,::1');
+    assert.equal(process.env.no_proxy, 'localhost,127.0.0.1,::1');
+
+    class FakeAgent {
+      constructor() {
+        this.authConfig = {
+          async initSharedServices() {
+            throw new Error('Invalid NO_PROXY pattern.');
+          },
+        };
+      }
+      async loadSession() {
+        return await this.authConfig.initSharedServices();
+      }
+    }
+    hooks.patchCursorAcpAgentClass(FakeAgent);
+    (async () => {
+      process.env.NO_PROXY = 'localhost,::1,   ';
+      const agent = new FakeAgent();
+      await assert.rejects(() => agent.loadSession(), /Invalid NO_PROXY pattern/);
+      assert.equal(process.env.NO_PROXY, 'localhost,::1');
+      console.log(JSON.stringify({ ok: true, noProxy: process.env.NO_PROXY }));
+    })().catch((e) => {
+      console.error(e);
+      process.exitCode = 1;
+    });
+    """
+    env = _inject_acp_preload_env(
+        {
+            **os.environ,
+            "NO_PROXY": "localhost,127.0.0.1,::1,                  ",
+            "no_proxy": "localhost,127.0.0.1,::1,                  ",
+        }
+    )
+    result = subprocess.run(
+        [node, "-e", script, "acp"], env=env, capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout.strip())["ok"] is True
+    assert "[cursor-acp-init] Invalid NO_PROXY pattern." in result.stderr
+
+
+@pytest.mark.asyncio
+async def test_cursor_acp_session_load_services_init_backoff_and_session_new_fallback_with_seed(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify:
+    1. When session/load fails with -32603 (session_services_initialization) on
+       attempt 0 and on attempt 1's first session/load, but succeeds on the
+       in-process backoff retry on attempt 1, the original sessionId is resumed.
+    2. When session/load fails with -32603 across all retries, CursorSession
+       falls back to session/new on the live process, persists the new
+       sessionId, and seeds prior conversation history from AgentStreamStore.
+    3. When both session/load and fallback session/new fail, start() raises the
+       session/load error and preserves the original conversation binding."""
+    from datetime import datetime, timezone
+
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    cursor_module = importlib.import_module("claude_hub.services.agent_stream.providers.cursor")
+    monkeypatch.setattr(cursor_module, "_ACP_STARTUP_RETRY_DELAY_S", 0.01)
+    monkeypatch.setattr(cursor_module, "_is_empty_acp_shell", lambda *args: False)
+    monkeypatch.setattr(cursor_module, "_migrate_legacy_cli_store_for_acp", lambda *args: None)
+    monkeypatch.setattr(
+        importlib.import_module("claude_hub.services.workspace_manager"), "STATE_ROOT", tmp_path
+    )
+
+    # Case 1: in-process backoff retry on attempt 1 recovers the original sessionId.
+    sess1 = _session(AgentType.CURSOR)
+    sess1.agent_session_id = "verified-existing-sid"
+    sess1.agent_session_id_verified = True
+    persisted1: List[str] = []
+    native1 = CursorNativeSession(sess1, conversation_id_persist=persisted1.append)
+    native1._build_provider_env = AsyncMock(return_value={"PATH": "/bin"})  # type: ignore[method-assign]
+
+    p1_first = _InteractiveAcpProc(session_id="unused")
+    p1_second = _InteractiveAcpProc(session_id="unused-new")
+    p1_second_loads = 0
+
+    def reject_all_loads(proc: _InteractiveAcpProc, msg: Dict[str, Any]) -> None:
+        if msg.get("method") == "session/load":
+            proc.requests.append(msg)
+            proc.stdout.push_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {
+                        "code": -32603,
+                        "message": "Internal error",
+                        "data": {"detail": "Failed to initialize session services"},
+                    },
+                }
+            )
+            return
+        proc._on_stdin(msg)
+
+    def reject_first_load_on_second(msg: Dict[str, Any]) -> None:
+        nonlocal p1_second_loads
+        if msg.get("method") == "session/load":
+            p1_second_loads += 1
+            if p1_second_loads == 1:
+                reject_all_loads(p1_second, msg)
+                return
+        p1_second._on_stdin(msg)
+
+    p1_first.stdin._handler = lambda msg: reject_all_loads(p1_first, msg)
+    p1_second.stdin._handler = reject_first_load_on_second
+    native1._spawn_subprocess = AsyncMock(side_effect=[p1_first, p1_second])  # type: ignore[method-assign]
+    try:
+        await native1.start()
+        assert native1.active_thread_id == "verified-existing-sid"
+        assert p1_second_loads == 2
+        assert not any(r.get("method") == "session/new" for r in p1_second.requests)
+        assert persisted1 == []
+    finally:
+        await native1.stop()
+
+    # Case 2: persistent session/load -32603 falls back to session/new and carries
+    # over stored Q/A history as a fork-seed block on the next user turn.
+    sess2 = _session(AgentType.CURSOR)
+    sess2.agent_session_id = "corrupted-or-broken-sid"
+    sess2.agent_session_id_verified = True
+    store2 = AgentStreamStore(sess2.workspace_id, sess2.id)
+    now = datetime.now(timezone.utc)
+    await store2.append(
+        AgentStreamEvent(
+            session_id=sess2.id,
+            tab_id=sess2.tab_id or "",
+            stream_sequence=-1,
+            created_at=now,
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_STARTED,
+            turn_id="prior-turn-1",
+            payload={"summary": "verify d mix shrink"},
+        )
+    )
+    await store2.append(
+        AgentStreamEvent(
+            session_id=sess2.id,
+            tab_id=sess2.tab_id or "",
+            stream_sequence=-1,
+            created_at=now,
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TEXT_DELTA,
+            turn_id="prior-turn-1",
+            payload={"text": "shrink check passed"},
+        )
+    )
+    await store2.append(
+        AgentStreamEvent(
+            session_id=sess2.id,
+            tab_id=sess2.tab_id or "",
+            stream_sequence=-1,
+            created_at=now,
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="prior-turn-1",
+            payload={"status": "completed"},
+        )
+    )
+
+    persisted2: List[str] = []
+    native2 = CursorNativeSession(sess2, conversation_id_persist=persisted2.append)
+    native2._build_provider_env = AsyncMock(return_value={"PATH": "/bin"})  # type: ignore[method-assign]
+    p2_first = _InteractiveAcpProc(session_id="unused")
+    p2_second = _InteractiveAcpProc(session_id="fallback-new-sid")
+    p2_first.stdin._handler = lambda msg: reject_all_loads(p2_first, msg)
+    p2_second.stdin._handler = lambda msg: reject_all_loads(p2_second, msg)
+    native2._spawn_subprocess = AsyncMock(side_effect=[p2_first, p2_second])  # type: ignore[method-assign]
+    try:
+        await native2.start()
+        assert native2.active_thread_id == "fallback-new-sid"
+        assert persisted2 == ["fallback-new-sid"]
+        assert native2._seed_history is not None
+        assert "User: verify d mix shrink" in native2._seed_history
+        assert "Assistant: shrink check passed" in native2._seed_history
+
+        await native2.send_message("continue verification", [])
+        prompt_req = next(r for r in p2_second.requests if r.get("method") == "session/prompt")
+        sent_text = prompt_req["params"]["prompt"][-1]["text"]
+        assert "<<<FORK_SEED_HISTORY_V1>>>" in sent_text
+        assert "User: verify d mix shrink" in sent_text
+        assert sent_text.endswith("continue verification")
+        p2_second.stdout.push_json(
+            {"jsonrpc": "2.0", "id": prompt_req["id"], "result": {"stopReason": "end_turn"}}
+        )
+        await asyncio.wait_for(native2.read_line(), timeout=1.0)
+        native2.acknowledge_turn_complete()
+    finally:
+        await native2.stop()
+
+    # Case 3: if both session/load and fallback session/new fail with -32603,
+    # start() surfaces the session/load failure and preserves the original id.
+    sess3 = _session(AgentType.CURSOR)
+    sess3.agent_session_id = "keep-original-sid"
+    sess3.agent_session_id_verified = True
+    persisted3: List[str] = []
+    native3 = CursorNativeSession(sess3, conversation_id_persist=persisted3.append)
+    native3._build_provider_env = AsyncMock(return_value={"PATH": "/bin"})  # type: ignore[method-assign]
+    p3_first = _InteractiveAcpProc(session_id="unused")
+    p3_second = _InteractiveAcpProc(session_id="unused")
+
+    def reject_load_and_new(proc: _InteractiveAcpProc, msg: Dict[str, Any]) -> None:
+        if msg.get("method") in ("session/load", "session/new"):
+            proc.requests.append(msg)
+            proc.stdout.push_json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "error": {
+                        "code": -32603,
+                        "message": "Internal error",
+                        "data": {"detail": "Failed to initialize session services"},
+                    },
+                }
+            )
+            return
+        proc._on_stdin(msg)
+
+    p3_first.stdin._handler = lambda msg: reject_load_and_new(p3_first, msg)
+    p3_second.stdin._handler = lambda msg: reject_load_and_new(p3_second, msg)
+    native3._spawn_subprocess = AsyncMock(side_effect=[p3_first, p3_second])  # type: ignore[method-assign]
+    try:
+        with pytest.raises(RuntimeError, match="session/load: session_services_initialization"):
+            await native3.start()
+        assert native3.active_thread_id == "keep-original-sid"
+        assert persisted3 == []
+    finally:
+        await native3.stop()

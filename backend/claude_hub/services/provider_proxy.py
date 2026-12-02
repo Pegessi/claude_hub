@@ -11,7 +11,7 @@ from typing import Mapping, Optional
 from urllib.parse import unquote, urlsplit
 
 from ..config import settings
-from .proxy_rules import with_proxy_env_aliases
+from .proxy_rules import normalize_no_proxy, with_proxy_env_aliases
 
 _PROVIDERS = frozenset({"claude", "codex", "cursor", "traex"})
 _CONFIG_KEYS = frozenset(
@@ -71,7 +71,9 @@ def provider_subprocess_env(
                     env[name] = env[name.upper()] = url
         configured_bypass = getattr(settings, f"{provider}_no_proxy")
         if configured_bypass is not None:
-            env["no_proxy"] = env["NO_PROXY"] = configured_bypass.get_secret_value()
+            env["no_proxy"] = env["NO_PROXY"] = normalize_no_proxy(
+                configured_bypass.get_secret_value()
+            )
     for key, value in with_proxy_env_aliases(overrides or {}).items():
         if value is None:
             env.pop(key, None)

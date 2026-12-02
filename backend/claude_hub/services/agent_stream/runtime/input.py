@@ -274,6 +274,12 @@ class InputMixin(SessionState):
         self._require_startable_incarnation()
         if not transport._started:
             await transport.start()
+        if self._hard_failed:
+            self._hard_failed = False
+            self._deps._HARD_FAILED_SESSION_IDS.discard(self.session_id)
+            self._last_error = None
+        if not self.is_running():
+            await self.start()
         self._require_startable_incarnation()
 
         # A structured answer to a provider-native blocking question (e.g.

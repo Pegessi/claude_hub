@@ -9140,3 +9140,65 @@ def test_codex_model_options_reuses_parsed_catalog_until_bytes_change(
     third = native_mod._codex_model_options(env)
     assert loads_count == 2
     assert any(m.id == "gpt-5.4-b" for m in third)
+
+
+@pytest.mark.asyncio
+async def test_hard_failed_native_tailer_recovers_on_wait_and_send_without_409_deadlock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When a native SessionTailer enters hard_failed after an initial
+    transport.start() failure (such as Cursor ACP session_services_initialization
+    -32603), subsequent subscribe (/wait) or send_message calls must retry
+    transport startup via poll_once() and clear hard_failed once the transport
+    starts, rather than permanently raising StructuredSourceUnavailable (409)."""
+    from claude_hub.services.agent_stream import StructuredSourceUnavailable
+
+    _isolate_state_root(monkeypatch, tmp_path)
+    session = _native_session(AgentType.CURSOR).model_copy(
+        update={"session_kind": SessionKind.CHAT, "cursor_transport": "native"}
+    )
+    transport = _FakeNativeTransport(eof_is_fatal=True)
+    transport._started = False
+    transport.session = session
+    should_fail_start = True
+    orig_start = transport.start
+
+    async def flaky_start() -> None:
+        if should_fail_start:
+            raise RuntimeError(
+                "Cursor ACP session/load: session_services_initialization (RPC code -32603)"
+            )
+        await orig_start()
+
+    monkeypatch.setattr(transport, "start", flaky_start)
+    monkeypatch.setattr(
+        "claude_hub.services.agent_stream.tailer.create_native_session",
+        lambda *_args, **_kwargs: _as_provider_session(transport),
+    )
+
+    manager = TailerManager(lambda _sid: session)
+    tailer = await manager.ensure_started(session)
+    assert tailer._task is not None
+    await asyncio.wait_for(tailer._task, timeout=1.0)
+    assert tailer.hard_failed is True
+    assert "session_services_initialization" in (tailer.last_error or "")
+
+    # While transport.start() still fails, subscribe raises StructuredSourceUnavailable.
+    with pytest.raises(StructuredSourceUnavailable, match="session_services_initialization"):
+        await manager.subscribe(session)
+
+    # Once the underlying transport recovers, subscribe (/stream/wait) and
+    # send_message (/stream/send) automatically recover without manual /retry.
+    should_fail_start = False
+    queue = await manager.subscribe(session)
+    try:
+        assert tailer.hard_failed is False
+        assert tailer.last_error is None
+        assert tailer.is_running() is True
+        await manager.send_message(session, "ping after recovery", [], client_turn_id="turn-rec-1")
+        started = await asyncio.wait_for(queue.get(), timeout=1.0)
+        assert started.type == AgentStreamEventType.TURN_STARTED
+        assert started.turn_id == "turn-rec-1"
+    finally:
+        manager.unsubscribe(session.id, queue)
+        await manager.stop_all()

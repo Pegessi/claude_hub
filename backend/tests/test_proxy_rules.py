@@ -149,3 +149,16 @@ def test_no_proxy_entry_matching_keeps_its_published_rules() -> None:
     assert bypassed("http://11.1.2.3", "10.0.0.0/8") is False
     assert bypassed("http://[fe80::abcd]", "fe80::/10") is True
     assert bypassed("http://[2001:db8::1]", "fe80::/10") is False
+
+
+def test_with_proxy_env_aliases_strips_empty_and_trailing_no_proxy_entries() -> None:
+    from claude_hub.services.proxy_rules import normalize_no_proxy, with_proxy_env_aliases
+
+    dirty = "localhost,127.0.0.1,::1,                  "
+    assert normalize_no_proxy(dirty) == "localhost,127.0.0.1,::1"
+    assert normalize_no_proxy(" , localhost , , .internal.example , ") == (
+        "localhost,.internal.example"
+    )
+    aliased = with_proxy_env_aliases({"no_proxy": dirty})
+    assert aliased["no_proxy"] == "localhost,127.0.0.1,::1"
+    assert aliased["NO_PROXY"] == "localhost,127.0.0.1,::1"

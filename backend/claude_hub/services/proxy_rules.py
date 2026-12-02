@@ -27,6 +27,13 @@ PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"
 _EnvValue = TypeVar("_EnvValue")
 
 
+def normalize_no_proxy(value: str) -> str:
+    """Strip empty comma-separated entries and outer whitespace from NO_PROXY."""
+    if not value:
+        return ""
+    return ",".join(part for part in (entry.strip() for entry in value.split(",")) if part)
+
+
 def with_proxy_env_aliases(env: Mapping[str, _EnvValue]) -> dict[str, _EnvValue]:
     """Copy an environment and fill missing proxy case aliases.
 
@@ -36,11 +43,14 @@ def with_proxy_env_aliases(env: Mapping[str, _EnvValue]) -> dict[str, _EnvValue]
     retained so callers can use ``None`` to remove an inherited proxy pair.
     """
     normalized = dict(env)
+    for key, value in list(normalized.items()):
+        if key.lower() == "no_proxy" and isinstance(value, str):
+            normalized[key] = normalize_no_proxy(value)  # type: ignore[assignment]
     additions: dict[str, _EnvValue] = {}
-    for key, value in env.items():
+    for key, value in normalized.items():
         if key.lower() in PROXY_ENV_KEYS:
             opposite = key.upper() if key.islower() else key.lower()
-            if opposite not in env:
+            if opposite not in normalized:
                 additions[opposite] = value
     normalized.update(additions)
     return normalized

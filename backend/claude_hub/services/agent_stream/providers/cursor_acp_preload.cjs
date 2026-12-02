@@ -42,6 +42,22 @@
     }
   }
 
+  function sanitizeNoProxyEnv(env = process.env) {
+    if (!env || typeof env !== "object") return;
+    for (const key of ["NO_PROXY", "no_proxy"]) {
+      const raw = env[key];
+      if (typeof raw === "string") {
+        env[key] = raw
+          .split(/[\s,]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .join(",");
+      }
+    }
+  }
+
+  sanitizeNoProxyEnv(process.env);
+
   function patchAcpRunOptions(opts) {
     if (opts && typeof opts === "object") {
       if (opts.enableAgentRetries === undefined) {
@@ -239,6 +255,33 @@
     }
   }
 
+  function patchAuthConfig(authConfig) {
+    if (
+      !authConfig ||
+      typeof authConfig.initSharedServices !== "function" ||
+      authConfig.initSharedServices.__claudeHubPatched
+    ) {
+      return;
+    }
+    const origInit = authConfig.initSharedServices;
+    const patchedInit = async function (...args) {
+      sanitizeNoProxyEnv(process.env);
+      try {
+        return await origInit.apply(this, args);
+      } catch (err) {
+        const msg = err && typeof err.message === "string" ? err.message : String(err);
+        try {
+          process.stderr.write(`[cursor-acp-init] ${msg.slice(0, 500)}\n`);
+        } catch {
+          // ignore stderr write errors
+        }
+        throw err;
+      }
+    };
+    patchedInit.__claudeHubPatched = true;
+    authConfig.initSharedServices = patchedInit;
+  }
+
   function patchCursorAcpAgentClass(CursorAcpAgent) {
     if (!CursorAcpAgent || !CursorAcpAgent.prototype || CursorAcpAgent.__claudeHubPatched) {
       return;
@@ -248,6 +291,10 @@
       const orig = CursorAcpAgent.prototype[method];
       if (typeof orig === "function") {
         CursorAcpAgent.prototype[method] = async function (...args) {
+          sanitizeNoProxyEnv(process.env);
+          if (this && this.authConfig) {
+            patchAuthConfig(this.authConfig);
+          }
           if (this && this.sharedServices) {
             patchAgentClient(this.sharedServices.agentClient);
             patchModelManager(this.sharedServices.modelManager);
@@ -270,9 +317,11 @@
     value: {
       patchAcpRunOptions,
       patchAgentClient,
+      patchAuthConfig,
       patchModelManager,
       patchAgentSessionClass,
       patchCursorAcpAgentClass,
+      sanitizeNoProxyEnv,
       syncRunEverythingMetadata,
     },
     configurable: true,

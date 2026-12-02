@@ -459,6 +459,103 @@ def _cursor_runtime_record(
     }
 
 
+def _build_pending_question_actions(
+    answers: List[Dict[str, Any]],
+    expected_call_id: Optional[str],
+    pending_permissions: Dict[Any, Dict[str, Any]],
+    pending_questions: Dict[Any, Dict[str, Any]],
+) -> List[Tuple[Any, Dict[str, Any], Dict[str, Any]]]:
+    selected_by_qid: Dict[str, List[str]] = {}
+    for entry in answers:
+        if not isinstance(entry, dict):
+            continue
+        qid = entry.get("questionId")
+        sel = entry.get("selected")
+        if isinstance(qid, str) and isinstance(sel, list):
+            selected_by_qid[qid] = [v for v in sel if isinstance(v, str)]
+
+    actions: List[Tuple[Any, Dict[str, Any], Dict[str, Any]]] = []
+    for req_id, perm in list(pending_permissions.items()):
+        question_id = perm["question_id"]
+        if expected_call_id is not None and question_id != expected_call_id:
+            continue
+        if answers and question_id not in selected_by_qid:
+            continue
+        pending_permissions.pop(req_id, None)
+        vals = selected_by_qid.get(question_id, [])
+        choices = perm["choices"]
+        option_kinds = perm.get("option_kinds") or {}
+        chosen_id = choices.get(vals[0]) if len(vals) == 1 else None
+        if chosen_id:
+            rpc_res: Dict[str, Any] = {"outcome": {"outcome": "selected", "optionId": chosen_id}}
+            is_rejected = chosen_id.startswith("reject") or option_kinds.get(
+                chosen_id, ""
+            ).startswith("reject")
+        else:
+            rpc_res = {"outcome": {"outcome": "cancelled"}}
+            is_rejected = True
+        synth_result: Dict[str, Any] = {"rejected": True, **rpc_res} if is_rejected else rpc_res
+        actions.append(
+            (
+                req_id,
+                rpc_res,
+                {
+                    "type": "tool_call",
+                    "subtype": "completed",
+                    "call_id": question_id,
+                    "tool_call": {"askQuestionToolCall": {"args": {}, "result": synth_result}},
+                },
+            )
+        )
+
+    for req_id, params in list(pending_questions.items()):
+        call_id = str(params.get("toolCallId") or f"ask_{req_id}")
+        if expected_call_id is not None and call_id != expected_call_id:
+            continue
+        normalized = params.get("_normalized") or []
+        qids = {q["id"] for q in normalized if isinstance(q, dict) and "id" in q}
+        if answers and (not qids or not qids <= selected_by_qid.keys()):
+            continue
+        pending_questions.pop(req_id, None)
+        if not answers:
+            rpc_res = {"outcome": {"outcome": "skipped", "reason": "Questions skipped by user"}}
+            synth_q_res: Dict[str, Any] = {"rejected": "Questions skipped by user"}
+        else:
+            acp_answers: List[Dict[str, Any]] = []
+            for q in normalized:
+                qid = q["id"]
+                raw_selected = selected_by_qid.get(qid, [])
+                label_to_id = {
+                    opt["label"]: opt["id"]
+                    for opt in q.get("options", [])
+                    if isinstance(opt, dict) and "id" in opt and "label" in opt
+                }
+                valid_ids = {
+                    opt["id"]
+                    for opt in q.get("options", [])
+                    if isinstance(opt, dict) and "id" in opt
+                }
+                mapped_ids = [
+                    val if val in valid_ids else label_to_id.get(val, val) for val in raw_selected
+                ]
+                acp_answers.append({"questionId": qid, "selectedOptionIds": mapped_ids})
+            rpc_res = {"outcome": {"outcome": "answered", "answers": acp_answers}}
+            synth_q_res = {"success": True}
+        actions.append(
+            (
+                req_id,
+                rpc_res,
+                {
+                    "type": "tool_call",
+                    "subtype": "completed",
+                    "call_id": call_id,
+                    "tool_call": {"askQuestionToolCall": {"args": {}, "result": synth_q_res}},
+                },
+            )
+        )
+    return actions
+
+
 def _extract_permission_detail(tool_call: Dict[str, Any]) -> str:
     content = tool_call.get("content")
     if not isinstance(content, list):
@@ -555,6 +652,32 @@ async def _has_no_prior_turns(session: Any, pending_turn_id: Optional[str]) -> b
         return starts == count
     except Exception:
         return False
+
+
+async def _recover_seed_history_from_store(
+    session: Any,
+    pending_turn_id: Optional[str],
+    *,
+    existing_seed: Optional[str] = None,
+) -> Optional[str]:
+    """Build a conversation history seed from durable store events when ACP
+    ``session/load`` falls back to ``session/new``."""
+    import asyncio
+
+    from ..fork_seed import build_seed_body
+    from ..store import AgentStreamStore
+
+    try:
+        store = AgentStreamStore(session.workspace_id, session.id)
+        events = await asyncio.to_thread(lambda: list(store.iter_events()))
+        if pending_turn_id:
+            events = [ev for ev in events if ev.turn_id != pending_turn_id]
+        body = build_seed_body(events)
+        if existing_seed and body:
+            return f"{existing_seed}\n\n{body}"
+        return body or existing_seed
+    except Exception:
+        return existing_seed
 
 
 def _is_recovered_acp_update(update: Dict[str, Any]) -> bool:

@@ -37,9 +37,25 @@ class TranscriptConsumerMixin(SessionState):
             return
 
         # Native transport is driven by the push consumer in ``_run_native``,
-        # not by this poll loop. There is no transcript to backfill from, so
-        # ``poll_once`` is a no-op for native sessions.
+        # not by this poll loop. When a native transport previously failed on
+        # startup or exited while idle, ``poll_once`` gives ``_get_or_create``
+        # a recovery hook so ``wait`` / ``send`` do not deadlock in HTTP 409.
         if self._native_transport is not None:
+            if self._hard_failed and not self.is_running():
+                transport = self._native_transport
+                try:
+                    if not transport._started:
+                        await transport.start()
+                    else:
+                        await transport.restart_for_recovery()
+                except Exception as exc:
+                    self._hard_failed = True
+                    self._last_error = str(exc)
+                    self._deps._HARD_FAILED_SESSION_IDS.add(self.session_id)
+                    return
+                self._hard_failed = False
+                self._deps._HARD_FAILED_SESSION_IDS.discard(self.session_id)
+                self._last_error = None
             return
 
         path = self._deps.discover_source_cached(self.adapter, session)

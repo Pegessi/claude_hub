@@ -27,6 +27,7 @@ from .cursor_helpers import (
     _ACP_PRELOAD_PATH,
     _CONTENT_POLICY_HINT,
     _CONTENT_POLICY_REFUSAL_SUBSTR,
+    _build_pending_question_actions,
     _cursor_config_root,
     _cursor_inline_error,
     _cursor_runtime_record,
@@ -39,6 +40,7 @@ from .cursor_helpers import (
     _is_recovered_acp_update,
     _migrate_legacy_cli_store_for_acp,
     _parse_cursor_model_spec,
+    _recover_seed_history_from_store,
     _resolve_config_option_updates,
 )
 from .process import ProcessSession
@@ -255,7 +257,9 @@ class CursorSession(ProcessSession):
                     configuration_changed = self._configuration_fingerprint() != fingerprint
                     if not configuration_changed:
                         phase = "session setup"
-                        await self._initialize_session(provider_env)
+                        await self._initialize_session(
+                            provider_env, allow_session_new_fallback=attempt > 0
+                        )
                 except _AcpStartupRetry as exc:
                     await self._terminate_process()
                     stderr = self._runtime.redact_diagnostic(
@@ -300,7 +304,7 @@ class CursorSession(ProcessSession):
             error,
         )
         if attempt == 0:
-            await asyncio.sleep(_ACP_STARTUP_RETRY_DELAY_S)
+            await asyncio.sleep(_ACP_STARTUP_RETRY_DELAY_S * (2**attempt))
             return True
         return False
 
@@ -313,6 +317,12 @@ class CursorSession(ProcessSession):
                 raise _AcpStartupRetry(
                     method, "session_services_initialization", exc.code
                 ) from None
+            if (
+                method == "session/load"
+                and exc.code == -32603
+                and "failed to load session" in detail
+            ):
+                raise _AcpStartupRetry(method, "session_load_failed", exc.code) from None
             if exc.code in (-32603, -32000, -32001):
                 if any(marker in detail for marker in ("sqlite_busy", "database is locked")):
                     raise _AcpStartupRetry(method, "sqlite_busy", exc.code) from None
@@ -479,8 +489,12 @@ class CursorSession(ProcessSession):
                 return False
             raise
 
-    async def _initialize_session(self, provider_env: Dict[str, str]) -> None:
+    async def _initialize_session(
+        self, provider_env: Dict[str, str], *, allow_session_new_fallback: bool = False
+    ) -> None:
         cwd = os.path.realpath(self._cwd) if self._cwd else os.getcwd()
+        pending: Optional[str] = None
+        fallback_load_error: Optional[_AcpStartupRetry] = None
         if (
             not self._defer_initial_adoption
             and self._conversation_id
@@ -500,43 +514,98 @@ class CursorSession(ProcessSession):
             )
             if not empty_shell:
                 self._replaying_history = True
+                loaded_resp: Any = None
                 try:
-                    loaded_resp = await self._startup_request(
-                        "session/load",
-                        {"sessionId": sid, "cwd": cwd, "mcpServers": []},
-                        _ACP_SESSION_INIT_TIMEOUT_S,
-                    )
+                    try:
+                        loaded_resp = await self._startup_request(
+                            "session/load",
+                            {"sessionId": sid, "cwd": cwd, "mcpServers": []},
+                            _ACP_SESSION_INIT_TIMEOUT_S,
+                        )
+                    except _AcpStartupRetry as exc:
+                        can_fallback = (
+                            allow_session_new_fallback
+                            and self._required_conversation_id is None
+                            and exc.category
+                            in ("session_services_initialization", "session_load_failed")
+                            and self._process is not None
+                            and self._process.returncode is None
+                        )
+                        if not can_fallback:
+                            raise
+                        if exc.category == "session_services_initialization":
+                            await asyncio.sleep(_ACP_STARTUP_RETRY_DELAY_S * 2)
+                            try:
+                                loaded_resp = await self._startup_request(
+                                    "session/load",
+                                    {"sessionId": sid, "cwd": cwd, "mcpServers": []},
+                                    _ACP_SESSION_INIT_TIMEOUT_S,
+                                )
+                            except _AcpStartupRetry as retry_exc:
+                                if (
+                                    retry_exc.category
+                                    in ("session_services_initialization", "session_load_failed")
+                                    and self._process is not None
+                                    and self._process.returncode is None
+                                ):
+                                    fallback_load_error = retry_exc
+                                else:
+                                    raise
+                        else:
+                            fallback_load_error = exc
                 except ProviderRpcError as exc:
                     raise RuntimeError(
                         f"could not resume Cursor conversation {sid}: {exc}"
                     ) from exc
                 finally:
                     self._replaying_history = False
-                if isinstance(loaded_resp, dict) and loaded_resp.get("sessionId", sid) != sid:
-                    raise RuntimeError(
-                        f"Cursor session/load returned a different conversation for {sid}"
-                    )
-                self._acp_session_id = sid
-                self._capture_session_metadata(loaded_resp)
-                await self._ensure_session_model()
-                await self._ensure_session_mode()
-                return
+                if fallback_load_error is None:
+                    if isinstance(loaded_resp, dict) and loaded_resp.get("sessionId", sid) != sid:
+                        raise RuntimeError(
+                            f"Cursor session/load returned a different conversation for {sid}"
+                        )
+                    self._acp_session_id = sid
+                    self._capture_session_metadata(loaded_resp)
+                    await self._ensure_session_model()
+                    await self._ensure_session_mode()
+                    return
+                self._runtime.logger().warning(
+                    "cursor acp session/load failed after retries tab=%s session=%s category=%s; falling back to session/new",
+                    self.session.tab_id,
+                    sid,
+                    fallback_load_error.category,
+                )
 
         if self._required_conversation_id is not None:
             raise RuntimeError("the original provider conversation could not be resumed")
 
-        resp = await self._send_request(
-            "session/new",
-            {"cwd": cwd, "mcpServers": []},
-            timeout=_ACP_SESSION_INIT_TIMEOUT_S,
-        )
-        new_sid = resp.get("sessionId") if isinstance(resp, dict) else None
-        if not isinstance(new_sid, str) or not new_sid:
-            raise RuntimeError("cursor acp session/new returned no sessionId")
+        try:
+            resp = await self._send_request(
+                "session/new",
+                {"cwd": cwd, "mcpServers": []},
+                timeout=_ACP_SESSION_INIT_TIMEOUT_S,
+            )
+            new_sid = resp.get("sessionId") if isinstance(resp, dict) else None
+            if not isinstance(new_sid, str) or not new_sid:
+                raise RuntimeError("cursor acp session/new returned no sessionId")
+        except Exception:
+            if fallback_load_error is not None:
+                self._last_error = str(fallback_load_error)
+                raise fallback_load_error from None
+            raise
         self._capture_session_metadata(resp)
         if self._defer_initial_adoption:
             self._pending_rotation = new_sid
             return
+        if fallback_load_error is not None:
+            recovered_seed = await _recover_seed_history_from_store(
+                self.session,
+                pending,
+                existing_seed=self._seed_history if not self._seed_history_injected else None,
+            )
+            if recovered_seed:
+                self._seed_history = recovered_seed
+                self._seed_history_injected = False
         self._acp_session_id = new_sid
         await self._ensure_session_model()
         await self._ensure_session_mode()
@@ -1184,102 +1253,12 @@ class CursorSession(ProcessSession):
     ) -> bool:
         if not self._pending_questions and not self._pending_permissions:
             return False
-
-        selected_by_qid: Dict[str, List[str]] = {}
-        for entry in answers:
-            if not isinstance(entry, dict):
-                continue
-            qid = entry.get("questionId")
-            sel = entry.get("selected")
-            if isinstance(qid, str) and isinstance(sel, list):
-                selected_by_qid[qid] = [v for v in sel if isinstance(v, str)]
-
-        actions: List[Tuple[Any, Dict[str, Any], Dict[str, Any]]] = []
-
-        for req_id, perm in list(self._pending_permissions.items()):
-            question_id = perm["question_id"]
-            if expected_call_id is not None and question_id != expected_call_id:
-                continue
-            if answers and question_id not in selected_by_qid:
-                continue
-            self._pending_permissions.pop(req_id, None)
-            vals = selected_by_qid.get(question_id, [])
-            choices = perm["choices"]
-            option_kinds = perm.get("option_kinds") or {}
-            chosen_id = choices.get(vals[0]) if len(vals) == 1 else None
-            if chosen_id:
-                rpc_res: Dict[str, Any] = {
-                    "outcome": {"outcome": "selected", "optionId": chosen_id}
-                }
-                is_rejected = chosen_id.startswith("reject") or option_kinds.get(
-                    chosen_id, ""
-                ).startswith("reject")
-            else:
-                rpc_res = {"outcome": {"outcome": "cancelled"}}
-                is_rejected = True
-            synth_result: Dict[str, Any] = {"rejected": True, **rpc_res} if is_rejected else rpc_res
-            actions.append(
-                (
-                    req_id,
-                    rpc_res,
-                    {
-                        "type": "tool_call",
-                        "subtype": "completed",
-                        "call_id": question_id,
-                        "tool_call": {"askQuestionToolCall": {"args": {}, "result": synth_result}},
-                    },
-                )
-            )
-
-        for req_id, params in list(self._pending_questions.items()):
-            call_id = str(params.get("toolCallId") or f"ask_{req_id}")
-            if expected_call_id is not None and call_id != expected_call_id:
-                continue
-            normalized = params.get("_normalized") or []
-            qids = {q["id"] for q in normalized if isinstance(q, dict) and "id" in q}
-            if answers and (not qids or not qids <= selected_by_qid.keys()):
-                continue
-            self._pending_questions.pop(req_id, None)
-            if not answers:
-                rpc_res = {"outcome": {"outcome": "skipped", "reason": "Questions skipped by user"}}
-                synth_q_res: Dict[str, Any] = {"rejected": "Questions skipped by user"}
-            else:
-                acp_answers: List[Dict[str, Any]] = []
-                for q in normalized:
-                    qid = q["id"]
-                    raw_selected = selected_by_qid.get(qid, [])
-                    # Map option labels back to option IDs when the card sent labels,
-                    # preserving direct option IDs and custom "Other" text.
-                    label_to_id = {
-                        opt["label"]: opt["id"]
-                        for opt in q.get("options", [])
-                        if isinstance(opt, dict) and "id" in opt and "label" in opt
-                    }
-                    valid_ids = {
-                        opt["id"]
-                        for opt in q.get("options", [])
-                        if isinstance(opt, dict) and "id" in opt
-                    }
-                    mapped_ids = [
-                        val if val in valid_ids else label_to_id.get(val, val)
-                        for val in raw_selected
-                    ]
-                    acp_answers.append({"questionId": qid, "selectedOptionIds": mapped_ids})
-                rpc_res = {"outcome": {"outcome": "answered", "answers": acp_answers}}
-                synth_q_res = {"success": True}
-            actions.append(
-                (
-                    req_id,
-                    rpc_res,
-                    {
-                        "type": "tool_call",
-                        "subtype": "completed",
-                        "call_id": call_id,
-                        "tool_call": {"askQuestionToolCall": {"args": {}, "result": synth_q_res}},
-                    },
-                )
-            )
-
+        actions = _build_pending_question_actions(
+            answers,
+            expected_call_id,
+            self._pending_permissions,
+            self._pending_questions,
+        )
         for req_id, result, notif in actions:
             await self._send_jsonrpc_response(req_id, result=result)
             await self._enqueue_notification(notif)
