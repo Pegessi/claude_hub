@@ -28,7 +28,7 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _INLINE_AT_MENTION_RE = re.compile(
     r"@[\w\u4e00-\u9fff·._-]{1,30}"
     r"(?:\s+(?!(?:ok|okay|k+|got|roger|ack\w*|thanks?|thank|thx|tks|ty|np|no|done|"
-    r"resolved|fixed|lgtm|oom|error\w*|crash\w*|hang\w*|fail\w*|bug\w*|issue\w*|"
+    r"resolved|fixed|lgtm|cc|fyi|oom|error\w*|crash\w*|hang\w*|fail\w*|bug\w*|issue\w*|"
     r"timeout\w*|why|how|help|check|investigate)\b)[A-Z][A-Za-z._-]{1,25}){0,2}"
 )
 _BRACKET_EMOJI_RE = re.compile(
@@ -38,7 +38,8 @@ _BRACKET_EMOJI_RE = re.compile(
 _COURTESY_EMOJI_RE = re.compile(r"[👍🙏👌🌹❤️🎉✅🤝👏💪🫡]+")
 _PUNCT_AND_SPACE_RE = re.compile(r"[\s,.;:!?~，。；：！？、～·\"'‘’“”()（）【】\[\]\-_—/\\]+")
 _SUBSTANTIVE_ISSUE_RE = re.compile(
-    r"(?:报错|失败|挂了|卡住|超时|异常|不对|不正常|不行|不能|无法|求看|看看|看下|看一下|瞅瞅|"
+    r"(?:[?？]|报错|失败|挂了|卡住|超时|异常|不对|不正常|不行|不能|无法|求看|"
+    r"(?<!我)(?<!我先)(?<!我再)(?:看看|看下|看一下)|瞅瞅|"
     r"排查|检查|分析|定位|为什么|怎么|啥原因|什么原因|是不是|能否|能不能|请问|再看|"
     r"\b(?:oom|error\w*|crash\w*|hang\w*|fail\w*|bug\w*|issue\w*|timeout\w*|"
     r"why|how|help|check|investigate)\b)",
@@ -46,14 +47,16 @@ _SUBSTANTIVE_ISSUE_RE = re.compile(
 )
 _COURTESY_ATOM = (
     r"(?:收到(?:了|啦)?|好的(?:呀|呢|啦)?|好滴|好嘞|好哒|好|明白(?:了)?|了解(?:了)?|"
-    r"知道了|清楚了|晓得了|没问题(?:了)?|可以(?:的|了)?|行(?:的|了)?|中|"
+    r"知道了|清楚了|晓得了|那路或多|原来如此|懂了|没问题(?:了)?|可以(?:的|了)?|行(?:的|了)?|中|"
     r"谢谢(?:你|您|啦|哈|老板|大佬|哥|姐|老师|大家)?|多谢(?:啦|哈|大佬|老师)?|"
     r"感谢(?:感谢|大佬|老师|各位|大家)?|谢啦|谢了|"
     r"辛苦(?:了|啦|你了|大佬|老师|各位|大家)?|麻烦(?:了|你了|大佬|老师)?|打扰了|抱歉打扰|"
     r"已(?:经)?(?:解决|恢复|修好|修复|搞定|处理(?:好)?|ok)(?:了|啦)?|"
     r"不用(?:看|查|管|处理|麻烦)(?:了|啦)?|没事(?:了|啦)?|恢复正常(?:了)?|"
     r"我(?:已(?:经)?|先)?(?:处理|修好|解决|搞定|恢复)(?:了|啦)?|"
-    r"ok(?:ay)?|k+|got\s*it|roger|ack(?:nowledged)?|thanks?(?:\s+a\s+lot|\s+very\s+much)?|"
+    r"我(?:这边)?(?:先|再)?(?:试试|试下|试一下|看看|看下|看一下|来fix|去fix|起了个任务)|"
+    r"稍等(?:一下|下)?|太牛逼了|牛逼|666|赞|cc|fyi|"
+    r"ok+|okay|k+|got\s*it|roger|ack(?:nowledged)?|thanks?(?:\s+a\s+lot|\s+very\s+much)?|"
     r"thank\s*you|thx|tks|ty|np|no\s*problem|done|resolved|fixed|lgtm|\+?1)"
 )
 _COURTESY_FILLER = r"(?:了|啦|哈|呀|呢|哦|喔|噢|呗|先|那|我先|这边|目前|也|都)"

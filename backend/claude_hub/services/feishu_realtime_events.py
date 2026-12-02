@@ -966,8 +966,21 @@ class FeishuRealtimeEventRouter:
         if len(batch) > 1:
             ftxt = "\n".join(item.text for item in batch)
         urls = extract_message_urls(msg.type, msg.content, ftxt)
-        is_at_me = bool(eff_oids.intersection(m_ids)) or (
-            bool(pushed.at_me) and not (bool(m_ids) and set(m_ids) <= {"all", "@all"})
+        owner_keys = {
+            k for oid in eff_oids for k in ({oid.casefold()} | self._sender_keys(oid, wt))
+        }
+        is_at_me = bool(
+            eff_oids.intersection(m_ids)
+            or any(isinstance(m, str) and m.strip().casefold() in owner_keys for m in m_ids)
+        ) or (bool(pushed.at_me) and not (bool(m_ids) and set(m_ids) <= {"all", "@all"}))
+        other_mentions = bool(
+            not is_at_me
+            and any(
+                isinstance(m, str)
+                and m.strip()
+                and m.strip().casefold() not in {"all", "@all", *owner_keys}
+                for m in m_ids
+            )
         )
         m_urls = (
             [u for u in urls if matches_fault_or_task_url(u, cfg)]
@@ -1027,7 +1040,7 @@ class FeishuRealtimeEventRouter:
             )
         if (
             tid
-            and not (is_at_me or is_w_url or is_p2p or in_topic)
+            and not (is_at_me or is_w_url or is_p2p or in_topic or other_mentions)
             and not is_courtesy_or_ack_only(ftxt)
         ):
             try:
@@ -1112,7 +1125,11 @@ class FeishuRealtimeEventRouter:
                     pass
             return False
 
-        if not followup_due and not is_w_url and is_courtesy_or_ack_only(ftxt):
+        if (
+            not followup_due
+            and not is_w_url
+            and (is_courtesy_or_ack_only(ftxt) or (not is_p2p and other_mentions))
+        ):
             return await _suppress(courtesy=True)
         tpos = int(getattr(msg, "topic_position", None) or 0)
         r_kw: dict[str, Any] = dict(

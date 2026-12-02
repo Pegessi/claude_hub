@@ -7,6 +7,11 @@
 
 ## Released
 
+### fix(feishu): tighten realtime triage intent filtering and suppress non-actionable topic replies
+
+- Tighten Beat 1 realtime triage intent guidance (`triage_prompt` in `feishu_realtime_agent.py`) to default to `skip` unless a message explicitly asks the owner a concrete question, requests the owner's review/confirmation/decision, or reports a concrete fault/error/task needing troubleshooting—silently skipping rhetorical reactions (such as `'两个agent互改mr？'`), group-thread bystander chatter and context-free follow-ups in `topic_reply`, FYI review/progress notices (such as `'给你的mr提了一堆意见'`), bare links, and `cc`-only mentions so they neither push cards nor trigger `'Investigation could not be completed'` fallback cards.
+- Suppress group topic replies directed exclusively at other `@`-mentioned colleagues before invoking realtime triage or patrol candidates (`feishu_realtime_events.py`, `demand_patrol/feishu_triage.py`), expand `is_courtesy_or_ack_only` (`feishu_realtime_matching.py`) for self-progress/cc acknowledgements, and normalize literal newlines and field lengths in `_parse_realtime_decision` (`feishu_realtime_agent.py`).
+
 ### fix(feishu): route Web session and media HTTP clients through proxy_rules and load uncached thread roots
 
 - Route `FeishuWebClient._do_request`, `FeishuWebUserTransport.download_message_image`, and `download_user_image` through `proxy_rules.create_async_client` (extending `create_async_client` with `follow_redirects`) so IPv6 CIDR entries in `NO_PROXY` / `no_proxy` (`fe80::/10`, `fd00::/8`) never raise `httpx.InvalidURL: Invalid port: ':'` during Feishu Web session gateway, frontier ticket, or image requests.

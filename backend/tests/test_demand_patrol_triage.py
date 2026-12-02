@@ -82,6 +82,35 @@ def test_top_level_answer_can_resolve_a_threaded_question() -> None:
     assert not triage_module._is_answered_by(question, replace(own, thread_id="other"))
 
 
+def test_participated_thread_reply_mentioning_other_colleague_is_suppressed() -> None:
+    owner_root = FeishuCandidate(
+        message_id="root",
+        chat_id="chat",
+        thread_id="thread-1",
+        chat_type="group",
+        sender_id="owner",
+        sender_name="Owner",
+        chat_name="Group",
+        created_at=NOW - timedelta(minutes=2),
+        text="root topic",
+        permalink="",
+        mentioned_ids=(),
+    )
+    peer_to_other = replace(
+        owner_root,
+        message_id="reply-other",
+        sender_id="alice",
+        sender_name="Alice",
+        created_at=NOW - timedelta(minutes=1),
+        text="@Bob 这个你能看吗？",
+        mentioned_ids=("bob",),
+    )
+    assert triage_module.filter_unanswered([owner_root, peer_to_other], "owner", []) == (
+        [],
+        ["reply-other"],
+    )
+
+
 def test_irrelevant_automated_messages_do_not_fill_processed_ledger() -> None:
     irrelevant = FeishuCandidate(
         message_id="bot-noise",

@@ -502,7 +502,17 @@ def filter_unanswered(
         if any(_is_answered_by(message, own) for own in own_messages):
             answered.append(message.message_id)
             continue
-        if is_courtesy_or_ack_only(message.text):
+        other_mentions = {
+            mid.strip()
+            for mid in message.mentioned_ids
+            if mid and mid.strip() and mid.strip().casefold() not in {"all", "@all"}
+        } - ({user_open_id.strip()} if user_open_id and user_open_id.strip() else set())
+        if is_courtesy_or_ack_only(message.text) or (
+            message.chat_type != "p2p"
+            and not is_mention
+            and not is_watch_url
+            and bool(other_mentions)
+        ):
             answered.append(message.message_id)
             continue
         if is_watch_url or _is_actionable(message.text):

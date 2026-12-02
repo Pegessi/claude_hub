@@ -312,9 +312,33 @@ async def test_real_shared_card_transport_and_cache(tmp_path, monkeypatch, mode)
 
 def test_prompt_requires_open_request():
     prompt = agent.triage_prompt(event())
-    for term in ("venting", "complaints", "agreement", "commentary", "settled", "open question"):
+    for term in (
+        "venting",
+        "complaints",
+        "agreement",
+        "commentary",
+        "settled",
+        "open question",
+        "两个agent互改mr？",
+        "给你的mr提了一堆意见",
+        "topic_reply",
+        "bare links",
+    ):
         assert term in prompt
     assert "Return skip" in prompt and "without tools" in prompt
+
+
+def test_parse_realtime_decision_accepts_literal_newlines_and_caps_lengths():
+    raw_with_newlines = (
+        '{"decision":"notify","summary":"Line 1\n\nLine 2: '
+        + ("x" * 1900)
+        + '","reply_draft":"Draft line 1\nDraft line 2"}'
+    )
+    parsed = agent._parse_realtime_decision(raw_with_newlines)
+    assert parsed.decision == "notify"
+    assert len(parsed.summary) == 1800
+    assert "Line 1\n\nLine 2" in parsed.summary
+    assert parsed.reply_draft == "Draft line 1\nDraft line 2"
 
 
 @pytest.mark.asyncio

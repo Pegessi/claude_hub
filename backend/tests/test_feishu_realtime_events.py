@@ -95,6 +95,13 @@ def immediate_debounce(monkeypatch: pytest.MonkeyPatch) -> None:
         ("+1", True),
         ("👍", True),
         ("[赞]", True),
+        ("那路或多", True),
+        ("@Colleague cc~", True),
+        ("我先试试", True),
+        ("我先看看", True),
+        ("稍等", True),
+        ("太牛逼了", True),
+        ("两个agent互改mr？", False),
         ("@Owner 服务还是 OOM 报错，帮忙看下", False),
         ("收到，但这个链接还是挂了 https://compute.example.com/job/42", False),
         ("好的 https://compute.example.com/job/42", False),
@@ -331,6 +338,25 @@ async def test_self_reply_and_courtesy_closing_suppression(tmp_path: Path) -> No
     assert await poller.handle_pushed_web_message(question_already_answered) is False
     assert len(emitted) == 0
     assert poller.realtime_router.suppressed_replied_count == 1
+
+    # 2b. A reply in the same topic that explicitly @-mentions ANOTHER colleague (not owner) is suppressed
+    other_colleague_reply = _build_pushed_via_wire(
+        msg_id="7400000000000000309",
+        from_id=COLLEAGUE_WEB_UID,
+        chat_id=PRIORITY_CHAT_WEB_ID,
+        nodes=[
+            Node(text="@OtherPeer", at="7100000000000000099"),
+            T(" 这个你能看吗？"),
+        ],
+        create_time_s=1_760_000_330,
+        position=0,
+        root_id=topic_id,
+        thread_id=topic_id,
+        at_me=False,
+    )
+    assert await poller.handle_pushed_web_message(other_colleague_reply) is False
+    assert len(emitted) == 0
+    assert poller.realtime_router.suppressed_courtesy_count == 2
 
     # 3. A NEW follow-up question in the same thread AFTER the owner's reply IS triggered
     later_followup = _build_pushed_via_wire(

@@ -300,6 +300,47 @@ async def test_saved_claude_empty_effort_survives_reload(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,text",
+    [
+        ("topic_reply", "两个agent互改mr？"),
+        ("topic_reply", "包含我们的物理机么"),
+        ("p2p", "https://docs.example.com/docx/abc，给你的mr提了一堆意见"),
+    ],
+)
+async def test_non_actionable_triage_samples_skip_without_card_or_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_catalog: None, kind: str, text: str
+) -> None:
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path / "hub"))
+    dot = DotService(DotStore(tmp_path / "dot"))
+    notify = AsyncMock(return_value=(True, "om_notice", "app"))
+    monkeypatch.setattr(bot_api, "push_shared_card_to_tab", notify)
+    monkeypatch.setattr(dot, "tab_id", lambda: "dot-tab")
+    monkeypatch.setattr("claude_hub.services.dot.get_dot_service", lambda: dot)
+    manager = FakeWorkspaceManager()
+    monkeypatch.setattr(lifecycle, "workspace_manager", manager)
+    turn = AsyncMock(
+        return_value='{"decision":"skip","summary":"Rhetorical or FYI message needing no reply.","reply_draft":""}'
+    )
+    monkeypatch.setattr(lifecycle, "_run_workspace_triage_turn", turn)
+    ev = event(kind, key=f"msg-{kind}").model_copy(
+        update={
+            "payload": {
+                "chat_id": "chat-1",
+                "sender_id": "sender-1",
+                "text": text,
+                "trigger_reason": kind,
+            }
+        }
+    )
+    assert await delivery.deliver_realtime_triage(ev, FeishuRealtimeEventConfig())
+    notify.assert_not_awaited()
+    assert not dot.store.list_inbox()
+    sent_prompt = turn.call_args.args[1]
+    assert text in sent_prompt and "两个agent互改mr？" in sent_prompt
+
+
+@pytest.mark.asyncio
 async def test_settings_api_validates_and_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
