@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Sequence
+from typing import Awaitable, Callable, Sequence
 
 from claude_hub.services.feishu_ai_command_models import (
     AiCommandContextRefs,
@@ -63,3 +63,19 @@ async def fetch_context_and_refs(
     if message.text and message.text not in texts:
         texts.append(message.text)
     return context_msgs, extract_context_references(texts)
+
+
+async def resolve_dry_run_refs(
+    fetch_fn: Callable[..., Awaitable[tuple[list[FeishuUserMessage], AiCommandContextRefs]]],
+    client: FeishuUserClient,
+    message: FeishuUserMessage,
+    cfg: FeishuAiCommandConfig,
+    seeded_context: Sequence[FeishuUserMessage] | None,
+) -> AiCommandContextRefs:
+    if seeded_context is None:
+        _, refs = await fetch_fn(client, message, cfg, seeded_context=None)
+        return refs
+    texts = [m.text for m in seeded_context if m.text]
+    if message.text:
+        texts.append(message.text)
+    return extract_context_references(texts)

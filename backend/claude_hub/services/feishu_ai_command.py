@@ -21,7 +21,7 @@ from claude_hub.models import (
     StreamReasoningEffortOption,
 )
 from claude_hub.models.chat_image import ChatImageAttachment
-from claude_hub.services import feishu_ai_workspace
+from claude_hub.services import feishu_ai_context, feishu_ai_workspace
 from claude_hub.services.feishu_ai_command_models import (
     _MASO_MODEL_VARIANTS,
     _MAX_PENDING_QUEUE,
@@ -71,7 +71,6 @@ from claude_hub.services.feishu_ai_command_models import (
 from claude_hub.services.feishu_ai_command_models import (
     validate_ai_command_agent_config,
 )
-from claude_hub.services.feishu_ai_context import fetch_context_and_refs
 from claude_hub.services.feishu_ai_images import message_from_event, prepare_images
 from claude_hub.services.feishu_ai_reactions import add_reaction, remove_ack_reaction
 from claude_hub.services.feishu_bot import (
@@ -818,7 +817,9 @@ class FeishuAiCommandService:
         *,
         seeded_context: Sequence[FeishuUserMessage] | None = None,
     ) -> tuple[list[FeishuUserMessage], AiCommandContextRefs]:
-        return await fetch_context_and_refs(client, message, cfg, seeded_context=seeded_context)
+        return await feishu_ai_context.fetch_context_and_refs(
+            client, message, cfg, seeded_context=seeded_context
+        )
 
     async def _ensure_execution_tab(
         self,
@@ -1129,11 +1130,9 @@ class FeishuAiCommandService:
         result: AiCommandExecutionResult | None = None
         try:
             if dry_run:
-                context_msgs = list(seeded_context or [])
-                texts = [m.text for m in context_msgs if m.text]
-                if message.text:
-                    texts.append(message.text)
-                refs = extract_context_references(texts)
+                refs = await feishu_ai_context.resolve_dry_run_refs(
+                    self._fetch_context_and_refs, user_client, message, cfg, seeded_context
+                )
                 if cfg.send_interim_reply:
                     interim_text = build_interim_reply_text(parsed, refs, footer=cfg.footer)
                     interim_post = build_ai_post_payload(interim_text, footer=cfg.footer)

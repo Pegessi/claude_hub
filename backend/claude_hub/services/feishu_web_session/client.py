@@ -17,6 +17,7 @@ import re
 import string
 import time
 import uuid
+import zlib
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
 from urllib.parse import quote, urlencode, urlparse
@@ -344,7 +345,7 @@ def parse_frontier_frame(
     if _str(fr.get("payloadEncoding")) == "gzip" and payload:
         try:
             payload = gzip.decompress(payload)
-        except OSError:
+        except (OSError, EOFError, zlib.error):
             return None, 0, []
     try:
         pkt = decode("Packet", payload)

@@ -817,12 +817,37 @@ def test_ai_command_rest_api_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert res_dry_default.status_code == 200
     assert res_dry_default.json()["dry_run"]["handled"] is True
 
+    from unittest.mock import AsyncMock
+
+    list_messages_mock = AsyncMock(
+        return_value=[
+            FeishuUserMessage(
+                message_id="om_root_4324",
+                chat_id="oc_real_chat",
+                sender_open_id="ou_peer",
+                sender_type="user",
+                msg_type="text",
+                text="https://git.example.invalid/example/project/merge_requests/4324",
+                create_time_ms=1000,
+                thread_id="omt_real_thread",
+            )
+        ]
+    )
+    monkeypatch.setattr(FeishuUserClient, "list_messages", list_messages_mock)
     res_dry_real_target = client.post(
         "/api/feishu/bot/ai-command/dry-run",
         json={"text": "/ai quick check", "thread_id": "omt_real_thread"},
     )
     assert res_dry_real_target.status_code == 200
-    assert res_dry_real_target.json()["dry_run"]["handled"] is True
+    real_dry_data = res_dry_real_target.json()["dry_run"]
+    assert real_dry_data["handled"] is True
+    assert real_dry_data["refs"]["mr_refs"] == ["example/project!4324"]
+    list_messages_mock.assert_awaited_once_with(
+        container_id_type="thread",
+        container_id="omt_real_thread",
+        sort_type="ByCreateTimeAsc",
+        page_size=20,
+    )
 
     res_guide = client.get("/api/feishu/bot/ai-command/auth-guide")
     assert res_guide.status_code == 200

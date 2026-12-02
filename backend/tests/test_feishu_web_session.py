@@ -2735,6 +2735,18 @@ def test_parse_frontier_frame_ignores_non_packet_wire_type_3_payloads() -> None:
         },
     )
     assert parse_frontier_frame(bad_gzip_frame) == (None, 0, [])
+    truncated_gzip_frame = encode(
+        "Frame",
+        {
+            "seqid": 1,
+            "logid": 1,
+            "service": 1,
+            "method": 1,
+            "payloadEncoding": "gzip",
+            "payload": base64.b64encode(gzip.compress(b"hello")[:10]).decode("ascii"),
+        },
+    )
+    assert parse_frontier_frame(truncated_gzip_frame) == (None, 0, [])
     bad_push_pkt = encode(
         "Packet",
         {
