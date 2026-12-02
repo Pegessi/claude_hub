@@ -2518,3 +2518,243 @@ def test_official_put_message_extended_fields_wire_tags() -> None:
     wire = encode("lark_messages_PutMessageRequest", body)
     assert wire == bytes.fromhex("40015001580168017801880101980101a00101")
     assert decode("lark_messages_PutMessageRequest", wire) == body
+
+
+@pytest.mark.asyncio
+async def test_web_client_and_media_downloads_survive_ipv6_cidr_no_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.services import feishu_user_media, proxy_rules
+    from claude_hub.services.feishu_web_session import adapter as web_adapter
+    from claude_hub.services.feishu_web_session import client as web_client_mod
+    from tests.test_proxy_rules import PROXY_URL, apply_poisoned_proxy_environment, resolved_proxy
+
+    apply_poisoned_proxy_environment(monkeypatch)
+    created_clients: list[httpx.AsyncClient] = []
+
+    async def fake_request(
+        self: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        created_clients.append(self)
+        return httpx.Response(200, text="ok", request=httpx.Request(method, url))
+
+    async def fake_read_image(http: httpx.AsyncClient, url: str, _headers: dict[str, str]) -> bytes:
+        assert resolved_proxy(http, url) == PROXY_URL
+        return b"img-bytes"
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)
+    monkeypatch.setattr(feishu_user_media, "read_image_response", fake_read_image)
+
+    web_store = FeishuWebSessionStore(path=tmp_path / "web.json", key_path=tmp_path / "web.key")
+    web_store.save(
+        FeishuWebSession(
+            cookies={"session": "s_tok"},
+            region="feishu",
+            user_id="7376830044997419010",
+            name="Tester",
+            saved_at=time.time(),
+        )
+    )
+    web_client = FeishuWebClient(store=web_store)
+    resp = await web_client._do_request(
+        "POST",
+        "https://internal-api-lark-api.feishu.cn/im/gateway/",
+        headers={"X-Test": "1"},
+        content=b"pkt",
+        follow_redirects=True,
+    )
+    assert resp.status_code == 200
+    assert len(created_clients) == 1
+    assert created_clients[0].follow_redirects is True
+    assert (
+        resolved_proxy(created_clients[0], "https://internal-api-lark-api.feishu.cn/im/gateway/")
+        == PROXY_URL
+    )
+
+    transport = FeishuWebUserTransport(web_client, owner_open_id="7376830044997419010")
+    web_msg = FeishuUserMessage(
+        message_id="7714691715281472696",
+        chat_id="7641796681683619005",
+        sender_open_id="7376830044997419010",
+        sender_type="user",
+        msg_type="image",
+        text="",
+        create_time_ms=1,
+        has_images=True,
+        image_refs=(("7714691715281472696", "img_v3_web"),),
+    )
+    assert await transport.download_message_image(web_msg, "img_v3_web") == b"img-bytes"
+
+    token_store = FeishuUserTokenStore(
+        path=tmp_path / "tokens.json", key_path=tmp_path / "tokens.key"
+    )
+    token_store.save_oauth_token(
+        open_id="ou_owner",
+        app_id="cli_app",
+        access_token="u-tok",
+        refresh_token="r-tok",
+        expires_in=3600,
+        scope="im:message",
+    )
+    user_client = FeishuUserClient(
+        token_store,
+        open_id="ou_owner",
+        app_id="cli_app",
+        api_base_url="https://open.feishu.cn",
+    )
+    oa_msg = FeishuUserMessage(
+        message_id="om_img_1",
+        chat_id="oc_chat_1",
+        sender_open_id="ou_owner",
+        sender_type="user",
+        msg_type="image",
+        text="",
+        create_time_ms=1,
+        has_images=True,
+        image_refs=(("om_img_1", "img_v3_oa"),),
+    )
+    assert (
+        await feishu_user_media.download_user_image(user_client, oa_msg, "img_v3_oa")
+        == b"img-bytes"
+    )
+    assert web_client_mod.create_async_client is proxy_rules.create_async_client
+    assert web_adapter.create_async_client is proxy_rules.create_async_client
+
+
+@pytest.mark.asyncio
+async def test_thread_list_messages_fetches_uncached_topic_root_message(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from claude_hub.services.feishu_web_session.client import WebTopic
+    from claude_hub.services.feishu_web_session.rich import TYPE_TEXT
+
+    web_store = FeishuWebSessionStore(path=tmp_path / "web.json", key_path=tmp_path / "web.key")
+    web_store.save(
+        FeishuWebSession(
+            cookies={"session": "s_tok"},
+            region="feishu",
+            user_id="7376830044997419010",
+            name="Tester",
+            saved_at=time.time(),
+        )
+    )
+    web_client = FeishuWebClient(store=web_store)
+    topic_root_id = "7714691162308611089"
+    topic_reply_id = "7714691715281472696"
+    chat_id = "7641796681683619005"
+
+    root_msg = WebMessage(
+        id=topic_root_id,
+        from_id="7651445151264574685",
+        chat_id=chat_id,
+        type=TYPE_TEXT,
+        position=919,
+        create_time_s=1700000000,
+        content=encode(
+            "lark_entities_TextContent",
+            {"text": "https://code.example.com/group/project/merge_requests/4324"},
+        ),
+    )
+    reply_msg = WebMessage(
+        id=topic_reply_id,
+        from_id="7376830044997419010",
+        chat_id=chat_id,
+        root_id=topic_root_id,
+        parent_id=topic_root_id,
+        thread_id=topic_root_id,
+        type=TYPE_TEXT,
+        position=1,
+        topic_position=1,
+        create_time_s=1700000060,
+        content=encode("lark_entities_TextContent", {"text": "/ai review this mr"}),
+    )
+    web_client.topics = AsyncMock(  # type: ignore[method-assign]
+        return_value={
+            topic_root_id: WebTopic(
+                id=topic_root_id,
+                chat=chat_id,
+                replies=2,
+                latest_reply_s=1700000060,
+                start=0,
+                last=1,
+            )
+        }
+    )
+    web_client.topic_messages = AsyncMock(return_value=[reply_msg])  # type: ignore[method-assign]
+    web_client.messages_by_id = AsyncMock(return_value=[root_msg])  # type: ignore[method-assign]
+
+    transport = FeishuWebUserTransport(web_client, owner_open_id="7376830044997419010")
+    assert topic_root_id not in transport._msg_cache
+    page = await transport.list_messages_page(
+        container_id_type="thread",
+        container_id=topic_root_id,
+        sort_type="ByCreateTimeAsc",
+        page_size=20,
+    )
+    web_client.messages_by_id.assert_awaited_once_with([topic_root_id])
+    assert [m.message_id for m in page.items] == [topic_root_id, topic_reply_id]
+    assert "merge_requests/4324" in page.items[0].text
+
+    # When messages_by_id fails transiently, thread replies still return cleanly.
+    transport_err = FeishuWebUserTransport(web_client, owner_open_id="7376830044997419010")
+    web_client.messages_by_id = AsyncMock(side_effect=RuntimeError("boom"))  # type: ignore[method-assign]
+    page_err = await transport_err.list_messages_page(
+        container_id_type="thread",
+        container_id=topic_root_id,
+        sort_type="ByCreateTimeAsc",
+        page_size=20,
+    )
+    assert [m.message_id for m in page_err.items] == [topic_reply_id]
+
+
+def test_parse_frontier_frame_ignores_non_packet_wire_type_3_payloads() -> None:
+    json_frame = encode(
+        "Frame",
+        {
+            "seqid": 1,
+            "logid": 1,
+            "service": 2,
+            "method": 1,
+            "payloadType": "json",
+            "payload": base64.b64encode(b'{"event":"ping"}').decode("ascii"),
+        },
+    )
+    assert parse_frontier_frame(json_frame) == (None, 0, [])
+    assert parse_frontier_frame(b'{"raw":"json"}') == (None, 0, [])
+    bad_gzip_frame = encode(
+        "Frame",
+        {
+            "seqid": 1,
+            "logid": 1,
+            "service": 1,
+            "method": 1,
+            "payloadEncoding": "gzip",
+            "payload": base64.b64encode(b"not-gzip").decode("ascii"),
+        },
+    )
+    assert parse_frontier_frame(bad_gzip_frame) == (None, 0, [])
+    bad_push_pkt = encode(
+        "Packet",
+        {
+            "cmd": 6,
+            "payloadType": 1,
+            "sid": "sid-1",
+            "payload": base64.b64encode(b'{"not":"pb"}').decode("ascii"),
+        },
+    )
+    bad_push_frame = encode(
+        "Frame",
+        {
+            "seqid": 1,
+            "logid": 1,
+            "service": 1,
+            "method": 1,
+            "payload": base64.b64encode(bad_push_pkt).decode("ascii"),
+        },
+    )
+    ack, cmd, pushed = parse_frontier_frame(bad_push_frame)
+    assert ack is not None
+    assert cmd == 6
+    assert pushed == []

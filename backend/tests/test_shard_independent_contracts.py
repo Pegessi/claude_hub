@@ -69,7 +69,7 @@ async def test_web_client_owns_and_closes_internal_http_client(monkeypatch, tmp_
     clients = []
     real_client = httpx.AsyncClient
 
-    def make_client(**kwargs):
+    def make_client(_url, **kwargs):
         client = real_client(
             transport=httpx.MockTransport(
                 lambda request: (requests.append(request), httpx.Response(200, text="ok"))[1]
@@ -79,7 +79,7 @@ async def test_web_client_owns_and_closes_internal_http_client(monkeypatch, tmp_
         clients.append(client)
         return client
 
-    monkeypatch.setattr(web_client.httpx, "AsyncClient", make_client)
+    monkeypatch.setattr(web_client, "create_async_client", make_client)
     client = web_client.FeishuWebClient(
         store=web_client.FeishuWebSessionStore(path=tmp_path / "web.json")
     )

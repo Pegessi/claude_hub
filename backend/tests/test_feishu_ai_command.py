@@ -810,6 +810,20 @@ def test_ai_command_rest_api_routes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert dry_data["reasoning_effort"] == "high"
     assert dry_data["refs"]["mr_refs"] == ["example/project!4045"]
 
+    res_dry_default = client.post(
+        "/api/feishu/bot/ai-command/dry-run",
+        json={"text": "/ai quick check"},
+    )
+    assert res_dry_default.status_code == 200
+    assert res_dry_default.json()["dry_run"]["handled"] is True
+
+    res_dry_real_target = client.post(
+        "/api/feishu/bot/ai-command/dry-run",
+        json={"text": "/ai quick check", "thread_id": "omt_real_thread"},
+    )
+    assert res_dry_real_target.status_code == 200
+    assert res_dry_real_target.json()["dry_run"]["handled"] is True
+
     res_guide = client.get("/api/feishu/bot/ai-command/auth-guide")
     assert res_guide.status_code == 200
     assert "lark-cli auth login" in res_guide.json()["auth_login_command"]

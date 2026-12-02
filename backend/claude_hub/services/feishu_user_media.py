@@ -9,6 +9,7 @@ import httpx
 
 from claude_hub.services.feishu_bot import FeishuBotClient, FeishuBotError
 from claude_hub.services.feishu_user_message import FeishuUserMessage
+from claude_hub.services.proxy_rules import create_async_client
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
@@ -68,7 +69,7 @@ async def download_user_image(client: Any, message: FeishuUserMessage, key: str)
         headers = {"Authorization": f"Bearer {token}"}
         if client._client is not None:
             return await read_image_response(client._client, url, headers)
-        async with httpx.AsyncClient(timeout=30) as http:
+        async with create_async_client(url, timeout=30.0) as http:
             return await read_image_response(http, url, headers)
 
     return cast(bytes, await client._with_user_token_retry(read))

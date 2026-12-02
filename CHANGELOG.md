@@ -7,6 +7,12 @@
 
 ## Released
 
+### fix(feishu): route Web session and media HTTP clients through proxy_rules and load uncached thread roots
+
+- Route `FeishuWebClient._do_request`, `FeishuWebUserTransport.download_message_image`, and `download_user_image` through `proxy_rules.create_async_client` (extending `create_async_client` with `follow_redirects`) so IPv6 CIDR entries in `NO_PROXY` / `no_proxy` (`fe80::/10`, `fd00::/8`) never raise `httpx.InvalidURL: Invalid port: ':'` during Feishu Web session gateway, frontier ticket, or image requests.
+- Fetch and cache the topic root message via `messages_by_id` in `FeishuWebUserTransport.list_messages_page(container_id_type="thread")` when the root is not yet in `_msg_cache`, and pass `seeded_context=None` in `POST /api/feishu-bot/ai-command/dry-run` when real target IDs are supplied without synthetic `context_messages`, so group topic `/ai` commands always include the topic starter's merge-request / commit / document references.
+- Guard `parse_frontier_frame` against non-protobuf or unknown-wire-type frames on `msg-frontier` so non-IM frames do not tear down the WebSocket connection.
+
 ### fix(cursor,agent_stream): sanitize NO_PROXY entries, harden ACP session/load recovery, and unblock hard-failed native tailers
 
 - Strip empty comma/whitespace-separated entries from `NO_PROXY` / `no_proxy` in `normalize_no_proxy` (`proxy_rules.py`, `provider_proxy.py`) and `sanitizeNoProxyEnv` (`cursor_acp_preload.cjs`) so trailing commas or blanked segments never cause Cursor CLI's bundled `global-agent` (`isUrlMatchingNoProxy`) to throw `Invalid NO_PROXY pattern.` during `authConfig.initSharedServices()` and fail `session/load` with JSON-RPC `-32603` (`session_services_initialization`).

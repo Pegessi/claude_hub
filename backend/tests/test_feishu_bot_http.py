@@ -131,6 +131,9 @@ def test_feishu_modules_never_construct_httpx_clients_directly() -> None:
     owners = (
         package / "services" / "feishu_bot.py",
         package / "services" / "feishu_bot_websocket.py",
+        package / "services" / "feishu_user_media.py",
+        package / "services" / "feishu_web_session" / "client.py",
+        package / "services" / "feishu_web_session" / "adapter.py",
         package / "auth" / "feishu.py",
     )
 

@@ -120,7 +120,12 @@ def environment_proxy_for_url(
     return selected or None
 
 
-def create_async_client(api_base_url: str, *, timeout: float) -> httpx.AsyncClient:
+def create_async_client(
+    api_base_url: str,
+    *,
+    timeout: float,
+    follow_redirects: bool = False,
+) -> httpx.AsyncClient:
     """Create an async client for ``api_base_url`` without HTTPX reading ``NO_PROXY``.
 
     Raises :class:`ValueError` when ``api_base_url`` is not an absolute HTTP or
@@ -131,6 +136,7 @@ def create_async_client(api_base_url: str, *, timeout: float) -> httpx.AsyncClie
         "base_url": api_base_url,
         "timeout": timeout,
         "trust_env": True,
+        "follow_redirects": follow_redirects,
     }
     if proxy is not None:
         # An explicit proxy replaces HTTPX's environment mounts entirely. Every

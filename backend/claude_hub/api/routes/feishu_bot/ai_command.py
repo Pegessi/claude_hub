@@ -215,19 +215,28 @@ def register_ai_command_routes(
             create_time_ms=0,
             thread_id=body.thread_id,
         )
-        seeded = [
-            FeishuUserMessage(
-                message_id=f"om_ctx_{idx}",
-                chat_id=body.chat_id,
-                sender_open_id="ou_context_peer",
-                sender_type="user",
-                msg_type="text",
-                text=ctx_text,
-                create_time_ms=idx * 1000,
-                thread_id=body.thread_id,
-            )
-            for idx, ctx_text in enumerate(body.context_messages, start=1)
-        ]
+        has_real_target = (
+            body.chat_id != "oc_dry_run_chat"
+            or (body.thread_id is not None and body.thread_id != "omt_dry_run_thread")
+            or body.message_id != "om_dry_run_msg"
+        )
+        seeded = (
+            [
+                FeishuUserMessage(
+                    message_id=f"om_ctx_{idx}",
+                    chat_id=body.chat_id,
+                    sender_open_id="ou_context_peer",
+                    sender_type="user",
+                    msg_type="text",
+                    text=ctx_text,
+                    create_time_ms=idx * 1000,
+                    thread_id=body.thread_id,
+                )
+                for idx, ctx_text in enumerate(body.context_messages, start=1)
+            ]
+            if (body.context_messages or not has_real_target)
+            else None
+        )
         result = await service.handle_message(
             msg,
             source="dry_run",

@@ -10,8 +10,6 @@ from collections import OrderedDict
 from dataclasses import replace
 from typing import Any, Mapping
 
-import httpx
-
 from claude_hub.services.feishu_bot import (
     FeishuChatInfo,
     FeishuDeliveryUncertainError,
@@ -59,6 +57,7 @@ from claude_hub.services.feishu_web_session.store import (
     get_feishu_web_session_store,
     is_web_session_authorized_for_owner,
 )
+from claude_hub.services.proxy_rules import create_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -655,7 +654,7 @@ class FeishuWebUserTransport:
         headers = self._web.headers(session)
         if self._web._external_http is not None:
             return await read_image_response(self._web._external_http, url, headers)
-        async with httpx.AsyncClient(timeout=30) as http:
+        async with create_async_client(url, timeout=30.0) as http:
             return await read_image_response(http, url, headers)
 
     async def resolve_web_chat_id(self, chat_id: str) -> str:
@@ -800,12 +799,15 @@ class FeishuWebUserTransport:
                 topic_chat,
                 list(range(start_pos, end_pos + 1)),
             )
-            if (
-                start_pos <= t.start
-                and clean_tid in self._msg_cache
-                and all(m.id != clean_tid for m in raw_msgs)
-            ):
-                raw_msgs = [self._msg_cache[clean_tid], *raw_msgs]
+            if start_pos <= t.start and all(m.id != clean_tid for m in raw_msgs):
+                if clean_tid not in self._msg_cache:
+                    try:
+                        for fetched in await self._web.messages_by_id([clean_tid]):
+                            self._remember_msg(fetched)
+                    except Exception:
+                        pass
+                if clean_tid in self._msg_cache:
+                    raw_msgs = [self._msg_cache[clean_tid], *raw_msgs]
             parsed = [
                 um
                 for m in raw_msgs

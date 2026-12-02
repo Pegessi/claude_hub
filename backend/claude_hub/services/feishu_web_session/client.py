@@ -60,6 +60,7 @@ from claude_hub.services.feishu_web_session.store import (
     get_feishu_web_session_store,
     normalize_web_region,
 )
+from claude_hub.services.proxy_rules import create_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -334,12 +335,21 @@ def parse_frontier_frame(
     raw: bytes,
 ) -> tuple[bytes | None, int, list[PushedMessage]]:
     """Decode one ``msg-frontier`` binary frame into ``(ack_frame_bytes, cmd, pushed_messages)``."""
-    fr = decode("Frame", raw)
+    try:
+        fr = decode("Frame", raw)
+    except ValueError:
+        return None, 0, []
     raw_b64 = _str(fr.get("payload"))
     payload = base64.b64decode(raw_b64.encode("ascii")) if raw_b64 else b""
     if _str(fr.get("payloadEncoding")) == "gzip" and payload:
-        payload = gzip.decompress(payload)
-    pkt = decode("Packet", payload)
+        try:
+            payload = gzip.decompress(payload)
+        except OSError:
+            return None, 0, []
+    try:
+        pkt = decode("Packet", payload)
+    except ValueError:
+        return None, 0, []
     sid = _str(pkt.get("sid"))
     ack_bytes: bytes | None = None
     if sid:
@@ -357,7 +367,10 @@ def parse_frontier_frame(
 
     body_b64 = _str(pkt.get("payload"))
     body = base64.b64decode(body_b64.encode("ascii")) if body_b64 else b""
-    push = decode("PushMessagesRequest", body)
+    try:
+        push = decode("PushMessagesRequest", body)
+    except ValueError:
+        return ack_bytes, cmd, []
     raw_at_me = push.get("messagesAtMe")
     at_me_map: Mapping[str, Any] = raw_at_me if isinstance(raw_at_me, Mapping) else {}
     raw_msgs = push.get("messages")
@@ -459,7 +472,8 @@ class FeishuWebClient:
                 json=json_body,
                 follow_redirects=follow_redirects,
             )
-        async with httpx.AsyncClient(
+        async with create_async_client(
+            url,
             timeout=self._timeout,
             follow_redirects=follow_redirects,
         ) as client:
