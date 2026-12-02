@@ -21,6 +21,7 @@ from typing import (
 )
 
 from ....models import ChatMode, ManagedSession, StreamModeOption
+from ..fork_seed import discard_seed_sidecar, read_seed_sidecar, write_seed_sidecar
 from ..provider_network import ProviderNetworkError
 from .contracts import ProviderRpcError
 from .cursor_helpers import (
@@ -489,11 +490,16 @@ class CursorSession(ProcessSession):
                 return False
             raise
 
+    async def _discard_recovery_seed(self) -> None:
+        discard_seed_sidecar(self.session.workspace_id, self.session.id)
+
     async def _initialize_session(
         self, provider_env: Dict[str, str], *, allow_session_new_fallback: bool = False
     ) -> None:
         cwd = os.path.realpath(self._cwd) if self._cwd else os.getcwd()
         pending: Optional[str] = None
+        no_prior_turns = True
+        sidecar_seed: Optional[str] = None
         fallback_load_error: Optional[_AcpStartupRetry] = None
         if (
             not self._defer_initial_adoption
@@ -507,10 +513,22 @@ class CursorSession(ProcessSession):
                 if self._send_lock.locked()
                 else None
             )
+            sidecar_seed = await asyncio.to_thread(
+                read_seed_sidecar, self.session.workspace_id, self.session.id
+            )
+            if sidecar_seed and (not self._seed_history or self._seed_history_injected):
+                self._seed_history = sidecar_seed
+                self._seed_history_injected = False
+                if self._on_seed_consumed is None:
+                    self._on_seed_consumed = self._discard_recovery_seed
+            has_unconsumed_seed = bool(
+                (self._seed_history and not self._seed_history_injected) or sidecar_seed
+            )
+            no_prior_turns = await _has_no_prior_turns(self.session, pending)
             empty_shell = (
                 self._required_conversation_id is None
                 and await asyncio.to_thread(_is_empty_acp_shell, sid, cwd, provider_env)
-                and await _has_no_prior_turns(self.session, pending)
+                and (no_prior_turns or has_unconsumed_seed)
             )
             if not empty_shell:
                 self._replaying_history = True
@@ -597,19 +615,33 @@ class CursorSession(ProcessSession):
         if self._defer_initial_adoption:
             self._pending_rotation = new_sid
             return
+        self._acp_session_id = new_sid
+        await self._ensure_session_model()
+        await self._ensure_session_mode()
         if fallback_load_error is not None:
             recovered_seed = await _recover_seed_history_from_store(
                 self.session,
                 pending,
-                existing_seed=self._seed_history if not self._seed_history_injected else None,
+                existing_seed=(
+                    self._seed_history if not self._seed_history_injected else sidecar_seed
+                ),
             )
-            if recovered_seed:
+            if isinstance(recovered_seed, str) and recovered_seed:
+                await asyncio.to_thread(
+                    write_seed_sidecar,
+                    self.session.workspace_id,
+                    self.session.id,
+                    recovered_seed,
+                )
                 self._seed_history = recovered_seed
                 self._seed_history_injected = False
-        self._acp_session_id = new_sid
-        await self._ensure_session_model()
-        await self._ensure_session_mode()
-        self._persist_conversation_id(new_sid)
+                if self._on_seed_consumed is None:
+                    self._on_seed_consumed = self._discard_recovery_seed
+                self._persist_conversation_id(new_sid)
+            elif no_prior_turns:
+                self._persist_conversation_id(new_sid)
+        else:
+            self._persist_conversation_id(new_sid)
         # Fresh provider conversation needs first-turn Hub runtime guidance.
         self._hub_runtime_guidance_injected = False
 
@@ -780,6 +812,8 @@ class CursorSession(ProcessSession):
                 "session/prompt",
                 {"sessionId": sid, "prompt": prompt_items},
             )
+            if not self._defer_initial_adoption and self._conversation_id != sid:
+                self._persist_conversation_id(sid)
         except asyncio.CancelledError:
             self._clear_staged_images()
             self._end_turn()

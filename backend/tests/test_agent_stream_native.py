@@ -8482,9 +8482,28 @@ async def test_cursor_acp_session_load_services_init_backoff_and_session_new_fal
     finally:
         await native1.stop()
 
-    # Case 2: persistent session/load -32603 falls back to session/new and carries
-    # over stored Q/A history as a fork-seed block on the next user turn.
-    sess2 = _session(AgentType.CURSOR)
+    # Case 2: persistent session/load -32603 falls back to session/new, writes
+    # durable seed_sidecar, survives model/mode/service restarts while the new
+    # ACP session is still a store.db-less empty shell (meta.json only), and
+    # injects + cleans up the seed on the first real user prompt.
+    from claude_hub.services.agent_stream.fork_seed import read_seed_sidecar
+    from claude_hub.services.agent_stream.providers.cursor_helpers import _is_empty_acp_shell
+
+    monkeypatch.setattr(cursor_module, "_is_empty_acp_shell", _is_empty_acp_shell)
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    config_dir = tmp_path / "cursor-config"
+    orig_shell = config_dir / "acp-sessions" / "corrupted-or-broken-sid"
+    orig_shell.mkdir(parents=True, exist_ok=True)
+    (orig_shell / "meta.json").write_text(json.dumps({"cwd": str(ws_dir)}), encoding="utf-8")
+    (orig_shell / "store.db").write_bytes(b"existing-store")
+    env2 = {
+        "HOME": str(tmp_path),
+        "CURSOR_CONFIG_DIR": str(config_dir),
+        "PATH": "/bin",
+    }
+
+    sess2 = _session(AgentType.CURSOR).model_copy(update={"workspace_path": str(ws_dir)})
     sess2.agent_session_id = "corrupted-or-broken-sid"
     sess2.agent_session_id_verified = True
     store2 = AgentStreamStore(sess2.workspace_id, sess2.id)
@@ -8526,35 +8545,142 @@ async def test_cursor_acp_session_load_services_init_backoff_and_session_new_fal
         )
     )
 
+    def make_shell_proc(new_sid: str) -> _InteractiveAcpProc:
+        proc = _InteractiveAcpProc(session_id=new_sid)
+
+        def handle(msg: Dict[str, Any]) -> None:
+            method = msg.get("method")
+            if method == "session/load":
+                proc.requests.append(msg)
+                target_sid = msg.get("params", {}).get("sessionId", "")
+                db_path = config_dir / "acp-sessions" / target_sid / "store.db"
+                if not db_path.exists():
+                    # Real Cursor CLI returns -32602 Session not found when store.db is absent.
+                    proc.stdout.push_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg["id"],
+                            "error": {
+                                "code": -32602,
+                                "message": f"Session not found: {target_sid}",
+                            },
+                        }
+                    )
+                    return
+                reject_all_loads(proc, msg)
+                return
+            if method == "session/new":
+                shell_dir = config_dir / "acp-sessions" / new_sid
+                shell_dir.mkdir(parents=True, exist_ok=True)
+                (shell_dir / "meta.json").write_text(
+                    json.dumps({"cwd": str(ws_dir)}), encoding="utf-8"
+                )
+            proc._on_stdin(msg)
+
+        proc.stdin._handler = handle
+        return proc
+
     persisted2: List[str] = []
-    native2 = CursorNativeSession(sess2, conversation_id_persist=persisted2.append)
-    native2._build_provider_env = AsyncMock(return_value={"PATH": "/bin"})  # type: ignore[method-assign]
-    p2_first = _InteractiveAcpProc(session_id="unused")
-    p2_second = _InteractiveAcpProc(session_id="fallback-new-sid")
-    p2_first.stdin._handler = lambda msg: reject_all_loads(p2_first, msg)
-    p2_second.stdin._handler = lambda msg: reject_all_loads(p2_second, msg)
-    native2._spawn_subprocess = AsyncMock(side_effect=[p2_first, p2_second])  # type: ignore[method-assign]
+
+    def persist2(cid: str) -> None:
+        persisted2.append(cid)
+        sess2.agent_session_id = cid
+        sess2.agent_session_id_verified = True
+
+    native2 = CursorNativeSession(sess2, conversation_id_persist=persist2)
+    native2._build_provider_env = AsyncMock(return_value=env2)  # type: ignore[method-assign]
+    p2_first = make_shell_proc("unused")
+    p2_second = make_shell_proc("fallback-new-sid-1")
+    p2_third = make_shell_proc("fallback-new-sid-2")
+    p2_fourth = make_shell_proc("fallback-new-sid-3")
+    native2._spawn_subprocess = AsyncMock(side_effect=[p2_first, p2_second, p2_third])  # type: ignore[method-assign]
     try:
         await native2.start()
-        assert native2.active_thread_id == "fallback-new-sid"
-        assert persisted2 == ["fallback-new-sid"]
-        assert native2._seed_history is not None
-        assert "User: verify d mix shrink" in native2._seed_history
-        assert "Assistant: shrink check passed" in native2._seed_history
+        assert native2.active_thread_id == "fallback-new-sid-1"
+        assert persisted2 == ["fallback-new-sid-1"]
+        sidecar = read_seed_sidecar(sess2.workspace_id, sess2.id)
+        assert sidecar is not None
+        assert "User: verify d mix shrink" in sidecar
+        assert "Assistant: shrink check passed" in sidecar
 
-        await native2.send_message("continue verification", [])
-        prompt_req = next(r for r in p2_second.requests if r.get("method") == "session/prompt")
+        # Restarting (e.g. model/mode switch) BEFORE the first prompt must treat
+        # the store.db-less fallback-new-sid-1 as an empty shell and call
+        # session/new instead of hitting -32602 on session/load.
+        await native2.restart_for_recovery()
+        assert native2.active_thread_id == "fallback-new-sid-2"
+        assert not any(r.get("method") == "session/load" for r in p2_third.requests)
+        assert persisted2 == ["fallback-new-sid-1", "fallback-new-sid-2"]
+        assert read_seed_sidecar(sess2.workspace_id, sess2.id) == sidecar
+    finally:
+        await native2.stop()
+
+    # Recreating CursorNativeSession from scratch (e.g. after service restart or
+    # idle eviction) before the first prompt also recovers the sidecar seed and
+    # replaces the store.db-less shell via session/new.
+    native2_restarted = CursorNativeSession(sess2, conversation_id_persist=persist2)
+    native2_restarted._build_provider_env = AsyncMock(return_value=env2)  # type: ignore[method-assign]
+    native2_restarted._spawn_subprocess = AsyncMock(return_value=p2_fourth)  # type: ignore[method-assign]
+    try:
+        await native2_restarted.start()
+        assert native2_restarted.active_thread_id == "fallback-new-sid-3"
+        assert not any(r.get("method") == "session/load" for r in p2_fourth.requests)
+        await native2_restarted.send_message("continue verification", [])
+        prompt_req = next(r for r in p2_fourth.requests if r.get("method") == "session/prompt")
         sent_text = prompt_req["params"]["prompt"][-1]["text"]
         assert "<<<FORK_SEED_HISTORY_V1>>>" in sent_text
         assert "User: verify d mix shrink" in sent_text
         assert sent_text.endswith("continue verification")
-        p2_second.stdout.push_json(
+        assert read_seed_sidecar(sess2.workspace_id, sess2.id) is None
+        p2_fourth.stdout.push_json(
             {"jsonrpc": "2.0", "id": prompt_req["id"], "result": {"stopReason": "end_turn"}}
         )
-        await asyncio.wait_for(native2.read_line(), timeout=1.0)
-        native2.acknowledge_turn_complete()
+        await asyncio.wait_for(native2_restarted.read_line(), timeout=1.0)
+        native2_restarted.acknowledge_turn_complete()
     finally:
-        await native2.stop()
+        await native2_restarted.stop()
+
+    # Case 2b: when prior events have no recoverable text turns, fallback to
+    # session/new defers overwriting persisted conversation_id until the first
+    # prompt is submitted.
+    sess2b = _session(AgentType.CURSOR).model_copy(update={"workspace_path": str(ws_dir)})
+    sess2b.id = "sess-no-text-seed"
+    sess2b.agent_session_id = "corrupted-or-broken-sid"
+    sess2b.agent_session_id_verified = True
+    store2b = AgentStreamStore(sess2b.workspace_id, sess2b.id)
+    await store2b.append(
+        AgentStreamEvent(
+            session_id=sess2b.id,
+            tab_id=sess2b.tab_id or "",
+            stream_sequence=-1,
+            created_at=now,
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="prior-empty-turn",
+            payload={"status": "completed"},
+        )
+    )
+    persisted2b: List[str] = []
+    native2b = CursorNativeSession(sess2b, conversation_id_persist=persisted2b.append)
+    native2b._build_provider_env = AsyncMock(return_value=env2)  # type: ignore[method-assign]
+    p2b_first = make_shell_proc("unused")
+    p2b_second = make_shell_proc("deferred-new-sid")
+    native2b._spawn_subprocess = AsyncMock(side_effect=[p2b_first, p2b_second])  # type: ignore[method-assign]
+    try:
+        await native2b.start()
+        assert native2b.active_thread_id == "deferred-new-sid"
+        assert persisted2b == []
+        await native2b.send_message("first turn after empty fallback", [])
+        assert persisted2b == ["deferred-new-sid"]
+        prompt_req_b = next(r for r in p2b_second.requests if r.get("method") == "session/prompt")
+        p2b_second.stdout.push_json(
+            {"jsonrpc": "2.0", "id": prompt_req_b["id"], "result": {"stopReason": "end_turn"}}
+        )
+        await asyncio.wait_for(native2b.read_line(), timeout=1.0)
+        native2b.acknowledge_turn_complete()
+    finally:
+        await native2b.stop()
+
+    monkeypatch.setattr(cursor_module, "_is_empty_acp_shell", lambda *args: False)
 
     # Case 3: if both session/load and fallback session/new fail with -32603,
     # start() surfaces the session/load failure and preserves the original id.

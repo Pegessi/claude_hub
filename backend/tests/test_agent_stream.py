@@ -9199,6 +9199,18 @@ async def test_hard_failed_native_tailer_recovers_on_wait_and_send_without_409_d
         started = await asyncio.wait_for(queue.get(), timeout=1.0)
         assert started.type == AgentStreamEventType.TURN_STARTED
         assert started.turn_id == "turn-rec-1"
+
+        # If a running native tailer hits EOF while transport._started is still
+        # True and sets _hard_failed=True, direct tailer.send_message must call
+        # transport.restart_for_recovery() before clearing _hard_failed.
+        await tailer.stop()
+        transport._started = True
+        tailer._hard_failed = True
+        restart_spy = AsyncMock(side_effect=orig_start)
+        monkeypatch.setattr(transport, "restart_for_recovery", restart_spy, raising=False)
+        await tailer.send_message("ping after eof hard fail", [], client_turn_id="turn-rec-2")
+        restart_spy.assert_awaited_once()
+        assert tailer.hard_failed is False
     finally:
         manager.unsubscribe(session.id, queue)
         await manager.stop_all()

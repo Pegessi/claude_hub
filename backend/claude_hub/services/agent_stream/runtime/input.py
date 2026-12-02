@@ -274,6 +274,8 @@ class InputMixin(SessionState):
         self._require_startable_incarnation()
         if not transport._started:
             await transport.start()
+        elif self._hard_failed and not self.is_running():
+            await transport.restart_for_recovery()
         if self._hard_failed:
             self._hard_failed = False
             self._deps._HARD_FAILED_SESSION_IDS.discard(self.session_id)
