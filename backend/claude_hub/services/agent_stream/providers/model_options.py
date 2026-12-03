@@ -8,6 +8,79 @@ from typing import AbstractSet, Any, Dict, List, Mapping, Optional, Sequence, Tu
 from ....models import StreamModelOption, StreamReasoningEffortOption
 
 
+def apply_provider_fast_env(
+    agent_type: Any,
+    env: Dict[str, str],
+    *,
+    model: Optional[str] = None,
+    fast: Optional[bool] = None,
+) -> None:
+    """Apply or clear the provider's fast-mode env key when supported."""
+    if fast is None:
+        return
+    from .spec import get_spec
+
+    spec = get_spec(agent_type)
+    fast_key = spec.fast_env_key
+    if not fast_key:
+        return
+    if not fast:
+        env.pop(fast_key, None)
+        return
+    if getattr(agent_type, "value", str(agent_type)) == "claude":
+        if claude_model_supports_fast(model, env):
+            env[fast_key] = "1"
+        else:
+            env.pop(fast_key, None)
+    else:
+        env[fast_key] = "1"
+
+
+def claude_model_supports_fast(
+    model_id: Optional[str], env: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Return whether Claude Code 2.1+ advertises Fast mode for ``model_id``.
+
+    Claude Code enables Fast mode only on first-party Opus 4.8 / Opus 5+
+    models (``opus``, ``claude-opus-4-8``, ``claude-opus-5*``). Custom
+    third-party ``ANTHROPIC_BASE_URL`` gateways and non-Opus models (Sonnet,
+    Haiku, Fable) do not support Fast mode.
+    """
+    if env:
+        base_url = (
+            (env.get("ANTHROPIC_BASE_URL") or env.get("anthropic_base_url") or "").strip().lower()
+        )
+        if base_url and "anthropic.com" not in base_url:
+            return False
+    cleaned = (model_id or "").strip().lower()
+    if not cleaned or cleaned in {"default", "opus"}:
+        return True
+    return "opus-4-8" in cleaned or "opus-4.8" in cleaned or "opus-5" in cleaned
+
+
+def _codex_row_supports_fast(item: Mapping[str, Any]) -> bool:
+    """Return whether a Codex ``model/list`` or cache row advertises Fast speed tier."""
+    if item.get("supportsFast") is True or item.get("supports_fast") is True:
+        return True
+    speed_tiers = item.get("additionalSpeedTiers")
+    if isinstance(speed_tiers, list) and any(
+        isinstance(tier, str) and tier.strip().lower() in {"fast", "priority"}
+        for tier in speed_tiers
+    ):
+        return True
+    service_tiers = item.get("serviceTiers")
+    if isinstance(service_tiers, list):
+        for tier in service_tiers:
+            if isinstance(tier, dict):
+                tier_id = str(tier.get("id") or "").strip().lower()
+                tier_name = str(tier.get("name") or "").strip().lower()
+                if tier_id in {"fast", "priority"} or tier_name == "fast":
+                    return True
+            elif isinstance(tier, str) and tier.strip().lower() in {"fast", "priority"}:
+                return True
+    return False
+
+
 def model_options_from_ids(model_ids: Sequence[str]) -> List[StreamModelOption]:
     """Build fresh model options without retaining a catalog or cache."""
     return [
@@ -31,6 +104,8 @@ def codex_cache_rows(payload: Any) -> List[Dict[str, Any]]:
                 "description": item.get("description"),
                 "hidden": item.get("visibility") != "list" or item.get("supported_in_api") is False,
                 "defaultReasoningEffort": item.get("default_reasoning_level"),
+                "serviceTiers": item.get("service_tiers"),
+                "additionalSpeedTiers": item.get("additional_speed_tiers"),
                 "supportedReasoningEfforts": [
                     {
                         "reasoningEffort": effort.get("effort"),
@@ -95,6 +170,7 @@ def parse_codex_models(
                 label=label if isinstance(label, str) and label else model,
                 description=description if isinstance(description, str) else "",
                 provider_model_id=model,
+                supports_fast=_codex_row_supports_fast(item),
                 default_reasoning_effort=default_effort,
                 supported_reasoning_efforts=efforts,
             )
@@ -115,7 +191,13 @@ def claude_env_options(
         seen.add(model_id)
         model_ids.append(model_id)
     return [
-        StreamModelOption(id=model_id, label=model_id, description="") for model_id in model_ids
+        StreamModelOption(
+            id=model_id,
+            label=model_id,
+            description="",
+            supports_fast=claude_model_supports_fast(model_id, env),
+        )
+        for model_id in model_ids
     ]
 
 
@@ -137,7 +219,7 @@ def parse_list_models(
             continue
         model_id, label = line.split(" - ", 1)
         model_id = model_id.strip()
-        label = marker_re.sub("", label.strip()).strip()
+        label = marker_re.sub("", label.replace("\u200b", "").replace("\ufeff", "").strip()).strip()
         if not model_id or model_id in seen:
             continue
         seen.add(model_id)
@@ -182,25 +264,47 @@ def parse_antigravity_models(
     return options
 
 
+def _clean_cursor_group_label(raw_label: str, *, strip_fast: bool) -> str:
+    label = raw_label.replace("\u200b", "").replace("\ufeff", "").strip()
+    if strip_fast:
+        label = re.sub(r"\s+Fast$", "", label, flags=re.IGNORECASE).strip()
+    effort_labels = "|".join(
+        re.escape(item)
+        for item in ("Extra High", "Minimal", "Medium", "High", "None", "Low", "Max")
+    )
+    label = re.sub(
+        rf"\s+(?:{effort_labels})(?=\s+Thinking$|\s+Fast$|$)",
+        "",
+        label,
+        flags=re.IGNORECASE,
+    )
+    if strip_fast:
+        label = re.sub(r"\s+Fast$", "", label, flags=re.IGNORECASE).strip()
+    return re.sub(r"\s{2,}", " ", label).strip()
+
+
 def group_cursor_model_options(
     options: Sequence[StreamModelOption],
     *,
     reasoning_efforts: AbstractSet[str],
     reasoning_labels: Mapping[str, str],
 ) -> List[StreamModelOption]:
-    """Collapse Cursor's parameterized model ids into model + effort groups.
+    """Collapse Cursor's parameterized model ids and ``-fast`` pairs into unified model options.
 
-    Cursor exposes effort as part of the provider model id (for example
-    ``example-model-419255f2bb4c-high``), unlike Codex-family app servers which accept model
-    and effort separately.  Capabilities normalize both representations while
-    retaining the exact Cursor id on each effort option.
+    Cursor exposes effort and ``-fast`` as suffixes on the provider model id
+    (for example ``grok-4.7-high`` / ``grok-4.7-high-fast`` or ``composer-2.5``
+    / ``composer-2.5-fast``). Capabilities normalize both into a single base
+    model option with ``supports_fast=True``, ``fast_provider_model_id``, and
+    per-effort ``provider_model_id`` / ``fast_provider_model_id``.
     """
 
-    grouped: Dict[Tuple[str, bool], StreamModelOption] = {}
+    grouped: Dict[str, StreamModelOption] = {}
+    fast_default_effort: Dict[str, Optional[str]] = {}
     ordered: List[StreamModelOption] = []
     effort_suffixes = sorted(reasoning_efforts, key=len, reverse=True)
     candidates: List[Tuple[StreamModelOption, str, bool, Optional[str]]] = []
     evidence: Dict[Tuple[str, bool], set[str]] = {}
+    has_non_fast_by_stem: Dict[str, bool] = {}
     provider_ids = {option.id for option in options}
     for option in options:
         provider_id = option.id
@@ -218,66 +322,108 @@ def group_cursor_model_options(
                     stem = stem[: -(len(candidate) + 1)]
                     break
         candidates.append((option, stem, fast, effort))
+        if not fast:
+            has_non_fast_by_stem[stem] = True
         if effort is not None:
             evidence.setdefault((stem, fast), set()).add(effort)
 
     for option, stem, fast, effort in candidates:
         provider_id = option.id
         base_id = f"{stem}-fast" if fast else stem
-        variants = evidence.get((stem, fast), set())
+        variants = evidence.get((stem, False), set()) | evidence.get((stem, True), set())
         # A suffix such as ``-medium`` may be part of a real model name. Only
         # collapse it when the catalog proves this is an effort family.
-        is_family = len(variants) >= 2 or base_id in provider_ids
+        is_family = (
+            len(variants) >= 2
+            or base_id in provider_ids
+            or stem in provider_ids
+            or f"{stem}-fast" in provider_ids
+        )
         if effort is None or not is_family:
-            standalone = option.model_copy(update={"provider_model_id": provider_id})
+            cleaned_label = option.label.replace("\u200b", "").replace("\ufeff", "").strip()
+            standalone = option.model_copy(
+                update={"provider_model_id": provider_id, "label": cleaned_label or option.label}
+            )
             ordered.append(standalone)
             continue
 
-        group_id = base_id
-        key = (stem, fast)
-        group = grouped.get(key)
+        has_non_fast = has_non_fast_by_stem.get(stem, False)
+        group_id = stem if has_non_fast else f"{stem}-fast"
+        group = grouped.get(stem)
         if group is None:
-            effort_labels = "|".join(
-                re.escape(label)
-                for label in ("Extra High", "Minimal", "Medium", "High", "None", "Low", "Max")
-            )
-            label = re.sub(
-                rf"\s+(?:{effort_labels})(?=\s+Thinking$|$)",
-                "",
-                option.label,
-                flags=re.IGNORECASE,
-            )
-            if fast and not label.lower().endswith(" fast"):
+            label = _clean_cursor_group_label(option.label, strip_fast=has_non_fast)
+            if not has_non_fast and fast and not label.lower().endswith(" fast"):
                 label = f"{label} Fast"
             group = StreamModelOption(
                 id=group_id,
                 label=label,
                 description=option.description,
                 provider_model_id=provider_id,
+                supports_fast=fast,
+                fast_provider_model_id=provider_id if fast else None,
                 default_reasoning_effort=effort,
                 supported_reasoning_efforts=[],
             )
-            grouped[key] = group
+            grouped[stem] = group
+            fast_default_effort[stem] = effort if fast else None
             ordered.append(group)
-        group.supported_reasoning_efforts.append(
-            StreamReasoningEffortOption(
-                id=effort,
-                label=reasoning_labels[effort],
-                provider_model_id=provider_id,
-            )
+        elif not fast:
+            # Prefer the non-fast option's cleaned label when a fast variant appeared first.
+            group.label = _clean_cursor_group_label(option.label, strip_fast=True)
+
+        if fast:
+            group.supports_fast = True
+            prev_fast_default = fast_default_effort.get(stem)
+            if (
+                group.fast_provider_model_id is None
+                or effort == "medium"
+                or (effort == "high" and prev_fast_default != "medium")
+            ):
+                group.fast_provider_model_id = provider_id
+                fast_default_effort[stem] = effort
+        else:
+            # Prefer medium, then high, as the standard representative id used by Default.
+            if (
+                group.provider_model_id is None
+                or str(group.provider_model_id).endswith("-fast")
+                or effort == "medium"
+                or (effort == "high" and group.default_reasoning_effort != "medium")
+            ):
+                group.default_reasoning_effort = effort
+                group.provider_model_id = provider_id
+
+        existing_effort = next(
+            (item for item in group.supported_reasoning_efforts if item.id == effort),
+            None,
         )
-        # Prefer medium, then high, as the representative id used by Default.
-        if effort == "medium" or (effort == "high" and group.default_reasoning_effort != "medium"):
-            group.default_reasoning_effort = effort
-            group.provider_model_id = provider_id
-    grouped_ids = {item.id for item in grouped.values()}
+        if existing_effort is None:
+            group.supported_reasoning_efforts.append(
+                StreamReasoningEffortOption(
+                    id=effort,
+                    label=reasoning_labels[effort],
+                    provider_model_id=provider_id,
+                    fast_provider_model_id=provider_id if fast else None,
+                )
+            )
+        elif fast:
+            existing_effort.fast_provider_model_id = provider_id
+        else:
+            existing_effort.provider_model_id = provider_id
+
     standalone_by_id = {item.id: item for item in ordered if not item.supported_reasoning_efforts}
-    for group in grouped.values():
-        default_option = standalone_by_id.get(group.id)
+    consumed_standalone_ids: set[str] = set()
+    for stem, group in grouped.items():
+        consumed_standalone_ids.add(group.id)
+        default_option = standalone_by_id.get(stem)
         if default_option is not None:
+            consumed_standalone_ids.add(default_option.id)
             group.provider_model_id = default_option.provider_model_id
             group.default_reasoning_effort = "medium"
-            if not any(item.id == "medium" for item in group.supported_reasoning_efforts):
+            med = next(
+                (item for item in group.supported_reasoning_efforts if item.id == "medium"),
+                None,
+            )
+            if med is None:
                 group.supported_reasoning_efforts.append(
                     StreamReasoningEffortOption(
                         id="medium",
@@ -285,6 +431,34 @@ def group_cursor_model_options(
                         provider_model_id=default_option.provider_model_id,
                     )
                 )
+            else:
+                med.provider_model_id = default_option.provider_model_id
+        fast_standalone = standalone_by_id.get(f"{stem}-fast")
+        if fast_standalone is not None:
+            consumed_standalone_ids.add(fast_standalone.id)
+            group.supports_fast = True
+            group.fast_provider_model_id = fast_standalone.provider_model_id
+            med = next(
+                (item for item in group.supported_reasoning_efforts if item.id == "medium"),
+                None,
+            )
+            if med is not None and med.fast_provider_model_id is None:
+                med.fast_provider_model_id = fast_standalone.provider_model_id
+
+    # Pair standalone ``<stem>`` and ``<stem>-fast`` models (for example ``composer-2.5`` + ``composer-2.5-fast``).
+    for item in ordered:
+        if item.supported_reasoning_efforts or item.id in consumed_standalone_ids:
+            continue
+        if item.id.endswith("-fast"):
+            continue
+        fast_counterpart = standalone_by_id.get(f"{item.id}-fast")
+        if fast_counterpart is not None and fast_counterpart.id not in consumed_standalone_ids:
+            item.supports_fast = True
+            item.fast_provider_model_id = fast_counterpart.provider_model_id or fast_counterpart.id
+            consumed_standalone_ids.add(fast_counterpart.id)
+
     return [
-        item for item in ordered if item.supported_reasoning_efforts or item.id not in grouped_ids
+        item
+        for item in ordered
+        if item.supported_reasoning_efforts or item.id not in consumed_standalone_ids
     ]

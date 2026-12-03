@@ -115,6 +115,8 @@ class DelegateRequest(BaseModel):
     )
     task_mode: Optional[Literal["direct", "reviewed", "autonomous", "subagent"]] = None
     model: Optional[str] = Field(default=None, min_length=1, max_length=256)
+    effort: Optional[str] = Field(default=None, min_length=1, max_length=32)
+    fast: Optional[bool] = None
     env_preset: Optional[str] = Field(default=None, min_length=1, max_length=200)
     recipe: Optional[
         Literal["standard", "triage_diagnose", "spec_implement_review", "eval_and_report"]

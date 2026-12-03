@@ -141,3 +141,24 @@ test('replaced and unmounted discovery cannot overwrite a new catalog or mutate 
   assert.deepEqual(h.state.models.map(model => model.id), models.map(model => model.id))
   assert.deepEqual(h.changes, [])
 })
+
+test('Fast mode toggle writes CODEX_FAST only for Fast-capable models and clears it on switch to non-Fast model', async t => {
+  const fastModels = [
+    { id: 'gpt-5.4', label: 'gpt-5.4', supports_fast: true, default_reasoning_effort: 'medium', supported_reasoning_efforts: [{ id: 'medium' }, { id: 'high' }] },
+    { id: 'gpt-5.4-mini', label: 'gpt-5.4-mini', supports_fast: false, default_reasoning_effort: 'medium', supported_reasoning_efforts: [{ id: 'medium' }] },
+  ]
+  const h = mount(t, 'CODEX_MODEL=gpt-5.4', async () => response(fastModels))
+  await flush()
+  assert.equal(h.state.supportsFast, true)
+  assert.equal(h.state.fastEnabled, false)
+
+  h.state.toggleFast(true)
+  await flush()
+  assert.equal(parseLaunchEnv(h.envText.value).CODEX_FAST, '1')
+  assert.equal(h.state.fastEnabled, true)
+
+  h.state.selectModel('gpt-5.4-mini')
+  await flush()
+  assert.equal(h.state.supportsFast, false)
+  assert.equal(parseLaunchEnv(h.envText.value).CODEX_FAST, undefined)
+})

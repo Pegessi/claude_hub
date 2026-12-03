@@ -95,8 +95,9 @@ def _parse_cursor_model_spec(
     if spec in available_base_ids:
         params = dict(explicit_params)
         if not has_brackets:
-            # Bare composer-2 defaults to fast=true in Cursor's model catalog.
-            default_fast = "true" if spec.startswith("composer-2") else "false"
+            # Bare composer-2 defaults to fast=true in Cursor's model catalog,
+            # whereas composer-2.5 exposes a separate composer-2.5-fast pair.
+            default_fast = "true" if spec == "composer-2" else "false"
             params.setdefault("_fast_default", default_fast)
             params.setdefault("_effort_default", "medium")
             params.setdefault("_thinking_default", "false")
@@ -163,7 +164,7 @@ def _parse_cursor_model_spec(
     if fast is not None:
         params.setdefault("fast", fast)
     elif not has_brackets:
-        default_fast = "true" if base_id.startswith("composer-2") else "false"
+        default_fast = "true" if base_id == "composer-2" else "false"
         params.setdefault("_fast_default", default_fast)
     if thinking is not None:
         params.setdefault("thinking", thinking)

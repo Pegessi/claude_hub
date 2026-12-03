@@ -10,6 +10,9 @@ from claude_hub.services import (
     workspace_identity,
 )
 from claude_hub.services.agent_stream import native as native_agent_stream
+from claude_hub.services.agent_stream.providers.model_options import (
+    claude_model_supports_fast,
+)
 from claude_hub.services.agent_stream.providers.spec import get_spec
 from claude_hub.services.task_dependencies import require_task_dependencies
 from claude_hub.services.task_transitions import apply_task_update
@@ -294,6 +297,7 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                     )
                     effective_model = payload.model if payload.model is not None else task.model
                     effective_effort = payload.effort if payload.effort is not None else task.effort
+                    effective_fast = payload.fast if payload.fast is not None else task.fast
                     agent_env = dict(inherited_env)
                     if effective_preset:
                         try:
@@ -324,7 +328,9 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                     )
                     effective_model = effective_model or env_model or None
                     effective_effort = effective_effort or env_effort or None
-                    if effective_effort and effective_agent in {AgentType.MASO, AgentType.CURSOR}:
+                    if (
+                        effective_effort or (effective_fast and effective_agent == AgentType.CURSOR)
+                    ) and effective_agent in {AgentType.MASO, AgentType.CURSOR}:
                         if effective_agent == AgentType.MASO:
                             base_url, catalog, discovered_default = (
                                 await cross_reviewer.discover_priority_maso(env=probe_env)
@@ -336,25 +342,41 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                         else:
                             catalog = await native_agent_stream.available_models_for("cursor")
                             candidate_model = effective_model
-                        resolved_var = cross_reviewer.resolve_candidate_variant(
-                            cross_reviewer.CrossReviewCandidate(
-                                effective_agent.value,
-                                candidate_model,
-                                effective_effort.strip(),
-                                probe_env,
-                            ),
-                            catalog,
-                        )
-                        if resolved_var is None:
-                            raise ValueError(
-                                "The selected model does not advertise that reasoning effort"
+                        if effective_effort:
+                            resolved_var = cross_reviewer.resolve_candidate_variant(
+                                cross_reviewer.CrossReviewCandidate(
+                                    effective_agent.value,
+                                    candidate_model,
+                                    effective_effort.strip(),
+                                    probe_env,
+                                ),
+                                catalog,
                             )
-                        effective_model = resolved_var.model
-                        effective_effort = resolved_var.effort
+                            if resolved_var is None:
+                                raise ValueError(
+                                    "The selected model does not advertise that reasoning effort"
+                                )
+                            effective_model = resolved_var.model
+                            effective_effort = resolved_var.effort
+                        if (
+                            effective_fast
+                            and effective_agent == AgentType.CURSOR
+                            and effective_model
+                        ):
+                            effective_model = cross_reviewer.resolve_cursor_fast_model(
+                                effective_model, catalog
+                            )
                     if effective_model and spec.model_env_key:
                         agent_env[spec.model_env_key] = effective_model.strip()
                     if effective_effort and spec.effort_env_keys:
                         agent_env[spec.effort_env_keys[0]] = effective_effort.strip()
+                    if effective_fast is True and spec.fast_env_key:
+                        if effective_agent != AgentType.CLAUDE or claude_model_supports_fast(
+                            effective_model, probe_env
+                        ):
+                            agent_env[spec.fast_env_key] = "1"
+                    elif effective_fast is False and spec.fast_env_key:
+                        agent_env.pop(spec.fast_env_key, None)
                     is_remote = workspace.target == ExecutionTarget.REMOTE
                     target_cwd = (
                         None
@@ -424,6 +446,8 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                         base_update["model"] = payload.model
                     if payload.effort is not None:
                         base_update["effort"] = payload.effort
+                    if payload.fast is not None:
+                        base_update["fast"] = payload.fast
                     if payload.env_preset is not None:
                         base_update["env_preset"] = payload.env_preset
                     if payload.cwd is not None:

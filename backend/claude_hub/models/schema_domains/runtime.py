@@ -49,6 +49,11 @@ PROVIDER_EFFORT_ENV_KEYS = {
     AgentType.TRAEX: ("CODEX_REASONING_EFFORT", "TRAEX_REASONING_EFFORT"),
 }
 
+PROVIDER_FAST_ENV_KEYS = {
+    AgentType.CLAUDE: ("CLAUDE_FAST_MODE",),
+    AgentType.CODEX: ("CODEX_FAST",),
+}
+
 
 class SessionKind(str, Enum):
     """User-facing session surface chosen at creation time."""
@@ -108,6 +113,7 @@ class StreamReasoningEffortOption(BaseModel):
     label: str = ""
     description: str = ""
     provider_model_id: Optional[str] = None
+    fast_provider_model_id: Optional[str] = None
 
 
 class StreamModelOption(BaseModel):
@@ -117,6 +123,8 @@ class StreamModelOption(BaseModel):
     label: str
     description: str = ""
     provider_model_id: Optional[str] = None
+    supports_fast: bool = False
+    fast_provider_model_id: Optional[str] = None
     default_reasoning_effort: Optional[str] = None
     supported_reasoning_efforts: List[StreamReasoningEffortOption] = Field(default_factory=list)
 
@@ -145,6 +153,7 @@ class StreamCapabilities(BaseModel):
     goal_usage_quality: Literal["exact", "estimated", "unavailable"] = "unavailable"
     current_model: Optional[str] = None
     current_reasoning_effort: Optional[str] = None
+    current_fast: bool = False
     # False when metadata (for example provider model catalogs) is a fallback
     # that should not receive long-lived client or backend capability caching.
     metadata_cacheable: bool = True

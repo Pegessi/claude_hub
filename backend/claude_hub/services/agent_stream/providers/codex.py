@@ -138,6 +138,8 @@ class CodexConfiguredSession(ProcessSession):
         # waiting" error.
         self._start_lock = asyncio.Lock()
         self._thread_model: Optional[str] = None
+        self._thread_service_tier: Optional[str] = None
+        self._pending_service_tier_reset = False
         self._mode_presets: Dict[str, Dict[str, Any]] = {}
         self._mode_discovery_attempted = False
         self._provider_goal_api_available: Optional[bool] = None
@@ -504,15 +506,31 @@ class CodexConfiguredSession(ProcessSession):
         model = self._selected_model_override()
         if model is not None and self.session.agent_type == AgentType.CODEX:
             config["model"] = model
+        if self._selected_fast_mode():
+            config["serviceTier"] = "fast"
         return config
 
     def _turn_config(self) -> Dict[str, Any]:
-        return self._permission_config()
+        config = self._permission_config()
+        if self._selected_fast_mode():
+            config["serviceTier"] = "fast"
+            self._thread_service_tier = "fast"
+            self._pending_service_tier_reset = False
+        elif self.session.agent_type == AgentType.CODEX and (
+            self._pending_service_tier_reset or self._thread_service_tier in {"fast", "priority"}
+        ):
+            config["serviceTier"] = "default"
+            self._thread_service_tier = "default"
+            self._pending_service_tier_reset = False
+        return config
 
     def _capture_thread_model(self, response: Dict[str, Any]) -> None:
         model = response.get("model")
         if isinstance(model, str) and model:
             self._thread_model = model
+        service_tier = response.get("serviceTier")
+        if isinstance(service_tier, str) and service_tier:
+            self._thread_service_tier = service_tier
 
     async def _discover_modes(self) -> None:
         """Load app-server advertised presets; failure leaves default only."""
@@ -708,6 +726,49 @@ class CodexConfiguredSession(ProcessSession):
                 return None
             return selected
         return None
+
+    def _active_model_supports_fast(self) -> bool:
+        if self.session.agent_type != AgentType.CODEX:
+            return False
+        model_id = self.current_model()
+        catalog = self._available_models
+        if not catalog:
+            catalog = self._runtime.codex_model_options(self.session.env)
+        model = next((item for item in catalog if item.id == model_id), None)
+        if model is None and model_id is None and catalog:
+            model = catalog[0]
+        if model is not None and (
+            model.provider_model_id is not None or model in (self._provider_model_options or [])
+        ):
+            return bool(model.supports_fast)
+        return True
+
+    def _selected_fast_mode(self) -> bool:
+        if self.session.agent_type != AgentType.CODEX:
+            return False
+        if not self._runtime.env_flag(self.session.env, "CODEX_FAST"):
+            return False
+        return self._active_model_supports_fast()
+
+    def update_env(self, env: Dict[str, str]) -> None:
+        was_fast = self.current_fast() or self._thread_service_tier in {"fast", "priority"}
+        super().update_env(env)
+        if self._selected_fast_mode():
+            self._pending_service_tier_reset = False
+        elif was_fast:
+            self._pending_service_tier_reset = True
+
+    def current_fast(self) -> bool:
+        if self._selected_fast_mode():
+            return True
+        if self._pending_service_tier_reset or "CODEX_FAST" in self.session.env:
+            return False
+        if self.session.agent_type == AgentType.CODEX and self._thread_service_tier in {
+            "fast",
+            "priority",
+        }:
+            return self._active_model_supports_fast()
+        return False
 
     def current_model(self) -> Optional[str]:
         return self._selected_model_override() or self._thread_model

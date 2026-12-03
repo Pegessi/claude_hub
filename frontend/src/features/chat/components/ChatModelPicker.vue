@@ -16,6 +16,11 @@
     >
       <span class="composer-mode-trigger-label">{{ combinedModelLabel }}</span>
       <span
+        v-if="currentFast"
+        class="composer-fast-badge"
+        data-testid="chat-model-fast-badge"
+      >Fast</span>
+      <span
         class="composer-mode-chevron"
         aria-hidden="true"
       >▴</span>
@@ -63,7 +68,11 @@
           >
             <span class="composer-mode-item-label">{{ model.label }}</span>
             <span
-              v-if="model.supported_reasoning_efforts.length"
+              v-if="model.supports_fast"
+              class="composer-model-fast-tag"
+            >Fast</span>
+            <span
+              v-if="model.supported_reasoning_efforts.length || model.supports_fast"
               aria-hidden="true"
             >›</span>
           </button>
@@ -82,7 +91,7 @@
         >
           <div class="composer-effort-heading">
             <strong>{{ selectedMenuModel.label }}</strong>
-            <span>Thinking effort</span>
+            <span>{{ selectedMenuModel.supported_reasoning_efforts.length ? 'Thinking effort' : (selectedMenuModel.supports_fast ? 'Speed' : 'Model') }}</span>
           </div>
           <button
             v-if="selectedMenuModel.supported_reasoning_efforts.length === 0"
@@ -118,6 +127,27 @@
             <span>{{ effort.label || effortLabel(effort.id) }}</span>
             <span v-if="isModelEffortActive(selectedMenuModel, effort.id)">✓</span>
           </button>
+          <div
+            v-if="selectedMenuModel.supports_fast"
+            class="composer-fast-section"
+            data-testid="chat-model-fast-section"
+          >
+            <div class="composer-fast-row">
+              <span class="composer-fast-label">Fast mode</span>
+              <button
+                type="button"
+                role="switch"
+                class="composer-fast-switch"
+                :class="{ 'composer-fast-switch--active': isModelActive(selectedMenuModel) && currentFast }"
+                :aria-checked="isModelActive(selectedMenuModel) && currentFast"
+                data-testid="chat-model-fast-toggle"
+                @click="toggleMenuModelFast(selectedMenuModel)"
+              >
+                <span class="composer-fast-thumb" />
+                <span>{{ isModelActive(selectedMenuModel) && currentFast ? 'On' : 'Off' }}</span>
+              </button>
+            </div>
+          </div>
         </div>
       </div>
       <div class="composer-mode-custom">
@@ -141,7 +171,7 @@ import { effortLabel } from '@/features/chat/presentation/chatModelPresentation'
 import { useModelCatalog } from '@/composables/useModelCatalog'
 import { useTerminalStore } from '@/stores/terminalStore'
 
-const { modelPickerEl, modelTriggerEl, isModelMenuOpen, combinedModelLabel, isUpdatingModel, isUpdatingReasoningEffort, toggleModelMenu, modelSearchEl, modelSearch, filteredModelOptions, selectedMenuModel, chooseMenuModel, isModelActive, selectModelAndEffort, isModelEffortActive, defaultReasoningEffortLabel, modelInputEl, currentModel, selectModel } = requireChatOwner(chatSettingsKey)
+const { modelPickerEl, modelTriggerEl, isModelMenuOpen, combinedModelLabel, currentFast, isUpdatingModel, isUpdatingReasoningEffort, toggleModelMenu, modelSearchEl, modelSearch, filteredModelOptions, selectedMenuModel, chooseMenuModel, isModelActive, selectModelAndEffort, toggleMenuModelFast, isModelEffortActive, defaultReasoningEffortLabel, modelInputEl, currentModel, selectModel } = requireChatOwner(chatSettingsKey)
 const { modeInteractionLocked } = requireChatOwner(chatDeliveryKey)
 const terminalStore = useTerminalStore()
 const catalog = useModelCatalog()
@@ -386,6 +416,77 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.composer-fast-badge {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.16));
+  color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922));
+  border: 1px solid var(--ch-color-warning-border, rgba(210, 153, 34, 0.4));
+}
+
+.composer-model-fast-tag {
+  flex: 0 0 auto;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.14));
+  color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922));
+  border: 1px solid var(--ch-color-warning-border, rgba(210, 153, 34, 0.35));
+}
+
+.composer-fast-section {
+  margin-top: 6px;
+  padding: 8px 9px 6px;
+  border-top: 1px solid var(--ch-color-border-muted, var(--ch-color-border-strong));
+}
+
+.composer-fast-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.composer-fast-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ch-color-text-muted);
+}
+
+.composer-fast-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 5px;
+  border: 1px solid var(--ch-color-border-strong);
+  border-radius: 999px;
+  background: var(--ch-color-surface-control);
+  color: var(--ch-color-text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.composer-fast-switch--active {
+  background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.16));
+  border-color: var(--ch-color-warning-border, rgba(210, 153, 34, 0.45));
+  color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922));
+}
+
+.composer-fast-thumb {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
 }
 
 .composer-mode-menu-item {

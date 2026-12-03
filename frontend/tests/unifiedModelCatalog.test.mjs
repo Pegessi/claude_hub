@@ -918,3 +918,97 @@ test('computeProviderQuotaBadge resolves per-model MASO endpoint limits without 
   assert.equal(flashBadge.state, 'no_limit')
   assert.equal(flashBadge.willAutoSkip, false)
 })
+
+test('unified Fast mode collapses Cursor -fast pairs and gates env/candidate materialization per model', () => {
+  const cursorRaw = catalog.normalizeProviderCatalogEntry({
+    provider: 'cursor',
+    label: 'Cursor',
+    models: [
+      'composer-2.5',
+      'composer-2.5-fast',
+      'grok-4.7-low',
+      'grok-4.7-low-fast',
+      'grok-4.7-high',
+      'grok-4.7-high-fast',
+      'grok-4.7-xhigh',
+      'plain-model',
+    ],
+    model_options: [],
+  })
+  assert.deepEqual(
+    cursorRaw.model_options.map(opt => opt.id).sort(),
+    ['composer-2.5', 'grok-4.7', 'plain-model'],
+    'paired -fast slugs must collapse onto their base model rather than listing twice',
+  )
+  const composerOpt = cursorRaw.model_options.find(opt => opt.id === 'composer-2.5')
+  assert.equal(composerOpt.supports_fast, true)
+  assert.equal(composerOpt.fast_provider_model_id, 'composer-2.5-fast')
+
+  const grokFast = catalog.resolveModelSelection(cursorRaw, 'grok-4.7', 'high', true)
+  assert.equal(grokFast.supportsFast, true)
+  assert.equal(grokFast.fast, true)
+  assert.equal(grokFast.resolvedModelId, 'grok-4.7-high-fast')
+
+  // Unadvertised xhigh-fast must NOT be fabricated.
+  const grokXhighFast = catalog.resolveModelSelection(cursorRaw, 'grok-4.7', 'xhigh', true)
+  assert.equal(grokXhighFast.supportsFast, false)
+  assert.equal(grokXhighFast.fast, false)
+  assert.equal(grokXhighFast.resolvedModelId, 'grok-4.7-xhigh')
+
+  // Reading back a -fast CURSOR_MODEL restores baseModelId + effort + fast=true.
+  const readCursor = catalog.readModelSelectionFromEnv(cursorRaw, { CURSOR_MODEL: 'grok-4.7-high-fast' })
+  assert.equal(readCursor.baseModelId, 'grok-4.7')
+  assert.equal(readCursor.effort, 'high')
+  assert.equal(readCursor.fast, true)
+  const readCursorNormal = catalog.readModelSelectionFromEnv(cursorRaw, { CURSOR_MODEL: 'grok-4.7-high' })
+  assert.equal(readCursorNormal.baseModelId, readCursor.baseModelId)
+  assert.equal(readCursorNormal.fast, false)
+
+  // Codex uses CODEX_FAST=1 only when the selected model supports Fast.
+  const codexEntry = catalog.normalizeProviderCatalogEntry({
+    provider: 'codex',
+    label: 'Codex',
+    models: ['gpt-5.4', 'gpt-5.4-mini'],
+    model_options: [
+      { id: 'gpt-5.4', label: 'gpt-5.4', supports_fast: true, supported_reasoning_efforts: [{ id: 'high', label: 'High' }] },
+      { id: 'gpt-5.4-mini', label: 'gpt-5.4-mini', supports_fast: false, supported_reasoning_efforts: [{ id: 'medium', label: 'Medium' }] },
+    ],
+    supports_effort: true,
+    effort_mode: 'env_key',
+    effort_options: ['medium', 'high'],
+    supports_fast: true,
+    model_env_key: 'CODEX_MODEL',
+    effort_env_key: 'CODEX_REASONING_EFFORT',
+    fast_env_key: 'CODEX_FAST',
+  })
+  assert.deepEqual(
+    catalog.materializeProviderEnvUpdates(codexEntry, 'gpt-5.4', 'high', true),
+    { CODEX_MODEL: 'gpt-5.4', CODEX_REASONING_EFFORT: 'high', CODEX_FAST: '1' },
+  )
+  assert.deepEqual(
+    catalog.materializeProviderEnvUpdates(codexEntry, 'gpt-5.4-mini', 'medium', true),
+    { CODEX_MODEL: 'gpt-5.4-mini', CODEX_REASONING_EFFORT: 'medium', CODEX_FAST: '' },
+  )
+  const serializedFast = catalog.serializeCandidatePreference(codexEntry, 'gpt-5.4', 'high', true)
+  assert.deepEqual(serializedFast, { provider: 'codex', model: 'gpt-5.4', effort: 'high', fast: true })
+  const serializedNormal = catalog.serializeCandidatePreference(codexEntry, 'gpt-5.4', 'high', false)
+  assert.deepEqual(serializedNormal, { provider: 'codex', model: 'gpt-5.4', effort: 'high' })
+  assert.match(catalog.formatCandidateLabel(serializedFast, codexEntry), /Fast/)
+
+  // Claude supports Fast only on Opus 4.8+ / default on Anthropic endpoint.
+  const claudeEntry = catalog.defaultProviderCatalogEntry('claude')
+  assert.equal(catalog.claudeModelSupportsFast('claude-opus-4-8', {}), true)
+  assert.equal(catalog.claudeModelSupportsFast('claude-sonnet-4-6', {}), false)
+  assert.equal(
+    catalog.claudeModelSupportsFast('claude-opus-4-8', { ANTHROPIC_BASE_URL: 'https://proxy.example.invalid/v1' }),
+    false,
+  )
+  assert.deepEqual(
+    catalog.materializeProviderEnvUpdates(claudeEntry, 'claude-opus-4-8', '', true),
+    { ANTHROPIC_MODEL: 'claude-opus-4-8', CLAUDE_FAST_MODE: '1' },
+  )
+  assert.deepEqual(
+    catalog.materializeProviderEnvUpdates(claudeEntry, 'claude-sonnet-4-6', '', true),
+    { ANTHROPIC_MODEL: 'claude-sonnet-4-6', CLAUDE_FAST_MODE: '' },
+  )
+})

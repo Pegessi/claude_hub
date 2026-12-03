@@ -68,6 +68,7 @@ class WorkspaceTaskCreate(BaseModel):
     autonomy_policy: Optional[AutonomyPolicy] = None
     model: Optional[str] = None
     effort: Optional[str] = None
+    fast: Optional[bool] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
     session_id: Optional[str] = None
@@ -181,6 +182,7 @@ class WorkspaceTaskUpdate(BaseModel):
     agent_type: Optional[AgentType] = None
     model: Optional[str] = None
     effort: Optional[str] = None
+    fast: Optional[bool] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
     session_id: Optional[str] = None
@@ -234,6 +236,7 @@ class WorkspaceTask(BaseModel):
     agent_type: AgentType
     model: Optional[str] = None
     effort: Optional[str] = None
+    fast: Optional[bool] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
     session_kind: SessionKind = SessionKind.TERMINAL

@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 from ....models import AgentType, ExecutionTarget, SessionKind
 from ...provider_proxy import has_provider_proxy_settings, provider_subprocess_env
@@ -266,10 +266,20 @@ asyncio.run(_main())
         if not self.env and not has_provider_proxy_settings("claude"):
             settings_path.unlink(missing_ok=True)
             return None
+        from ...agent_stream.providers.model_options import claude_model_supports_fast
+
+        settings_payload: Dict[str, Any] = {
+            "env": provider_subprocess_env("claude", {}, self._child_env())
+        }
+        raw_fast = self.env.get("CLAUDE_FAST_MODE", "").strip().lower()
+        if raw_fast in {"1", "true", "yes", "on", "y"} and claude_model_supports_fast(
+            self.env.get("ANTHROPIC_MODEL"), self.env
+        ):
+            settings_payload["fastMode"] = True
         self._runtime._write_private_launch_file(
             settings_path,
             json.dumps(
-                {"env": provider_subprocess_env("claude", {}, self._child_env())},
+                settings_payload,
                 ensure_ascii=False,
                 indent=2,
             ),
@@ -322,3 +332,25 @@ asyncio.run(_main())
         if not model:
             return ""
         return f" --model {shlex.quote(model)}"
+
+    def _codex_fast_arg(self) -> str:
+        if self.agent_type != AgentType.CODEX:
+            return ""
+        raw = self.env.get("CODEX_FAST", "").strip().lower()
+        if raw not in {"1", "true", "yes", "on", "y"}:
+            return ""
+        from ...agent_stream.native import _codex_model_options
+
+        model_id = (self.env.get("CODEX_MODEL") or "").strip()
+        catalog = _codex_model_options(self.env)
+        if model_id:
+            matched = next((item for item in catalog if item.id == model_id), None)
+            if (
+                matched is not None
+                and matched.provider_model_id is not None
+                and not matched.supports_fast
+            ):
+                return ""
+        elif catalog and catalog[0].provider_model_id is not None and not catalog[0].supports_fast:
+            return ""
+        return " -c 'service_tier=\"fast\"'"

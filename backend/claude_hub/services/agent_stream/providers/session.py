@@ -304,6 +304,11 @@ class SessionCore(ABC):
 
         return None
 
+    def current_fast(self) -> bool:
+        """Return whether Fast mode is currently active for the session."""
+
+        return False
+
     async def prepare_capabilities(self) -> None:
         """Discover the available models for this session's agent type.
 
@@ -834,6 +839,7 @@ class SessionCore(ABC):
             goal_usage_quality=self.goal_usage_quality,
             current_model=self.current_model(),
             current_reasoning_effort=self.current_reasoning_effort(),
+            current_fast=self.current_fast(),
             metadata_cacheable=self._metadata_cacheable,
         )
 

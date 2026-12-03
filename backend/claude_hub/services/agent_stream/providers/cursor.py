@@ -150,6 +150,12 @@ class CursorSession(ProcessSession):
     def current_model(self) -> Optional[str]:
         return self._selected_model()
 
+    def current_fast(self) -> bool:
+        model = self._selected_model()
+        if not model:
+            return False
+        return model.endswith("-fast") or "fast=true" in model.lower()
+
     def _build_command(self) -> List[str]:
         cmd = ["agent", "--trust"]
         model = self._selected_model()

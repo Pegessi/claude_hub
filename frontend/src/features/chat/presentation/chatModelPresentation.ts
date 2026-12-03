@@ -1,6 +1,8 @@
 import type { StreamCapabilities, StreamModelOption, TerminalTab } from '@/types'
 import {
+  claudeModelSupportsFast,
   effortLabel as formatCatalogEffortLabel,
+  isTruthyFastFlag,
   matchesCatalogModelOption,
 } from '@/utils/modelCatalog'
 
@@ -19,18 +21,27 @@ const REASONING_EFFORT_ENV: Record<string, string> = {
   codex: 'CODEX_REASONING_EFFORT',
   traex: 'CODEX_REASONING_EFFORT',
 }
+const FAST_ENV_VAR: Record<string, string> = {
+  claude: 'CLAUDE_FAST_MODE',
+  codex: 'CODEX_FAST',
+}
 export const LEGACY_TRAEX_REASONING_EFFORT_ENV = 'TRAEX_REASONING_EFFORT'
 
 type ModelTab = Pick<TerminalTab, 'agent_type' | 'env'>
-type ModelCapabilities = Pick<StreamCapabilities, 'available_models' | 'current_model' | 'current_reasoning_effort'>
+type ModelCapabilities = Pick<StreamCapabilities, 'available_models' | 'current_model' | 'current_reasoning_effort'> & {
+  current_fast?: boolean
+}
 
 export interface ChatModelPresentation {
   modelEnvVar: string | null
   reasoningEffortEnvVar: string | null
+  fastEnvVar: string | null
   currentModel: string
   modelOptions: StreamModelOption[]
   currentModelOption: StreamModelOption | null
   currentReasoningEffort: string
+  supportsFast: boolean
+  currentFast: boolean
   combinedModelLabel: string
 }
 
@@ -51,9 +62,17 @@ function selectedReasoningEffort(
     )?.id ?? ''
   }
   if (tab?.agent_type === 'cursor') {
-    if (currentModel === model?.provider_model_id) return ''
+    if (
+      currentModel === model?.provider_model_id ||
+      (model?.fast_provider_model_id && currentModel === model.fast_provider_model_id)
+    ) {
+      return ''
+    }
     return model?.supported_reasoning_efforts.find(
-      effort => effort.provider_model_id === currentModel,
+      effort =>
+        effort.provider_model_id === currentModel ||
+        effort.fast_provider_model_id === currentModel ||
+        (Boolean(model.supports_fast) && `${effort.provider_model_id || `${model.id}-${effort.id}`}-fast` === currentModel),
     )?.id ?? ''
   }
   if (!effortEnvVar) return ''
@@ -64,6 +83,54 @@ function selectedReasoningEffort(
   return selected
 }
 
+function resolveChatSupportsFast(
+  tab: ModelTab | null,
+  model: StreamModelOption | null,
+  currentModel: string,
+  effectiveCurrentModel: string,
+  modelOptions: readonly StreamModelOption[],
+): boolean {
+  if (model) return Boolean(model.supports_fast)
+  if (tab?.agent_type === 'claude') {
+    return claudeModelSupportsFast(effectiveCurrentModel || currentModel || 'opus', tab.env)
+  }
+  if (tab?.agent_type === 'codex' && !currentModel) {
+    return Boolean(modelOptions[0]?.supports_fast)
+  }
+  if (tab?.agent_type === 'cursor') {
+    return Boolean(currentModel && currentModel.endsWith('-fast'))
+  }
+  return false
+}
+
+function resolveChatActiveFast(
+  tab: ModelTab | null,
+  model: StreamModelOption | null,
+  currentModel: string,
+  supportsFast: boolean,
+  fastEnvVar: string | null,
+  capabilities: ModelCapabilities | null,
+): boolean {
+  if (!supportsFast) return false
+  if (tab?.agent_type === 'cursor') {
+    if (currentModel) {
+      return Boolean(
+        model?.fast_provider_model_id === currentModel ||
+        model?.supported_reasoning_efforts.some(eff => eff.fast_provider_model_id === currentModel) ||
+        currentModel.endsWith('-fast'),
+      )
+    }
+    return Boolean(capabilities?.current_fast)
+  }
+  if (fastEnvVar) {
+    if (tab?.env && fastEnvVar in tab.env) {
+      return isTruthyFastFlag(tab.env[fastEnvVar])
+    }
+    return Boolean(capabilities?.current_fast)
+  }
+  return false
+}
+
 /** Derive picker text and selection without owning tab, menu or request state. */
 export function presentChatModel(
   tab: ModelTab | null,
@@ -72,6 +139,7 @@ export function presentChatModel(
   const agentType = tab?.agent_type
   const modelEnvVar = agentType ? MODEL_ENV_VAR[agentType] ?? null : null
   const reasoningEffortEnvVar = agentType ? REASONING_EFFORT_ENV[agentType] ?? null : null
+  const fastEnvVar = agentType ? FAST_ENV_VAR[agentType] ?? null : null
   const currentModel = modelEnvVar ? tab?.env?.[modelEnvVar] ?? '' : ''
   const modelOptions = capabilities?.available_models ?? []
   const effectiveCurrentModel = currentModel && currentModel !== 'auto'
@@ -86,6 +154,12 @@ export function presentChatModel(
   const currentReasoningEffort = selectedReasoningEffort(
     tab, currentModelOption, currentModel, effectiveCurrentModel, reasoningEffortEnvVar,
   )
+  const supportsFast = resolveChatSupportsFast(
+    tab, currentModelOption, currentModel, effectiveCurrentModel, modelOptions,
+  )
+  const currentFast = resolveChatActiveFast(
+    tab, currentModelOption, currentModel, supportsFast, fastEnvVar, capabilities,
+  )
   const currentReasoningEffortLabel = effortLabel(
     currentReasoningEffort || capabilities?.current_reasoning_effort || currentModelOption?.default_reasoning_effort,
   )
@@ -94,10 +168,13 @@ export function presentChatModel(
   return {
     modelEnvVar,
     reasoningEffortEnvVar,
+    fastEnvVar,
     currentModel,
     modelOptions,
     currentModelOption,
     currentReasoningEffort,
+    supportsFast,
+    currentFast,
     combinedModelLabel,
   }
 }

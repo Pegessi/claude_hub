@@ -285,6 +285,8 @@ class DotWorkService(DotSessionService, ABC):
         agent_type: Optional[str] = None,
         task_mode: Optional[str] = None,
         model: Optional[str] = None,
+        effort: Optional[str] = None,
+        fast: Optional[bool] = None,
         env_preset: Optional[str] = None,
         recipe: Optional[str] = None,
         demand_id: Optional[str] = None,
@@ -398,7 +400,8 @@ class DotWorkService(DotSessionService, ABC):
             target_is_local = (
                 ws_obj is None or getattr(ws_obj, "target", None) == ExecutionTarget.LOCAL
             )
-            effort: Optional[str] = None
+            resolved_effort: Optional[str] = effort
+            resolved_fast: Optional[bool] = fast
             if caller_agent_type:
                 resolved_agent = caller_agent_type
             elif session_id or caller_model:
@@ -409,8 +412,10 @@ class DotWorkService(DotSessionService, ABC):
                 )
                 if not model and getattr(replay_task, "model", None):
                     model = replay_task.model
-                if getattr(replay_task, "effort", None):
-                    effort = replay_task.effort
+                if not resolved_effort and getattr(replay_task, "effort", None):
+                    resolved_effort = replay_task.effort
+                if resolved_fast is None and getattr(replay_task, "fast", None) is not None:
+                    resolved_fast = replay_task.fast
             else:
                 target_kwargs: dict[str, Any] = {"readonly": effective_readonly}
                 if not target_is_local:
@@ -457,8 +462,8 @@ class DotWorkService(DotSessionService, ABC):
                         priority_effort = p_effort
                 if not model and priority_model:
                     model = priority_model
-                if priority_effort:
-                    effort = priority_effort
+                if not resolved_effort and priority_effort:
+                    resolved_effort = priority_effort
 
             session_kind = None
             use_ephemeral: Optional[bool] = ephemeral
@@ -582,8 +587,10 @@ class DotWorkService(DotSessionService, ABC):
                 fields["session_kind"] = session_kind
             if model:
                 fields["model"] = model
-            if effort and "effort" in WorkspaceTaskCreate.model_fields:
-                fields["effort"] = effort
+            if resolved_effort and "effort" in WorkspaceTaskCreate.model_fields:
+                fields["effort"] = resolved_effort
+            if resolved_fast is not None and "fast" in WorkspaceTaskCreate.model_fields:
+                fields["fast"] = resolved_fast
             if env_preset:
                 fields["env_preset"] = env_preset
             if auto_worktree:
@@ -683,7 +690,8 @@ class DotWorkService(DotSessionService, ABC):
                                 "",
                             )
                             model = model or env_model or None
-                            effort = effort or env_effort or None
+                            effort = resolved_effort or env_effort or None
+                            fast = resolved_fast
                             if parsed_agent == AgentType.MASO:
                                 (
                                     base_url,
@@ -714,21 +722,27 @@ class DotWorkService(DotSessionService, ABC):
                                         resolved_var.model,
                                         resolved_var.effort,
                                     )
-                            elif parsed_agent == AgentType.CURSOR and effort:
+                            elif parsed_agent == AgentType.CURSOR and (effort or fast):
                                 from ...agent_stream.native import available_models_for
                                 from ...cross_reviewer import (
                                     CrossReviewCandidate,
                                     resolve_candidate_variant,
+                                    resolve_cursor_fast_model,
                                 )
 
                                 cursor_catalog = await available_models_for("cursor")
-                                cand = CrossReviewCandidate("cursor", model, effort.strip())
-                                resolved_var = resolve_candidate_variant(cand, cursor_catalog)
-                                if resolved_var is None:
-                                    raise ValueError(
-                                        "The selected model does not advertise that reasoning effort"
+                                if effort:
+                                    cand = CrossReviewCandidate(
+                                        "cursor", model, effort.strip(), fast=bool(fast)
                                     )
-                                model, effort = resolved_var.model, resolved_var.effort
+                                    resolved_var = resolve_candidate_variant(cand, cursor_catalog)
+                                    if resolved_var is None:
+                                        raise ValueError(
+                                            "The selected model does not advertise that reasoning effort"
+                                        )
+                                    model, effort = resolved_var.model, resolved_var.effort
+                                if fast and model:
+                                    model = resolve_cursor_fast_model(model, cursor_catalog)
                             if model:
                                 spec = get_spec(parsed_agent)
                                 if spec.model_env_key:
@@ -737,6 +751,14 @@ class DotWorkService(DotSessionService, ABC):
                                 spec = get_spec(parsed_agent)
                                 if spec.effort_env_keys:
                                     agent_env[spec.effort_env_keys[0]] = effort.strip()
+                            if fast is not None:
+                                from ...agent_stream.providers.model_options import (
+                                    apply_provider_fast_env,
+                                )
+
+                                apply_provider_fast_env(
+                                    parsed_agent, agent_env, model=model, fast=fast
+                                )
                             reused_session = await workspace_manager.ensure_workspace_agent(
                                 workspace_id,
                                 EnsureWorkspaceAgentRequest(
@@ -761,6 +783,8 @@ class DotWorkService(DotSessionService, ABC):
                         }
                         if effort and "effort" in StartTaskRequest.model_fields:
                             start_fields["effort"] = effort
+                        if resolved_fast is not None and "fast" in StartTaskRequest.model_fields:
+                            start_fields["fast"] = resolved_fast
                         task = await workspace_manager.start_task(
                             task.id,
                             StartTaskRequest(**start_fields),

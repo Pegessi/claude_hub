@@ -173,7 +173,8 @@ def _create_digest(req: SubagentCreate) -> str:
         req.model_dump(
             mode="json",
             exclude={"call_id", "caller_tab_id", "caller_subagent_id"}
-            | ({"notify_parent"} if req.notify_parent is None else set()),
+            | ({"notify_parent"} if req.notify_parent is None else set())
+            | ({"fast"} if req.fast is None else set()),
         )
     )
 
@@ -638,19 +639,33 @@ class SubagentService:
                 effort = effort or chosen.effort
             if agent_type == AgentType.MASO and not model:
                 model = discovered_default
+        fast = req.fast
+        if fast is None and req.agent_type is not None and chosen is not None:
+            fast = bool(getattr(chosen, "fast", False))
         candidate = CrossReviewCandidate(agent_type.value, model, effort, env)
-        if agent_type in {AgentType.MASO, AgentType.CURSOR} and effort:
+        if agent_type in {AgentType.MASO, AgentType.CURSOR} and (
+            effort or (fast and agent_type == AgentType.CURSOR)
+        ):
             if agent_type == AgentType.CURSOR:
                 from .agent_stream.native import available_models_for
 
                 catalog = await available_models_for("cursor")
-            resolved = resolve_candidate_variant(candidate, catalog)
-            if resolved is None:
-                raise SubagentError(
-                    400, "The selected model does not advertise that reasoning effort"
-                )
-            model, effort = resolved.model, resolved.effort
-            candidate = resolved
+            if effort:
+                resolved = resolve_candidate_variant(candidate, catalog)
+                if resolved is None:
+                    raise SubagentError(
+                        400, "The selected model does not advertise that reasoning effort"
+                    )
+                model, effort = resolved.model, resolved.effort
+                candidate = resolved
+            if fast and agent_type == AgentType.CURSOR and model:
+                from .cross_reviewer import resolve_cursor_fast_model
+
+                model = resolve_cursor_fast_model(model, catalog)
+                candidate = CrossReviewCandidate(agent_type.value, model, effort, env)
+        from .agent_stream.providers.model_options import apply_provider_fast_env
+
+        apply_provider_fast_env(agent_type, env, model=model, fast=fast)
         if is_candidate_quota_exhausted(candidate, quota_map):
             raise SubagentError(503, "The requested subagent provider/model is quota-exhausted")
         return agent_type, model, effort, env
@@ -689,6 +704,9 @@ class SubagentService:
                     400, f"effort must be one of {', '.join(sorted(REASONING_EFFORTS))}"
                 )
             env[key] = cleaned_effort
+        from .agent_stream.providers.model_options import apply_provider_fast_env
+
+        apply_provider_fast_env(agent_type, env, model=model, fast=req.fast)
         return env
 
     def _resolve_caller(self, req: SubagentCreate) -> Optional[TerminalTab]:
@@ -833,6 +851,7 @@ class SubagentService:
             agent_type=agent_type,
             model=model,
             effort=effort,
+            fast=req.fast,
             cwd=cwd,
             env_preset=req.env_preset,
             name=name,

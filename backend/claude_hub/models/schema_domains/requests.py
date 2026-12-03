@@ -126,6 +126,7 @@ class StartTaskRequest(BaseModel):
     related_task_id: Optional[str] = None
     model: Optional[str] = None
     effort: Optional[str] = None
+    fast: Optional[bool] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
 

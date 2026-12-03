@@ -47,7 +47,7 @@ class ProcessLaunchMixin(ProcessHost):
         if self.agent_type == AgentType.CODEX:
             return (
                 "codex --ask-for-approval never --sandbox danger-full-access"
-                f"{self._codex_model_arg()}"
+                f"{self._codex_model_arg()}{self._codex_fast_arg()}"
             )
         if self.agent_type == AgentType.TRAEX:
             # TraeX is a Codex fork and its TUI accepts the same bypass flags.
@@ -491,7 +491,8 @@ class ProcessLaunchMixin(ProcessHost):
         """
         flags = " --ask-for-approval never --sandbox danger-full-access" if self.solo_mode else ""
         model_arg = self._codex_model_arg()
-        fresh = f"codex{flags}{model_arg}"
+        fast_arg = self._codex_fast_arg()
+        fresh = f"codex{flags}{model_arg}{fast_arg}"
         if (
             recover
             and not self.resume_quarantined
@@ -502,7 +503,7 @@ class ProcessLaunchMixin(ProcessHost):
             and self._runtime._codex_id_exists(self.agent_session_id, self.cwd)
         ):
             quoted_sid = shlex.quote(self.agent_session_id)
-            return f"codex resume {quoted_sid}{flags}{model_arg} || {fresh}"
+            return f"codex resume {quoted_sid}{flags}{model_arg}{fast_arg} || {fresh}"
         # Quarantined / unverified: start fresh; Phase 1C will pin the new sid.
         # DO NOT fall back to `codex resume --last` — that was BUG-3 (cwd-scoped
         # cross-wiring across same-cwd tabs).

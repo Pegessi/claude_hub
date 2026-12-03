@@ -66,6 +66,7 @@ class CrossReviewCandidate:
     model: str | None = None
     effort: str | None = None
     env: dict[str, str] | None = None
+    fast: bool = False
 
 
 StrictReviewerTarget = CrossReviewCandidate
@@ -100,11 +101,13 @@ _MODEL_VARIANT_SUFFIX_RE = re.compile(
 
 
 def canonical_model_family(raw_model: str | None) -> str:
-    """Normalize any provider's model ID to its concrete base model code without effort suffixes."""
+    """Normalize any provider's model ID to its concrete base model code without effort/fast suffixes."""
     raw = str(raw_model or "").strip().lower()
     if not raw or raw in _DYNAMIC_MODEL_TOKENS:
         return ""
     raw = _PROVIDER_PREFIX_RE.sub("", raw).strip()
+    if raw.endswith("-fast"):
+        raw = raw[:-5].strip(" _-")
     if not raw or raw in _DYNAMIC_MODEL_TOKENS:
         return ""
     normalized = _MODEL_VARIANT_SUFFIX_RE.sub("", raw).strip(" _-")
@@ -511,10 +514,43 @@ def _advertised_model_ids(models: Sequence[str | StreamModelOption]) -> set[str]
             ids.add(option.id)
         if option.provider_model_id:
             ids.add(option.provider_model_id)
+        if getattr(option, "fast_provider_model_id", None):
+            ids.add(option.fast_provider_model_id)  # type: ignore[arg-type]
         for effort in option.supported_reasoning_efforts or []:
             if effort.provider_model_id:
                 ids.add(effort.provider_model_id)
+            if getattr(effort, "fast_provider_model_id", None):
+                ids.add(effort.fast_provider_model_id)  # type: ignore[arg-type]
     return ids
+
+
+def resolve_cursor_fast_model(
+    model_id: str | None, models: Sequence[str | StreamModelOption]
+) -> str | None:
+    """Resolve a Cursor model ID to its advertised ``-fast`` variant without inventing slugs."""
+    if not model_id or not model_id.strip():
+        return model_id
+    cleaned = model_id.strip()
+    if cleaned.endswith("-fast"):
+        return cleaned
+    for option in models:
+        if isinstance(option, str):
+            continue
+        if not getattr(option, "supports_fast", False):
+            continue
+        for effort in option.supported_reasoning_efforts or []:
+            if cleaned in {
+                effort.provider_model_id,
+                effort.fast_provider_model_id,
+                f"{option.id}-{effort.id}",
+            }:
+                return effort.fast_provider_model_id or cleaned
+        if cleaned in {option.id, option.provider_model_id, option.fast_provider_model_id}:
+            return option.fast_provider_model_id or cleaned
+    advertised = _advertised_model_ids(models)
+    if f"{cleaned}-fast" in advertised:
+        return f"{cleaned}-fast"
+    return cleaned
 
 
 def resolve_candidate_variant(
@@ -532,7 +568,11 @@ def resolve_candidate_variant(
     for option in models:
         if isinstance(option, str):
             continue
-        option_ids = {option.id, option.provider_model_id}
+        option_ids = {
+            option.id,
+            option.provider_model_id,
+            getattr(option, "fast_provider_model_id", None),
+        }
         for advertised_effort in option.supported_reasoning_efforts or []:
             option_ids.add(
                 advertised_effort.provider_model_id
@@ -543,6 +583,8 @@ def resolve_candidate_variant(
                     else f"-{advertised_effort.id}"
                 )
             )
+            if getattr(advertised_effort, "fast_provider_model_id", None):
+                option_ids.add(advertised_effort.fast_provider_model_id)
         if candidate.model not in option_ids:
             continue
         for effort in option.supported_reasoning_efforts or []:
@@ -550,7 +592,9 @@ def resolve_candidate_variant(
                 variant = (
                     effort.provider_model_id or (option.provider_model_id or option.id) + suffix
                 )
-                return CrossReviewCandidate(candidate.provider, variant, None, candidate.env)
+                return CrossReviewCandidate(
+                    candidate.provider, variant, None, candidate.env, fast=candidate.fast
+                )
     advertised = _advertised_model_ids(models)
     if variant not in advertised and candidate.model in advertised:
         base = (
@@ -560,7 +604,9 @@ def resolve_candidate_variant(
         )
         variant = base + suffix
     if variant in advertised:
-        return CrossReviewCandidate(candidate.provider, variant, None, candidate.env)
+        return CrossReviewCandidate(
+            candidate.provider, variant, None, candidate.env, fast=candidate.fast
+        )
     return None
 
 
@@ -700,20 +746,30 @@ async def resolve_priority_target(
                     continue
             elif not native_provider_binary_available(agent_type):
                 continue
+            pref_fast = bool(getattr(pref, "fast", False))
             candidate = CrossReviewCandidate(
                 pref.provider,
                 pref.model,
                 pref.effort,
                 {"MASO_BASE_URL": base_url} if base_url and pref.provider == "maso" else None,
+                fast=pref_fast,
             )
             catalog = models
-            if pref.provider == "cursor" and pref.effort:
+            if pref.provider == "cursor" and (pref.effort or pref_fast):
                 if cursor_models is None:
                     cursor_models = await available_models_for("cursor")
                 catalog = cursor_models
             resolved = resolve_candidate_variant(candidate, catalog)
             if resolved is None:
                 continue
+            if pref.provider == "cursor" and pref_fast and resolved.model:
+                resolved = CrossReviewCandidate(
+                    resolved.provider,
+                    resolve_cursor_fast_model(resolved.model, catalog),
+                    resolved.effort,
+                    resolved.env,
+                    fast=True,
+                )
             if pref.provider == "maso":
                 if not resolved.model:
                     resolved = CrossReviewCandidate("maso", default_model, env=resolved.env)
@@ -759,6 +815,10 @@ async def resolve_priority_target(
             launch_env[spec.model_env_key] = candidate.model
         if candidate.effort and spec.effort_env_keys:
             launch_env[spec.effort_env_keys[0]] = candidate.effort
+        if candidate.fast:
+            from .agent_stream.providers.model_options import apply_provider_fast_env
+
+            apply_provider_fast_env(agent_type, launch_env, model=candidate.model, fast=True)
         if exclude_worker and not is_heterogeneous_reviewer(
             *exclude_worker,
             agent_type,
@@ -980,17 +1040,27 @@ def select_cross_reviewer_candidates(
             candidate_env = {"MASO_BASE_URL": maso_base_url}
         else:
             candidate_env = {}
+        pref_fast = bool(getattr(preference, "fast", False))
         candidate = resolve_candidate_variant(
             CrossReviewCandidate(
                 preference.provider,
                 preference.model,
                 preference.effort,
                 candidate_env or None,
+                fast=pref_fast,
             ),
             cursor_models if preference.provider == "cursor" else model_seq,
         )
         if candidate is None:
             continue
+        if preference.provider == "cursor" and pref_fast and candidate.model:
+            candidate = CrossReviewCandidate(
+                candidate.provider,
+                resolve_cursor_fast_model(candidate.model, cursor_models),
+                candidate.effort,
+                candidate.env,
+                fast=True,
+            )
         if candidate.provider == "maso" and not candidate.model and default_maso_model:
             candidate = CrossReviewCandidate("maso", default_maso_model, env=candidate.env)
         if (
@@ -1258,6 +1328,10 @@ async def resolve_cross_reviewer_targets(
             reviewer_env[spec.model_env_key] = cand.model
         if cand.effort and spec.effort_env_keys:
             reviewer_env[spec.effort_env_keys[0]] = cand.effort
+        if cand.fast:
+            from .agent_stream.providers.model_options import apply_provider_fast_env
+
+            apply_provider_fast_env(cand_type, reviewer_env, model=cand.model, fast=True)
         if is_heterogeneous_reviewer(
             worker_agent_type,
             env,

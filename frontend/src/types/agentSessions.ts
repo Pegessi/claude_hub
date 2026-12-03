@@ -81,6 +81,8 @@ export interface StreamModelOption {
   label: string
   description?: string | null
   provider_model_id?: string | null
+  supports_fast?: boolean
+  fast_provider_model_id?: string | null
   default_reasoning_effort?: string | null
   supported_reasoning_efforts: StreamReasoningEffortOption[]
 }
@@ -90,6 +92,7 @@ export interface StreamReasoningEffortOption {
   label?: string | null
   description?: string | null
   provider_model_id?: string | null
+  fast_provider_model_id?: string | null
 }
 
 export interface StreamCapabilities {
@@ -112,6 +115,7 @@ export interface StreamCapabilities {
   available_models: StreamModelOption[]
   current_model: string | null
   current_reasoning_effort: string | null
+  current_fast?: boolean
   recovery_required?: boolean
   quarantined_turn_id?: string | null
 }
@@ -197,6 +201,7 @@ export interface SubagentModelPreference {
   provider: ModelCatalogProviderId
   model: string | null
   effort: string | null
+  fast?: boolean
 }
 export type CrossReviewCandidate = SubagentModelPreference
 
@@ -236,8 +241,10 @@ export interface ProviderCatalogEntry {
   supports_effort: boolean
   effort_mode: ProviderEffortMode
   effort_options: string[]
+  supports_fast?: boolean
   model_env_key: string | null
   effort_env_key: string | null
+  fast_env_key?: string | null
   quota_state: string | null
   quota_summary?: CatalogQuotaSummary | null
 }

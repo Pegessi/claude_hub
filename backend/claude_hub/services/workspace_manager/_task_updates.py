@@ -63,6 +63,7 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
                 payload.agent_type is not None,
                 "model" in payload.model_fields_set,
                 "effort" in payload.model_fields_set,
+                "fast" in payload.model_fields_set,
                 "env_preset" in payload.model_fields_set,
                 "cwd" in payload.model_fields_set,
             ]
@@ -218,6 +219,8 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
             update["model"] = (payload.model or "").strip() or None
         if "effort" in payload.model_fields_set:
             update["effort"] = (payload.effort or "").strip() or None
+        if "fast" in payload.model_fields_set:
+            update["fast"] = payload.fast
         if "env_preset" in payload.model_fields_set:
             update["env_preset"] = (payload.env_preset or "").strip() or None
         if "cwd" in payload.model_fields_set:

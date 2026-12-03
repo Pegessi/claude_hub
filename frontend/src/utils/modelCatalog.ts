@@ -31,8 +31,10 @@ export interface ProviderMetadata {
   effort_mode: ProviderEffortMode
   supports_effort: boolean
   effort_options: string[]
+  supports_fast: boolean
   model_env_key: string | null
   effort_env_key: string | null
+  fast_env_key: string | null
 }
 
 export const PROVIDER_METADATA: Readonly<Record<ModelCatalogProviderId, ProviderMetadata>> = {
@@ -42,8 +44,10 @@ export const PROVIDER_METADATA: Readonly<Record<ModelCatalogProviderId, Provider
     effort_mode: 'model_variants',
     supports_effort: true,
     effort_options: ['low', 'medium', 'high', 'max'],
+    supports_fast: false,
     model_env_key: 'MASO_MODEL',
     effort_env_key: null,
+    fast_env_key: null,
   },
   codex: {
     provider: 'codex',
@@ -51,8 +55,10 @@ export const PROVIDER_METADATA: Readonly<Record<ModelCatalogProviderId, Provider
     effort_mode: 'env_key',
     supports_effort: true,
     effort_options: ['low', 'medium', 'high', 'xhigh'],
+    supports_fast: true,
     model_env_key: 'CODEX_MODEL',
     effort_env_key: 'CODEX_REASONING_EFFORT',
+    fast_env_key: 'CODEX_FAST',
   },
   claude: {
     provider: 'claude',
@@ -60,8 +66,10 @@ export const PROVIDER_METADATA: Readonly<Record<ModelCatalogProviderId, Provider
     effort_mode: 'none',
     supports_effort: false,
     effort_options: [],
+    supports_fast: true,
     model_env_key: 'ANTHROPIC_MODEL',
     effort_env_key: null,
+    fast_env_key: 'CLAUDE_FAST_MODE',
   },
   cursor: {
     provider: 'cursor',
@@ -69,8 +77,10 @@ export const PROVIDER_METADATA: Readonly<Record<ModelCatalogProviderId, Provider
     effort_mode: 'model_id_suffix',
     supports_effort: true,
     effort_options: ['low', 'medium', 'high', 'xhigh', 'max'],
+    supports_fast: true,
     model_env_key: 'CURSOR_MODEL',
     effort_env_key: null,
+    fast_env_key: null,
   },
   traex: {
     provider: 'traex',
@@ -78,8 +88,10 @@ export const PROVIDER_METADATA: Readonly<Record<ModelCatalogProviderId, Provider
     effort_mode: 'env_key',
     supports_effort: true,
     effort_options: ['low', 'medium', 'high', 'xhigh'],
+    supports_fast: false,
     model_env_key: 'CODEX_MODEL',
     effort_env_key: 'CODEX_REASONING_EFFORT',
+    fast_env_key: null,
   },
   antigravity: {
     provider: 'antigravity',
@@ -87,8 +99,10 @@ export const PROVIDER_METADATA: Readonly<Record<ModelCatalogProviderId, Provider
     effort_mode: 'none',
     supports_effort: false,
     effort_options: [],
+    supports_fast: false,
     model_env_key: 'ANTIGRAVITY_MODEL',
     effort_env_key: null,
+    fast_env_key: null,
   },
 }
 
@@ -128,11 +142,32 @@ export interface QuotaBadgeInfo {
 export interface ResolvedModelSelection {
   baseModelId: string
   effort: string
+  fast: boolean
+  supportsFast: boolean
   resolvedModelId: string
   option: StreamModelOption | null
   isCustomModel: boolean
   defaultEffort: string | null
   supportedEfforts: StreamReasoningEffortOption[]
+}
+
+export function isTruthyFastFlag(value: unknown): boolean {
+  if (typeof value === 'boolean') return value
+  if (typeof value === 'number') return value === 1
+  if (typeof value === 'string') {
+    return ['1', 'true', 'yes', 'on', 'y', 'fast'].includes(value.trim().toLowerCase())
+  }
+  return false
+}
+
+export function claudeModelSupportsFast(modelId: string | null | undefined, env?: Readonly<Record<string, string>> | null): boolean {
+  if (env) {
+    const baseUrl = (env.ANTHROPIC_BASE_URL || env.anthropic_base_url || '').trim().toLowerCase()
+    if (baseUrl && !baseUrl.includes('anthropic.com')) return false
+  }
+  const clean = (modelId ?? '').trim().toLowerCase()
+  if (!clean || clean === 'default' || clean === 'opus') return true
+  return /opus-4[-.]8|opus-5/i.test(clean)
 }
 
 export function isCatalogProvider(value: string | null | undefined): value is ModelCatalogProviderId {
@@ -176,8 +211,10 @@ export function defaultProviderCatalogEntry(provider: ModelCatalogProviderId): P
     supports_effort: meta.supports_effort,
     effort_mode: meta.effort_mode,
     effort_options: [...meta.effort_options],
+    supports_fast: meta.supports_fast,
     model_env_key: meta.model_env_key,
     effort_env_key: meta.effort_env_key,
+    fast_env_key: meta.fast_env_key,
     quota_state: null,
     quota_summary: null,
   }
@@ -205,11 +242,16 @@ function normalizeEffortOption(raw: unknown): StreamReasoningEffortOption | null
     typeof record.provider_model_id === 'string' && record.provider_model_id.trim()
       ? record.provider_model_id.trim()
       : null
+  const fastProviderModelId =
+    typeof record.fast_provider_model_id === 'string' && record.fast_provider_model_id.trim()
+      ? record.fast_provider_model_id.trim()
+      : null
   return {
     id,
     label,
     description,
     provider_model_id: providerModelId,
+    ...(fastProviderModelId ? { fast_provider_model_id: fastProviderModelId } : {}),
   }
 }
 
@@ -222,6 +264,7 @@ function normalizeModelOption(raw: unknown): StreamModelOption | null {
       label: id,
       description: null,
       provider_model_id: id,
+      supports_fast: false,
       default_reasoning_effort: null,
       supported_reasoning_efforts: [],
     }
@@ -235,6 +278,11 @@ function normalizeModelOption(raw: unknown): StreamModelOption | null {
     typeof record.provider_model_id === 'string' && record.provider_model_id.trim()
       ? record.provider_model_id.trim()
       : id
+  const fastProviderModelId =
+    typeof record.fast_provider_model_id === 'string' && record.fast_provider_model_id.trim()
+      ? record.fast_provider_model_id.trim()
+      : null
+  const supportsFast = Boolean(record.supports_fast) || Boolean(fastProviderModelId)
   const defaultEffort =
     typeof record.default_reasoning_effort === 'string' && record.default_reasoning_effort.trim()
       ? record.default_reasoning_effort.trim()
@@ -256,6 +304,8 @@ function normalizeModelOption(raw: unknown): StreamModelOption | null {
     label,
     description: typeof record.description === 'string' ? record.description : null,
     provider_model_id: providerModelId,
+    supports_fast: supportsFast,
+    ...(fastProviderModelId ? { fast_provider_model_id: fastProviderModelId } : {}),
     default_reasoning_effort: defaultEffort,
     supported_reasoning_efforts: supportedEfforts,
   }
@@ -330,22 +380,37 @@ export function synthesizeModelOptionsFromIds(
   if (meta.effort_mode === 'model_id_suffix') {
     const grouped = new Map<string, StreamModelOption>()
     const consumedSuffixes = new Set<string>()
-    const suffixPattern = new RegExp(`^(.+)-(${CURSOR_KNOWN_SUFFIXES.join('|')})$`, 'i')
+    const suffixPattern = new RegExp(`^(.+)-(${CURSOR_KNOWN_SUFFIXES.join('|')})(-fast)?$`, 'i')
+    const stemCounts = new Map<string, number>()
 
     for (const id of cleanIds) {
       const match = id.match(suffixPattern)
-      if (match && idSet.has(match[1])) {
+      if (match) {
+        stemCounts.set(match[1], (stemCounts.get(match[1]) ?? 0) + 1)
+      }
+    }
+
+    for (const id of cleanIds) {
+      if (id.endsWith('-fast') && idSet.has(id.slice(0, -5))) {
+        consumedSuffixes.add(id)
+        continue
+      }
+      const match = id.match(suffixPattern)
+      if (match && (idSet.has(match[1]) || (stemCounts.get(match[1]) ?? 0) >= 2)) {
         consumedSuffixes.add(id)
       }
     }
 
     for (const id of cleanIds) {
       if (consumedSuffixes.has(id)) continue
+      const fastPairId = idSet.has(`${id}-fast`) ? `${id}-fast` : null
       grouped.set(id, {
         id,
         label: id,
         description: null,
         provider_model_id: id,
+        supports_fast: Boolean(fastPairId),
+        ...(fastPairId ? { fast_provider_model_id: fastPairId } : {}),
         default_reasoning_effort: null,
         supported_reasoning_efforts: [],
       })
@@ -357,14 +422,42 @@ export function synthesizeModelOptionsFromIds(
       if (!match) continue
       const baseId = match[1]
       const effortId = match[2].toLowerCase()
-      const base = grouped.get(baseId)
-      if (!base) continue
-      if (!base.supported_reasoning_efforts.some(item => item.id === effortId)) {
+      const isFast = Boolean(match[3])
+      let base = grouped.get(baseId)
+      if (!base) {
+        base = {
+          id: baseId,
+          label: baseId,
+          description: null,
+          provider_model_id: isFast ? `${baseId}-${effortId}` : id,
+          supports_fast: isFast,
+          ...(isFast ? { fast_provider_model_id: id } : {}),
+          default_reasoning_effort: effortId,
+          supported_reasoning_efforts: [],
+        }
+        grouped.set(baseId, base)
+      }
+      if (isFast) {
+        base.supports_fast = true
+        if (!base.fast_provider_model_id || effortId === 'medium' || (effortId === 'high' && !base.fast_provider_model_id.endsWith('-medium-fast'))) {
+          base.fast_provider_model_id = id
+        }
+      } else if (effortId === 'medium' || (effortId === 'high' && base.default_reasoning_effort !== 'medium')) {
+        base.default_reasoning_effort = effortId
+        base.provider_model_id = id
+      }
+      const existingEffort = base.supported_reasoning_efforts.find(item => item.id === effortId)
+      if (!existingEffort) {
         base.supported_reasoning_efforts.push({
           id: effortId,
           label: effortLabel(effortId),
-          provider_model_id: id,
+          provider_model_id: isFast ? `${baseId}-${effortId}` : id,
+          ...(isFast ? { fast_provider_model_id: id } : {}),
         })
+      } else if (isFast) {
+        existingEffort.fast_provider_model_id = id
+      } else {
+        existingEffort.provider_model_id = id
       }
     }
     return [...grouped.values()]
@@ -383,6 +476,7 @@ export function synthesizeModelOptionsFromIds(
     label: id,
     description: null,
     provider_model_id: id,
+    supports_fast: provider === 'claude' ? claudeModelSupportsFast(id) : provider === 'codex',
     default_reasoning_effort: null,
     supported_reasoning_efforts: sharedEfforts.map(item => ({ ...item })),
   }))
@@ -496,6 +590,18 @@ export function normalizeProviderCatalogEntry(raw: unknown): ProviderCatalogEntr
       ? record.default_model.trim()
       : null
 
+  const supportsFast =
+    typeof record.supports_fast === 'boolean'
+      ? record.supports_fast || modelOptions.some(opt => Boolean(opt.supports_fast))
+      : meta.supports_fast || modelOptions.some(opt => Boolean(opt.supports_fast))
+
+  const fastEnvKey =
+    typeof record.fast_env_key === 'string'
+      ? record.fast_env_key
+      : record.fast_env_key === null
+        ? null
+        : meta.fast_env_key
+
   return {
     provider: rawProvider,
     label: typeof record.label === 'string' && record.label.trim() ? record.label.trim() : meta.label,
@@ -505,6 +611,7 @@ export function normalizeProviderCatalogEntry(raw: unknown): ProviderCatalogEntr
     supports_effort: effortMode === 'none' ? false : supportsEffort,
     effort_mode: effortMode,
     effort_options: effortMode === 'none' ? [] : derivedEffortOptions,
+    supports_fast: supportsFast,
     model_env_key:
       typeof record.model_env_key === 'string'
         ? record.model_env_key
@@ -517,6 +624,7 @@ export function normalizeProviderCatalogEntry(raw: unknown): ProviderCatalogEntr
         : record.effort_env_key === null
           ? null
           : meta.effort_env_key,
+    fast_env_key: fastEnvKey,
     quota_state: quotaState,
     quota_summary: quotaSummary,
   }
@@ -578,17 +686,28 @@ export function mergeQuotaIntoProviders(
   })
 }
 
-export function matchesCatalogModelOption(option: Pick<StreamModelOption, 'id' | 'provider_model_id' | 'supported_reasoning_efforts'>, modelId: string | null | undefined): boolean {
+export function matchesCatalogModelOption(
+  option: Pick<StreamModelOption, 'id' | 'provider_model_id' | 'fast_provider_model_id' | 'supports_fast' | 'supported_reasoning_efforts'>,
+  modelId: string | null | undefined,
+): boolean {
   const clean = (modelId ?? '').trim()
   if (!clean) return false
-  if (option.id === clean || option.provider_model_id === clean) return true
-  return Boolean(option.supported_reasoning_efforts?.some(eff => eff.provider_model_id === clean))
+  if (option.id === clean || option.provider_model_id === clean || option.fast_provider_model_id === clean) return true
+  if (option.supported_reasoning_efforts?.some(eff => eff.provider_model_id === clean || eff.fast_provider_model_id === clean)) {
+    return true
+  }
+  if (option.supports_fast && clean.endsWith('-fast')) {
+    const stem = clean.slice(0, -5)
+    if (option.id === stem || option.provider_model_id === stem) return true
+    return Boolean(option.supported_reasoning_efforts?.some(eff => eff.provider_model_id === stem || `${option.id}-${eff.id}` === stem))
+  }
+  return false
 }
 
 export function findCatalogModelOption(
   options: readonly StreamModelOption[],
   modelId: string | null | undefined,
-): { option: StreamModelOption; matchedEffort: string | null } | null {
+): { option: StreamModelOption; matchedEffort: string | null; matchedFast: boolean } | null {
   const clean = (modelId ?? '').trim()
   if (!clean) return null
   for (const option of options) {
@@ -596,14 +715,37 @@ export function findCatalogModelOption(
       const exactVariant = option.supported_reasoning_efforts.find(
         eff => eff.provider_model_id === clean && option.id !== option.provider_model_id,
       )
-      return { option, matchedEffort: exactVariant?.id ?? null }
+      return { option, matchedEffort: exactVariant?.id ?? null, matchedFast: false }
     }
     const matched = option.supported_reasoning_efforts.find(eff => eff.provider_model_id === clean)
     if (matched) {
-      return { option, matchedEffort: matched.id }
+      return { option, matchedEffort: matched.id, matchedFast: false }
+    }
+    const matchedFastEffort = option.supported_reasoning_efforts.find(eff => eff.fast_provider_model_id === clean)
+    if (matchedFastEffort) {
+      return { option, matchedEffort: matchedFastEffort.id, matchedFast: true }
     }
     if (option.provider_model_id === clean) {
-      return { option, matchedEffort: option.default_reasoning_effort ?? null }
+      return { option, matchedEffort: option.default_reasoning_effort ?? null, matchedFast: false }
+    }
+    if (option.fast_provider_model_id === clean) {
+      return { option, matchedEffort: option.default_reasoning_effort ?? null, matchedFast: true }
+    }
+  }
+  // Fallback for Cursor `<stem>-fast` or `<stem>-<effort>-fast` when matched against a fast-capable option
+  if (clean.endsWith('-fast')) {
+    const withoutFast = clean.slice(0, -5)
+    for (const option of options) {
+      if (!option.supports_fast) continue
+      if (option.id === withoutFast || option.provider_model_id === withoutFast) {
+        return { option, matchedEffort: option.default_reasoning_effort ?? null, matchedFast: true }
+      }
+      const matched = option.supported_reasoning_efforts.find(
+        eff => eff.provider_model_id === withoutFast || `${option.id}-${eff.id}` === withoutFast,
+      )
+      if (matched) {
+        return { option, matchedEffort: matched.id, matchedFast: true }
+      }
     }
   }
   // Fallback for MASO `<base>_reasoning_<effort>` when backend option omitted provider_model_id
@@ -615,7 +757,7 @@ export function findCatalogModelOption(
       const normalizedEffort = effortId.toLowerCase()
       const validEffort = baseOption.supported_reasoning_efforts.find(e => e.id.toLowerCase() === normalizedEffort)
       if (validEffort) {
-        return { option: baseOption, matchedEffort: validEffort.id }
+        return { option: baseOption, matchedEffort: validEffort.id, matchedFast: false }
       }
     }
   }
@@ -672,10 +814,37 @@ export function resolveVariantModelIdForOption(
   return option.provider_model_id || option.id
 }
 
+export function getModelSupportsFast(
+  providerEntry: ProviderCatalogEntry,
+  modelId: string | null | undefined,
+): boolean {
+  const clean = (modelId ?? '').trim()
+  if (clean) {
+    const found = findCatalogModelOption(providerEntry.model_options, clean)
+    if (found) return Boolean(found.option.supports_fast)
+    if (providerEntry.provider === 'claude') return claudeModelSupportsFast(clean)
+    if (providerEntry.provider === 'cursor') return clean.endsWith('-fast')
+    return false
+  }
+  if (providerEntry.fast_env_key) {
+    const defId = providerEntry.default_model || providerEntry.model_options[0]?.id || ''
+    if (defId) {
+      const defOpt = providerEntry.model_options.find(opt => opt.id === defId)
+      if (defOpt) return Boolean(defOpt.supports_fast)
+    }
+    if (providerEntry.provider === 'claude') return true
+    if (providerEntry.provider === 'codex') {
+      return providerEntry.model_options.length === 0 || Boolean(providerEntry.model_options[0]?.supports_fast)
+    }
+  }
+  return false
+}
+
 export function resolveModelSelection(
   providerEntry: ProviderCatalogEntry,
   rawModel: string | null | undefined,
   rawEffort: string | null | undefined,
+  rawFast: boolean | string | null | undefined = false,
 ): ResolvedModelSelection {
   const cleanModel = (rawModel ?? '').trim()
   const cleanEffort = (rawEffort ?? '').trim()
@@ -712,17 +881,41 @@ export function resolveModelSelection(
     }
   }
 
+  let supportsFast = option
+    ? Boolean(option.supports_fast)
+    : getModelSupportsFast(providerEntry, cleanModel)
+  if (
+    option &&
+    providerEntry.effort_mode === 'model_id_suffix' &&
+    effectiveEffort &&
+    option.supported_reasoning_efforts.some(e => Boolean(e.fast_provider_model_id))
+  ) {
+    const effOpt = option.supported_reasoning_efforts.find(e => e.id === effectiveEffort)
+    supportsFast = Boolean(effOpt?.fast_provider_model_id)
+  }
+  const requestedFast = Boolean(found?.matchedFast) || isTruthyFastFlag(rawFast)
+  const effectiveFast = supportsFast ? requestedFast : false
+
   let resolvedModelId = baseModelId
   if (option && (providerEntry.effort_mode === 'model_variants' || providerEntry.effort_mode === 'model_id_suffix')) {
     if (effectiveEffort) {
       const effOpt = option.supported_reasoning_efforts.find(e => e.id === effectiveEffort)
-      if (effOpt?.provider_model_id) {
+      if (providerEntry.effort_mode === 'model_id_suffix' && effectiveFast) {
+        resolvedModelId =
+          effOpt?.fast_provider_model_id ||
+          effOpt?.provider_model_id ||
+          option.fast_provider_model_id ||
+          option.provider_model_id ||
+          option.id
+      } else if (effOpt?.provider_model_id) {
         resolvedModelId = effOpt.provider_model_id
       } else if (providerEntry.effort_mode === 'model_variants') {
         resolvedModelId = `${option.provider_model_id || option.id}_reasoning_${effectiveEffort}`
       } else {
         resolvedModelId = `${option.provider_model_id || option.id}-${effectiveEffort}`
       }
+    } else if (providerEntry.effort_mode === 'model_id_suffix' && effectiveFast) {
+      resolvedModelId = option.fast_provider_model_id || option.provider_model_id || option.id
     } else {
       resolvedModelId = option.provider_model_id || option.id
     }
@@ -731,6 +924,8 @@ export function resolveModelSelection(
   return {
     baseModelId,
     effort: effectiveEffort,
+    fast: effectiveFast,
+    supportsFast,
     resolvedModelId,
     option,
     isCustomModel,
@@ -746,9 +941,11 @@ export function readModelSelectionFromEnv(
   const env = envMap ?? {}
   const modelKey = providerEntry.model_env_key
   const effortKey = providerEntry.effort_env_key
+  const fastKey = providerEntry.fast_env_key ?? PROVIDER_METADATA[providerEntry.provider]?.fast_env_key ?? null
 
   let rawModel = modelKey ? (env[modelKey] ?? '') : ''
   let rawEffort = effortKey ? (env[effortKey] ?? '') : ''
+  const rawFast = fastKey ? (env[fastKey] ?? '') : ''
 
   // Legacy compatibility for TraeX presets using either CODEX_* or TRAEX_* keys
   if (providerEntry.provider === 'traex') {
@@ -756,21 +953,26 @@ export function readModelSelectionFromEnv(
     if (!rawEffort) rawEffort = env.CODEX_REASONING_EFFORT || env.TRAEX_REASONING_EFFORT || ''
   }
 
-  return resolveModelSelection(providerEntry, rawModel, rawEffort)
+  return resolveModelSelection(providerEntry, rawModel, rawEffort, rawFast)
 }
 
 export function materializeProviderEnvUpdates(
   providerEntry: ProviderCatalogEntry,
   rawModel: string | null | undefined,
   rawEffort: string | null | undefined,
+  rawFast: boolean | string | null | undefined = false,
 ): Record<string, string> {
-  const resolved = resolveModelSelection(providerEntry, rawModel, rawEffort)
+  const resolved = resolveModelSelection(providerEntry, rawModel, rawEffort, rawFast)
   const updates: Record<string, string> = {}
   if (providerEntry.model_env_key) {
     updates[providerEntry.model_env_key] = resolved.resolvedModelId
   }
   if (providerEntry.effort_env_key) {
     updates[providerEntry.effort_env_key] = resolved.effort
+  }
+  const fastKey = providerEntry.fast_env_key ?? PROVIDER_METADATA[providerEntry.provider]?.fast_env_key ?? null
+  if (fastKey) {
+    updates[fastKey] = resolved.fast ? '1' : ''
   }
   if (providerEntry.provider === 'traex') {
     if (!resolved.resolvedModelId) {
@@ -841,8 +1043,9 @@ export function applyModelSelectionToEnvText(
   envText: string,
   rawModel: string | null | undefined,
   rawEffort: string | null | undefined,
+  rawFast: boolean | string | null | undefined = false,
 ): string {
-  const updates = materializeProviderEnvUpdates(providerEntry, rawModel, rawEffort)
+  const updates = materializeProviderEnvUpdates(providerEntry, rawModel, rawEffort, rawFast)
   return updateEnvTextLines(envText, updates)
 }
 
@@ -850,13 +1053,16 @@ export function serializeCandidatePreference(
   providerEntry: ProviderCatalogEntry,
   rawModel: string | null | undefined,
   rawEffort: string | null | undefined,
+  rawFast: boolean | string | null | undefined = false,
 ): SubagentModelPreference {
-  const resolved = resolveModelSelection(providerEntry, rawModel, rawEffort)
+  const resolved = resolveModelSelection(providerEntry, rawModel, rawEffort, rawFast)
+  const fastField = resolved.fast ? { fast: true } : {}
   if (providerEntry.effort_mode === 'none') {
     return {
       provider: providerEntry.provider,
       model: resolved.baseModelId || null,
       effort: null,
+      ...fastField,
     }
   }
   if (providerEntry.effort_mode === 'env_key') {
@@ -864,6 +1070,7 @@ export function serializeCandidatePreference(
       provider: providerEntry.provider,
       model: resolved.baseModelId || null,
       effort: resolved.effort || null,
+      ...fastField,
     }
   }
   // model_variants / model_id_suffix: effort requires a concrete model
@@ -872,12 +1079,14 @@ export function serializeCandidatePreference(
       provider: providerEntry.provider,
       model: null,
       effort: null,
+      ...fastField,
     }
   }
   return {
     provider: providerEntry.provider,
     model: resolved.baseModelId,
     effort: resolved.effort || null,
+    ...fastField,
   }
 }
 
@@ -885,6 +1094,7 @@ function canonicalModelBaseKey(raw: string | null | undefined): string {
   const clean = (raw ?? '').trim().toLowerCase()
   if (!clean) return ''
   return clean
+    .replace(/-fast$/i, '')
     .replace(/(?:[_-](?:reasoning|thinking))(?:[_-][a-z0-9]+)?$/i, '')
     .replace(/-(?:low|medium|high|xhigh|max|ultra)$/i, '')
 }
@@ -1137,7 +1347,13 @@ function normalizeCandidateList(raw: unknown): SubagentModelPreference[] {
     if (!isCatalogProvider(provider)) continue
     const model = typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : null
     const effort = typeof rec.effort === 'string' && rec.effort.trim() ? rec.effort.trim() : null
-    result.push({ provider, model, effort })
+    const fast = isTruthyFastFlag(rec.fast)
+    result.push({
+      provider,
+      model,
+      effort,
+      ...(fast ? { fast: true } : {}),
+    })
     if (result.length >= MAX_TIER_CANDIDATES) break
   }
   return result
@@ -1162,11 +1378,12 @@ export function formatCandidateLabel(
 ): string {
   const label = providerEntry?.label || providerLabel(candidate.provider)
   const resolved = providerEntry
-    ? resolveModelSelection(providerEntry, candidate.model, candidate.effort)
+    ? resolveModelSelection(providerEntry, candidate.model, candidate.effort, candidate.fast)
     : null
   const modelDisplay = resolved?.baseModelId || candidate.model || 'default'
   const effortDisplay = resolved?.effort || candidate.effort || ''
-  return `${label}/${modelDisplay}${effortDisplay ? ` (${effortDisplay})` : ''}`
+  const fastDisplay = (resolved?.fast || candidate.fast) ? ' · Fast' : ''
+  return `${label}/${modelDisplay}${effortDisplay ? ` (${effortDisplay})` : ''}${fastDisplay}`
 }
 
 export function filterModelOptions(
@@ -1179,9 +1396,12 @@ export function filterModelOptions(
     if (option.id.toLowerCase().includes(needle)) return true
     if (option.label.toLowerCase().includes(needle)) return true
     if (option.provider_model_id?.toLowerCase().includes(needle)) return true
+    if (option.fast_provider_model_id?.toLowerCase().includes(needle)) return true
     if (option.description?.toLowerCase().includes(needle)) return true
     return option.supported_reasoning_efforts.some(
-      eff => eff.provider_model_id?.toLowerCase().includes(needle),
+      eff =>
+        eff.provider_model_id?.toLowerCase().includes(needle) ||
+        eff.fast_provider_model_id?.toLowerCase().includes(needle),
     )
   })
 }

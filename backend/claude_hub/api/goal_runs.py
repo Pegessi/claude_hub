@@ -196,11 +196,19 @@ def _ensure_cli_catalog_refresh_task(
         return None
 
     async def _run() -> tuple[list[StreamModelOption], str | None]:
+        from ..config import settings
         from ..services.agent_stream import native
 
         fallback, default_fallback = _static_fallback_options(provider)
         try:
-            catalog = await native.model_catalog_for(provider)
+            probe_timeout = (
+                settings.cursor_models_probe_timeout_seconds
+                if provider == "cursor"
+                else min(settings.antigravity_models_probe_timeout_seconds, 5.0)
+            )
+            catalog = await asyncio.wait_for(
+                native.model_catalog_for(provider), timeout=probe_timeout
+            )
             opts = list(catalog.options) if catalog.options else fallback
             resolved_default = getattr(catalog, "default_model", None) or (
                 opts[0].id if opts else default_fallback
@@ -345,13 +353,24 @@ async def _catalog_model_options_live(provider: str) -> tuple[list[StreamModelOp
     return fallback, default_fallback
 
 
+_catalog_model_options = _catalog_model_options_live
+_DEFAULT_CATALOG_MODEL_OPTIONS = _catalog_model_options_live
+
+
 async def _provider_catalog(*, wait_for_probes: bool = False) -> list[dict[str, object]]:
     global _live_quota_fallback_cache
     from ..services.agent_stream.providers.spec import ReasoningEffortKind, get_spec
 
     _sync_test_cache_scope()
-    if not _probes_enabled():
-        quotas: dict[str, ProviderQuota] = {}
+    quotas: dict[str, ProviderQuota]
+    if _catalog_model_options is not _DEFAULT_CATALOG_MODEL_OPTIONS:
+        quotas_result, catalogs = await asyncio.gather(
+            read_cached_quota_map(),
+            asyncio.gather(*(_catalog_model_options(p) for p in _CATALOG_PROVIDERS)),
+        )
+        quotas = dict(quotas_result)
+    elif not _probes_enabled():
+        quotas = {}
         catalogs = [_static_fallback_options(p) for p in _CATALOG_PROVIDERS]
     elif wait_for_probes:
         quotas_result, catalogs = await asyncio.gather(
@@ -421,8 +440,11 @@ async def _provider_catalog(*, wait_for_probes: bool = False) -> list[dict[str, 
                 "supports_effort": supports_effort,
                 "effort_mode": spec.reasoning_effort.value,
                 "effort_options": effort_options,
+                "supports_fast": any(option.supports_fast for option in options)
+                or spec.fast_env_key is not None,
                 "model_env_key": spec.model_env_key,
                 "effort_env_key": spec.effort_env_keys[0] if spec.effort_env_keys else None,
+                "fast_env_key": spec.fast_env_key,
                 "quota_state": quota_summary["state"],
                 "quota_summary": quota_summary,
             }

@@ -189,6 +189,10 @@ class ProcessHost(ABC):
         raise NotImplementedError()
 
     @abstractmethod
+    def _codex_fast_arg(self) -> str:
+        raise NotImplementedError()
+
+    @abstractmethod
     def _claude_model_arg(self) -> str:
         raise NotImplementedError()
 

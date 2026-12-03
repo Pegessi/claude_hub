@@ -160,6 +160,7 @@ class _TaskCoreMixin(_WorkspaceManagerBase):
             agent_type=payload.agent_type,
             model=payload.model,
             effort=payload.effort,
+            fast=payload.fast,
             env_preset=payload.env_preset,
             cwd=task_cwd,
             session_kind=session_kind,

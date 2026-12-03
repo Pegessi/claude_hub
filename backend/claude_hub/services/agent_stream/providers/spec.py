@@ -269,6 +269,7 @@ class ProviderSpec(BaseModel):
     model_configurable_in_managed: bool = False
     reasoning_effort: ReasoningEffortKind = ReasoningEffortKind.NONE
     effort_env_keys: Tuple[str, ...] = ()
+    fast_env_key: Optional[str] = None
     # Env keys a running tab may hot-update without restart (api/tabs.py).
     hot_env_keys: Tuple[str, ...] = ()
 
@@ -372,7 +373,8 @@ REGISTRY: Mapping[AgentType, ProviderSpec] = MappingProxyType(
             model_env_key="ANTHROPIC_MODEL",
             model_configurable_in_managed=True,
             reasoning_effort=ReasoningEffortKind.MODEL_SELECTION,
-            hot_env_keys=("ANTHROPIC_MODEL",),
+            fast_env_key="CLAUDE_FAST_MODE",
+            hot_env_keys=("ANTHROPIC_MODEL", "CLAUDE_FAST_MODE"),
             goals=GoalSpec(
                 api=NativeGoals.NONE,
                 default_owner="hub_managed",
@@ -413,7 +415,8 @@ REGISTRY: Mapping[AgentType, ProviderSpec] = MappingProxyType(
             model_configurable_in_managed=True,
             reasoning_effort=ReasoningEffortKind.ENV_KEY,
             effort_env_keys=PROVIDER_EFFORT_ENV_KEYS[AgentType.CODEX],
-            hot_env_keys=("CODEX_MODEL", "CODEX_REASONING_EFFORT"),
+            fast_env_key="CODEX_FAST",
+            hot_env_keys=("CODEX_MODEL", "CODEX_REASONING_EFFORT", "CODEX_FAST"),
             goals=GoalSpec(
                 api=NativeGoals.RPC_THREAD,
                 default_owner="hub_managed",

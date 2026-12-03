@@ -61,6 +61,13 @@
             {{ effortLabel(resolved.effort) }}
           </span>
           <span
+            v-if="resolved.fast"
+            class="ums__chip ums__chip--fast"
+            :data-testid="testId('fast-chip')"
+          >
+            Fast
+          </span>
+          <span
             v-if="mode === 'inline' && visibleQuotaBadge"
             :class="['ums__quota-pill', `ums__quota-pill--${visibleQuotaBadge.tone}`]"
             :title="visibleQuotaBadge.tooltip"
@@ -187,10 +194,16 @@
             <span class="ums__option-body">
               <span class="ums__option-title">
                 <span>{{ item.label }}</span>
-                <span
-                  v-if="item.defaultEffort"
-                  class="ums__option-hint"
-                >Default: {{ effortLabel(item.defaultEffort) }}</span>
+                <span class="ums__option-badges">
+                  <span
+                    v-if="item.supportsFast"
+                    class="ums__option-fast-badge"
+                  >Fast</span>
+                  <span
+                    v-if="item.defaultEffort"
+                    class="ums__option-hint"
+                  >Default: {{ effortLabel(item.defaultEffort) }}</span>
+                </span>
               </span>
               <span
                 v-if="item.subtitle"
@@ -248,6 +261,28 @@
             </button>
           </div>
         </div>
+
+        <!-- Fast mode toggle inside popover when the selected model supports Fast -->
+        <div
+          v-if="resolved.supportsFast"
+          class="ums__popover-fast"
+          :data-testid="testId('popover-fast-section')"
+        >
+          <div class="ums__fast-row">
+            <span class="ums__fast-title">Fast mode</span>
+            <button
+              type="button"
+              role="switch"
+              :aria-checked="resolved.fast"
+              :class="['ums__fast-switch', { 'ums__fast-switch--active': resolved.fast }]"
+              :data-testid="testId('popover-fast-toggle')"
+              @click="toggleFast"
+            >
+              <span class="ums__fast-switch-thumb" />
+              <span class="ums__fast-switch-label">{{ resolved.fast ? 'On' : 'Off' }}</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -286,6 +321,26 @@
           {{ eff.label || effortLabel(eff.id) }}
         </button>
       </div>
+    </div>
+
+    <!-- Inline Fast mode toggle in embedded mode when the chosen model supports Fast -->
+    <div
+      v-if="mode === 'embedded' && resolved.supportsFast"
+      class="ums__inline-fast"
+      :data-testid="testId('fast-group')"
+    >
+      <span class="ums__inline-effort-label">Fast</span>
+      <button
+        type="button"
+        role="switch"
+        :disabled="disabled"
+        :aria-checked="resolved.fast"
+        :class="['ums__fast-pill', { 'ums__fast-pill--active': resolved.fast }]"
+        :data-testid="testId('fast-toggle')"
+        @click="toggleFast"
+      >
+        <span>{{ resolved.fast ? 'Fast On' : 'Fast Off' }}</span>
+      </button>
     </div>
 
     <!-- Optional integrated env-preset picker -->
@@ -345,6 +400,7 @@ interface NavigableRow {
   label: string
   subtitle: string
   defaultEffort: string | null
+  supportsFast: boolean
   selected: boolean
 }
 
@@ -352,6 +408,7 @@ const props = withDefaults(defineProps<{
   provider: ModelCatalogProviderId | string
   modelValue: string
   effort?: string
+  fast?: boolean
   mode?: 'inline' | 'embedded'
   label?: string
   placeholder?: string
@@ -367,6 +424,7 @@ const props = withDefaults(defineProps<{
   testIdPrefix?: string
 }>(), {
   effort: '',
+  fast: false,
   mode: 'embedded',
   label: 'Model',
   placeholder: 'Provider default',
@@ -385,8 +443,9 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   (e: 'update:modelValue', value: string): void
   (e: 'update:effort', value: string): void
+  (e: 'update:fast', value: boolean): void
   (e: 'update:envPreset', value: string): void
-  (e: 'select', payload: { model: string; effort: string; resolvedModel: string }): void
+  (e: 'select', payload: { model: string; effort: string; fast: boolean; resolvedModel: string }): void
 }>()
 
 const catalog = useModelCatalog()
@@ -427,7 +486,7 @@ const catalogError = computed(() => catalog.error.value)
 const modelOptions = computed<StreamModelOption[]>(() => providerEntry.value.model_options)
 
 const resolved = computed(() =>
-  resolveModelSelection(providerEntry.value, props.modelValue, props.effort),
+  resolveModelSelection(providerEntry.value, props.modelValue, props.effort, props.fast),
 )
 
 const quotaBadge = computed(() =>
@@ -451,7 +510,7 @@ const displayModelLabel = computed(() => {
 })
 
 const hasExplicitSelection = computed(() =>
-  Boolean(resolved.value.baseModelId || resolved.value.effort),
+  Boolean(resolved.value.baseModelId || resolved.value.effort || resolved.value.fast),
 )
 
 const filteredModels = computed(() =>
@@ -470,6 +529,7 @@ const navigableRows = computed<NavigableRow[]>(() => {
       label: props.placeholder,
       subtitle: `Use ${providerEntry.value.label}'s configured default`,
       defaultEffort: null,
+      supportsFast: false,
       selected: !resolved.value.baseModelId,
     })
   }
@@ -485,6 +545,7 @@ const navigableRows = computed<NavigableRow[]>(() => {
       label: opt.label || opt.id,
       subtitle: subParts.join(' · '),
       defaultEffort: opt.default_reasoning_effort ?? null,
+      supportsFast: Boolean(opt.supports_fast),
       selected: resolved.value.baseModelId === opt.id,
     })
   }
@@ -501,6 +562,7 @@ const navigableRows = computed<NavigableRow[]>(() => {
         label: `Use custom ID "${query}"`,
         subtitle: 'Custom model identifier',
         defaultEffort: null,
+        supportsFast: false,
         selected: resolved.value.baseModelId === query,
       })
     }
@@ -512,6 +574,7 @@ const navigableRows = computed<NavigableRow[]>(() => {
       label: resolved.value.baseModelId,
       subtitle: 'Saved custom model ID',
       defaultEffort: null,
+      supportsFast: false,
       selected: true,
     })
   }
@@ -570,20 +633,22 @@ function toggleOpen() {
   }
 }
 
-function emitSelection(nextModel: string, nextEffort: string) {
-  const next = resolveModelSelection(providerEntry.value, nextModel, nextEffort)
+function emitSelection(nextModel: string, nextEffort: string, nextFast = resolved.value.fast) {
+  const next = resolveModelSelection(providerEntry.value, nextModel, nextEffort, nextFast)
   emit('update:modelValue', next.baseModelId)
   emit('update:effort', next.effort)
+  emit('update:fast', next.fast)
   emit('select', {
     model: next.baseModelId,
     effort: next.effort,
+    fast: next.fast,
     resolvedModel: next.resolvedModelId,
   })
 }
 
 function commitRow(row: NavigableRow) {
   // Keep compatible effort when switching models; clear incompatible effort
-  const nextResolved = resolveModelSelection(providerEntry.value, row.modelId, props.effort)
+  const nextResolved = resolveModelSelection(providerEntry.value, row.modelId, props.effort, resolved.value.fast)
   let nextEffort = nextResolved.effort
   if (
     providerEntry.value.effort_mode === 'env_key' &&
@@ -597,18 +662,23 @@ function commitRow(row: NavigableRow) {
   if (!row.modelId && providerEntry.value.effort_mode !== 'env_key') {
     nextEffort = ''
   }
-  emitSelection(row.modelId, nextEffort)
+  emitSelection(row.modelId, nextEffort, nextResolved.fast)
   closeAndRestoreFocus()
 }
 
 function selectEffort(effortId: string) {
   if (props.disabled) return
-  emitSelection(resolved.value.baseModelId, effortId)
+  emitSelection(resolved.value.baseModelId, effortId, resolved.value.fast)
+}
+
+function toggleFast() {
+  if (props.disabled || !resolved.value.supportsFast) return
+  emitSelection(resolved.value.baseModelId, resolved.value.effort, !resolved.value.fast)
 }
 
 function clearSelection() {
   if (props.disabled) return
-  emitSelection('', '')
+  emitSelection('', '', false)
 }
 
 function refreshCatalog() {
@@ -793,6 +863,103 @@ onBeforeUnmount(() => {
   background: var(--ch-color-surface-sunken);
   color: var(--ch-color-text-muted);
   border: 1px solid var(--ch-color-border);
+}
+
+.ums__chip--fast {
+  background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.16));
+  color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922));
+  border: 1px solid var(--ch-color-warning-border, rgba(210, 153, 34, 0.4));
+}
+
+.ums__option-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.ums__option-fast-badge {
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+  background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.14));
+  color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922));
+  border: 1px solid var(--ch-color-warning-border, rgba(210, 153, 34, 0.35));
+}
+
+.ums__popover-fast {
+  padding: 8px 10px;
+  border-top: 1px solid var(--ch-color-border-muted, var(--ch-color-border));
+  background: var(--ch-color-surface-sunken);
+}
+
+.ums__fast-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ums__fast-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ch-color-text-muted);
+}
+
+.ums__fast-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 4px;
+  border: 1px solid var(--ch-color-border);
+  border-radius: 999px;
+  background: var(--ch-color-surface-control);
+  color: var(--ch-color-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.ums__fast-switch--active {
+  background: var(--ch-color-accent-soft);
+  border-color: var(--ch-color-accent-border);
+  color: var(--ch-color-accent-text, var(--ch-color-accent));
+}
+
+.ums__fast-switch-thumb {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.75;
+}
+
+.ums__inline-fast {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ums__fast-pill {
+  padding: 3px 10px;
+  border: 1px solid var(--ch-color-border);
+  border-radius: var(--ch-radius-full, 999px);
+  background: var(--ch-color-surface-control);
+  color: var(--ch-color-text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.ums__fast-pill--active {
+  background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.16));
+  border-color: var(--ch-color-warning-border, rgba(210, 153, 34, 0.45));
+  color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922));
+  font-weight: 600;
 }
 
 .ums__quota-pill {

@@ -708,6 +708,13 @@ def dot_unwatch(ctx: click.Context, task_id: str) -> None:
     default=None,
     help="Explicit provider model ID for the isolated Chat session.",
 )
+@click.option("--effort", default=None, help="Reasoning effort level.")
+@click.option(
+    "--fast/--no-fast",
+    "fast",
+    default=None,
+    help="Enable or disable Fast mode when supported by the selected model.",
+)
 @click.option("--env-preset", "env_preset", default=None, help="Provider env preset name or id.")
 @click.option(
     "--recipe",
@@ -756,6 +763,8 @@ def dot_delegate(
     agent_type: Optional[str],
     task_mode: Optional[str],
     model: Optional[str],
+    effort: Optional[str],
+    fast: Optional[bool],
     env_preset: Optional[str],
     recipe: Optional[str],
     demand_id: Optional[str],
@@ -791,6 +800,10 @@ def dot_delegate(
                 body["task_mode"] = task_mode
             if model:
                 body["model"] = model
+            if effort:
+                body["effort"] = effort
+            if fast is not None:
+                body["fast"] = fast
             if env_preset:
                 body["env_preset"] = env_preset
             if recipe:

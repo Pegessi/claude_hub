@@ -7,6 +7,15 @@
 
 ## Released
 
+### feat(models): unify model Fast mode across Codex, Cursor, Claude Code, UI selectors, and CLI
+
+- Add unified Fast capability metadata (`supports_fast`, `fast_provider_model_id`, `current_fast`, and `ProviderSpec.fast_env_key`) across `/api/models/catalog`, `StreamCapabilities`, and all provider adapters:
+  - **Codex**: detect Fast support from `serviceTiers` / `additionalSpeedTiers` in both live app-server `model/list` and `~/.codex/models_cache.json`, persist `CODEX_FAST=1`, inject `serviceTier="fast"` on `thread/start`, `thread/resume`, and `turn/start` (and explicit `serviceTier="default"` when hot-toggling Fast off), track `thread/settings/updated`, and pass `-c 'service_tier="fast"'` in terminal launches only when supported.
+  - **Cursor**: collapse paired `-fast` model slugs (both effort families and standalone pairs such as `composer-2.5` / `composer-2.5-fast`) onto a single base model option with `supports_fast=True` and advertised `fast_provider_model_id` (never fabricating unadvertised `-fast` slugs), strip zero-width characters from labels, and fix bare `composer-2.5` default fast classification in `_parse_cursor_model_spec`.
+  - **Claude Code**: expose `CLAUDE_FAST_MODE=1` and inject `{"fastMode": true}` via `--settings` / launch settings JSON only for Opus 4.8+ / default on Anthropic endpoints, never for unsupported models or custom proxy endpoints.
+- Propagate `fast` across hot env switching (`CODEX_FAST`, `CLAUDE_FAST_MODE`), `SubagentModelPreference`, `SubagentCreate`, `CrossReviewCandidate`, `WorkspaceTask*`, `StartTaskRequest`, `DelegateRequest`, and `--fast/--no-fast` CLI options on `agent run`, `task create/run/start/update`, and `dot delegate`.
+- Wire a single Fast mode toggle into `UnifiedModelSelector.vue`, `ChatModelPicker.vue`, `CodexModelSelector.vue`, `SessionCreator.vue`, `AgentConfigFields.vue`, `DotExecutionEditor.vue`, `TaskCreateDialog.vue`, and `SubagentSettingsDialog.vue` (visible only for Fast-capable models, with in-place capability refresh via `HOT_MODEL_ENV_KEYS` so toggling Fast never tears down active Chat streams).
+
 ### fix(goals,ui): decouple cross-review settings from live probes and open CrossReviewDialog instantaneously via SWR cache
 
 - Decouple `GET`/`PUT`/`PATCH /api/goals/cross-review-settings` and

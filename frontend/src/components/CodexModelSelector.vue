@@ -51,6 +51,22 @@
         </option>
       </select>
     </div>
+    <div
+      v-if="supportsFast"
+      class="codex-model-selector__field codex-model-selector__fast"
+      data-testid="codex-fast-field"
+    >
+      <label class="codex-model-selector__checkbox">
+        <input
+          id="create-codex-fast"
+          type="checkbox"
+          :checked="fastEnabled"
+          data-testid="codex-fast-toggle"
+          @change="toggleFast(($event.target as HTMLInputElement).checked)"
+        >
+        <span>Fast mode</span>
+      </label>
+    </div>
     <p
       v-if="loading"
       role="status"
@@ -81,7 +97,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { parseLaunchEnv } from '@/composables/useLaunchEnvPresets'
 import type { StreamModelOption } from '@/types'
-import { updateEnvTextLines } from '@/utils/modelCatalog'
+import { isTruthyFastFlag, updateEnvTextLines } from '@/utils/modelCatalog'
 
 const props = defineProps<{ envText: string }>()
 const emit = defineEmits<{ (e: 'update:envText', value: string): void }>()
@@ -94,10 +110,20 @@ const modelId = computed(() => env.value.CODEX_MODEL || '')
 const effortId = computed(() => env.value.CODEX_REASONING_EFFORT || '')
 const selectedModel = computed(() => models.value.find(model => model.id === modelId.value))
 const efforts = computed(() => selectedModel.value?.supported_reasoning_efforts || [])
+const supportsFast = computed(() => {
+  if (selectedModel.value) return Boolean(selectedModel.value.supports_fast)
+  if (!modelId.value) return Boolean(models.value[0]?.supports_fast)
+  return false
+})
+const fastEnabled = computed(() => supportsFast.value && isTruthyFastFlag(env.value.CODEX_FAST))
 
 function updateEnv(updates: Record<string, string>) {
   // Keep unrelated preset lines verbatim via the shared non-destructive env-text updater.
   emit('update:envText', updateEnvTextLines(props.envText, updates))
+}
+
+function toggleFast(enabled: boolean) {
+  updateEnv({ CODEX_FAST: enabled ? '1' : '' })
 }
 
 function selectModel(id: string) {
@@ -107,6 +133,9 @@ function selectModel(id: string) {
   // new model. Discovery and preset changes never rewrite the user's values.
   if (id !== modelId.value && !model?.supported_reasoning_efforts.some(effort => effort.id === effortId.value)) {
     updates.CODEX_REASONING_EFFORT = ''
+  }
+  if (id !== modelId.value && model && !model.supports_fast && env.value.CODEX_FAST) {
+    updates.CODEX_FAST = ''
   }
   updateEnv(updates)
 }
@@ -140,6 +169,13 @@ onUnmounted(() => request?.abort())
 
 .codex-model-selector__field {
   margin-bottom: 12px;
+}
+
+.codex-model-selector__checkbox {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
 }
 
 label {

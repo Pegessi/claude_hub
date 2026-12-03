@@ -7,7 +7,15 @@ from enum import Enum
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 from .chat_image import ChatImageAttachment
 from .schema_domains.runtime import (
@@ -175,6 +183,7 @@ class SubagentModelPreference(BaseModel):
     provider: Literal["maso", "codex", "claude", "cursor", "traex", "antigravity"]
     model: str | None = Field(default=None, max_length=120)
     effort: str | None = Field(default=None, max_length=32)
+    fast: bool = False
 
     @model_validator(mode="after")
     def validate_effort(self) -> "SubagentModelPreference":
@@ -185,6 +194,13 @@ class SubagentModelPreference(BaseModel):
             if not variant_effort and not PROVIDER_EFFORT_ENV_KEYS.get(AgentType(self.provider)):
                 raise ValueError(f"{self.provider} Chat has no separate reasoning-effort setting")
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_preference(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = dict(handler(self))
+        if not self.fast:
+            data.pop("fast", None)
+        return data
 
     @field_validator("model", "effort", mode="before")
     @classmethod

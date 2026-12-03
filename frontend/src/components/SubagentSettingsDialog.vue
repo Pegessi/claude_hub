@@ -102,6 +102,10 @@
                       v-if="candidateEffortText(candidate)"
                       class="sa-effort-chip"
                     >{{ candidateEffortText(candidate) }}</span>
+                    <span
+                      v-if="candidateFastEnabled(candidate)"
+                      class="sa-fast-chip"
+                    >Fast</span>
                   </div>
                   <div class="sa-candidate-quota-row">
                     <span
@@ -268,6 +272,22 @@
                 >
               </div>
 
+              <div
+                v-if="fastSupported"
+                class="sa-fast-row"
+                data-testid="sa-fast-row"
+              >
+                <label class="sa-fast-toggle">
+                  <input
+                    id="subagent-fast"
+                    v-model="fast"
+                    type="checkbox"
+                    data-testid="sa-fast-toggle"
+                  >
+                  <span>Fast mode</span>
+                </label>
+              </div>
+
               <p
                 v-if="effortHelperHint"
                 class="sa-builder-hint"
@@ -389,6 +409,7 @@ import {
   computeProviderQuotaBadge,
   defaultProviderCatalogEntry,
   effortLabel,
+  getModelSupportsFast,
   getSupportedEffortsForModel,
   normalizeQuotaReservePercent,
   normalizeSubagentPrioritySettings,
@@ -428,6 +449,7 @@ const provider = ref<ModelCatalogProviderId>('codex')
 const selectedModelChoice = ref('')
 const customModel = ref('')
 const effort = ref('')
+const fast = ref(false)
 
 let activeLoad: AbortController | null = null
 let activeSave: AbortController | null = null
@@ -459,6 +481,15 @@ const supportedEfforts = computed(() =>
 
 const effortEnabled = computed(() => supportedEfforts.value.length > 0)
 
+const fastSupported = computed(() =>
+  resolveModelSelection(
+    currentProvider.value,
+    activeModelId.value,
+    effortEnabled.value ? effort.value : '',
+    false,
+  ).supportsFast || getModelSupportsFast(currentProvider.value, activeModelId.value),
+)
+
 const selectedModelOption = computed(() =>
   selectedModelChoice.value && selectedModelChoice.value !== '__custom__'
     ? providerModelOptions.value.find(opt => opt.id === selectedModelChoice.value) ?? null
@@ -486,11 +517,18 @@ watch(provider, () => {
   selectedModelChoice.value = ''
   customModel.value = ''
   effort.value = ''
+  fast.value = false
 })
 
 watch(supportedEfforts, (nextEfforts) => {
   if (effort.value && !nextEfforts.some(item => item.id === effort.value)) {
     effort.value = ''
+  }
+})
+
+watch(fastSupported, (supported) => {
+  if (!supported && fast.value) {
+    fast.value = false
   }
 })
 
@@ -503,15 +541,35 @@ function candidateProviderLabel(candidate: SubagentModelPreference): string {
 }
 
 function candidateModelText(candidate: SubagentModelPreference): string {
-  const resolved = resolveModelSelection(providerEntryFor(candidate.provider), candidate.model, candidate.effort)
+  const resolved = resolveModelSelection(
+    providerEntryFor(candidate.provider),
+    candidate.model,
+    candidate.effort,
+    candidate.fast,
+  )
   if (resolved.option) return resolved.option.label || resolved.option.id
   return resolved.baseModelId || 'Provider default'
 }
 
 function candidateEffortText(candidate: SubagentModelPreference): string {
-  const resolved = resolveModelSelection(providerEntryFor(candidate.provider), candidate.model, candidate.effort)
+  const resolved = resolveModelSelection(
+    providerEntryFor(candidate.provider),
+    candidate.model,
+    candidate.effort,
+    candidate.fast,
+  )
   const effectiveEffort = resolved.effort || candidate.effort || ''
   return effectiveEffort ? effortLabel(effectiveEffort) : ''
+}
+
+function candidateFastEnabled(candidate: SubagentModelPreference): boolean {
+  const resolved = resolveModelSelection(
+    providerEntryFor(candidate.provider),
+    candidate.model,
+    candidate.effort,
+    candidate.fast,
+  )
+  return Boolean(resolved.fast || candidate.fast)
 }
 
 function candidateQuota(candidate: SubagentModelPreference): QuotaBadgeInfo {
@@ -612,11 +670,13 @@ function add() {
     currentProvider.value,
     activeModelId.value,
     effortEnabled.value ? effort.value : '',
+    fastSupported.value ? fast.value : false,
   )
   activeCandidates.value = [...activeCandidates.value, candidate]
   selectedModelChoice.value = ''
   customModel.value = ''
   effort.value = ''
+  fast.value = false
   statusMessage.value = ''
 }
 
@@ -748,6 +808,9 @@ onBeforeUnmount(() => {
 .sa-provider-badge { flex: 0 0 auto; font-size: 11px; font-weight: 650; padding: 1px 7px; border-radius: 999px; background: var(--ch-color-surface-sunken); border: 1px solid var(--ch-color-border); color: var(--ch-color-text); }
 .sa-candidate-label { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; font-weight: 550; color: var(--ch-color-text-strong); }
 .sa-effort-chip { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--ch-color-accent-soft); border: 1px solid var(--ch-color-accent-border); color: var(--ch-color-accent-text, var(--ch-color-accent)); }
+.sa-fast-chip { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.16)); border: 1px solid var(--ch-color-warning-border, rgba(210, 153, 34, 0.4)); color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922)); }
+.sa-fast-row { display: flex; align-items: center; }
+.sa-fast-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--ch-color-text); cursor: pointer; }
 .sa-candidate-quota-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .sa-quota-pill { flex: 0 0 auto; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 600; line-height: 1.4; white-space: nowrap; }
 .sa-quota-pill--ok { background: var(--ch-color-success-bg); color: var(--ch-color-success-text, var(--ch-color-success)); border: 1px solid var(--ch-color-success-border); }

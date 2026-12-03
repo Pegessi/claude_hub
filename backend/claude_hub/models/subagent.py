@@ -106,6 +106,7 @@ class SubagentCreate(SubagentTurnCreate):
     agent_type: Optional[AgentType] = None
     model: Optional[str] = Field(default=None, min_length=1, max_length=200)
     effort: Optional[str] = Field(default=None, min_length=1, max_length=32)
+    fast: Optional[bool] = None
     cwd: Optional[str] = Field(default=None, min_length=1, max_length=4096)
     env_preset: Optional[str] = Field(default=None, min_length=1, max_length=200)
     env: Dict[str, str] = Field(default_factory=dict)
@@ -168,6 +169,7 @@ class Subagent(BaseModel):
     agent_type: AgentType
     model: Optional[str] = None
     effort: Optional[str] = None
+    fast: Optional[bool] = None
     cwd: str
     env_preset: Optional[str] = None
     name: str

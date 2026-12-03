@@ -327,9 +327,13 @@ _CLAUDE_MODEL_ENV_KEYS = (
 def _static_options(agent_type: str) -> List[StreamModelOption]:
     configured = local_setting(f"CLAUDE_HUB_{agent_type.upper()}_FALLBACK_MODELS")
     model_ids = [item.strip() for item in configured.split(",") if item.strip()]
-    return provider_model_options.model_options_from_ids(
+    options = provider_model_options.model_options_from_ids(
         model_ids if configured else _STATIC_MODELS.get(agent_type, [])
     )
+    if agent_type == "claude":
+        for opt in options:
+            opt.supports_fast = provider_model_options.claude_model_supports_fast(opt.id)
+    return options
 
 
 _CODEX_CACHE_PARSED_MAX = 16

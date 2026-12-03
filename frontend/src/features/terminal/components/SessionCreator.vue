@@ -262,6 +262,7 @@
             :provider="form.agent_type"
             :model-value="sessionModelSelection.baseModelId"
             :effort="sessionModelSelection.effort"
+            :fast="sessionModelSelection.fast"
             :label="`${sessionProviderEntry.label} Model`"
             mode="embedded"
             test-id-prefix="session-model"
@@ -498,13 +499,14 @@ const sessionProviderEntry = computed(() =>
 const sessionModelSelection = computed(() =>
   readModelSelectionFromEnv(sessionProviderEntry.value, parseLaunchEnv(form.env_text) || {}),
 )
-function onSessionModelSelect(payload: { model: string; effort: string; resolvedModel: string }) {
+function onSessionModelSelect(payload: { model: string; effort: string; fast?: boolean; resolvedModel: string }) {
   if (!isCatalogProvider(form.agent_type)) return
   form.env_text = applyModelSelectionToEnvText(
     sessionProviderEntry.value,
     form.env_text,
     payload.model,
     payload.effort,
+    payload.fast,
   )
 }
 const browserCurrentPath = ref('')

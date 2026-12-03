@@ -275,7 +275,7 @@ def test_grouping_uses_rebound_effort_definitions_and_keeps_input_unchanged(monk
     assert [option.model_dump() for option in options] == before
 
 
-def test_grouping_keeps_fast_family_separate_and_prefers_explicit_base() -> None:
+def test_grouping_collapses_fast_family_onto_base_and_prefers_explicit_base() -> None:
     options = native._parse_list_models(
         "model-extra-high - Model Extra High\n"
         "model - Model\n"
@@ -286,19 +286,22 @@ def test_grouping_keeps_fast_family_separate_and_prefers_explicit_base() -> None
     )
     before = [option.model_dump() for option in options]
     grouped = native._group_cursor_model_options(options)
-    assert [option.id for option in grouped] == ["model", "model-fast", "standalone-medium"]
+    assert [option.id for option in grouped] == ["model", "standalone-medium"]
     assert grouped[0].provider_model_id == "model"
+    assert grouped[0].supports_fast is True
+    assert grouped[0].fast_provider_model_id == "model-high-fast"
     assert grouped[0].default_reasoning_effort == "medium"
     assert [
-        (effort.id, effort.provider_model_id) for effort in grouped[0].supported_reasoning_efforts
+        (effort.id, effort.provider_model_id, effort.fast_provider_model_id)
+        for effort in grouped[0].supported_reasoning_efforts
     ] == [
-        ("xhigh", "model-extra-high"),
-        ("high", "model-high"),
-        ("medium", "model"),
+        ("xhigh", "model-extra-high", None),
+        ("high", "model-high", "model-high-fast"),
+        ("low", "model-low-fast", "model-low-fast"),
+        ("medium", "model", None),
     ]
-    assert grouped[1].label == "Model Fast"
-    assert grouped[1].provider_model_id == "model-high-fast"
-    assert grouped[2].supported_reasoning_efforts == []
+    assert grouped[1].supported_reasoning_efforts == []
+    assert grouped[1].supports_fast is False
     assert [option.model_dump() for option in options] == before
 
 

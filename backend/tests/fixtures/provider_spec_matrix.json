@@ -23,6 +23,7 @@
     "edit_resend": false,
     "effort_env_keys": [],
     "eof_is_fatal": true,
+    "fast_env_key": null,
     "fork_seed_via_prompt": true,
     "goals": {
       "api": "none",
@@ -95,6 +96,7 @@
     "edit_resend": true,
     "effort_env_keys": [],
     "eof_is_fatal": false,
+    "fast_env_key": "CLAUDE_FAST_MODE",
     "fork_seed_via_prompt": true,
     "goals": {
       "api": "none",
@@ -109,7 +111,8 @@
     },
     "headless_safe": true,
     "hot_env_keys": [
-      "ANTHROPIC_MODEL"
+      "ANTHROPIC_MODEL",
+      "CLAUDE_FAST_MODE"
     ],
     "id": "claude",
     "images": "sdk_base64",
@@ -174,6 +177,7 @@
       "CODEX_REASONING_EFFORT"
     ],
     "eof_is_fatal": true,
+    "fast_env_key": "CODEX_FAST",
     "fork_seed_via_prompt": true,
     "goals": {
       "api": "rpc_thread",
@@ -189,7 +193,8 @@
     "headless_safe": true,
     "hot_env_keys": [
       "CODEX_MODEL",
-      "CODEX_REASONING_EFFORT"
+      "CODEX_REASONING_EFFORT",
+      "CODEX_FAST"
     ],
     "id": "codex",
     "images": "rpc_temp_file",
@@ -250,6 +255,7 @@
     "edit_resend": false,
     "effort_env_keys": [],
     "eof_is_fatal": true,
+    "fast_env_key": null,
     "fork_seed_via_prompt": true,
     "goals": {
       "api": "none",
@@ -326,6 +332,7 @@
     "edit_resend": false,
     "effort_env_keys": [],
     "eof_is_fatal": false,
+    "fast_env_key": null,
     "fork_seed_via_prompt": true,
     "goals": {
       "api": "none",
@@ -395,6 +402,7 @@
     "edit_resend": false,
     "effort_env_keys": [],
     "eof_is_fatal": false,
+    "fast_env_key": null,
     "fork_seed_via_prompt": false,
     "goals": {
       "api": "none",
@@ -464,6 +472,7 @@
       "TRAEX_REASONING_EFFORT"
     ],
     "eof_is_fatal": true,
+    "fast_env_key": null,
     "fork_seed_via_prompt": true,
     "goals": {
       "api": "rpc_thread",

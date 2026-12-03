@@ -34,6 +34,13 @@ from claude_hub.models.schemas import WorkspaceTaskStatus
     help="Override the agent provider.",
 )
 @click.option("--model", default=None, help="Override provider model ID.")
+@click.option("--effort", default=None, help="Override reasoning effort level.")
+@click.option(
+    "--fast/--no-fast",
+    "fast",
+    default=None,
+    help="Enable or disable Fast mode when supported by the selected model.",
+)
 @click.option("--env-preset", default=None, help="Override env preset by id or name.")
 @click.option("--cwd", default=None, help="Override agent working directory.")
 @click.option("--target-session-id", default=None, help="Target a specific existing session.")
@@ -54,6 +61,8 @@ def task_start(
     task_id: str,
     agent_type: Optional[str],
     model: Optional[str],
+    effort: Optional[str],
+    fast: Optional[bool],
     env_preset: Optional[str],
     cwd: Optional[str],
     target_session_id: Optional[str],
@@ -66,6 +75,8 @@ def task_start(
         payload_json,
         agent_type=agent_type,
         model=model,
+        effort=effort,
+        fast=fast,
         env_preset=env_preset,
         target_session_id=target_session_id,
         clear_context=clear_context,
@@ -149,6 +160,13 @@ def task_continue(
     help="Agent provider (todo tasks only).",
 )
 @click.option("--model", default=None, help="Provider model ID (todo tasks only).")
+@click.option("--effort", default=None, help="Reasoning effort level (todo tasks only).")
+@click.option(
+    "--fast/--no-fast",
+    "fast",
+    default=None,
+    help="Enable or disable Fast mode (todo tasks only).",
+)
 @click.option("--env-preset", default=None, help="Env preset (todo tasks only).")
 @click.option("--cwd", default=None, help="Agent working directory (todo tasks only).")
 @click.option(
@@ -220,6 +238,8 @@ def task_update(
     status: Optional[str],
     agent_type: Optional[str],
     model: Optional[str],
+    effort: Optional[str],
+    fast: Optional[bool],
     env_preset: Optional[str],
     cwd: Optional[str],
     auto_worktree: Optional[bool],
@@ -248,6 +268,8 @@ def task_update(
         status=status,
         agent_type=agent_type,
         model=model,
+        effort=effort,
+        fast=fast,
         env_preset=env_preset,
         auto_worktree=auto_worktree,
         task_mode=task_mode,

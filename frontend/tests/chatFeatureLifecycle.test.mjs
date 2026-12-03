@@ -892,6 +892,39 @@ test('hot model switch refreshes capabilities in place without restarting the li
   )
 })
 
+test('hot Fast mode toggle refreshes capabilities in place without restarting the live stream', async t => {
+  const h = await mount(t)
+  const settings = h.owner(h.keys.chatSettingsKey)
+  const tab = h.state.store.tabs[0]
+  tab.agent_type = 'codex'
+  tab.env = { CODEX_MODEL: 'gpt-5.4' }
+  h.state.store.switchEnv = async (_id, data) => {
+    tab.env = { ...data.env }
+  }
+  const startsBefore = h.state.calls.filter(([name]) => name === 'start').length
+  const refreshesBefore = h.state.calls.filter(([name]) => name === 'refreshCapabilities').length
+
+  const fastModel = {
+    id: 'gpt-5.4',
+    label: 'gpt-5.4',
+    supports_fast: true,
+    supported_reasoning_efforts: [{ id: 'high', label: 'High' }],
+  }
+  await settings.toggleMenuModelFast(fastModel)
+  await flush()
+
+  assert.equal(tab.env.CODEX_FAST, '1')
+  assert.equal(
+    h.state.calls.filter(([name]) => name === 'start').length,
+    startsBefore,
+    'toggling CODEX_FAST must keep the live stream connected',
+  )
+  assert.equal(
+    h.state.calls.filter(([name]) => name === 'refreshCapabilities').length,
+    refreshesBefore + 1,
+  )
+})
+
 test('reconciling banner stays quiet during brief catch-up unless Stop is armed', async t => {
   const h = await mount(t)
   const stream = h.state.streams[0]

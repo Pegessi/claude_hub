@@ -576,3 +576,192 @@ test('mounted SubagentSettingsDialog switches Primary/Lightweight tiers, clamps 
   ])
   assert.equal(savedPayloads[0].quota_reserve_percent, 25)
 })
+
+test('mounted UnifiedModelSelector shows Fast toggle only for supported models and emits resolved -fast ids', async t => {
+  const { focusHistory, cleanupDom } = createDomMocks()
+
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async (url) => {
+    const path = typeof url === 'string' ? url : url.toString()
+    if (path.endsWith('/api/models/catalog')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          quota_reserve_percent: 15,
+          providers: [
+            {
+              provider: 'cursor',
+              label: 'Cursor',
+              models: ['grok-4.7', 'plain-model'],
+              model_options: [
+                {
+                  id: 'grok-4.7',
+                  label: 'Grok 4.7',
+                  provider_model_id: 'grok-4.7-high',
+                  supports_fast: true,
+                  fast_provider_model_id: 'grok-4.7-high-fast',
+                  default_reasoning_effort: 'high',
+                  supported_reasoning_efforts: [
+                    { id: 'high', label: 'High', provider_model_id: 'grok-4.7-high', fast_provider_model_id: 'grok-4.7-high-fast' },
+                  ],
+                },
+                {
+                  id: 'plain-model',
+                  label: 'Plain Model',
+                  provider_model_id: 'plain-model',
+                  supports_fast: false,
+                  supported_reasoning_efforts: [],
+                },
+              ],
+              supports_effort: true,
+              effort_mode: 'model_id_suffix',
+              effort_options: ['high'],
+              supports_fast: true,
+              model_env_key: 'CURSOR_MODEL',
+              effort_env_key: null,
+              fast_env_key: null,
+              quota_state: 'within',
+            },
+          ],
+        }),
+      }
+    }
+    throw new Error(`Unexpected fetch: ${path}`)
+  }
+  t.after(() => {
+    globalThis.fetch = prevFetch
+  })
+
+  resetModelCatalogCache()
+  const selectedModel = vue.ref('grok-4.7')
+  const selectedEffort = vue.ref('high')
+  const selectedFast = vue.ref(false)
+  const emitted = []
+  const { root, find } = mountVNode(
+    t,
+    () => () => vue.h(UnifiedModelSelector, {
+      provider: 'cursor',
+      modelValue: selectedModel.value,
+      effort: selectedEffort.value,
+      fast: selectedFast.value,
+      mode: 'embedded',
+      eager: true,
+      testIdPrefix: 'fast-ums',
+      onSelect: payload => {
+        emitted.push(payload)
+        selectedModel.value = payload.model
+        selectedEffort.value = payload.effort
+        selectedFast.value = Boolean(payload.fast)
+      },
+    }),
+    focusHistory,
+    cleanupDom,
+  )
+  await new Promise(r => setTimeout(r, 15))
+  await vue.nextTick()
+
+  const fastToggle = find(n => n.props?.['data-testid'] === 'fast-ums-fast-toggle', root)
+  assert.ok(fastToggle, 'Fast toggle must render for Fast-capable Cursor model')
+  fastToggle.props.onClick(eventStub())
+  await vue.nextTick()
+  assert.equal(emitted.length, 1)
+  assert.equal(emitted[0].fast, true)
+  assert.equal(emitted[0].resolvedModel, 'grok-4.7-high-fast')
+
+  // Switch to non-Fast model -> Fast toggle disappears.
+  selectedModel.value = 'plain-model'
+  selectedEffort.value = ''
+  selectedFast.value = false
+  await vue.nextTick()
+  assert.equal(
+    find(n => n.props?.['data-testid'] === 'fast-ums-fast-toggle', root),
+    null,
+    'Fast toggle must hide for models that do not support Fast',
+  )
+})
+
+test('mounted SubagentSettingsDialog toggles Fast for supported models and saves fast=true', async t => {
+  const { focusHistory, cleanupDom } = createDomMocks()
+
+  const savedPayloads = []
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const path = typeof url === 'string' ? url : url.toString()
+    const method = (init.method || 'GET').toUpperCase()
+    if (path.endsWith('/api/subagents/settings') && method === 'GET') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          settings: {
+            preferred_candidates: [],
+            lightweight_candidates: [],
+            quota_reserve_percent: 15,
+            default_preset: 'cross_review_slim',
+          },
+          providers: [
+            {
+              provider: 'codex',
+              label: 'Codex',
+              models: ['gpt-5.4', 'gpt-5.4-mini'],
+              model_options: [
+                { id: 'gpt-5.4', label: 'gpt-5.4', supports_fast: true, supported_reasoning_efforts: [{ id: 'high', label: 'High' }] },
+                { id: 'gpt-5.4-mini', label: 'gpt-5.4-mini', supports_fast: false, supported_reasoning_efforts: [{ id: 'medium', label: 'Medium' }] },
+              ],
+              supports_effort: true,
+              effort_mode: 'env_key',
+              effort_options: ['medium', 'high'],
+              supports_fast: true,
+              model_env_key: 'CODEX_MODEL',
+              effort_env_key: 'CODEX_REASONING_EFFORT',
+              fast_env_key: 'CODEX_FAST',
+              quota_state: 'within',
+            },
+          ],
+        }),
+      }
+    }
+    if (path.endsWith('/api/subagents/settings') && method === 'PUT') {
+      const parsed = JSON.parse(init.body)
+      savedPayloads.push(parsed)
+      return { ok: true, status: 200, json: async () => ({ settings: parsed, providers: [] }) }
+    }
+    throw new Error(`Unexpected fetch: ${method} ${path}`)
+  }
+  t.after(() => {
+    globalThis.fetch = prevFetch
+  })
+
+  const { body, find, textOf } = mountVNode(
+    t,
+    () => () => vue.h(SubagentSettingsDialog),
+    focusHistory,
+    cleanupDom,
+  )
+  await new Promise(r => setTimeout(r, 15))
+  await vue.nextTick()
+
+  const modelSelect = find(n => n.props?.id === 'subagent-model', body)
+  modelSelect.props['onUpdate:modelValue']('gpt-5.4')
+  await vue.nextTick()
+
+  const fastCheckbox = find(n => n.props?.['data-testid'] === 'sa-fast-toggle', body)
+  assert.ok(fastCheckbox, 'Fast checkbox renders for gpt-5.4')
+  fastCheckbox.props['onUpdate:modelValue'](true)
+  await vue.nextTick()
+
+  const addBtn = find(n => n.tag === 'button' && textOf(n).trim() === 'Add priority', body)
+  addBtn.props.onClick(eventStub())
+  await vue.nextTick()
+
+  const form = find(n => n.tag === 'form', body)
+  await form.props.onSubmit(eventStub())
+  await new Promise(r => setTimeout(r, 15))
+  await vue.nextTick()
+
+  assert.equal(savedPayloads.length, 1)
+  assert.deepEqual(savedPayloads[0].preferred_candidates, [
+    { provider: 'codex', model: 'gpt-5.4', effort: null, fast: true },
+  ])
+})

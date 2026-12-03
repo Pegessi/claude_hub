@@ -601,7 +601,8 @@ class _SubagentTaskReviewMixin:
             settings = await asyncio.to_thread(read_cross_review_settings)
             cursor_models: list[Any] = []
             if any(
-                p.provider == "cursor" and p.effort for p in (settings.preferred_candidates or ())
+                p.provider == "cursor" and (p.effort or getattr(p, "fast", False))
+                for p in (settings.preferred_candidates or ())
             ):
                 from ..agent_stream.native import available_models_for
 
@@ -633,6 +634,7 @@ class _SubagentTaskReviewMixin:
                             agent_type=AgentType(candidate.provider),
                             model=candidate.model,
                             effort=candidate.effort,
+                            fast=True if candidate.fast else None,
                             env=dict(candidate.env or {}),
                             parent_tab_id=None,
                             caller_tab_id=None,

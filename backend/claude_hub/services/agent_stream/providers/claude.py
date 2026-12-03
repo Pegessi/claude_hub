@@ -140,6 +140,18 @@ class ClaudeSession(ProcessSession):
         self._active_turn_result_seen = True
         return True
 
+    def _selected_fast_mode(self) -> bool:
+        from .model_options import claude_model_supports_fast
+
+        effective_env = {**(self._validated_claude_launch_env or {}), **self.session.env}
+        if not self._runtime.env_flag(effective_env, "CLAUDE_FAST_MODE"):
+            return False
+        model_id = effective_env.get("ANTHROPIC_MODEL")
+        return claude_model_supports_fast(model_id, effective_env)
+
+    def current_fast(self) -> bool:
+        return self._selected_fast_mode()
+
     def _configuration_fingerprint(self, provider_env: Dict[str, str]) -> Tuple[Any, ...]:
         settings_payload = (
             json.dumps(self._validated_tab_settings_payload, sort_keys=True)
@@ -153,6 +165,7 @@ class ClaudeSession(ProcessSession):
             self._cwd,
             self._dot_system_pack,
             settings_payload,
+            self._selected_fast_mode(),
         )
 
     def _persistent_process_Reusable(self, provider_env: Optional[Dict[str, str]] = None) -> bool:
@@ -430,6 +443,11 @@ class ClaudeSession(ProcessSession):
         effective_settings_path = settings_path or self._tab_settings_path()
         if effective_settings_path is not None:
             cmd.extend(["--settings", str(effective_settings_path)])
+        if self._selected_fast_mode() and not (
+            isinstance(self._validated_tab_settings_payload, dict)
+            and self._validated_tab_settings_payload.get("fastMode") is True
+        ):
+            cmd.extend(["--settings", json.dumps({"fastMode": True}, separators=(",", ":"))])
         return cmd
 
     def available_modes(self) -> List[StreamModeOption]:

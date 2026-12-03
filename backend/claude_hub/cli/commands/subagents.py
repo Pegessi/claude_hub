@@ -349,6 +349,12 @@ def _common_turn_options(func: Any) -> Any:
 )
 @click.option("--model", default=None, help="Provider model id.")
 @click.option("--effort", default=None, help="Reasoning effort (Codex/TraeX only).")
+@click.option(
+    "--fast/--no-fast",
+    "fast",
+    default=None,
+    help="Enable or disable Fast mode when supported by the selected model.",
+)
 @click.option("--cwd", default=None, help="Working directory (default: current directory).")
 @click.option(
     "--env-preset",
@@ -383,6 +389,7 @@ def agent_run(
     provider: Optional[str],
     model: Optional[str],
     effort: Optional[str],
+    fast: Optional[bool],
     cwd: Optional[str],
     env_preset: Optional[str],
     keep: bool,
@@ -419,6 +426,8 @@ def agent_run(
         body["notify_parent"] = notification
     if provider:
         body["agent_type"] = provider
+    if fast is not None:
+        body["fast"] = fast
     if solo is not None:
         body["solo_mode"] = solo
     elif provider == "antigravity":

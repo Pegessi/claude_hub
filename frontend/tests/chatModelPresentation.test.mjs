@@ -160,3 +160,62 @@ test('projection follows caller-owned reactive env and capability changes withou
   assert.equal(presentation.value.currentModelOption, null)
   assert.deepEqual({ ...currentTab.value, env: { ...currentTab.value.env } }, before)
 })
+
+test('presentChatModel tracks unified Fast state for Codex, Claude, and Cursor paired -fast ids', () => {
+  const codexCaps = caps({
+    available_models: [
+      { id: 'gpt-5.4', label: 'gpt-5.4', supports_fast: true, supported_reasoning_efforts: [{ id: 'high', label: 'High' }] },
+      { id: 'gpt-5.4-mini', label: 'gpt-5.4-mini', supports_fast: false, supported_reasoning_efforts: [] },
+    ],
+  })
+  const codexFast = presentChatModel(tab('codex', { CODEX_MODEL: 'gpt-5.4', CODEX_FAST: '1' }), codexCaps)
+  assert.equal(codexFast.fastEnvVar, 'CODEX_FAST')
+  assert.equal(codexFast.supportsFast, true)
+  assert.equal(codexFast.currentFast, true)
+
+  const codexMini = presentChatModel(tab('codex', { CODEX_MODEL: 'gpt-5.4-mini', CODEX_FAST: '1' }), codexCaps)
+  assert.equal(codexMini.supportsFast, false)
+  assert.equal(codexMini.currentFast, false)
+
+  const cursorCaps = caps({
+    available_models: [
+      {
+        id: 'grok-4.7',
+        label: 'Grok 4.7',
+        provider_model_id: 'grok-4.7-medium',
+        default_reasoning_effort: 'medium',
+        supports_fast: true,
+        fast_provider_model_id: 'grok-4.7-medium-fast',
+        supported_reasoning_efforts: [
+          { id: 'medium', label: 'Medium', provider_model_id: 'grok-4.7-medium', fast_provider_model_id: 'grok-4.7-medium-fast' },
+          { id: 'high', label: 'High', provider_model_id: 'grok-4.7-high', fast_provider_model_id: 'grok-4.7-high-fast' },
+        ],
+      },
+    ],
+  })
+  const cursorDefaultFast = presentChatModel(tab('cursor', { CURSOR_MODEL: 'grok-4.7-medium-fast' }), cursorCaps)
+  assert.equal(cursorDefaultFast.currentModelOption?.id, 'grok-4.7')
+  assert.equal(cursorDefaultFast.currentReasoningEffort, '')
+  assert.equal(cursorDefaultFast.supportsFast, true)
+  assert.equal(cursorDefaultFast.currentFast, true)
+
+  const cursorHighFast = presentChatModel(tab('cursor', { CURSOR_MODEL: 'grok-4.7-high-fast' }), cursorCaps)
+  assert.equal(cursorHighFast.currentModelOption?.id, 'grok-4.7')
+  assert.equal(cursorHighFast.currentReasoningEffort, 'high')
+  assert.equal(cursorHighFast.supportsFast, true)
+  assert.equal(cursorHighFast.currentFast, true)
+
+  const claudeCaps = caps({
+    available_models: [
+      { id: 'claude-opus-4-8', label: 'Claude Opus 4.8', supports_fast: true, supported_reasoning_efforts: [] },
+      { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', supports_fast: false, supported_reasoning_efforts: [] },
+    ],
+  })
+  const claudeFast = presentChatModel(
+    tab('claude', { ANTHROPIC_MODEL: 'claude-opus-4-8', CLAUDE_FAST_MODE: '1' }),
+    claudeCaps,
+  )
+  assert.equal(claudeFast.fastEnvVar, 'CLAUDE_FAST_MODE')
+  assert.equal(claudeFast.supportsFast, true)
+  assert.equal(claudeFast.currentFast, true)
+})

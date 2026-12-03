@@ -773,6 +773,19 @@ class CodexProtocolSession(CodexConfiguredSession):
             and bool(self.active_thread_id)
             and thread_id != self.active_thread_id
         )
+        if (
+            record.get("method") == "thread/settings/updated"
+            and not is_child
+            and isinstance(params, dict)
+        ):
+            thread_settings = params.get("threadSettings")
+            tier = (
+                thread_settings.get("serviceTier")
+                if isinstance(thread_settings, dict)
+                else params.get("serviceTier")
+            )
+            if isinstance(tier, str) and tier:
+                self._thread_service_tier = tier
         if record.get("method") == "turn/completed" and not is_child:
             # Keep the turn guard until the tailer consumes completion.
             inflight = self._inflight_images

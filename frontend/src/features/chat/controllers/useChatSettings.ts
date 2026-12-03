@@ -46,6 +46,12 @@ export function useChatSettings(deps: Dependencies) {
 
   const reasoningEffortEnvVar = computed(() => modelPresentation.value.reasoningEffortEnvVar)
 
+  const fastEnvVar = computed(() => modelPresentation.value.fastEnvVar)
+
+  const supportsFast = computed(() => modelPresentation.value.supportsFast)
+
+  const currentFast = computed(() => modelPresentation.value.currentFast)
+
   const combinedModelLabel = computed(() => modelPresentation.value.combinedModelLabel)
 
   function isModelActive(model: StreamModelOption) {
@@ -84,12 +90,16 @@ export function useChatSettings(deps: Dependencies) {
 
   function chooseMenuModel(model: StreamModelOption) {
     selectedMenuModelId.value = model.id
-    if (model.supported_reasoning_efforts.length === 0) {
+    if (model.supported_reasoning_efforts.length === 0 && !model.supports_fast) {
       void selectModelAndEffort(model, '')
     }
   }
 
-  async function selectModelAndEffort(model: StreamModelOption, effort: string) {
+  async function selectModelAndEffort(
+    model: StreamModelOption,
+    effort: string,
+    fastOverride?: boolean,
+  ) {
     if (deps.modeInteractionLocked.value || isUpdatingModel.value || isUpdatingReasoningEffort.value) return
     closeModelMenu(true)
     const key = modelEnvVar.value
@@ -109,14 +119,37 @@ export function useChatSettings(deps: Dependencies) {
     isUpdatingReasoningEffort.value = true
     try {
       const env = { ...(tab.env ?? {}) }
+      const targetFast = Boolean(model.supports_fast) && (
+        fastOverride !== undefined ? fastOverride : currentFast.value
+      )
       const selectedEffort = model.supported_reasoning_efforts.find(option => option.id === effort)
-      const providerModelId = selectedEffort?.provider_model_id ?? model.provider_model_id ?? model.id
+      let providerModelId = selectedEffort?.provider_model_id ?? model.provider_model_id ?? model.id
+      if (tab.agent_type === 'cursor' && targetFast) {
+        if (selectedEffort) {
+          providerModelId =
+            selectedEffort.fast_provider_model_id ??
+            selectedEffort.provider_model_id ??
+            model.fast_provider_model_id ??
+            model.provider_model_id ??
+            model.id
+        } else {
+          providerModelId =
+            model.fast_provider_model_id ??
+            model.provider_model_id ??
+            model.id
+        }
+      }
       if (providerModelId) env[key] = providerModelId
       else delete env[key]
       const effortKey = reasoningEffortEnvVar.value
       if (effortKey) {
         if (effort) env[effortKey] = effort
         else delete env[effortKey]
+      }
+      const fastKey = fastEnvVar.value
+      if (fastKey) {
+        if (targetFast) env[fastKey] = '1'
+        else delete env[fastKey]
       }
       if (tab.agent_type === 'traex') delete env[LEGACY_TRAEX_REASONING_EFFORT_ENV]
       // Errors surface via the store's notifyError toast; swallow so the
@@ -153,6 +186,15 @@ export function useChatSettings(deps: Dependencies) {
     }
     const custom: StreamModelOption = { id: model, label: model, supported_reasoning_efforts: [] }
     await selectModelAndEffort(custom, '')
+  }
+
+  async function toggleMenuModelFast(model?: StreamModelOption | null) {
+    const target = model ?? selectedMenuModel.value ?? currentModelOption.value
+    if (!target || !target.supports_fast) return
+    const active = isModelActive(target)
+    const nextFast = active ? !currentFast.value : true
+    const nextEffort = active ? modelPresentation.value.currentReasoningEffort : ''
+    await selectModelAndEffort(target, nextEffort, nextFast)
   }
 
   function closeModelMenu(focusTrigger: boolean) {
@@ -303,6 +345,9 @@ export function useChatSettings(deps: Dependencies) {
     modelOptions,
     currentModelOption,
     reasoningEffortEnvVar,
+    fastEnvVar,
+    supportsFast,
+    currentFast,
     combinedModelLabel,
     isModelActive,
     isModelEffortActive,
@@ -317,6 +362,7 @@ export function useChatSettings(deps: Dependencies) {
     selectedMenuModel,
     chooseMenuModel,
     selectModelAndEffort,
+    toggleMenuModelFast,
     selectModel,
     closeModelMenu,
     toggleModelMenu,

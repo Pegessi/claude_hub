@@ -228,8 +228,8 @@ def test_subagent_env_key_maps_equivalence() -> None:
 
 def test_dot_hot_env_keys_equivalence() -> None:
     assert tabs_api._DOT_MODEL_HOT_ENV_KEYS == {
-        "claude": frozenset({"ANTHROPIC_MODEL"}),
-        "codex": frozenset({"CODEX_MODEL", "CODEX_REASONING_EFFORT"}),
+        "claude": frozenset({"ANTHROPIC_MODEL", "CLAUDE_FAST_MODE"}),
+        "codex": frozenset({"CODEX_MODEL", "CODEX_REASONING_EFFORT", "CODEX_FAST"}),
         "cursor": frozenset({"CURSOR_MODEL"}),
         "antigravity": frozenset({"ANTIGRAVITY_MODEL"}),
         "traex": frozenset({"CODEX_MODEL", "CODEX_REASONING_EFFORT", "TRAEX_REASONING_EFFORT"}),
@@ -237,7 +237,9 @@ def test_dot_hot_env_keys_equivalence() -> None:
     }
     # Derived straight from the registry, including the traex legacy key order.
     for provider, spec in all_specs().items():
-        expected = frozenset(key for key in ((spec.model_env_key,) + spec.effort_env_keys) if key)
+        expected = frozenset(
+            key for key in ((spec.model_env_key, spec.fast_env_key) + spec.effort_env_keys) if key
+        )
         if expected:
             assert tabs_api._DOT_MODEL_HOT_ENV_KEYS[provider.value] == expected
         else:

@@ -108,6 +108,7 @@
           :provider="draftAgentType"
           :model-value="dotModelSelection.baseModelId"
           :effort="dotModelSelection.effort"
+          :fast="dotModelSelection.fast"
           label="Model & reasoning effort"
           mode="embedded"
           compact
@@ -417,12 +418,13 @@ const dotModelSelection = computed(() =>
   readModelSelectionFromEnv(dotProviderEntry.value, draftEnv.value),
 )
 
-function selectDotModel(payload: { model: string; effort: string; resolvedModel: string }) {
+function selectDotModel(payload: { model: string; effort: string; fast?: boolean; resolvedModel: string }) {
   if (!draftAgentType.value || !isCatalogProvider(draftAgentType.value)) return
   const updates = materializeProviderEnvUpdates(
     dotProviderEntry.value,
     payload.model,
     payload.effort,
+    payload.fast,
   )
   const nextEnv: Record<string, string> = { ...draftEnv.value }
   for (const [key, value] of Object.entries(updates)) {

@@ -257,6 +257,7 @@ export interface WorkspaceTask {
   agent_type: AgentType
   model?: string | null
   effort?: string | null
+  fast?: boolean | null
   env_preset?: string | null
   session_kind: SessionKind
   task_mode: WorkspaceTaskMode
@@ -331,6 +332,7 @@ export interface WorkspaceTaskCreate {
   autonomy_policy?: AutonomyPolicy | null
   model?: string | null
   effort?: string | null
+  fast?: boolean | null
   env_preset?: string | null
   session_id?: string | null
   clear_context?: boolean | null
@@ -355,6 +357,7 @@ export interface WorkspaceTaskUpdate {
   agent_type?: AgentType
   model?: string | null
   effort?: string | null
+  fast?: boolean | null
   env_preset?: string | null
 }
 
@@ -365,6 +368,7 @@ export interface StartTaskRequest {
   related_task_id?: string | null
   model?: string | null
   effort?: string | null
+  fast?: boolean | null
   env_preset?: string | null
 }
 

@@ -134,6 +134,7 @@
         :provider="agentType"
         :model-value="currentModelSelection.baseModelId"
         :effort="currentModelSelection.effort"
+        :fast="currentModelSelection.fast"
         :label="`${currentProviderEntry.label} Model`"
         :disabled="disabled"
         mode="embedded"
@@ -226,13 +227,14 @@ const currentModelSelection = computed(() =>
   readModelSelectionFromEnv(currentProviderEntry.value, parseLaunchEnv(props.envText) || {}),
 )
 
-function onUnifiedModelSelect(payload: { model: string; effort: string; resolvedModel: string }) {
+function onUnifiedModelSelect(payload: { model: string; effort: string; fast?: boolean; resolvedModel: string }) {
   if (!isCatalogProvider(props.agentType)) return
   const nextText = applyModelSelectionToEnvText(
     currentProviderEntry.value,
     props.envText,
     payload.model,
     payload.effort,
+    payload.fast,
   )
   emit('update:envText', nextText)
 }

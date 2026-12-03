@@ -84,6 +84,7 @@ export function useTaskCreateFlow() {
     agent_type: 'codex' as AgentType,
     model: '',
     effort: '',
+    fast: false,
     resolved_model: '',
     env_preset: '',
     title: '',
@@ -124,6 +125,7 @@ export function useTaskCreateFlow() {
   watch(() => taskForm.agent_type, () => {
     taskForm.model = ''
     taskForm.effort = ''
+    taskForm.fast = false
     taskForm.resolved_model = ''
   }, { flush: 'sync' })
 
@@ -313,6 +315,7 @@ export function useTaskCreateFlow() {
         const effectiveEffort = explicitRouting
           ? (taskForm.effort.trim() || null)
           : null
+        const effectiveFast = explicitRouting ? Boolean(taskForm.fast) : false
         const effectiveEnvPreset = taskForm.env_preset.trim() || null
         const payload: WorkspaceTaskCreate = {
           ...(hasTaskContract
@@ -332,6 +335,7 @@ export function useTaskCreateFlow() {
           ...(explicitRouting ? { agent_type: taskForm.agent_type } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(effectiveEffort ? { effort: effectiveEffort } : {}),
+          ...(effectiveFast ? { fast: true } : {}),
           ...(effectiveEnvPreset ? { env_preset: effectiveEnvPreset } : {}),
           task_mode: taskForm.task_mode,
           execution_complexity: taskForm.execution_complexity,
@@ -449,6 +453,7 @@ export function useTaskCreateFlow() {
     taskForm.agent_type = 'codex'
     taskForm.model = ''
     taskForm.effort = ''
+    taskForm.fast = false
     taskForm.resolved_model = ''
     taskForm.env_preset = ''
     taskForm.title = ''

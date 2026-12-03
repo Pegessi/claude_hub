@@ -256,6 +256,7 @@
                 :provider="form.agent_type"
                 :model-value="form.model"
                 :effort="form.effort"
+                :fast="form.fast"
                 label="Model & Effort (optional)"
                 mode="embedded"
                 compact
@@ -495,9 +496,10 @@ const {
   toggleReporterKey, copyReporterCredential, persistReporterCredential, submit,
 } = props.flow
 
-function onTaskModelSelect(payload: { model: string; effort: string; resolvedModel: string }) {
+function onTaskModelSelect(payload: { model: string; effort: string; fast?: boolean; resolvedModel: string }) {
   form.model = payload.model
   form.effort = payload.effort
+  form.fast = Boolean(payload.fast)
   form.resolved_model = payload.resolvedModel
   onFormMutation()
 }
