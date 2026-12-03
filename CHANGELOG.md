@@ -7,6 +7,11 @@
 
 ## Released
 
+### fix(frontend): teleport nested Manage Environment Presets and Switch Environment modals to body
+
+- Mount `EnvPresetManager.vue` inside `<Teleport to="body">` (`z-index: 1200`, `min-width: min(640px, 100%)`, immediate `visible` draft hydration, and capture-phase `Escape` ownership) so opening **Manage Environment Presets** from **Create New Session** (`SessionCreator.vue`) or **Resident Agent** (`ResidentAgentDialog.vue`) escapes the parent `.modal` / `.workspace-modal` `520px` transform-animated containing block without left/right `60px` clipping, and pressing `Escape` or clicking the backdrop closes only the top-most child modal.
+- Wrap the **Switch Environment** modal (`.tam-overlay`) in `TabActionsMenu.vue` in `<Teleport to="body">` (matching `.tam-panel` and `.tam-delete-overlay`), raise `TaskEditDialog.vue` (`.task-edit-modal-overlay`, `z-index: 1050`) above teleported `TaskDetailDialog.vue` (`z-index: 1000`), and import `shared-dialogs.css` before component overrides in `ArtifactPreviewDialogs.vue` so `960px` Markdown preview width and `1400`/`1450` overlay stacking take effect.
+
 ### fix(feishu): tighten realtime triage intent filtering and suppress non-actionable topic replies
 
 - Tighten Beat 1 realtime triage intent guidance (`triage_prompt` in `feishu_realtime_agent.py`) to default to `skip` unless a message explicitly asks the owner a concrete question, requests the owner's review/confirmation/decision, or reports a concrete fault/error/task needing troubleshooting—silently skipping rhetorical reactions (such as `'两个agent互改mr？'`), group-thread bystander chatter and context-free follow-ups in `topic_reply`, FYI review/progress notices (such as `'给你的mr提了一堆意见'`), bare links, and `cc`-only mentions so they neither push cards nor trigger `'Investigation could not be completed'` fallback cards.

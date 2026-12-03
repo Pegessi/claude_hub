@@ -42,7 +42,7 @@
   border: 1px solid var(--ch-color-border);
   border-radius: var(--ch-radius-lg);
   padding: 24px;
-  min-width: 400px;
+  min-width: min(400px, 100%);
   width: min(520px, 100%);
   max-width: 100%;
   max-height: calc(100dvh - 32px);
@@ -58,7 +58,7 @@
 }
 
 .file-browser-modal {
-  min-width: 500px;
+  min-width: min(500px, 100%);
   width: 80%;
   max-width: 600px;
   height: min(600px, calc(var(--visual-viewport-height, 100dvh) - 32px));

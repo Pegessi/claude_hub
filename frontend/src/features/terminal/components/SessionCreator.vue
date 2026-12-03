@@ -580,7 +580,11 @@ function removeCwdChoice(path: string) {
 }
 function handleCwdKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
-    cwdDropdownOpen.value = false
+    if (cwdDropdownOpen.value) {
+      event.preventDefault()
+      event.stopPropagation()
+      cwdDropdownOpen.value = false
+    }
     return
   }
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -884,8 +888,37 @@ function handleDocumentPointerDown(event: PointerEvent) {
     cwdDropdownOpen.value = false
   }
 }
+function handleModalKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || event.defaultPrevented) return
+  if (showFileBrowser.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    showFileBrowser.value = false
+    return
+  }
+  if (cwdDropdownOpen.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    cwdDropdownOpen.value = false
+    return
+  }
+  if (showModal.value) {
+    event.preventDefault()
+    event.stopPropagation()
+    closeCreateModal()
+  }
+}
+watch([showModal, showFileBrowser], ([modalOpen, browserOpen]) => {
+  window.removeEventListener('keydown', handleModalKeydown)
+  if (modalOpen || browserOpen) {
+    window.addEventListener('keydown', handleModalKeydown)
+  }
+})
 onMounted(() => document.addEventListener('pointerdown', handleDocumentPointerDown))
-onUnmounted(() => document.removeEventListener('pointerdown', handleDocumentPointerDown))
+onUnmounted(() => {
+  document.removeEventListener('pointerdown', handleDocumentPointerDown)
+  window.removeEventListener('keydown', handleModalKeydown)
+})
 defineExpose({ openCreateModal })
 </script>
 <style scoped src="@/features/terminal/styles/session-creator.css"></style>

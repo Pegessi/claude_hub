@@ -1,137 +1,148 @@
 <template>
-  <div
-    v-if="visible"
-    class="modal-overlay"
-    @click.self="handleClose"
-  >
-    <div class="modal env-manage-modal">
-      <div class="env-manage-header">
-        <h3>Manage Environment Presets</h3>
-        <button
-          type="button"
-          class="ch-btn ch-btn--sm"
-          @click="handleClose"
-        >
-          Close
-        </button>
-      </div>
-      <div class="env-manage-body">
-        <div class="env-manage-sidebar">
-          <div class="env-manage-sidebar-header">
-            <span>Presets</span>
-            <button
-              type="button"
-              class="ch-btn ch-btn--sm env-new-btn"
-              title="Create new preset"
-              @click="handleNew"
-            >
-              + New
-            </button>
-          </div>
-          <div class="env-preset-list">
-            <div
-              v-for="preset in envPresets"
-              :key="preset.id"
-              :class="['env-preset-item', { active: selectedId === preset.id }]"
-              @click="handleSelect(preset.id)"
-            >
-              <span class="env-preset-item-name">{{ preset.name }}</span>
-              <span
-                v-if="isBuiltIn(preset.id)"
-                class="env-preset-item-badge"
-                title="Built-in preset"
-              >
-                built-in
-              </span>
-            </div>
-          </div>
-        </div>
-        <div class="env-manage-editor">
-          <div v-if="selectedPreset || isNewPreset">
-            <div class="form-group">
-              <label for="env-preset-name-input">
-                Name
-                <span
-                  v-if="isNewPreset"
-                  class="form-hint-inline"
-                >
-                  (new preset)
-                </span>
-              </label>
-              <input
-                id="env-preset-name-input"
-                v-model="draftName"
-                type="text"
-                :disabled="!canEditSelected"
-                placeholder="Preset name"
-              >
-            </div>
-            <div class="form-group env-textarea-group">
-              <label for="env-preset-text-input">
-                Environment Variables
-                <span class="form-hint-inline">
-                  One per line, KEY=value format. Values are not printed in logs.
-                </span>
-              </label>
-              <textarea
-                id="env-preset-text-input"
-                v-model="draftText"
-                class="env-textarea env-textarea-large"
-                :disabled="!canEditSelected"
-                spellcheck="false"
-                placeholder="HTTP_PROXY=http://127.0.0.1:7890&#10;HTTPS_PROXY=http://127.0.0.1:7890&#10;NO_PROXY=localhost,127.0.0.1,::1"
-              />
-              <p
-                v-if="selectedPreset && !canEditSelected"
-                class="form-hint"
-              >
-                {{ selectedPreset.id === 'none'
-                  ? 'The "No custom env" preset cannot be edited.'
-                  : 'Built-in presets cannot be edited. Create a new preset or duplicate this one to customize.' }}
-              </p>
-            </div>
-          </div>
-          <div
-            v-else
-            class="env-empty-state"
-          >
-            <p>Select a preset or create a new one.</p>
-          </div>
-        </div>
-      </div>
-      <div class="env-manage-footer">
-        <button
-          type="button"
-          class="ch-btn ch-btn--danger"
-          :disabled="!canDeleteSelected"
-          @click="handleDelete"
-        >
-          Delete
-        </button>
-        <div class="env-manage-footer-right">
+  <Teleport to="body">
+    <div
+      v-if="visible"
+      class="modal-overlay env-manage-overlay"
+      data-drawer-swipe-ignore
+      @click.self.stop="handleClose"
+      @keydown.esc.stop.prevent="handleClose"
+    >
+      <div
+        ref="modalRef"
+        class="modal env-manage-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Manage Environment Presets"
+        tabindex="-1"
+      >
+        <div class="env-manage-header">
+          <h3>Manage Environment Presets</h3>
           <button
             type="button"
-            class="ch-btn"
+            class="ch-btn ch-btn--sm"
             @click="handleClose"
           >
-            Cancel
+            Close
           </button>
+        </div>
+        <div class="env-manage-body">
+          <div class="env-manage-sidebar">
+            <div class="env-manage-sidebar-header">
+              <span>Presets</span>
+              <button
+                type="button"
+                class="ch-btn ch-btn--sm env-new-btn"
+                title="Create new preset"
+                @click="handleNew"
+              >
+                + New
+              </button>
+            </div>
+            <div class="env-preset-list">
+              <div
+                v-for="preset in envPresets"
+                :key="preset.id"
+                :class="['env-preset-item', { active: selectedId === preset.id }]"
+                @click="handleSelect(preset.id)"
+              >
+                <span class="env-preset-item-name">{{ preset.name }}</span>
+                <span
+                  v-if="isBuiltIn(preset.id)"
+                  class="env-preset-item-badge"
+                  title="Built-in preset"
+                >
+                  built-in
+                </span>
+              </div>
+            </div>
+          </div>
+          <div class="env-manage-editor">
+            <div v-if="selectedPreset || isNewPreset">
+              <div class="form-group">
+                <label for="env-preset-name-input">
+                  Name
+                  <span
+                    v-if="isNewPreset"
+                    class="form-hint-inline"
+                  >
+                    (new preset)
+                  </span>
+                </label>
+                <input
+                  id="env-preset-name-input"
+                  v-model="draftName"
+                  type="text"
+                  :disabled="!canEditSelected"
+                  placeholder="Preset name"
+                >
+              </div>
+              <div class="form-group env-textarea-group">
+                <label for="env-preset-text-input">
+                  Environment Variables
+                  <span class="form-hint-inline">
+                    One per line, KEY=value format. Values are not printed in logs.
+                  </span>
+                </label>
+                <textarea
+                  id="env-preset-text-input"
+                  v-model="draftText"
+                  class="env-textarea env-textarea-large"
+                  :disabled="!canEditSelected"
+                  spellcheck="false"
+                  placeholder="HTTP_PROXY=http://127.0.0.1:7890&#10;HTTPS_PROXY=http://127.0.0.1:7890&#10;NO_PROXY=localhost,127.0.0.1,::1"
+                />
+                <p
+                  v-if="selectedPreset && !canEditSelected"
+                  class="form-hint"
+                >
+                  {{ selectedPreset.id === 'none'
+                    ? 'The "No custom env" preset cannot be edited.'
+                    : 'Built-in presets cannot be edited. Create a new preset or duplicate this one to customize.' }}
+                </p>
+              </div>
+            </div>
+            <div
+              v-else
+              class="env-empty-state"
+            >
+              <p>Select a preset or create a new one.</p>
+            </div>
+          </div>
+        </div>
+        <div class="env-manage-footer">
           <button
             type="button"
-            class="ch-btn ch-btn--primary"
-            :disabled="!canSaveSelected"
-            @click="handleSave"
+            class="ch-btn ch-btn--danger"
+            :disabled="!canDeleteSelected"
+            @click="handleDelete"
           >
-            Save
+            Delete
           </button>
+          <div class="env-manage-footer-right">
+            <button
+              type="button"
+              class="ch-btn"
+              @click="handleClose"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="ch-btn ch-btn--primary"
+              :disabled="!canSaveSelected"
+              @click="handleSave"
+            >
+              Save
+            </button>
+          </div>
         </div>
       </div>
     </div>
-  </div>
+  </Teleport>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { BUILT_IN_PRESET_IDS, useLaunchEnvPresets } from '@/composables/useLaunchEnvPresets'
 import type { LaunchEnvPreset } from '@/composables/useLaunchEnvPresets'
 
@@ -148,6 +159,7 @@ const emit = defineEmits<{
 
 const { envPresets, savePreset, deletePreset } = useLaunchEnvPresets()
 
+const modalRef = ref<HTMLDivElement | null>(null)
 const selectedId = ref(props.modelValue)
 const draftName = ref('')
 const draftText = ref('')
@@ -237,6 +249,14 @@ function handleClose() {
   emit('close')
 }
 
+function handleWindowKeydown(event: KeyboardEvent) {
+  if (!props.visible || event.key !== 'Escape' || event.defaultPrevented) return
+  event.preventDefault()
+  event.stopPropagation()
+  event.stopImmediatePropagation()
+  handleClose()
+}
+
 // Sync with external model value
 watch(
   () => props.modelValue,
@@ -247,10 +267,16 @@ watch(
   }
 )
 
-// When the modal opens, load the current selection into draft
+// When the modal opens, load the current selection into draft, move focus
+// into the dialog surface, and own Escape in the capture phase so parent
+// dialogs (Create New Session, Resident Agent, Switch Environment, DotPanel)
+// stay open when the user dismisses the nested preset manager.
 watch(
   () => props.visible,
   (newVisible) => {
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', handleWindowKeydown, true)
+    }
     if (newVisible) {
       selectedId.value = props.modelValue
       const preset = envPresets.value.find(p => p.id === props.modelValue)
@@ -264,9 +290,22 @@ watch(
           loadPresetIntoDraft(nonePreset)
         }
       }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', handleWindowKeydown, true)
+      }
+      void nextTick(() => {
+        modalRef.value?.focus()
+      })
     }
-  }
+  },
+  { immediate: true }
 )
+
+onUnmounted(() => {
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', handleWindowKeydown, true)
+  }
+})
 </script>
 
 <style scoped>
@@ -284,7 +323,7 @@ watch(
   padding: 16px;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
-  z-index: 1100;
+  z-index: 1200;
 }
 
 .modal {
@@ -292,13 +331,17 @@ watch(
   border: 1px solid var(--ch-color-border);
   border-radius: var(--ch-radius-lg);
   padding: 20px;
-  min-width: 640px;
+  min-width: min(640px, 100%);
   width: min(800px, 100%);
   max-width: 100%;
-  max-height: calc(100dvh - 32px);
+  max-height: calc(var(--visual-viewport-height, 100dvh) - 32px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.modal:focus {
+  outline: none;
 }
 
 .env-manage-header {

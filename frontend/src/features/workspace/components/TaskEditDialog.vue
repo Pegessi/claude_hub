@@ -1,7 +1,7 @@
 <template>
   <div
     v-if="showEditTaskModal"
-    class="workspace-modal-overlay"
+    class="workspace-modal-overlay task-edit-modal-overlay"
     @click.self="closeEditTaskModal"
   >
     <div
@@ -135,5 +135,11 @@ watch(showEditTaskModal, open => {
 <style scoped src="../styles/shared-form-fields.css"></style>
 
 <style scoped src="../styles/shared-modal-sections.css"></style>
+
+<style scoped>
+.task-edit-modal-overlay {
+  z-index: 1050;
+}
+</style>
 
 <style scoped src="../styles/shared-compact-layout.css"></style>

@@ -196,132 +196,135 @@
     </div>
   </Teleport>
 
-  <!-- Switch Env Modal. dragstart is stopped so dragging from modal chrome
-       cannot initiate the underlying tab's drag (the trigger may live inside
-       a draggable .tab). -->
-  <div
-    v-if="showSwitchEnv"
-    class="tam-overlay"
-    @click.self="closeSwitchEnvModal"
-    @dragstart.stop
-  >
-    <div class="tam-modal tam-switch-env-modal">
-      <div class="tam-switch-env-header">
-        <div
-          class="tam-switch-env-icon"
-          aria-hidden="true"
-        >
-          ⚙
-        </div>
-        <div class="tam-switch-env-title-block">
-          <h3>Switch Environment</h3>
-          <p class="tam-switch-env-subtitle">
-            {{ tab.name }}
-          </p>
-        </div>
-      </div>
-      <p class="tam-switch-env-callout">
-        <span
-          class="tam-switch-env-callout-icon"
-          aria-hidden="true"
-        >↻</span>
-        <span>
-          The chat provider will restart and automatically resume this conversation.
-          In-flight generation will be interrupted.
-        </span>
-      </p>
-      <form @submit.prevent="handleSwitchEnv">
-        <div class="tam-form-group tam-env-editor">
-          <label>Environment Preset</label>
-          <div class="tam-env-preset-row">
-            <select
-              v-model="switchEnvForm.env_preset"
-              class="tam-select-input"
-              @change="applySwitchEnvPreset(switchEnvForm.env_preset)"
-            >
-              <option
-                v-for="preset in envPresets"
-                :key="preset.id"
-                :value="preset.id"
-              >
-                {{ preset.name }}
-              </option>
-              <option value="custom">
-                Custom (current values)
-              </option>
-            </select>
-            <button
-              type="button"
-              class="ch-btn ch-btn--sm tam-env-manage-button"
-              @click="openSwitchEnvPresetManager"
-            >
-              Manage
-            </button>
+  <!-- Switch Env Modal. Teleported to body so it escapes .app-mode-bar and
+       the transformed mobile ChatSidebar drawer. dragstart is stopped so
+       dragging from modal chrome cannot initiate the underlying tab's drag. -->
+  <Teleport to="body">
+    <div
+      v-if="showSwitchEnv"
+      class="tam-overlay"
+      @click.self="closeSwitchEnvModal"
+      @keydown.esc.stop.prevent="closeSwitchEnvModal"
+      @dragstart.stop
+    >
+      <div class="tam-modal tam-switch-env-modal">
+        <div class="tam-switch-env-header">
+          <div
+            class="tam-switch-env-icon"
+            aria-hidden="true"
+          >
+            ⚙
+          </div>
+          <div class="tam-switch-env-title-block">
+            <h3>Switch Environment</h3>
+            <p class="tam-switch-env-subtitle">
+              {{ tab.name }}
+            </p>
           </div>
         </div>
-        <div class="tam-form-group">
-          <label for="tam-switch-env-text">
-            Environment Variables
-            <span class="tam-field-hint-inline">(KEY=VALUE, one per line)</span>
-          </label>
-          <textarea
-            id="tam-switch-env-text"
-            v-model="switchEnvForm.env_text"
-            class="tam-select-input tam-env-textarea"
-            rows="6"
-            placeholder="ANTHROPIC_MODEL=claude-sonnet-4-5&#10;ANTHROPIC_BASE_URL=https://..."
-          />
-          <p class="tam-form-hint">
-            These fully replace the tab's current environment. Include
-            <code>ANTHROPIC_MODEL</code> to switch models.
-          </p>
-        </div>
-        <div class="tam-form-group">
-          <label class="tam-checkbox-label">
-            <div class="tam-checkbox-row">
-              <input
-                v-model="switchEnvForm.solo_mode"
-                type="checkbox"
-                class="tam-checkbox-input"
+        <p class="tam-switch-env-callout">
+          <span
+            class="tam-switch-env-callout-icon"
+            aria-hidden="true"
+          >↻</span>
+          <span>
+            The chat provider will restart and automatically resume this conversation.
+            In-flight generation will be interrupted.
+          </span>
+        </p>
+        <form @submit.prevent="handleSwitchEnv">
+          <div class="tam-form-group tam-env-editor">
+            <label>Environment Preset</label>
+            <div class="tam-env-preset-row">
+              <select
+                v-model="switchEnvForm.env_preset"
+                class="tam-select-input"
+                @change="applySwitchEnvPreset(switchEnvForm.env_preset)"
               >
-              <span class="tam-checkbox-text">Solo Mode</span>
+                <option
+                  v-for="preset in envPresets"
+                  :key="preset.id"
+                  :value="preset.id"
+                >
+                  {{ preset.name }}
+                </option>
+                <option value="custom">
+                  Custom (current values)
+                </option>
+              </select>
+              <button
+                type="button"
+                class="ch-btn ch-btn--sm tam-env-manage-button"
+                @click="openSwitchEnvPresetManager"
+              >
+                Manage
+              </button>
             </div>
-            <span
-              v-if="tab.agent_type === 'codex' || tab.agent_type === 'traex'"
-              class="tam-checkbox-desc"
+          </div>
+          <div class="tam-form-group">
+            <label for="tam-switch-env-text">
+              Environment Variables
+              <span class="tam-field-hint-inline">(KEY=VALUE, one per line)</span>
+            </label>
+            <textarea
+              id="tam-switch-env-text"
+              v-model="switchEnvForm.env_text"
+              class="tam-select-input tam-env-textarea"
+              rows="6"
+              placeholder="ANTHROPIC_MODEL=claude-sonnet-4-5&#10;ANTHROPIC_BASE_URL=https://..."
+            />
+            <p class="tam-form-hint">
+              These fully replace the tab's current environment. Include
+              <code>ANTHROPIC_MODEL</code> to switch models.
+            </p>
+          </div>
+          <div class="tam-form-group">
+            <label class="tam-checkbox-label">
+              <div class="tam-checkbox-row">
+                <input
+                  v-model="switchEnvForm.solo_mode"
+                  type="checkbox"
+                  class="tam-checkbox-input"
+                >
+                <span class="tam-checkbox-text">Solo Mode</span>
+              </div>
+              <span
+                v-if="tab.agent_type === 'codex' || tab.agent_type === 'traex'"
+                class="tam-checkbox-desc"
+              >
+                Relaunch with <code>--ask-for-approval never</code> and
+                <code>--sandbox danger-full-access</code>.
+              </span>
+              <span
+                v-else
+                class="tam-checkbox-desc"
+              >
+                Relaunch with <code>IS_SANDBOX=1</code> and
+                <code>--dangerously-skip-permissions</code>.
+              </span>
+            </label>
+          </div>
+          <div class="tam-modal-actions">
+            <button
+              type="button"
+              class="ch-btn"
+              @click="closeSwitchEnvModal"
             >
-              Relaunch with <code>--ask-for-approval never</code> and
-              <code>--sandbox danger-full-access</code>.
-            </span>
-            <span
-              v-else
-              class="tam-checkbox-desc"
+              Cancel
+            </button>
+            <LoadingButton
+              type="submit"
+              class="ch-btn ch-btn--primary tam-switch-env-submit"
+              :loading="isPending(actionKey('switch-env'))"
+              loading-label="Restarting…"
             >
-              Relaunch with <code>IS_SANDBOX=1</code> and
-              <code>--dangerously-skip-permissions</code>.
-            </span>
-          </label>
-        </div>
-        <div class="tam-modal-actions">
-          <button
-            type="button"
-            class="ch-btn"
-            @click="closeSwitchEnvModal"
-          >
-            Cancel
-          </button>
-          <LoadingButton
-            type="submit"
-            class="ch-btn ch-btn--primary tam-switch-env-submit"
-            :loading="isPending(actionKey('switch-env'))"
-            loading-label="Restarting…"
-          >
-            Restart Provider
-          </LoadingButton>
-        </div>
-      </form>
+              Restart Provider
+            </LoadingButton>
+          </div>
+        </form>
+      </div>
     </div>
-  </div>
+  </Teleport>
 
   <!-- Mounted lazily: there is one menu per session row, and the manager sets
        up its own watchers/state, so it should exist only while actually open.

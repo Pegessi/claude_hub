@@ -105,6 +105,8 @@ const {
 
 <style scoped src="../styles/shared-artifact-previews.css"></style>
 
+<style scoped src="../styles/shared-dialogs.css"></style>
+
 <style scoped>
 .markdown-preview-modal-overlay {
   z-index: 1400;
@@ -146,7 +148,7 @@ const {
 }
 
 .image-lightbox-overlay {
-  z-index: 1400;
+  z-index: 1450;
 }
 
 .image-lightbox-img {
@@ -167,7 +169,5 @@ const {
   right: 16px;
 }
 </style>
-
-<style scoped src="../styles/shared-dialogs.css"></style>
 
 <style scoped src="../styles/shared-compact-layout.css"></style>
