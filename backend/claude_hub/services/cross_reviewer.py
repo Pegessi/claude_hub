@@ -492,13 +492,9 @@ async def read_cached_quota_map() -> dict[str, ProviderQuota]:
     ):
         return {}
     try:
-        from claude_hub.services.provider_quota import read_provider_quota
+        from claude_hub.services.provider_quota import read_provider_quota_best_effort
 
-        response = await asyncio.wait_for(
-            read_provider_quota(refresh=False),
-            timeout=_QUOTA_READ_TIMEOUT_SECONDS,
-        )
-        return {item.provider: item for item in response.providers}
+        return await read_provider_quota_best_effort(_QUOTA_READ_TIMEOUT_SECONDS)
     except Exception:
         logger.debug("Quota snapshot unavailable during cross-reviewer selection", exc_info=True)
         return {}

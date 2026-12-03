@@ -7,6 +7,31 @@
 
 ## Released
 
+### fix(goals,ui): decouple cross-review settings from live probes and open CrossReviewDialog instantaneously via SWR cache
+
+- Decouple `GET`/`PUT`/`PATCH /api/goals/cross-review-settings` and
+  `/api/subagents/settings` (`backend/claude_hub/api/goal_runs.py`) from
+  blocking live provider catalog and quota probes: settings endpoints now read
+  persisted defaults plus in-memory cached provider metadata/quotas immediately
+  (`~2–9 ms` instead of `~4.8 s`) while detached background refreshes warm the
+  caches without cancelling slow CLI probes (`agent --list-models`,
+  `agyx models`, `agyx -p /usage`) on short request timeouts.
+- Add non-blocking cache snapshots and shielded background refreshes in
+  `provider_quota.py` (`snapshot_cached_provider_quota`,
+  `read_provider_quota_best_effort`) and `agent_stream/native.py`
+  (`cached_model_catalog_for`, `schedule_model_catalog_refresh`,
+  `cancel_model_catalog_refresh_tasks`), trigger non-blocking startup prewarm
+  in `main.py` lifespan, and prevent a slow Antigravity quota query from
+  discarding fast Codex/MASO readings in `read_cached_quota_map`.
+- Converge frontend `SubagentPrioritySettings` state into
+  `frontend/src/composables/useSubagentSettings.ts` (shared cache, request
+  coalescing, write-revision stale-GET guard, `claude-hub:subagent-settings-updated`
+  synchronization, and idle prewarm scheduled from `App.vue`). Update
+  `CrossReviewDialog.vue` to reuse cached defaults immediately on open without
+  resetting `settingsLoaded` or flashing `Loading defaults…`, while silently
+  revalidating in the background and preserving fail-closed error blocking on
+  explicit HTTP/payload failures.
+
 ### fix(frontend): teleport nested Manage Environment Presets and Switch Environment modals to body
 
 - Mount `EnvPresetManager.vue` inside `<Teleport to="body">` (`z-index: 1200`, `min-width: min(640px, 100%)`, immediate `visible` draft hydration, and capture-phase `Escape` ownership) so opening **Manage Environment Presets** from **Create New Session** (`SessionCreator.vue`) or **Resident Agent** (`ResidentAgentDialog.vue`) escapes the parent `.modal` / `.workspace-modal` `520px` transform-animated containing block without left/right `60px` clipping, and pressing `Escape` or clicking the backdrop closes only the top-most child modal.

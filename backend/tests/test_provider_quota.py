@@ -1292,6 +1292,73 @@ async def test_antigravity_timeout_is_not_reported_as_a_login_failure(antigravit
     reading = await pq.read_antigravity_quota()
     assert reading.state == "unavailable" and not reading.available
     assert "timed out" in reading.message
+
+
+@pytest.mark.asyncio
+async def test_snapshot_and_best_effort_quota_do_not_drop_fast_providers_on_slow_antigravity(
+    monkeypatch,
+) -> None:
+    pq._QUOTA_CACHE.clear()
+    pq._QUOTA_IN_FLIGHT.clear()
+
+    slow_release = asyncio.Event()
+    slow_started = asyncio.Event()
+    slow_cancelled = False
+
+    async def fast_codex() -> pq.ProviderQuota:
+        return pq.ProviderQuota(provider="codex", available=True, state="within")
+
+    async def fast_maso(_refresh: bool) -> pq.ProviderQuota:
+        return pq.ProviderQuota(provider="maso", available=True, state="near")
+
+    async def slow_agy(_refresh: bool) -> pq.ProviderQuota:
+        nonlocal slow_cancelled
+        slow_started.set()
+        try:
+            await slow_release.wait()
+            return pq.ProviderQuota(provider="antigravity", available=True, state="within")
+        except asyncio.CancelledError:
+            slow_cancelled = True
+            raise
+
+    monkeypatch.setattr(pq, "_safe_read_codex_quota", fast_codex)
+    monkeypatch.setattr(pq, "_safe_read_maso_quota", fast_maso)
+    monkeypatch.setattr(pq, "_safe_read_antigravity_quota", slow_agy)
+
+    try:
+        # 1. Non-blocking snapshot returns immediately while cold and schedules background refreshes.
+        cold_snapshot = pq.snapshot_cached_provider_quota(trigger_refresh=True)
+        assert cold_snapshot == {}
+        await asyncio.wait_for(slow_started.wait(), timeout=1.0)
+
+        # 2. Best-effort returns codex + maso within timeout without cancelling slow antigravity.
+        best_effort = await pq.read_provider_quota_best_effort(timeout=0.05)
+        assert set(best_effort) == {"codex", "maso"}
+        assert best_effort["codex"].state == "within"
+        assert best_effort["maso"].state == "near"
+        assert slow_cancelled is False
+
+        # 3. Once slow antigravity completes in background, snapshot includes all 3 immediately.
+        slow_release.set()
+        in_flight = pq._QUOTA_IN_FLIGHT.get("antigravity")
+        if in_flight is not None:
+            await asyncio.wait_for(in_flight[1], timeout=1.0)
+        warm_snapshot = pq.snapshot_cached_provider_quota(trigger_refresh=False)
+        assert set(warm_snapshot) == {"codex", "maso", "antigravity"}
+        assert warm_snapshot["antigravity"].stale is False
+
+        # 4. Expired entries remain available as stale while background refresh is scheduled.
+        _, reading = pq._QUOTA_CACHE["codex"]
+        pq._QUOTA_CACHE["codex"] = (0.0, reading)
+        stale_snapshot = pq.snapshot_cached_provider_quota(trigger_refresh=False)
+        assert stale_snapshot["codex"].stale is True
+    finally:
+        slow_release.set()
+        tasks = [task for _, task in list(pq._QUOTA_IN_FLIGHT.values())]
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        pq._QUOTA_CACHE.clear()
+        pq._QUOTA_IN_FLIGHT.clear()
     assert "login" not in reading.message
     assert pq._ANTIGRAVITY_TIMEOUT_S > 12  # A successful live /usage took 12.001s.
 

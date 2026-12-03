@@ -368,7 +368,12 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { hydrateModelCatalog } from '@/composables/useModelCatalog'
+import { hydrateModelCatalog, useModelCatalog } from '@/composables/useModelCatalog'
+import {
+  commitSubagentSettings,
+  getCachedSubagentSettings,
+  loadSubagentSettings,
+} from '@/composables/useSubagentSettings'
 import type {
   ModelCatalogProviderId,
   ProviderCatalogEntry,
@@ -385,7 +390,6 @@ import {
   defaultProviderCatalogEntry,
   effortLabel,
   getSupportedEffortsForModel,
-  normalizeProviderCatalogEntry,
   normalizeQuotaReservePercent,
   normalizeSubagentPrioritySettings,
   providerLabel,
@@ -412,9 +416,13 @@ const loadError = ref(false)
 const statusMessage = ref('')
 const statusError = ref(false)
 
+const modelCatalog = useModelCatalog()
+const cachedProviders = modelCatalog.providers.value
 const activeTier = ref<PriorityTier>('primary')
-const providers = ref<ProviderCatalogEntry[]>(CATALOG_PROVIDERS.map(defaultProviderCatalogEntry))
-const settings = ref<SubagentPrioritySettings>(cloneSettings(null))
+const providers = ref<ProviderCatalogEntry[]>(
+  cachedProviders.length > 0 ? [...cachedProviders] : CATALOG_PROVIDERS.map(defaultProviderCatalogEntry),
+)
+const settings = ref<SubagentPrioritySettings>(cloneSettings(getCachedSubagentSettings()))
 
 const provider = ref<ModelCatalogProviderId>('codex')
 const selectedModelChoice = ref('')
@@ -574,46 +582,23 @@ async function load() {
   statusMessage.value = ''
   statusError.value = false
   try {
-    const response = await fetch('/api/subagents/settings', { signal: controller.signal })
-    if (controller.signal.aborted) return
-    if (!response.ok) {
+    const result = await loadSubagentSettings({
+      url: '/api/subagents/settings',
+      signal: controller.signal,
+    })
+    if (controller.signal.aborted || result.aborted) return
+    if (!result.ok) {
       loadError.value = true
       statusError.value = true
       statusMessage.value = 'Could not load saved subagent priority. Retry before saving changes.'
       return
     }
-    const body = await response.json()
-    if (controller.signal.aborted) return
-    const rawSettings = body?.settings
-    if (
-      rawSettings &&
-      typeof rawSettings === 'object' &&
-      Array.isArray(rawSettings.preferred_candidates)
-    ) {
-      settings.value = cloneSettings(rawSettings)
-    } else {
-      loadError.value = true
-      statusError.value = true
-      statusMessage.value = 'Could not load saved subagent priority. Retry before saving changes.'
-      return
-    }
-    if (Array.isArray(body.providers) && body.providers.length) {
-      const normalizedProviders = body.providers
-        .map(normalizeProviderCatalogEntry)
-        .filter((item: ProviderCatalogEntry | null): item is ProviderCatalogEntry => item !== null)
-      if (normalizedProviders.length > 0) {
-        providers.value = normalizedProviders
-        hydrateModelCatalog(normalizedProviders, settings.value.quota_reserve_percent)
-        if (!normalizedProviders.some((item: ProviderCatalogEntry) => item.provider === provider.value)) {
-          provider.value = normalizedProviders[0].provider
-        }
+    settings.value = cloneSettings(result.settings)
+    if (result.providers.length > 0) {
+      providers.value = result.providers
+      if (!result.providers.some((item: ProviderCatalogEntry) => item.provider === provider.value)) {
+        provider.value = result.providers[0].provider
       }
-    }
-  } catch {
-    if (!controller.signal.aborted) {
-      loadError.value = true
-      statusError.value = true
-      statusMessage.value = 'Could not load saved subagent priority. Retry before saving changes.'
     }
   } finally {
     if (activeLoad === controller) loading.value = false
@@ -692,17 +677,17 @@ async function save() {
       return
     }
     const body = await response.json().catch(() => null)
-    const committed = cloneSettings({
-      ...payload,
-      ...(body?.settings ?? {}),
-    })
+    const committed = commitSubagentSettings(
+      {
+        ...payload,
+        ...(body?.settings ?? {}),
+      },
+      { broadcast: true, hasReserveConfig: true },
+    )
     settings.value = cloneSettings(committed)
     hydrateModelCatalog(providers.value, committed.quota_reserve_percent)
     statusError.value = false
     statusMessage.value = 'Subagent priority saved.'
-    window.dispatchEvent(
-      new CustomEvent('claude-hub:subagent-settings-updated', { detail: cloneSettings(committed) }),
-    )
     emit('saved', cloneSettings(committed))
   } catch {
     if (!controller.signal.aborted) {

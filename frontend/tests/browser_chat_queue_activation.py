@@ -320,6 +320,17 @@ async def main(browser_run: BrowserRun) -> None:
                 elif path == "/api/dot/identity" and request.method == "GET":
                     # The Dot launcher in the tab bar reads Dot's name and avatar.
                     body = {"name": "Dot", "avatar": "", "avatar_image": None}
+                elif path == "/api/goals/cross-review-settings" and request.method == "GET":
+                    body = {
+                        "settings": {
+                            "preferred_candidates": [],
+                            "lightweight_candidates": [],
+                            "quota_reserve_percent": 15,
+                            "push_remote_branch": False,
+                            "default_preset": "cross_review_slim",
+                        },
+                        "providers": [],
+                    }
                 elif request.method == "GET" and path == "/api/subagents":
                     # Every Chat polls Hub sub-agent links; this fixture has none.
                     body = []

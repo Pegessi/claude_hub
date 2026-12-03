@@ -388,6 +388,17 @@ async def main(browser_run: BrowserRun) -> None:
                 body = {"hostname": "fixture", "addresses": []}
             elif path == "/api/dot/identity":
                 body = {"name": "Dot", "avatar": "", "avatar_image": None}
+            elif path == "/api/goals/cross-review-settings" and request.method == "GET":
+                body = {
+                    "settings": {
+                        "preferred_candidates": [],
+                        "lightweight_candidates": [],
+                        "quota_reserve_percent": 15,
+                        "push_remote_branch": False,
+                        "default_preset": "cross_review_slim",
+                    },
+                    "providers": [],
+                }
             else:
                 unknown_requests.append((request.method, path))
                 await route.fulfill(

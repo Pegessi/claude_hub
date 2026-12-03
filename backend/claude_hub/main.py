@@ -226,13 +226,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             from .services.demand_patrol.service import demand_patrol_service
 
             demand_patrol_service.start()
+            try:
+                from .api.goal_runs import schedule_provider_catalog_prewarm
+
+                schedule_provider_catalog_prewarm()
+            except Exception:
+                logger.exception("Provider catalog prewarm failed to start")
         else:
             logger.info("Starting Claude Hub Backend in CLAUDE_HUB_SAFE_PREVIEW mode")
         try:
             yield
         finally:
+            from .api.goal_runs import cancel_provider_catalog_tasks
             from .services.mr_status_cache import mr_status_cache
 
+            await cancel_provider_catalog_tasks()
             await mr_status_cache.stop()
             if not safe_preview:
                 from .services.demand_patrol.service import demand_patrol_service

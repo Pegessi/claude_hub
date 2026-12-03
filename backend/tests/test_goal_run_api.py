@@ -1214,3 +1214,174 @@ def test_model_catalog_has_safe_offline_fallbacks(
     assert providers["antigravity"]["supports_effort"] is False
     assert providers["antigravity"]["effort_mode"] == "none"
     assert providers["antigravity"]["effort_options"] == []
+
+
+@pytest.mark.asyncio
+async def test_cross_review_settings_never_blocks_on_slow_probes_and_uses_warm_cache(
+    monkeypatch, tmp_path
+):
+    import time
+
+    from claude_hub.models import ProviderQuota, QuotaLimit, StreamModelOption
+    from claude_hub.services import cross_review_settings, provider_quota
+    from claude_hub.services.agent_stream import native
+
+    monkeypatch.setattr(cross_review_settings, "resolve_runtime_home", lambda: tmp_path)
+    monkeypatch.setenv("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS", "1")
+    goal_api.reset_provider_catalog_cache()
+    monkeypatch.setattr(native, "_models_cache", {})
+    monkeypatch.setattr(native, "_models_refresh_tasks", {})
+    monkeypatch.setattr(provider_quota, "_QUOTA_CACHE", {})
+    monkeypatch.setattr(provider_quota, "_QUOTA_IN_FLIGHT", {})
+
+    saved = cross_review_settings.SubagentPrioritySettings(
+        preferred_candidates=[{"provider": "maso", "model": "model-alpha", "effort": "high"}],
+        quota_reserve_percent=20,
+        push_remote_branch=True,
+    )
+    cross_review_settings.write_subagent_settings(saved)
+
+    probe_release = asyncio.Event()
+    maso_started = asyncio.Event()
+    cursor_started = asyncio.Event()
+
+    maso_live = StreamModelOption(id="maso-live-1", label="MASO Live")
+    cursor_live = StreamModelOption(id="cursor-live-1", label="Cursor Live")
+
+    async def slow_maso(_env):
+        maso_started.set()
+        await probe_release.wait()
+        return "http://127.0.0.1:11004", [maso_live], "maso-live-1"
+
+    async def slow_cursor():
+        cursor_started.set()
+        await probe_release.wait()
+        return [cursor_live], False
+
+    async def slow_antigravity():
+        await probe_release.wait()
+        return [StreamModelOption(id="agy-live-1", label="Agy Live")], False
+
+    async def slow_quota(_provider, _refresh):
+        await probe_release.wait()
+        return ProviderQuota(
+            provider="maso",
+            available=True,
+            state="within",
+            enforcing=True,
+            limits=[
+                QuotaLimit(
+                    scope="ep-live",
+                    label="maso-live-1",
+                    state="within",
+                    used_percent=10,
+                    remaining_percent=90,
+                )
+            ],
+        )
+
+    monkeypatch.setattr(goal_api, "discover_maso_service", slow_maso)
+    monkeypatch.setattr(native, "_probe_cursor_models", slow_cursor)
+    monkeypatch.setattr(native, "_probe_antigravity_models", slow_antigravity)
+    monkeypatch.setattr(native, "_codex_model_options", lambda _env: [])
+    monkeypatch.setattr(provider_quota, "_fetch_and_cache_quota", slow_quota)
+
+    user = User(open_id="local", name="Local", email="local@example.test")
+    try:
+        # 1. Cold GET returns immediately without waiting for slow probes and persists exact settings.
+        t0 = time.perf_counter()
+        cold_payload = await goal_api.get_cross_review_settings(current_user=user)
+        cold_elapsed = time.perf_counter() - t0
+        assert cold_elapsed < 0.25, f"cold settings GET blocked for {cold_elapsed:.3f}s"
+        assert cold_payload["settings"] == saved
+
+        # 2. PATCH also responds immediately without blocking on slow probes.
+        t0 = time.perf_counter()
+        patch_payload = await goal_api.patch_cross_review_settings_endpoint(
+            cross_review_settings.SubagentPrioritySettingsPatch(push_remote_branch=False),
+            current_user=user,
+        )
+        patch_elapsed = time.perf_counter() - t0
+        assert patch_elapsed < 0.25, f"settings PATCH blocked for {patch_elapsed:.3f}s"
+        assert patch_payload["settings"].push_remote_branch is False
+
+        # Background probes were scheduled detached and warm the caches once released.
+        await asyncio.wait_for(maso_started.wait(), timeout=1.0)
+        await asyncio.wait_for(cursor_started.wait(), timeout=1.0)
+        probe_release.set()
+        for task in list(goal_api._catalog_refresh_tasks.values()):
+            await asyncio.wait_for(task, timeout=1.0)
+        for task in list(native._models_refresh_tasks.values()):
+            await asyncio.wait_for(task, timeout=1.0)
+
+        t0 = time.perf_counter()
+        warm_payload = await goal_api.get_cross_review_settings(current_user=user)
+        warm_elapsed = time.perf_counter() - t0
+        assert warm_elapsed < 0.1
+        by_provider = {item["provider"]: item for item in warm_payload["providers"]}
+        assert by_provider["maso"]["models"] == ["maso-live-1"]
+        assert by_provider["cursor"]["models"] == ["cursor-live-1"]
+    finally:
+        probe_release.set()
+        await goal_api.cancel_provider_catalog_tasks()
+        goal_api.reset_provider_catalog_cache()
+
+
+@pytest.mark.asyncio
+async def test_models_catalog_timeout_does_not_cancel_slow_cli_probe(monkeypatch, tmp_path):
+    from claude_hub.models import StreamModelOption
+    from claude_hub.services import cross_review_settings
+    from claude_hub.services.agent_stream import native
+
+    monkeypatch.setattr(cross_review_settings, "resolve_runtime_home", lambda: tmp_path)
+    monkeypatch.setenv("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS", "1")
+    monkeypatch.setattr(goal_api, "_LIVE_CATALOG_WAIT_SECONDS", 0.05)
+    goal_api.reset_provider_catalog_cache()
+    monkeypatch.setattr(native, "_models_cache", {})
+    monkeypatch.setattr(native, "_models_refresh_tasks", {})
+
+    probe_cancelled = False
+    probe_done = asyncio.Event()
+    cursor_live = StreamModelOption(id="cursor-shielded-live", label="Cursor Shielded Live")
+
+    async def slow_cursor_probe():
+        nonlocal probe_cancelled
+        try:
+            await asyncio.sleep(0.15)
+            probe_done.set()
+            return [cursor_live], False
+        except asyncio.CancelledError:
+            probe_cancelled = True
+            raise
+
+    async def empty_quotas():
+        return {}
+
+    async def fast_maso(_env):
+        return "http://127.0.0.1:11004", [StreamModelOption(id="m1", label="M1")], "m1"
+
+    async def fast_agy():
+        return [StreamModelOption(id="a1", label="A1")], False
+
+    monkeypatch.setattr(goal_api, "read_cached_quota_map", empty_quotas)
+    monkeypatch.setattr(goal_api, "discover_maso_service", fast_maso)
+    monkeypatch.setattr(native, "_probe_cursor_models", slow_cursor_probe)
+    monkeypatch.setattr(native, "_probe_antigravity_models", fast_agy)
+    monkeypatch.setattr(native, "_codex_model_options", lambda _env: [])
+
+    user = User(open_id="local", name="Local", email="local@example.test")
+    try:
+        # First call returns after the short wait budget without cancelling the probe.
+        first = await goal_api.get_model_catalog(current_user=user)
+        assert first["providers"]
+        await asyncio.wait_for(probe_done.wait(), timeout=1.0)
+        assert probe_cancelled is False
+
+        # Wait a tick so _models_cache stores the result, then settings GET reads it immediately.
+        await asyncio.sleep(0.02)
+        warm = await goal_api.get_cross_review_settings(current_user=user)
+        by_provider = {item["provider"]: item for item in warm["providers"]}
+        assert by_provider["cursor"]["models"] == ["cursor-shielded-live"]
+    finally:
+        await goal_api.cancel_provider_catalog_tasks()
+        goal_api.reset_provider_catalog_cache()

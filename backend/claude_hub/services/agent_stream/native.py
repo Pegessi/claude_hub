@@ -547,10 +547,22 @@ async def _probe_and_store_model_catalog(
     return ModelCatalog(options, metadata_cacheable=metadata_cacheable)
 
 
-def _schedule_preemptive_model_refresh(agent_type: str) -> None:
+def schedule_model_catalog_refresh(agent_type: str) -> Optional[asyncio.Task[None]]:
+    """Schedule a detached background probe to populate or refresh ``_models_cache``.
+
+    Detaching the probe from caller deadlines lets slow CLI probes (``agent
+    --list-models`` and ``agyx models``) run to their configured probe timeout
+    and populate the cache instead of being killed on short request timeouts.
+    """
+    if agent_type not in {"cursor", "antigravity"}:
+        return None
     existing = _models_refresh_tasks.get(agent_type)
     if existing is not None and not existing.done():
-        return
+        return existing
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
     async def _run() -> None:
         try:
@@ -564,9 +576,11 @@ def _schedule_preemptive_model_refresh(agent_type: str) -> None:
                 ):
                     return
                 await _probe_and_store_model_catalog(agent_type, entry)
+        except asyncio.CancelledError:
+            raise
         except Exception:
             logger.debug(
-                "Preemptive model catalog refresh failed for %s", agent_type, exc_info=True
+                "Background model catalog refresh failed for %s", agent_type, exc_info=True
             )
         finally:
             if _models_refresh_tasks.get(agent_type) is task:
@@ -574,6 +588,49 @@ def _schedule_preemptive_model_refresh(agent_type: str) -> None:
 
     task = asyncio.create_task(_run())
     _models_refresh_tasks[agent_type] = task
+    return task
+
+
+def _schedule_preemptive_model_refresh(agent_type: str) -> None:
+    schedule_model_catalog_refresh(agent_type)
+
+
+async def cancel_model_catalog_refresh_tasks() -> None:
+    """Cancel and drain any detached background model catalog refresh tasks."""
+    tasks = list(_models_refresh_tasks.values())
+    _models_refresh_tasks.clear()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def cached_model_catalog_for(agent_type: str, *, trigger_refresh: bool = True) -> ModelCatalog:
+    """Return cached or static model options immediately without blocking on subprocesses."""
+    if agent_type == "codex":
+        return ModelCatalog(_codex_model_options({}), metadata_cacheable=False)
+    entry = _models_cache.get(agent_type)
+    now = time.monotonic()
+    if entry is not None:
+        needs_refresh = agent_type in {"cursor", "antigravity"} and (
+            entry.expires_at <= now
+            or (
+                entry.metadata_cacheable and (entry.expires_at - now) < _MODELS_PREEMPTIVE_REFRESH_S
+            )
+        )
+        if trigger_refresh and needs_refresh:
+            schedule_model_catalog_refresh(agent_type)
+        return ModelCatalog(
+            entry.options,
+            metadata_cacheable=entry.metadata_cacheable and entry.expires_at > now,
+        )
+    if trigger_refresh and agent_type in {"cursor", "antigravity"}:
+        schedule_model_catalog_refresh(agent_type)
+    fallback = _static_options(agent_type)
+    if agent_type == "cursor":
+        fallback = _group_cursor_model_options(fallback)
+    return ModelCatalog(fallback, metadata_cacheable=False)
 
 
 async def model_catalog_for(agent_type: str) -> ModelCatalog:

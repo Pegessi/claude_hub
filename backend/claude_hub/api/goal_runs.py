@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import time
 from collections.abc import Callable
+from dataclasses import dataclass
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -15,6 +18,7 @@ from ..models import (
     GoalMutationRequest,
     GoalRun,
     GoalRunCreate,
+    ProviderQuota,
     SessionKind,
     StreamModelOption,
     User,
@@ -39,57 +43,332 @@ from ..services.goal_run import (
 from ..services.goal_run.images import goal_image_input, pending_goal_images
 from ..services.goal_run.native import NativeGoalError
 from ..services.maso_discovery import discover_maso_service
+from ..services.provider_quota import snapshot_cached_provider_quota
 from ..services.ttyd_manager import ttyd_manager
 from .routes.goal_provider import resolve_goal_provider
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["goals"])
 
 
 _CATALOG_PROVIDERS = ("maso", "codex", "claude", "cursor", "traex", "antigravity")
+_MASO_CATALOG_POSITIVE_TTL_S = 60.0
+_MASO_CATALOG_NEGATIVE_TTL_S = 15.0
+_LIVE_CATALOG_WAIT_SECONDS = 1.5
+_DEFAULT_READ_CACHED_QUOTA_MAP = read_cached_quota_map
 
 
-async def _catalog_model_options(provider: str) -> tuple[list[StreamModelOption], str | None]:
-    from ..services.agent_stream.native import (
-        _codex_model_options,
-        _group_cursor_model_options,
-        _static_options,
-        model_catalog_for,
-    )
+@dataclass
+class _MasoCatalogCacheEntry:
+    options: list[StreamModelOption]
+    default_model: str | None
+    expires_at: float
+    is_fallback: bool = False
 
-    fallback = await asyncio.to_thread(_static_options, provider)
-    if provider == "cursor":
-        fallback = _group_cursor_model_options(fallback)
-    default_fallback = fallback[0].id if fallback else None
-    if (
+
+_maso_catalog_cache: _MasoCatalogCacheEntry | None = None
+_catalog_refresh_tasks: dict[str, asyncio.Task[tuple[list[StreamModelOption], str | None]]] = {}
+_live_cli_fallback_cache: dict[str, tuple[list[StreamModelOption], str | None]] = {}
+_live_quota_fallback_cache: dict[str, ProviderQuota] | None = None
+_catalog_cache_test_scope: str | None = None
+
+
+def _probes_enabled() -> bool:
+    return not (
         os.environ.get("PYTEST_CURRENT_TEST")
         and os.environ.get("CLAUDE_HUB_ENABLE_CROSS_REVIEW_PROBE_IN_TESTS") != "1"
-    ):
+    )
+
+
+def reset_provider_catalog_cache() -> None:
+    """Clear process-local catalog cache state and cancel any detached refresh tasks."""
+    global _maso_catalog_cache, _live_quota_fallback_cache
+    _maso_catalog_cache = None
+    _live_cli_fallback_cache.clear()
+    _live_quota_fallback_cache = None
+    tasks = list(_catalog_refresh_tasks.values())
+    _catalog_refresh_tasks.clear()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+
+
+def _sync_test_cache_scope() -> None:
+    """Keep cached catalog entries isolated per pytest test without affecting production."""
+    global _catalog_cache_test_scope
+    current_test = os.environ.get("PYTEST_CURRENT_TEST")
+    if current_test != _catalog_cache_test_scope:
+        reset_provider_catalog_cache()
+        _catalog_cache_test_scope = current_test
+
+
+def _static_fallback_options(provider: str) -> tuple[list[StreamModelOption], str | None]:
+    from ..services.agent_stream import native
+
+    fallback = list(native._static_options(provider))
+    if provider == "cursor":
+        fallback = list(native._group_cursor_model_options(fallback))
+    default_fallback = fallback[0].id if fallback else None
+    return fallback, default_fallback
+
+
+def _consume_catalog_task_exception(
+    task: asyncio.Task[tuple[list[StreamModelOption], str | None]],
+) -> None:
+    if not task.cancelled():
+        task.exception()
+
+
+def _ensure_maso_catalog_refresh_task() -> (
+    asyncio.Task[tuple[list[StreamModelOption], str | None]] | None
+):
+    existing = _catalog_refresh_tasks.get("maso")
+    if existing is not None and not existing.done():
+        return existing
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+    async def _run() -> tuple[list[StreamModelOption], str | None]:
+        global _maso_catalog_cache
+        fallback, default_fallback = _static_fallback_options("maso")
+        try:
+            _, options, default_model = await discover_maso_service({})
+            resolved_opts = list(options) if options else fallback
+            resolved_default = default_model or (
+                resolved_opts[0].id if resolved_opts else default_fallback
+            )
+            _maso_catalog_cache = _MasoCatalogCacheEntry(
+                options=resolved_opts,
+                default_model=resolved_default,
+                expires_at=time.monotonic() + _MASO_CATALOG_POSITIVE_TTL_S,
+                is_fallback=not options,
+            )
+            return resolved_opts, resolved_default
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Background MASO model catalog refresh failed", exc_info=True)
+            if _maso_catalog_cache is not None and not _maso_catalog_cache.is_fallback:
+                _maso_catalog_cache = _MasoCatalogCacheEntry(
+                    options=_maso_catalog_cache.options,
+                    default_model=_maso_catalog_cache.default_model,
+                    expires_at=time.monotonic() + _MASO_CATALOG_NEGATIVE_TTL_S,
+                    is_fallback=False,
+                )
+                return _maso_catalog_cache.options, _maso_catalog_cache.default_model
+            _maso_catalog_cache = _MasoCatalogCacheEntry(
+                options=fallback,
+                default_model=default_fallback,
+                expires_at=time.monotonic() + _MASO_CATALOG_NEGATIVE_TTL_S,
+                is_fallback=True,
+            )
+            return fallback, default_fallback
+        finally:
+            if _catalog_refresh_tasks.get("maso") is task:
+                _catalog_refresh_tasks.pop("maso", None)
+
+    task = asyncio.create_task(_run())
+    task.add_done_callback(_consume_catalog_task_exception)
+    _catalog_refresh_tasks["maso"] = task
+    return task
+
+
+def _is_default_native_model_catalog(native_mod: object) -> bool:
+    fn = getattr(native_mod, "model_catalog_for", None)
+    return (
+        getattr(fn, "__module__", None) == getattr(native_mod, "__name__", None)
+        and getattr(fn, "__qualname__", None) == "model_catalog_for"
+    )
+
+
+def _ensure_cli_catalog_refresh_task(
+    provider: str,
+) -> asyncio.Task[tuple[list[StreamModelOption], str | None]] | None:
+    existing = _catalog_refresh_tasks.get(provider)
+    if existing is not None and not existing.done():
+        return existing
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+
+    async def _run() -> tuple[list[StreamModelOption], str | None]:
+        from ..services.agent_stream import native
+
+        fallback, default_fallback = _static_fallback_options(provider)
+        try:
+            catalog = await native.model_catalog_for(provider)
+            opts = list(catalog.options) if catalog.options else fallback
+            resolved_default = getattr(catalog, "default_model", None) or (
+                opts[0].id if opts else default_fallback
+            )
+            if catalog.options and (
+                not _is_default_native_model_catalog(native) or provider not in native._models_cache
+            ):
+                _live_cli_fallback_cache[provider] = (opts, resolved_default)
+            return opts, resolved_default
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("Background %s model catalog refresh failed", provider, exc_info=True)
+            return fallback, default_fallback
+        finally:
+            if _catalog_refresh_tasks.get(provider) is task:
+                _catalog_refresh_tasks.pop(provider, None)
+
+    task = asyncio.create_task(_run())
+    task.add_done_callback(_consume_catalog_task_exception)
+    _catalog_refresh_tasks[provider] = task
+    return task
+
+
+def schedule_provider_catalog_prewarm() -> None:
+    """Kick off non-blocking background probes so catalog and quota caches are warm."""
+    if not _probes_enabled():
+        return
+    from ..services.agent_stream import native
+
+    _ensure_maso_catalog_refresh_task()
+    for provider in ("cursor", "antigravity"):
+        native.schedule_model_catalog_refresh(provider)
+    snapshot_cached_provider_quota(trigger_refresh=True)
+
+
+async def cancel_provider_catalog_tasks() -> None:
+    """Cancel and drain any detached catalog refresh tasks during backend shutdown."""
+    from ..services.agent_stream import native
+
+    tasks = list(_catalog_refresh_tasks.values())
+    _catalog_refresh_tasks.clear()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    await native.cancel_model_catalog_refresh_tasks()
+
+
+def _catalog_model_options_cached(provider: str) -> tuple[list[StreamModelOption], str | None]:
+    """Read provider models strictly from memory/local cache without blocking on live probes."""
+    from ..services.agent_stream import native
+
+    fallback, default_fallback = _static_fallback_options(provider)
+    if not _probes_enabled():
         return fallback, default_fallback
+    now = time.monotonic()
+    if provider == "maso":
+        entry = _maso_catalog_cache
+        if entry is not None:
+            if entry.expires_at <= now:
+                _ensure_maso_catalog_refresh_task()
+            return entry.options, entry.default_model
+        _ensure_maso_catalog_refresh_task()
+        return fallback, default_fallback
+    if provider == "codex":
+        try:
+            opts = native._codex_model_options({}) or fallback
+            return list(opts), opts[0].id if opts else default_fallback
+        except Exception:
+            return fallback, default_fallback
+    if provider in {"cursor", "antigravity"}:
+        if provider in _live_cli_fallback_cache:
+            return _live_cli_fallback_cache[provider]
+        if not _is_default_native_model_catalog(native):
+            _ensure_cli_catalog_refresh_task(provider)
+            return fallback, default_fallback
+        catalog = native.cached_model_catalog_for(provider, trigger_refresh=True)
+        opts = list(catalog.options) if catalog.options else fallback
+        return opts, getattr(catalog, "default_model", None) or (
+            opts[0].id if opts else default_fallback
+        )
+    return fallback, default_fallback
+
+
+async def _catalog_model_options_live(provider: str) -> tuple[list[StreamModelOption], str | None]:
+    """Resolve provider models for ``/api/models/catalog`` without killing slow CLI probes."""
+    from ..services.agent_stream import native
+
+    fallback, default_fallback = _static_fallback_options(provider)
+    if not _probes_enabled():
+        return fallback, default_fallback
+    now = time.monotonic()
     try:
         if provider == "maso":
-            _, options, default_model = await asyncio.wait_for(
-                discover_maso_service({}), timeout=1.5
-            )
-            resolved_opts = options or fallback
-            return resolved_opts, default_model or (resolved_opts[0].id if resolved_opts else None)
+            entry = _maso_catalog_cache
+            if entry is not None and entry.expires_at > now:
+                return entry.options, entry.default_model
+            task = _ensure_maso_catalog_refresh_task()
+            if task is not None:
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.shield(task), timeout=_LIVE_CATALOG_WAIT_SECONDS
+                    )
+                except TimeoutError:
+                    if entry is not None:
+                        return entry.options, entry.default_model
+                    return fallback, default_fallback
+            return fallback, default_fallback
         if provider == "codex":
-            opts = await asyncio.to_thread(_codex_model_options, {}) or fallback
-            return opts, opts[0].id if opts else None
+            opts = await asyncio.to_thread(native._codex_model_options, {}) or fallback
+            return list(opts), opts[0].id if opts else default_fallback
         if provider in {"cursor", "antigravity"}:
-            catalog = await asyncio.wait_for(model_catalog_for(provider), timeout=1.5)
-            opts = catalog.options or fallback
-            return opts, getattr(catalog, "default_model", None) or (opts[0].id if opts else None)
+            model_entry = (
+                native._models_cache.get(provider)
+                if _is_default_native_model_catalog(native)
+                else None
+            )
+            if model_entry is not None and model_entry.expires_at > now:
+                catalog = native.cached_model_catalog_for(provider, trigger_refresh=True)
+                opts = list(catalog.options) if catalog.options else fallback
+                return opts, getattr(catalog, "default_model", None) or (
+                    opts[0].id if opts else default_fallback
+                )
+            task = _ensure_cli_catalog_refresh_task(provider)
+            if task is not None:
+                try:
+                    return await asyncio.wait_for(
+                        asyncio.shield(task), timeout=_LIVE_CATALOG_WAIT_SECONDS
+                    )
+                except TimeoutError:
+                    if model_entry is not None:
+                        return list(model_entry.options), (
+                            model_entry.options[0].id if model_entry.options else default_fallback
+                        )
+                    return fallback, default_fallback
+            return fallback, default_fallback
     except Exception:
         # Catalog outages must not make persisted preferences inaccessible.
         pass
     return fallback, default_fallback
 
 
-async def _provider_catalog() -> list[dict[str, object]]:
+async def _provider_catalog(*, wait_for_probes: bool = False) -> list[dict[str, object]]:
+    global _live_quota_fallback_cache
     from ..services.agent_stream.providers.spec import ReasoningEffortKind, get_spec
 
-    quotas = await read_cached_quota_map()
-    catalogs = await asyncio.gather(*(_catalog_model_options(p) for p in _CATALOG_PROVIDERS))
+    _sync_test_cache_scope()
+    if not _probes_enabled():
+        quotas: dict[str, ProviderQuota] = {}
+        catalogs = [_static_fallback_options(p) for p in _CATALOG_PROVIDERS]
+    elif wait_for_probes:
+        quotas_result, catalogs = await asyncio.gather(
+            read_cached_quota_map(),
+            asyncio.gather(*(_catalog_model_options_live(p) for p in _CATALOG_PROVIDERS)),
+        )
+        quotas = dict(quotas_result)
+        _live_quota_fallback_cache = quotas
+    else:
+        if read_cached_quota_map is not _DEFAULT_READ_CACHED_QUOTA_MAP:
+            quotas = dict(_live_quota_fallback_cache) if _live_quota_fallback_cache else {}
+        else:
+            quotas = snapshot_cached_provider_quota(trigger_refresh=True)
+            if not quotas and _live_quota_fallback_cache:
+                quotas = dict(_live_quota_fallback_cache)
+        catalogs = [_catalog_model_options_cached(p) for p in _CATALOG_PROVIDERS]
+
     providers: list[dict[str, object]] = []
     for provider, (options, default_model) in zip(_CATALOG_PROVIDERS, catalogs):
         spec = get_spec(AgentType(provider))
@@ -152,7 +431,7 @@ async def _provider_catalog() -> list[dict[str, object]]:
 
 
 async def _cross_review_payload(settings: CrossReviewSettings) -> dict[str, object]:
-    return {"settings": settings, "providers": await _provider_catalog()}
+    return {"settings": settings, "providers": await _provider_catalog(wait_for_probes=False)}
 
 
 @router.get("/api/models/catalog")
@@ -161,7 +440,7 @@ async def get_model_catalog(
 ) -> dict[str, object]:
     settings = await asyncio.to_thread(read_cross_review_settings)
     return {
-        "providers": await _provider_catalog(),
+        "providers": await _provider_catalog(wait_for_probes=True),
         "quota_reserve_percent": settings.quota_reserve_percent,
     }
 

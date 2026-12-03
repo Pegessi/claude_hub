@@ -302,6 +302,17 @@ async def main(browser_run: BrowserRun) -> None:
                     body = status()
                 elif path == "/api/dot/identity" and method == "GET":
                     body = identity
+                elif path == "/api/goals/cross-review-settings" and method == "GET":
+                    body = {
+                        "settings": {
+                            "preferred_candidates": [],
+                            "lightweight_candidates": [],
+                            "quota_reserve_percent": 15,
+                            "push_remote_branch": False,
+                            "default_preset": "cross_review_slim",
+                        },
+                        "providers": [],
+                    }
                 elif path == "/api/dot/identity" and method == "PATCH":
                     identity.update(
                         {key: value for key, value in data.items() if value is not None}

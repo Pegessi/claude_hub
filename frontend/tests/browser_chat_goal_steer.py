@@ -277,7 +277,7 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
     }
     settings_get_started = asyncio.Event()
     release_settings_get = asyncio.Event()
-    first_settings_get = True
+    hold_next_settings_get = False
     delay_settings_save = True
     fail_next_settings_get = False
     malformed_next_settings_get = False
@@ -295,7 +295,7 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
 
         async def route_all(route) -> None:
             nonlocal current_goal, fail_next_send, plan_fixture, cross_settings
-            nonlocal first_settings_get, delay_settings_save
+            nonlocal hold_next_settings_get, delay_settings_save
             nonlocal fail_next_settings_get, malformed_next_settings_get, fail_next_settings_save
             request = route.request
             parsed = urlparse(request.url)
@@ -514,8 +514,8 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
                         body=json.dumps({"providers": []}),
                     )
                     return
-                if request.method == "GET" and first_settings_get:
-                    first_settings_get = False
+                if request.method == "GET" and hold_next_settings_get:
+                    hold_next_settings_get = False
                     settings_get_started.set()
                     await release_settings_get.wait()
                 if request.method == "PUT":
@@ -792,15 +792,20 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
         )
         await expect(page.get_by_role("button", name="Pause", exact=True)).to_be_visible()
 
-        # The lightweight Cross-Review & Slim dialog opens lazily and uses the shared subagent priority settings.
+        # The lightweight Cross-Review & Slim dialog reuses cached defaults via SWR
+        # and does not block initial page reload before idle prewarm.
         current_goal = None
         idle_fixture = True
         delay_settings_save = False
         await page.set_viewport_size({"width": 1440, "height": 900})
+        requests_before_reload = len(report["api_requests"])
+        hold_next_settings_get = True
+        settings_get_started.clear()
+        release_settings_get.clear()
         await page.reload(wait_until="domcontentloaded")
         assert not any(
             path in {"/api/goals/cross-review-settings", "/api/subagents/settings"}
-            for _, path in report["api_requests"]
+            for _, path in report["api_requests"][requests_before_reload:]
         )
         await expect(composer).to_be_enabled()
         await select_appearance(page, "dark", "Classic")
@@ -809,7 +814,7 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
         review = page.get_by_role("dialog", name="Cross-Review & Slim")
         await expect(review).to_be_visible()
         await asyncio.wait_for(settings_get_started.wait(), timeout=5)
-        # Saved defaults must load before the review can start.
+        # On cold cache (first load before hydration settles), Start stays disabled.
         await expect(review.get_by_role("button", name="Start Cross-Review")).to_be_disabled()
         await expect(review.get_by_label("Push feature branch on PASS")).to_be_disabled()
         await review.get_by_label("Scope / focus notes").fill("Preserve these notes while loading")
@@ -818,6 +823,26 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
         await expect(review.get_by_label("Scope / focus notes")).to_have_value(
             "Preserve these notes while loading"
         )
+
+        # Warm re-open (stale-while-revalidate): reopening Cross-Review & Slim with cached
+        # defaults is immediately ready to launch without showing "Loading defaults…", even
+        # while the silent background revalidation request is still in-flight.
+        await page.keyboard.press("Escape")
+        await expect(review).not_to_be_visible()
+        hold_next_settings_get = True
+        settings_get_started.clear()
+        release_settings_get.clear()
+        await page.get_by_role("button", name="Add to chat", exact=True).click()
+        await page.get_by_role("menuitem", name="Cross-Review & Slim").click()
+        await expect(review).to_be_visible()
+        await asyncio.wait_for(settings_get_started.wait(), timeout=5)
+        await expect(review.get_by_role("button", name="Start Cross-Review")).to_be_enabled()
+        await expect(review.get_by_label("Push feature branch on PASS")).to_be_enabled()
+        await expect(review.get_by_text("Loading defaults…", exact=True)).to_have_count(0)
+        await expect(review.locator(".cr-run-summary")).to_contain_text(
+            "Cross-Review & Slim · Auto heterogeneous routing"
+        )
+        release_settings_get.set()
         for group_name in ("Review focus", "Wrap-up option"):
             await expect(review.get_by_role("group", name=group_name, exact=True)).to_be_visible()
         for pillar in (

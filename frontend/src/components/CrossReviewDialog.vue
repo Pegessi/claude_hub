@@ -177,7 +177,7 @@
               type="button"
               class="cr-btn"
               :disabled="loading"
-              @click="load"
+              @click="load()"
             >
               Retry load
             </button>
@@ -224,7 +224,13 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { hydrateModelCatalog } from '@/composables/useModelCatalog'
+import {
+  SUBAGENT_SETTINGS_UPDATED_EVENT,
+  commitSubagentSettings,
+  getCachedSubagentSettings,
+  hasCachedReserveConfig,
+  loadSubagentSettings,
+} from '@/composables/useSubagentSettings'
 import { useAppStore } from '@/stores/appStore'
 import type { SubagentPrioritySettings } from '@/types'
 import { normalizeSubagentPrioritySettings, providerLabel } from '@/utils/modelCatalog'
@@ -269,11 +275,13 @@ const emit = defineEmits<{
 const appStore = useAppStore()
 const dialog = ref<HTMLFormElement | null>(null)
 const bodyEl = ref<HTMLElement | null>(null)
+const initialCachedSettings = getCachedSubagentSettings()
 const loading = ref(false)
+const revalidating = ref(false)
 const loadError = ref(false)
-const settingsLoaded = ref(false)
-const hasReserveConfig = ref(false)
-const settings = ref<Settings>(cloneSettings(null))
+const settingsLoaded = ref(initialCachedSettings !== null)
+const hasReserveConfig = ref(hasCachedReserveConfig())
+const settings = ref<Settings>(cloneSettings(initialCachedSettings))
 const objective = ref(DEFAULT_OBJECTIVE)
 let activeLoad: AbortController | null = null
 let activePersist: AbortController | null = null
@@ -335,8 +343,18 @@ function openGlobalSubagentSettings() {
 function onGlobalSettingsUpdated(event: Event) {
   const detail = (event as CustomEvent<Settings>).detail
   if (detail && Array.isArray(detail.preferred_candidates)) {
-    settings.value = cloneSettings(detail)
-    hasReserveConfig.value = typeof detail.quota_reserve_percent === 'number'
+    // Cancel any older background revalidation so it cannot overwrite newer committed state.
+    activeLoad?.abort()
+    activeLoad = null
+    loading.value = false
+    revalidating.value = false
+    const hasReserve = typeof detail.quota_reserve_percent === 'number'
+    const committed = commitSubagentSettings(detail, {
+      broadcast: false,
+      hasReserveConfig: hasReserve,
+    })
+    settings.value = committed
+    hasReserveConfig.value = hasReserve
     settingsLoaded.value = true
     loadError.value = false
   }
@@ -353,6 +371,10 @@ async function persistPushPreference() {
 
 async function persistSettingsPatch(patch: Partial<Pick<Settings, 'push_remote_branch' | 'default_preset'>>) {
   if (!settingsLoaded.value || loadError.value) return
+  // Abort any in-flight silent revalidation so a stale GET cannot race with this PATCH.
+  activeLoad?.abort()
+  activeLoad = null
+  revalidating.value = false
   activePersist?.abort()
   const controller = new AbortController()
   activePersist = controller
@@ -368,11 +390,13 @@ async function persistSettingsPatch(patch: Partial<Pick<Settings, 'push_remote_b
       const body = await patchRes.json().catch(() => null)
       if (controller.signal.aborted) return
       if (body?.settings && Array.isArray(body.settings.preferred_candidates)) {
-        const committed = cloneSettings(body.settings)
+        const hasReserve = typeof body.settings.quota_reserve_percent === 'number'
+        const committed = commitSubagentSettings(body.settings, {
+          broadcast: true,
+          hasReserveConfig: hasReserve,
+        })
         settings.value = committed
-        window.dispatchEvent(
-          new CustomEvent('claude-hub:subagent-settings-updated', { detail: cloneSettings(committed) }),
-        )
+        hasReserveConfig.value = hasReserve
       }
     }
   } catch {
@@ -426,63 +450,73 @@ watch(() => props.open, async open => {
     activePersist?.abort()
     activePersist = null
     loading.value = false
+    revalidating.value = false
     document.removeEventListener('keydown', onDocumentKeydown, true)
-    window.removeEventListener('claude-hub:subagent-settings-updated', onGlobalSettingsUpdated)
+    window.removeEventListener(SUBAGENT_SETTINGS_UPDATED_EVENT, onGlobalSettingsUpdated)
     return
   }
   document.addEventListener('keydown', onDocumentKeydown, true)
-  window.addEventListener('claude-hub:subagent-settings-updated', onGlobalSettingsUpdated)
+  window.addEventListener(SUBAGENT_SETTINGS_UPDATED_EVENT, onGlobalSettingsUpdated)
   objective.value = DEFAULT_OBJECTIVE
-  await load()
-  await nextTick()
-  if (bodyEl.value) bodyEl.value.scrollTop = 0
-  dialog.value?.focus()
+
+  const cached = getCachedSubagentSettings()
+  if (cached) {
+    settings.value = cached
+    hasReserveConfig.value = hasCachedReserveConfig()
+    settingsLoaded.value = true
+    loadError.value = false
+  }
+
+  void nextTick(() => {
+    if (bodyEl.value) bodyEl.value.scrollTop = 0
+    dialog.value?.focus()
+  })
+
+  // Reuse cached defaults immediately and revalidate silently in the background;
+  // only block launch while the initial cold fetch has never succeeded.
+  await load({ silent: cached !== null })
 })
 
 onBeforeUnmount(() => {
   activeLoad?.abort()
   activePersist?.abort()
   document.removeEventListener('keydown', onDocumentKeydown, true)
-  window.removeEventListener('claude-hub:subagent-settings-updated', onGlobalSettingsUpdated)
+  window.removeEventListener(SUBAGENT_SETTINGS_UPDATED_EVENT, onGlobalSettingsUpdated)
 })
 
-async function load() {
+async function load(options?: { silent?: boolean }) {
+  const silent = options?.silent === true && settingsLoaded.value && !loadError.value
   activeLoad?.abort()
   const controller = new AbortController()
   activeLoad = controller
-  loading.value = true
-  loadError.value = false
-  settingsLoaded.value = false
+  if (silent) {
+    loading.value = false
+    revalidating.value = true
+  } else {
+    loading.value = true
+    revalidating.value = false
+    loadError.value = false
+  }
   try {
-    const response = await fetch('/api/goals/cross-review-settings', { signal: controller.signal })
-    if (controller.signal.aborted) return
-    if (!response.ok) {
-      loadError.value = true
-      return
-    }
-    const body = await response.json()
-    if (controller.signal.aborted) return
-    const rawSettings = body?.settings
-    if (
-      rawSettings &&
-      typeof rawSettings === 'object' &&
-      Array.isArray(rawSettings.preferred_candidates)
-    ) {
-      settings.value = cloneSettings(rawSettings)
-      hasReserveConfig.value = typeof rawSettings.quota_reserve_percent === 'number'
+    const result = await loadSubagentSettings({
+      url: '/api/goals/cross-review-settings',
+      signal: controller.signal,
+    })
+    if (controller.signal.aborted || result.aborted) return
+    if (result.ok) {
+      settings.value = cloneSettings(result.settings)
+      hasReserveConfig.value = result.hasReserveConfig
       settingsLoaded.value = true
-      if (Array.isArray(body.providers) && body.providers.length > 0) {
-        hydrateModelCatalog(body.providers, settings.value.quota_reserve_percent)
-      }
+      loadError.value = false
     } else {
       loadError.value = true
     }
-  } catch {
-    if (!controller.signal.aborted) {
-      loadError.value = true
-    }
   } finally {
-    if (activeLoad === controller) loading.value = false
+    if (activeLoad === controller) {
+      loading.value = false
+      revalidating.value = false
+      activeLoad = null
+    }
   }
 }
 

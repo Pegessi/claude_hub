@@ -286,6 +286,19 @@ async def main(browser_run: BrowserRun) -> None:
                     elif method == "GET" and path == "/api/dot/identity" and not query:
                         # The Dot launcher in the tab bar reads Dot's name and avatar.
                         body = {"name": "Dot", "avatar": "", "avatar_image": None}
+                    elif (
+                        method == "GET" and path == "/api/goals/cross-review-settings" and not query
+                    ):
+                        body = {
+                            "settings": {
+                                "preferred_candidates": [],
+                                "lightweight_candidates": [],
+                                "quota_reserve_percent": 15,
+                                "push_remote_branch": False,
+                                "default_preset": "cross_review_slim",
+                            },
+                            "providers": [],
+                        }
                     elif method == "POST" and path == viewed_path and not query:
                         if request.post_data not in {None, ""}:
                             report["unknown_api_requests"].append([method, request.url])

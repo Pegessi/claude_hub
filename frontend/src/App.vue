@@ -215,6 +215,7 @@ import {
 } from '@/utils/deepLink'
 import { hasActiveAttachmentPreview, isAttachmentNavigation } from '@/utils/attachmentHistory'
 import { isMobileOrCoarseViewport, MODAL_SURFACE_SELECTOR, syncModalViewportScroll } from '@/utils/mobileInputFocus'
+import { scheduleSubagentSettingsPrewarm } from '@/composables/useSubagentSettings'
 import { useViewport } from '@/composables/useViewport'
 
 const appStore = useAppStore()
@@ -235,6 +236,7 @@ const terminalMainColumn = ref<HTMLElement | null>(null)
 const { isMobile } = useViewport()
 let initialDeepLinkResolved = false
 let resolvingDeepLink = false
+let cancelSubagentSettingsPrewarm: (() => void) | null = null
 
 function clearTabQueryParam() {
   if (typeof window === 'undefined') return
@@ -266,6 +268,8 @@ async function retryCheckAuth() {
   await authStore.checkAuth()
   if (!authStore.authEnabled || !authStore.authRequired || authStore.isAuthenticated) {
     await store.fetchTabs()
+    cancelSubagentSettingsPrewarm?.()
+    cancelSubagentSettingsPrewarm = scheduleSubagentSettingsPrewarm()
   }
 }
 
@@ -616,6 +620,8 @@ onMounted(async () => {
     if (!archivedFetchedByDeepLink) {
       void store.fetchArchivedTabs()
     }
+    cancelSubagentSettingsPrewarm?.()
+    cancelSubagentSettingsPrewarm = scheduleSubagentSettingsPrewarm()
   } else {
     initialDeepLinkResolved = true
   }
@@ -626,6 +632,8 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  cancelSubagentSettingsPrewarm?.()
+  cancelSubagentSettingsPrewarm = null
   cleanupMobileViewportSync()
   window.removeEventListener('popstate', handleHistoryNavigation)
 })

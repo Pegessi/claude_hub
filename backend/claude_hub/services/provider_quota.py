@@ -799,6 +799,29 @@ def _retain_last_reading(reading: ProviderQuota, previous: ProviderQuota) -> Pro
     )
 
 
+def _consume_quota_task_exception(task: asyncio.Task[ProviderQuota]) -> None:
+    """Prevent unhandled-exception warnings on detached background quota refreshes."""
+    if not task.cancelled():
+        task.exception()
+
+
+def _ensure_quota_refresh_task(
+    provider: QuotaProviderName, refresh: bool = False
+) -> Optional[asyncio.Task[ProviderQuota]]:
+    """Return the active in-flight refresh task or start a detached one."""
+    active = _QUOTA_IN_FLIGHT.get(provider)
+    if active is not None and not active[1].done():
+        return active[1]
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = asyncio.create_task(_fetch_and_cache_quota(provider, refresh))
+    task.add_done_callback(_consume_quota_task_exception)
+    _QUOTA_IN_FLIGHT[provider] = (refresh, task)
+    return task
+
+
 async def _fetch_and_cache_quota(provider: QuotaProviderName, refresh: bool) -> ProviderQuota:
     try:
         if provider == "codex":
@@ -813,7 +836,9 @@ async def _fetch_and_cache_quota(provider: QuotaProviderName, refresh: bool) -> 
         _QUOTA_CACHE[provider] = (time.monotonic() + _QUOTA_CACHE_TTL, reading)
         return reading
     finally:
-        _QUOTA_IN_FLIGHT.pop(provider, None)
+        active = _QUOTA_IN_FLIGHT.get(provider)
+        if active is not None and active[1] is asyncio.current_task():
+            _QUOTA_IN_FLIGHT.pop(provider, None)
 
 
 async def _read_one_provider(provider: QuotaProviderName, refresh: bool) -> ProviderQuota:
@@ -831,8 +856,67 @@ async def _read_one_provider(provider: QuotaProviderName, refresh: bool) -> Prov
         # coalesce forced callers into one fresh query instead of overlapping.
 
     task = asyncio.create_task(_fetch_and_cache_quota(provider, refresh))
+    task.add_done_callback(_consume_quota_task_exception)
     _QUOTA_IN_FLIGHT[provider] = (refresh, task)
     return await asyncio.shield(task)
+
+
+def snapshot_cached_provider_quota(*, trigger_refresh: bool = True) -> Dict[str, ProviderQuota]:
+    """Return cached quota readings immediately without awaiting live probes.
+
+    Expired readings are marked stale while a coalesced background refresh runs
+    in ``_QUOTA_IN_FLIGHT``, sharing work with ``/api/quota`` and routing calls.
+    """
+    now = time.monotonic()
+    snapshot: Dict[str, ProviderQuota] = {}
+    for name in _QUOTA_PROVIDERS:
+        cached = _QUOTA_CACHE.get(name)
+        expired = cached is None or now >= cached[0]
+        if cached is not None:
+            reading = cached[1]
+            if expired and not reading.stale:
+                reading = reading.model_copy(update={"stale": True})
+            snapshot[name] = reading
+        if trigger_refresh and expired:
+            _ensure_quota_refresh_task(name, refresh=False)
+    return snapshot
+
+
+async def read_provider_quota_best_effort(timeout: float) -> Dict[str, ProviderQuota]:
+    """Return available quota readings within ``timeout`` without cancelling slow probes.
+
+    Cached readings (including stale ones while refreshing in the background)
+    return immediately; cold providers run independently so a slow CLI provider
+    cannot block or discard fast providers' readings.
+    """
+    now = time.monotonic()
+    result: Dict[str, ProviderQuota] = {}
+    cold_tasks: Dict[asyncio.Task[ProviderQuota], QuotaProviderName] = {}
+
+    for name in _QUOTA_PROVIDERS:
+        cached = _QUOTA_CACHE.get(name)
+        if cached is not None and now < cached[0]:
+            result[name] = cached[1]
+            continue
+        task = _ensure_quota_refresh_task(name, refresh=False)
+        if cached is not None:
+            reading = cached[1]
+            result[name] = reading if reading.stale else reading.model_copy(update={"stale": True})
+            continue
+        if task is not None:
+            cold_tasks[task] = name
+
+    if cold_tasks and timeout > 0:
+        done, _pending = await asyncio.wait(cold_tasks.keys(), timeout=timeout)
+        for task in done:
+            name = cold_tasks[task]
+            if task.cancelled():
+                continue
+            try:
+                result[name] = task.result()
+            except Exception:
+                logger.debug("Best-effort quota read failed for %s", name, exc_info=True)
+    return result
 
 
 async def read_provider_quota(
