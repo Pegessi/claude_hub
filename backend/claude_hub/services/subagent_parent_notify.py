@@ -1,17 +1,98 @@
-"""Parent-Chat wakeup formatting and default runtime hooks for Hub subagents."""
+"""Parent-Chat wakeup formatting, batch coalescing, and runtime hooks for Hub subagents."""
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from ..models import SessionKind
-from ..models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+from ..models.subagent import (
+    Subagent,
+    SubagentTurn,
+    SubagentTurnStatus,
+    subagent_summary_text,
+)
 
 PARENT_WAKEUP_RESULT_MAX_CHARS = 12_000
+_COALESCED_TOTAL_MAX_CHARS = 42_000
+_COALESCED_MIN_ITEM_CHARS = 800
+_CLOSING_INSTRUCTION_SINGLE = "Integrate this result and continue the task or reply to the user."
+_CLOSING_INSTRUCTION_BATCH = (
+    "Integrate these sub-agent results and continue the task or reply to the user."
+)
 
 
-def format_parent_wakeup_message(record: Subagent, turn: SubagentTurn) -> str:
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def format_sibling_subagent_status(
+    parent_tab_id: str,
+    *,
+    exclude_subagent_ids: Optional[Set[str]] = None,
+) -> str:
+    """Build a live status summary of sibling Hub subagents for ``parent_tab_id``."""
+    if not parent_tab_id:
+        return ""
+    from . import subagents as subagents_module
+
+    service = subagents_module._service
+    if service is None or service._shutting_down:
+        return ""
+    excluded = exclude_subagent_ids or set()
+    running_items: List[str] = []
+    uncollected_terminal: List[str] = []
+    for record in list(service._subagents.values()):
+        if record.parent_tab_id != parent_tab_id or record.id in excluded:
+            continue
+        last = record.turns[-1] if record.turns else None
+        if last is None or last.notify_parent == "never":
+            continue
+        short_name = record.name[:80]
+        if (
+            not record.closed
+            and last.status == SubagentTurnStatus.RUNNING
+            and last.turn_id in service._tasks
+        ):
+            running_items.append(f"{record.id} ({short_name})")
+        elif (
+            last.status
+            in {
+                SubagentTurnStatus.COMPLETED,
+                SubagentTurnStatus.FAILED,
+                SubagentTurnStatus.TIMEOUT,
+            }
+            and last.caller_collected_at is None
+            and last.parent_notify_status in {"pending", "queued"}
+        ):
+            brief = subagent_summary_text(last.final_text or last.error) or last.status.value
+            uncollected_terminal.append(
+                f"{record.id} ({short_name}): {last.status.value} — {brief[:120]}"
+            )
+    if not running_items and not uncollected_terminal:
+        return ""
+    lines = ["[Parent Sub-agents Status]"]
+    if running_items:
+        shown = ", ".join(running_items[:6])
+        if len(running_items) > 6:
+            shown += f" (+{len(running_items) - 6} more)"
+        lines.append(f"Still running ({len(running_items)}): {shown}")
+    if uncollected_terminal:
+        lines.append(f"Pending delivery ({len(uncollected_terminal)}):")
+        for item in uncollected_terminal[:6]:
+            lines.append(f"- {item}")
+    return _truncate_utf8("\n".join(lines), 2_000)
+
+
+def format_parent_wakeup_message(
+    record: Subagent,
+    turn: SubagentTurn,
+    *,
+    sibling_status_text: str = "",
+) -> str:
     """Format a bounded wakeup turn delivered into the parent Chat inbox."""
     answer = turn.final_text or turn.error or "(No answer returned)"
     if len(answer) > PARENT_WAKEUP_RESULT_MAX_CHARS:
@@ -19,13 +100,293 @@ def format_parent_wakeup_message(record: Subagent, turn: SubagentTurn) -> str:
             answer[:PARENT_WAKEUP_RESULT_MAX_CHARS]
             + f"\n[Excerpt truncated; run claude-hub agent result {record.id} {turn.turn_id} for the full result.]"
         )
+    status_block = f"{sibling_status_text.strip()}\n\n" if sibling_status_text.strip() else ""
     return (
         "[Hub Sub-agent Result]\n"
         f"Subagent: {record.id}\nName: {record.name[:200]}\n"
         f"Provider/model: {record.agent_type.value}/{(record.model or 'default')[:200]}\n"
         f"Turn: {turn.turn_id}\nStatus: {turn.status.value}\n\n{answer}\n\n"
-        "Integrate this result and continue the task or reply to the user."
+        f"{status_block}{_CLOSING_INSTRUCTION_SINGLE}"
     )
+
+
+def _trim_single_entry_body(
+    raw_message: str, max_chars: int, subagent_id: str, turn_id: str
+) -> str:
+    msg = raw_message.strip()
+    for footer in (_CLOSING_INSTRUCTION_SINGLE, _CLOSING_INSTRUCTION_BATCH):
+        if msg.endswith(footer):
+            msg = msg[: -len(footer)].rstrip()
+    marker = "\n\n[Parent Sub-agents Status]\n"
+    if marker in msg:
+        msg = msg.split(marker, 1)[0].rstrip()
+    if len(msg) <= max_chars:
+        return msg
+    suffix = (
+        f"\n[Excerpt truncated; run claude-hub agent result {subagent_id} {turn_id} "
+        "for the full result.]"
+    )
+    budget = max(200, max_chars - len(suffix))
+    return msg[:budget] + suffix
+
+
+def format_coalesced_subagent_wakeup(
+    entries: Iterable[Dict[str, Any]],
+    *,
+    sibling_status_text: str = "",
+) -> Tuple[str, str]:
+    """Coalesce one or more pending subagent result entries into one bounded wakeup turn."""
+    items = [dict(e) for e in entries]
+    if not items:
+        return "", "Sub-agent result"
+    status_block = f"{sibling_status_text.strip()}\n\n" if sibling_status_text.strip() else ""
+    if len(items) == 1:
+        only = items[0]
+        raw = str(only.get("message") or "").strip()
+        label = str(
+            only.get("label")
+            or f"Sub-agent result: {only.get('subagent_name') or only.get('subagent_id') or 'subagent'}"
+        )[:200]
+        if not status_block:
+            return _truncate_utf8(raw, 60_000), label
+        trimmed = _trim_single_entry_body(
+            raw,
+            _COALESCED_TOTAL_MAX_CHARS,
+            str(only.get("subagent_id") or ""),
+            str(only.get("subagent_turn_id") or ""),
+        )
+        combined = f"{trimmed}\n\n{status_block}{_CLOSING_INSTRUCTION_SINGLE}"
+        return _truncate_utf8(combined, 60_000), label
+
+    count = len(items)
+    per_item_chars = max(_COALESCED_MIN_ITEM_CHARS, _COALESCED_TOTAL_MAX_CHARS // count)
+    blocks: List[str] = [
+        f"[Hub Sub-agent Results ({count})]",
+        f"{count} sub-agents finished while this Chat was busy or waiting:",
+    ]
+    names: List[str] = []
+    for idx, entry in enumerate(items, start=1):
+        sub_id = str(entry.get("subagent_id") or f"subagent-{idx}")
+        sub_name = str(entry.get("subagent_name") or sub_id)
+        turn_id = str(entry.get("subagent_turn_id") or "")
+        names.append(sub_name[:40])
+        body = _trim_single_entry_body(
+            str(entry.get("message") or ""),
+            per_item_chars,
+            sub_id,
+            turn_id,
+        )
+        blocks.append(f"--- [{idx}/{count}] {sub_id} ({sub_name[:120]}) ---\n{body}")
+    if status_block:
+        blocks.append(status_block.rstrip())
+    blocks.append(_CLOSING_INSTRUCTION_BATCH)
+    combined_message = _truncate_utf8("\n\n".join(blocks), 60_000)
+    shown_names = ", ".join(names[:3])
+    if count > 3:
+        shown_names += f" +{count - 3} more"
+    combined_label = f"Sub-agent results ({count}): {shown_names}"[:200]
+    return combined_message, combined_label
+
+
+def refresh_subagent_wakeup_message(
+    tab_id: str,
+    turn_metadata: Optional[Dict[str, Any]],
+    fallback_message: str,
+) -> str:
+    """Refresh a queued subagent_result message with live sibling status at dispatch time."""
+    hub_meta = ((turn_metadata or {}).get("hub_message") or {}) if turn_metadata else {}
+    raw_entries = hub_meta.get("subagent_results")
+    entries: List[Dict[str, Any]]
+    if isinstance(raw_entries, list) and raw_entries:
+        entries = [e for e in raw_entries if isinstance(e, dict)]
+    else:
+        sub_id = hub_meta.get("subagent_id")
+        if not isinstance(sub_id, str) or not sub_id:
+            return fallback_message
+        entries = [
+            {
+                "subagent_id": sub_id,
+                "subagent_name": str(hub_meta.get("actor") or "").removeprefix("Sub-agent: "),
+                "subagent_turn_id": hub_meta.get("subagent_turn_id") or "",
+                "message": fallback_message,
+            }
+        ]
+    delivered_ids = {
+        str(e.get("subagent_id"))
+        for e in entries
+        if isinstance(e.get("subagent_id"), str) and e.get("subagent_id")
+    }
+    sibling_status = format_sibling_subagent_status(tab_id, exclude_subagent_ids=delivered_ids)
+    message, _ = format_coalesced_subagent_wakeup(entries, sibling_status_text=sibling_status)
+    return message or fallback_message
+
+
+async def auto_notify_parent_after_grace(
+    service: Any,
+    record: Subagent,
+    turn: SubagentTurn,
+    *,
+    error_text_fn: Any,
+) -> None:
+    """Wait ``service.notify_grace_seconds`` and deliver unless synchronously collected."""
+    import asyncio
+
+    if service.notify_grace_seconds > 0:
+        await asyncio.sleep(service.notify_grace_seconds)
+    if service._shutting_down or not record.parent_tab_id:
+        return
+    async with service._keyed(f"notify:{turn.turn_id}"):
+        if turn.parent_notify_status != "pending":
+            return
+        try:
+            parent_busy = await service.runtime.is_tab_busy(record.parent_tab_id)
+        except Exception as exc:
+            turn.parent_notify_status = "failed"
+            turn.parent_notify_error = error_text_fn(exc)
+            await service._save()
+            return
+        if turn.caller_collected_at is not None and parent_busy:
+            turn.parent_notify_status = "skipped"
+            await service._save()
+            return
+        await service._deliver_parent_notification(record, turn)
+
+
+async def deliver_parent_notification(
+    service: Any,
+    record: Subagent,
+    turn: SubagentTurn,
+    *,
+    call_id: Optional[str] = None,
+    raise_on_error: bool = False,
+    error_text_fn: Any,
+    error_cls: Any,
+) -> None:
+    """Deliver or enqueue a subagent turn notification to its parent Chat."""
+    from ..models.subagent import utc_now
+
+    failure_exc: Optional[Exception] = None
+    try:
+        if not record.parent_tab_id:
+            raise error_cls(409, "Subagent has no parent Chat")
+        if service.runtime.notify_parent_tab is None:
+            raise error_cls(409, "Parent Chat notification is unavailable")
+        sibling_status = format_sibling_subagent_status(
+            record.parent_tab_id, exclude_subagent_ids={record.id}
+        )
+        message_id = await service.runtime.notify_parent_tab(
+            record.parent_tab_id,
+            subagent_id=record.id,
+            subagent_name=record.name,
+            turn_id=turn.turn_id,
+            source_tab_id=record.tab_id,
+            call_id=call_id or f"subagent-result:{record.id}:{turn.turn_id}",
+            message=format_parent_wakeup_message(record, turn, sibling_status_text=sibling_status),
+            label=f"Sub-agent result: {record.name}",
+        )
+    except Exception as exc:
+        raw_status = getattr(exc, "status", getattr(exc, "status_code", None))
+        http_status = raw_status if isinstance(raw_status, int) else 503
+        detail = error_text_fn(exc)
+        turn.parent_notify_status = "skipped" if http_status in {404, 409} else "failed"
+        turn.parent_notify_error = detail
+        failure_exc = error_cls(http_status, detail)
+    else:
+        turn.parent_notify_status = "queued"
+        turn.parent_notify_message_id = message_id
+        turn.parent_notify_error = None
+        turn.parent_notified_at = utc_now()
+    await service._save()
+    if raise_on_error and failure_exc is not None:
+        raise failure_exc
+
+
+async def retire_collected_turn_notification(
+    service: Any,
+    record: Subagent,
+    turn: SubagentTurn,
+    *,
+    was_terminal: bool,
+    wait_seconds: float,
+    requested_turn_id: Optional[str] = None,
+) -> bool:
+    """Retire an unsent parent notification when the caller collects a terminal turn."""
+    if not record.parent_tab_id or turn.parent_notify_status not in {"pending", "queued"}:
+        return False
+    direct_result_poll = requested_turn_id is None or (was_terminal and wait_seconds == 0.0)
+    if turn.parent_notify_status == "pending":
+        if not direct_result_poll:
+            return False
+        turn.parent_notify_status = "skipped"
+        turn.parent_notify_error = None
+        return True
+    if not direct_result_poll:
+        return False
+    if await retire_unsent_subagent_notification(
+        record.parent_tab_id,
+        message_id=turn.parent_notify_message_id,
+        subagent_id=record.id,
+        turn_id=turn.turn_id,
+    ):
+        turn.parent_notify_status = "skipped"
+        turn.parent_notify_message_id = None
+        turn.parent_notify_error = None
+        return True
+    return False
+
+
+def apply_parent_notification_terminal(
+    subagents: Iterable[Subagent],
+    message_id: str,
+    state: str,
+    error: Optional[str] = None,
+) -> bool:
+    """Apply terminal inbox state to all subagent turns sharing ``message_id``."""
+    if state not in {"completed", "failed", "cancelled"}:
+        return False
+    matched = False
+    for record in list(subagents):
+        for turn in record.turns:
+            if turn.parent_notify_message_id == message_id:
+                matched = True
+                if state == "completed":
+                    turn.parent_notify_status = "delivered"
+                    turn.parent_notify_error = None
+                elif state == "cancelled":
+                    turn.parent_notify_status = "skipped"
+                    turn.parent_notify_error = None
+                else:
+                    turn.parent_notify_status = "failed"
+                    turn.parent_notify_error = error or "Parent notification failed"
+    return matched
+
+
+async def retire_unsent_subagent_notification(
+    parent_tab_id: Optional[str],
+    *,
+    message_id: Optional[str],
+    subagent_id: str,
+    turn_id: str,
+) -> bool:
+    """Retire an unsent auto-notification from ChatMessageInbox if still queued/waiting."""
+    if not parent_tab_id:
+        return False
+    try:
+        from ..api.routes.agent_stream import messages as messages_module
+
+        inbox = getattr(messages_module, "_inbox", None)
+        if inbox is None or getattr(inbox, "_closing", False):
+            return False
+        return bool(
+            await inbox.retire_subagent_result(
+                parent_tab_id,
+                message_id=message_id,
+                subagent_id=subagent_id,
+                turn_id=turn_id,
+            )
+        )
+    except Exception:
+        return False
 
 
 async def default_is_tab_busy(tab_id: str) -> bool:
@@ -80,7 +441,7 @@ def active_parent_wait_by_tab() -> Dict[str, Tuple[str, datetime]]:
                 prev = running_since.get(parent_tab_id)
                 if prev is None or turn.started_at.timestamp() < prev.timestamp():
                     running_since[parent_tab_id] = turn.started_at
-            elif turn.parent_notify_status == "pending":
+            elif turn.parent_notify_status == "pending" and turn.caller_collected_at is None:
                 stamp = turn.completed_at or turn.started_at
                 prev = pending_since.get(parent_tab_id)
                 if prev is None or stamp.timestamp() < prev.timestamp():

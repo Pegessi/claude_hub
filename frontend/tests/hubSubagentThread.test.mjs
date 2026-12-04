@@ -91,3 +91,16 @@ test('buildHubSubagentLookup falls back to chip summary when stream events are e
   assert.equal(lookup.thread.parts[0].kind, 'text')
   assert.equal(lookup.thread.parts[0].text, 'Fallback summary line.')
 })
+
+test('buildHubSubagentLookup preserves failed status for auto-closed failed subagent', () => {
+  const lookup = buildHubSubagentLookup(
+    hubChip({
+      state: 'closed',
+      lastStatus: 'failed',
+      summary: 'MASO run failed: Daily quota reached.',
+    }),
+    [],
+  )
+  assert.equal(lookup.thread.lifecycleStatus, 'failed')
+  assert.equal(lookup.thread.launchTool?.status, 'failed')
+})

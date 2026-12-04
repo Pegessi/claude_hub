@@ -2032,8 +2032,8 @@ async def test_manual_notification_and_terminal_receipts(env) -> None:
     assert turn.parent_notify_error == "provider failed"
     await client.post(url)
     service.observe_parent_notification_terminal("message-3", "cancelled")
-    assert turn.parent_notify_status == "failed"
-    assert turn.parent_notify_error == "Parent notification cancelled"
+    assert turn.parent_notify_status == "skipped"
+    assert turn.parent_notify_error is None
     assert (await client.post(url, params={"turn_id": "missing"})).status_code == 404
     assert (await client.post("/api/subagents/missing/notify-parent")).status_code == 404
 
@@ -2278,3 +2278,282 @@ async def test_manual_notify_parent_propagates_delivery_error(env) -> None:
     turn = service.get(data["subagent_id"]).turns[0]
     assert turn.parent_notify_status == "failed"
     assert turn.parent_notify_error == "Inbox unavailable"
+
+
+async def test_multiple_subagents_coalesce_in_inbox_and_sync_live_sibling_status(
+    env, monkeypatch
+) -> None:
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.models.chat_message import ChatMessageCreate
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+    from claude_hub.services.subagent_parent_notify import refresh_subagent_wakeup_message
+
+    chats, service, client, path = env
+    delivered = []
+    hold_third = asyncio.Event()
+
+    async def behavior(tab_id: str, text: str, turn_id: str, timeout: float) -> str:
+        if "quota-fail" in text:
+            raise RuntimeError("MASO run failed: Daily quota reached. Resets at 00:00 (UTC+8).")
+        if "slow-running" in text:
+            await hold_third.wait()
+            return "third done"
+        return "review pass"
+
+    chats.behavior = behavior
+
+    async def submit(item, before_delivery):
+        before_delivery()
+        refreshed = refresh_subagent_wakeup_message(item.tab_id, item.turn_metadata, item.message)
+        delivered.append(item.model_copy(update={"message": refreshed}))
+
+    async def evidence(item):
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        path / "inbox-coalesce.json",
+        lambda tab: InboxTarget("inc"),
+        submit,
+        evidence,
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+    first = await inbox.enqueue(
+        "parent", "local", "Local", ChatMessageCreate(message="first", call_id="first")
+    )
+    await inbox.pump("parent")
+    assert len(delivered) == 1
+
+    # Spawn 3 background subagents while the parent Chat is busy on `first`.
+    s1 = (
+        await client.post(
+            "/api/subagents",
+            json={
+                **_body(path, notify_parent="always", keep=True),
+                "prompt": "quota-fail",
+                "name": "MASO Reviewer",
+            },
+        )
+    ).json()
+    s2 = (
+        await client.post(
+            "/api/subagents",
+            json={
+                **_body(path, notify_parent="always", keep=True),
+                "prompt": "fast-ok",
+                "name": "Cursor Reviewer",
+            },
+        )
+    ).json()
+    s3 = (
+        await client.post(
+            "/api/subagents",
+            json={
+                **_body(path, notify_parent="always", keep=True),
+                "prompt": "slow-running",
+                "name": "Bench Runner",
+            },
+        )
+    ).json()
+
+    r1, t1 = await service.wait_turn(s1["subagent_id"], s1["turn_id"], 5)
+    r2, t2 = await service.wait_turn(s2["subagent_id"], s2["turn_id"], 5)
+    assert t1.status.value == "failed"
+    assert t2.status.value == "completed"
+    await _eventually(
+        lambda: t1.parent_notify_status == "queued" and t2.parent_notify_status == "queued"
+    )
+    # Both completed/failed subagents coalesce into the same unsent inbox envelope.
+    assert t1.parent_notify_message_id == t2.parent_notify_message_id
+    pending_subagent_msgs = [
+        m for m in inbox.messages.values() if m.kind == "subagent_result" and m.blocks_queue
+    ]
+    assert len(pending_subagent_msgs) == 1
+    assert "Sub-agent results (2)" in (pending_subagent_msgs[0].label or "")
+
+    # SubagentSummary exposes the failure summary even when final_text is None.
+    summaries = {row["id"]: row for row in (await client.get("/api/subagents")).json()}
+    assert "Daily quota reached" in (summaries[r1.id]["last_summary"] or "")
+    assert "Daily quota reached" in (summaries[r1.id]["last_error"] or "")
+
+    # Completing the parent's active turn dispatches ONE consolidated wakeup turn
+    # that includes both subagents' results AND the live status of still-running s3.
+    await inbox.completed("parent", first.turn_id, "completed")
+    await inbox.pump("parent")
+    assert len(delivered) == 2
+    wakeup = delivered[-1]
+    assert "[Hub Sub-agent Results (2)]" in wakeup.message
+    assert "MASO run failed: Daily quota reached" in wakeup.message
+    assert "review pass" in wakeup.message
+    assert "[Parent Sub-agents Status]" in wakeup.message
+    assert f"Still running (1): {s3['subagent_id']}" in wakeup.message
+
+    # Completing the single coalesced wakeup marks BOTH turns delivered.
+    await inbox.completed("parent", wakeup.turn_id, "completed")
+    assert t1.parent_notify_status == "delivered"
+    assert t2.parent_notify_status == "delivered"
+
+    hold_third.set()
+    await service.wait_turn(s3["subagent_id"], s3["turn_id"], 5)
+    await inbox.stop()
+
+
+async def test_caller_collection_retires_unsent_inbox_notifications_and_avoids_stale_turns(
+    env, monkeypatch
+) -> None:
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.models.chat_message import ChatMessageCreate
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    _, service, client, path = env
+    delivered = []
+
+    async def submit(item, before_delivery):
+        before_delivery()
+        delivered.append(item)
+
+    async def evidence(item):
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        path / "inbox-retire.json",
+        lambda tab: InboxTarget("inc"),
+        submit,
+        evidence,
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+    first = await inbox.enqueue(
+        "parent", "local", "Local", ChatMessageCreate(message="first", call_id="first")
+    )
+    await inbox.pump("parent")
+
+    s1 = (
+        await client.post(
+            "/api/subagents",
+            json={**_body(path, notify_parent="always", keep=True), "name": "Worker 1"},
+        )
+    ).json()
+    s2 = (
+        await client.post(
+            "/api/subagents",
+            json={**_body(path, notify_parent="always", keep=True), "name": "Worker 2"},
+        )
+    ).json()
+    _, t1 = await service.wait_turn(s1["subagent_id"], s1["turn_id"], 5)
+    _, t2 = await service.wait_turn(s2["subagent_id"], s2["turn_id"], 5)
+    await _eventually(
+        lambda: t1.parent_notify_status == "queued" and t2.parent_notify_status == "queued"
+    )
+    shared_msg_id = t1.parent_notify_message_id
+    assert shared_msg_id == t2.parent_notify_message_id
+
+    # Parent collects s1 via `GET /api/subagents/{id}/turns/latest` (like `claude-hub agent result`):
+    # s1 is removed from the coalesced inbox message and marked skipped, while s2 stays queued.
+    res1 = await client.get(f"/api/subagents/{s1['subagent_id']}/turns/latest")
+    assert res1.status_code == 200
+    assert t1.parent_notify_status == "skipped"
+    assert t1.parent_notify_message_id is None
+    assert t2.parent_notify_status == "queued"
+    assert inbox.messages[shared_msg_id].state == "queued"
+    assert s1["subagent_id"] not in inbox.messages[shared_msg_id].message
+
+    # Parent also collects s2 before the parent turn finishes: the inbox envelope is retired
+    # completely and no obsolete wakeup turn is dispatched when `first` completes.
+    res2 = await client.get(f"/api/subagents/{s2['subagent_id']}/turns/{s2['turn_id']}")
+    assert res2.status_code == 200
+    assert t2.parent_notify_status == "skipped"
+    assert inbox.messages[shared_msg_id].state == "cancelled"
+
+    await inbox.completed("parent", first.turn_id, "completed")
+    await inbox.pump("parent")
+    assert len(delivered) == 1
+    await inbox.stop()
+
+
+async def test_accepted_wakeup_cancelled_or_failed_in_parent_and_legacy_healed(
+    env, monkeypatch
+) -> None:
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    chats, service, client, path = env
+    delivered = []
+
+    async def submit(item, before_delivery):
+        before_delivery()
+        delivered.append(item)
+
+    async def evidence(item):
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        path / "inbox-parent-stop.json",
+        lambda tab: InboxTarget("inc"),
+        submit,
+        evidence,
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+
+    # 1. Parent wakeup turn starts (accepted) and user cancels/steers the parent turn:
+    # must become `skipped` (not `failed`).
+    s1 = (
+        await client.post("/api/subagents", json=_body(path, notify_parent="always", keep=True))
+    ).json()
+    _, t1 = await service.wait_turn(s1["subagent_id"], s1["turn_id"], 5)
+    await _eventually(lambda: t1.parent_notify_status == "queued")
+    await inbox.pump("parent")
+    assert len(delivered) == 1
+    await inbox.completed("parent", delivered[-1].turn_id, "cancelled")
+    assert t1.parent_notify_status == "skipped"
+    assert t1.parent_notify_error is None
+
+    # 2. Parent wakeup turn starts (accepted) and the parent turn itself ends with `failed`:
+    # the wakeup prompt was already delivered into the parent Chat, so notify status is `delivered`.
+    s2 = (
+        await client.post("/api/subagents", json=_body(path, notify_parent="always", keep=True))
+    ).json()
+    _, t2 = await service.wait_turn(s2["subagent_id"], s2["turn_id"], 5)
+    await _eventually(lambda: t2.parent_notify_status == "queued")
+    await inbox.pump("parent")
+    assert len(delivered) == 2
+    await inbox.completed("parent", delivered[-1].turn_id, "failed")
+    assert t2.parent_notify_status == "delivered"
+    assert t2.parent_notify_error is None
+
+    # 3. Persisted legacy `Parent notification cancelled` failure is healed on service start.
+    t2.parent_notify_status = "failed"
+    t2.parent_notify_error = "Parent notification cancelled"
+    await service._save()
+    restarted = SubagentService(service.path, chats.runtime())
+    await restarted.start()
+    healed = restarted.get(s2["subagent_id"]).turns[0]
+    assert healed.parent_notify_status == "skipped"
+    assert healed.parent_notify_error is None
+    await restarted.stop()
+    await inbox.stop()

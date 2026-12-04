@@ -293,24 +293,263 @@ class ChatMessageInbox:
         message: str,
         label: str,
     ) -> ChatMessageReceipt:
+        from .subagent_parent_notify import format_coalesced_subagent_wakeup
+
         actor = f"Sub-agent: {subagent_name}"
-        return await self._enqueue(
-            tab_id,
-            "subagent",
-            actor,
-            ChatMessageCreate(message=message, call_id=call_id, source_tab_id=source_tab_id),
-            kind="subagent_result",
-            label=label,
-            turn_metadata={
-                "origin": "hub_message",
-                "hub_message": {
-                    "actor": actor,
-                    "source_tab_id": source_tab_id,
-                    "subagent_id": subagent_id,
-                    "subagent_turn_id": turn_id,
-                },
+        payload = ChatMessageCreate(message=message, call_id=call_id, source_tab_id=source_tab_id)
+        entry: dict[str, Any] = {
+            "subagent_id": subagent_id,
+            "subagent_name": subagent_name,
+            "subagent_turn_id": turn_id,
+            "source_tab_id": source_tab_id,
+            "call_id": call_id,
+            "label": label,
+            "message": message,
+        }
+        turn_metadata: dict[str, Any] = {
+            "origin": "hub_message",
+            "hub_message": {
+                "actor": actor,
+                "source_tab_id": source_tab_id,
+                "subagent_id": subagent_id,
+                "subagent_turn_id": turn_id,
             },
-        )
+        }
+        async with self._lock:
+            if self._closing:
+                raise InboxError(503, "Chat inbox unavailable or shutting down")
+            target = self._target(tab_id)
+            fingerprint_payload = payload.model_dump_json() + json.dumps(
+                ["subagent_result", actor, label, subagent_id, turn_id], sort_keys=True
+            )
+            fingerprint = hashlib.sha256(fingerprint_payload.encode()).hexdigest()
+            entry["fingerprint"] = fingerprint
+            for item in self.messages.values():
+                if (item.principal, item.tab_id, item.incarnation) != (
+                    "subagent",
+                    tab_id,
+                    target.incarnation,
+                ):
+                    continue
+                if item.call_id == call_id:
+                    if item.fingerprint != fingerprint:
+                        raise InboxError(409, "call_id already identifies a different message")
+                    if item.expired:
+                        raise InboxError(410, "Receipt expired; old call_id cannot be replayed")
+                    return item.receipt()
+                hub_meta = (item.turn_metadata or {}).get("hub_message") or {}
+                for prev in hub_meta.get("subagent_results") or []:
+                    if prev.get("call_id") == call_id:
+                        if prev.get("fingerprint") != fingerprint:
+                            raise InboxError(409, "call_id already identifies a different message")
+                        if item.expired:
+                            raise InboxError(410, "Receipt expired; old call_id cannot be replayed")
+                        return item.receipt()
+            if target.waiting_reason == "archived":
+                raise InboxError(409, "Restore this archived Chat before sending")
+            pending = [m for m in self.messages.values() if m.tab_id == tab_id and m.blocks_queue]
+            existing = next(
+                (
+                    m
+                    for m in sorted(self.messages.values(), key=lambda m: m.sequence)
+                    if m.tab_id == tab_id
+                    and m.kind == "subagent_result"
+                    and m.incarnation == target.incarnation
+                    and m.state in {"queued", "waiting"}
+                    and not m.submission_started
+                ),
+                None,
+            )
+            if existing is not None and len(pending) < self.max_pending:
+                hub_meta = dict((existing.turn_metadata or {}).get("hub_message") or {})
+                results = list(hub_meta.get("subagent_results") or [])
+                if not results:
+                    results = [
+                        {
+                            "subagent_id": hub_meta.get("subagent_id"),
+                            "subagent_name": str(hub_meta.get("actor") or "").removeprefix(
+                                "Sub-agent: "
+                            ),
+                            "subagent_turn_id": hub_meta.get("subagent_turn_id"),
+                            "source_tab_id": existing.source_tab_id,
+                            "call_id": existing.call_id,
+                            "fingerprint": existing.fingerprint,
+                            "label": existing.label,
+                            "message": existing.message,
+                        }
+                    ]
+                same_turn = any(
+                    prev.get("subagent_id") == subagent_id
+                    and prev.get("subagent_turn_id") == turn_id
+                    for prev in results
+                )
+                if not same_turn:
+                    replaced = False
+                    for idx, prev in enumerate(results):
+                        if prev.get("subagent_id") == subagent_id:
+                            results[idx] = entry
+                            replaced = True
+                            break
+                    if not replaced:
+                        results.append(entry)
+                    combined_message, combined_label = format_coalesced_subagent_wakeup(results)
+                    pending_other_bytes = sum(
+                        len(m.message.encode())
+                        for m in self.messages.values()
+                        if m.tab_id == tab_id
+                        and m.blocks_queue
+                        and m.message_id != existing.message_id
+                    )
+                    if pending_other_bytes + len(combined_message.encode()) > self.max_bytes:
+                        raise InboxError(429, "Chat inbox backlog limit reached")
+                    hub_meta.update(
+                        {
+                            "message_id": existing.message_id,
+                            "actor": actor if len(results) == 1 else f"Sub-agents ({len(results)})",
+                            "source_tab_id": source_tab_id,
+                            "subagent_id": subagent_id,
+                            "subagent_turn_id": turn_id,
+                            "subagent_results": results,
+                        }
+                    )
+                    existing.turn_metadata = {
+                        **(existing.turn_metadata or {}),
+                        "origin": "hub_message",
+                        "hub_message": hub_meta,
+                    }
+                    existing.message = combined_message
+                    existing.label = combined_label
+                    existing.actor = hub_meta["actor"]
+                    existing.updated_at = utc_now()
+                    self._save()
+                    self.wake()
+                    return existing.receipt()
+            if (
+                len(pending) >= self.max_pending
+                or sum(len(m.message.encode()) for m in pending) + len(payload.message.encode())
+                > self.max_bytes
+            ):
+                raise InboxError(429, "Chat inbox backlog limit reached")
+            message_id, now = str(uuid.uuid4()), utc_now()
+            turn_metadata["hub_message"]["message_id"] = message_id
+            item = ChatMessageEnvelope(
+                kind="subagent_result",
+                label=label,
+                turn_metadata=turn_metadata,
+                message_id=message_id,
+                call_id=payload.call_id,
+                tab_id=tab_id,
+                turn_id=f"hub-message-{message_id}",
+                state="queued",
+                created_at=now,
+                updated_at=now,
+                status_url=f"/api/workspaces/tabs/{tab_id}/messages/{message_id}",
+                principal="subagent",
+                actor=actor,
+                principal_email=None,
+                incarnation=target.incarnation,
+                fingerprint=fingerprint,
+                message=payload.message,
+                source_tab_id=payload.source_tab_id,
+                sequence=max((m.sequence for m in self.messages.values()), default=0) + 1,
+            )
+            self.messages[message_id] = item
+            self._save()
+            self.wake()
+            return item.receipt()
+
+    async def retire_subagent_result(
+        self,
+        tab_id: str,
+        *,
+        message_id: str | None = None,
+        subagent_id: str,
+        turn_id: str,
+    ) -> bool:
+        """Retire an unsent auto-notified subagent result when collected directly by the caller."""
+        from .subagent_parent_notify import format_coalesced_subagent_wakeup
+
+        async with self._lock:
+            if self._closing:
+                return False
+            candidates = (
+                [self.messages[message_id]]
+                if message_id and message_id in self.messages
+                else [
+                    m
+                    for m in self.messages.values()
+                    if m.tab_id == tab_id and m.kind == "subagent_result"
+                ]
+            )
+            for item in candidates:
+                if (
+                    item.tab_id != tab_id
+                    or item.kind != "subagent_result"
+                    or item.state not in {"queued", "waiting"}
+                    or item.submission_started
+                ):
+                    continue
+                hub_meta = dict((item.turn_metadata or {}).get("hub_message") or {})
+                results = list(hub_meta.get("subagent_results") or [])
+                if not results:
+                    if (
+                        hub_meta.get("subagent_id") == subagent_id
+                        and hub_meta.get("subagent_turn_id") == turn_id
+                    ):
+                        if item.call_id.startswith("subagent-result-manual:"):
+                            return False
+                        self._change(item.message_id, "cancelled")
+                        self.wake()
+                        return True
+                    continue
+                kept = []
+                removed = False
+                for entry in results:
+                    if (
+                        entry.get("subagent_id") == subagent_id
+                        and entry.get("subagent_turn_id") == turn_id
+                    ):
+                        if str(entry.get("call_id") or "").startswith("subagent-result-manual:"):
+                            return False
+                        removed = True
+                    else:
+                        kept.append(entry)
+                if not removed:
+                    continue
+                if not kept:
+                    self._change(item.message_id, "cancelled")
+                    self.wake()
+                    return True
+                combined_message, combined_label = format_coalesced_subagent_wakeup(kept)
+                last = kept[-1]
+                hub_meta.update(
+                    {
+                        "actor": (
+                            f"Sub-agent: {last.get('subagent_name') or last.get('subagent_id')}"
+                            if len(kept) == 1
+                            else f"Sub-agents ({len(kept)})"
+                        ),
+                        "source_tab_id": last.get("source_tab_id"),
+                        "subagent_id": last.get("subagent_id"),
+                        "subagent_turn_id": last.get("subagent_turn_id"),
+                        "subagent_results": kept,
+                    }
+                )
+                item.turn_metadata = {
+                    **(item.turn_metadata or {}),
+                    "origin": "hub_message",
+                    "hub_message": hub_meta,
+                }
+                item.message = combined_message
+                item.label = combined_label
+                item.actor = hub_meta["actor"]
+                item.call_id = str(last.get("call_id") or item.call_id)
+                item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
+                item.updated_at = utc_now()
+                self._save()
+                self.wake()
+                return True
+            return False
 
     async def enqueue(
         self,
@@ -465,6 +704,11 @@ class ChatMessageInbox:
                         "completed"
                         if status == "completed"
                         or (item.scheduled_run_id and status in {"success", "ok"})
+                        or (
+                            item.kind == "subagent_result"
+                            and item.submission_started
+                            and status not in {"cancelled", "canceled"}
+                        )
                         else ("cancelled" if status in {"cancelled", "canceled"} else "failed")
                     )
                     self._change(item.message_id, state)

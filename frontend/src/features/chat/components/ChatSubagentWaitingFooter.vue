@@ -41,12 +41,12 @@
       <span>Sub-agent finished · preparing result for this chat…</span>
     </div>
     <div
-      v-for="chip in notice.failedDeliveries"
+      v-for="chip in visibleFailedDeliveries"
       :key="chip.key"
       class="waiting-line waiting-failure"
     >
       <span aria-hidden="true">⚠</span>
-      <span>Could not deliver {{ subagentDisplayName(chip.name) }} result<span v-if="chip.parentNotifyError"> · {{ chip.parentNotifyError }}</span><span v-if="errors[chip.subagentId] && errors[chip.subagentId] !== chip.parentNotifyError"> · {{ errors[chip.subagentId] }}</span></span>
+      <span>Could not deliver {{ subagentDisplayName(chip.name) }}<template v-if="chip.lastStatus === 'failed' || chip.lastStatus === 'timeout'"> ({{ chip.lastStatus === 'timeout' ? 'timed out' : 'failed' }})</template> result<span v-if="chip.parentNotifyError"> · {{ chip.parentNotifyError }}</span><span v-if="errors[chip.subagentId] && errors[chip.subagentId] !== chip.parentNotifyError"> · {{ errors[chip.subagentId] }}</span></span>
       <button
         type="button"
         data-testid="subagent-deliver-btn"
@@ -54,6 +54,13 @@
         @click="deliver(chip)"
       >
         Deliver to chat
+      </button>
+      <button
+        type="button"
+        data-testid="subagent-dismiss-btn"
+        @click="dismiss(chip)"
+      >
+        Dismiss
       </button>
     </div>
   </div>
@@ -87,10 +94,22 @@ const waitingHint = computed(() => {
     ? 'Will resume automatically when done'
     : 'Auto-resume off · open a sub-agent to deliver its result'
 })
-const visible = computed(() => !isManagedChat.value && !turnInFlight.value && (notice.value.running.length > 0 || notice.value.pendingDeliveries.length > 0 || notice.value.failedDeliveries.length > 0))
+const dismissed = ref<Record<string, boolean>>({})
+const visibleFailedDeliveries = computed(() =>
+  notice.value.failedDeliveries.filter(
+    chip => !dismissed.value[`${chip.subagentId}:${chip.lastTurnId ?? ''}`],
+  ),
+)
+const visible = computed(() => !isManagedChat.value && !turnInFlight.value && (notice.value.running.length > 0 || notice.value.pendingDeliveries.length > 0 || visibleFailedDeliveries.value.length > 0))
 const clockActive = computed(() => visible.value && notice.value.running.length > 0)
 const now = ref(Date.now())
 const errors = ref<Record<string, string>>({})
+function dismiss(chip: SubagentJumpChip) {
+  dismissed.value = {
+    ...dismissed.value,
+    [`${chip.subagentId}:${chip.lastTurnId ?? ''}`]: true,
+  }
+}
 let timer: ReturnType<typeof setInterval> | undefined
 watch(clockActive, active => {
   clearInterval(timer)

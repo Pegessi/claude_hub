@@ -154,7 +154,10 @@ const deliveryStatus = computed(() => {
   if (!chip) return ''
   if (chip.parentNotifyStatus === 'queued') return 'Result queued for chat'
   if (chip.parentNotifyStatus === 'delivered') return 'Result delivered'
-  if (chip.parentNotifyStatus === 'failed') return 'Delivery failed'
+  if (chip.lastCallerCollected) return 'Result collected by chat'
+  if (chip.parentNotifyStatus === 'failed') {
+    return chip.parentNotifyError ? `Delivery failed · ${chip.parentNotifyError}` : 'Delivery failed'
+  }
   return chip.state === 'running' && chip.notifyParent !== 'never' ? 'Auto-resume' : ''
 })
 async function deliverHubResult() {

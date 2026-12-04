@@ -662,7 +662,12 @@ async def test_subagent_terminal_callback_updates_service(setup, monkeypatch, te
     )
     turn.parent_notify_message_id = receipt.message_id
     await inbox.completed("t", receipt.turn_id, terminal)
-    assert turn.parent_notify_status == ("delivered" if terminal == "completed" else "failed")
+    expected = (
+        "delivered"
+        if terminal == "completed"
+        else ("skipped" if terminal == "cancelled" else "failed")
+    )
+    assert turn.parent_notify_status == expected
     await asyncio.gather(*list(service._background))
     restored = subagents.SubagentService(service.path, runtime)
     restored._load()

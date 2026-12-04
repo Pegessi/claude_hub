@@ -33,8 +33,15 @@ function providerForAgentType(agentType: string): SubagentView['provider'] {
   }
 }
 
-function launchToolStatus(state: SubagentJumpChip['state']): TimelineTool['status'] {
-  switch (state) {
+function effectiveChipState(chip: SubagentJumpChip): SubagentJumpChip['state'] {
+  if (chip.state === 'closed' && chip.lastStatus) {
+    return chip.lastStatus
+  }
+  return chip.state
+}
+
+function launchToolStatus(chip: SubagentJumpChip): TimelineTool['status'] {
+  switch (effectiveChipState(chip)) {
     case 'running':
       return 'running'
     case 'failed':
@@ -51,9 +58,10 @@ function lifecycleForHubChip(
   chip: SubagentJumpChip,
   turns: readonly TimelineTurn[],
 ): TimelineSubagentLifecycle {
-  if (chip.state === 'running') return 'active'
-  if (chip.state === 'failed' || chip.state === 'timeout') return 'failed'
-  if (chip.state === 'cancelled') return 'cancelled'
+  const effective = effectiveChipState(chip)
+  if (effective === 'running') return 'active'
+  if (effective === 'failed' || effective === 'timeout') return 'failed'
+  if (effective === 'cancelled') return 'cancelled'
   const lastTurn = turns[turns.length - 1]
   if (lastTurn && !lastTurn.completed) return 'active'
   if (lastTurn?.completionStatus === 'failed') return 'failed'
@@ -89,7 +97,7 @@ export function buildHubSubagentLookup(
     key: `hub-launch-${chip.subagentId}`,
     callId: chip.subagentId,
     name: 'claude-hub agent run',
-    status: launchToolStatus(chip.state),
+    status: launchToolStatus(chip),
     argsText: originalPrompt,
     resultText: '',
     subagent: {

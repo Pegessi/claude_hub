@@ -260,4 +260,22 @@ test('delivery projection defaults and terminal eligibility', async () => {
   )
   assert.equal(standaloneNeverDuringReview.autoResumeExpected, false)
   assert.equal(standaloneNeverDuringReview.goalReviewManaged, false)
+
+  // Already-collected turns never stick in failedDeliveries or pendingDeliveries.
+  const collectedFailed = toSubagentJumpChip(
+    summary({
+      last_status: 'failed',
+      last_error: 'MASO run failed: Daily quota reached.',
+      closed: true,
+      last_caller_collected: true,
+      parent_notify_status: 'failed',
+      parent_notify_error: 'Parent notification cancelled',
+    }),
+    liveSets(),
+  )
+  assert.equal(collectedFailed.lastCallerCollected, true)
+  assert.equal(collectedFailed.summary, 'MASO run failed: Daily quota reached.')
+  const collectedNotice = subagentWaitingNotice([collectedFailed])
+  assert.deepEqual(collectedNotice.failedDeliveries, [])
+  assert.deepEqual(collectedNotice.pendingDeliveries, [])
 })

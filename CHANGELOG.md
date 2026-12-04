@@ -7,6 +7,12 @@
 
 ## Released
 
+### fix(subagents,inbox): coalesce pending subagent wakeups, retire collected notifications, and fix sticky failed-deliver states
+
+- Coalesce multiple unsent (`queued` / `waiting`) `subagent_result` notifications for the same parent Chat tab into a single consolidated wakeup envelope in `ChatMessageInbox.enqueue_subagent_result()`, and refresh `[Parent Sub-agents Status]` at dispatch time (`messages.py`, `subagent_parent_notify.py`) so the parent Chat receives all ready subagent results plus live sibling subagent statuses in one turn instead of serially queueing $N$ separate turns.
+- Retire unsent `subagent_result` notifications from `ChatMessageInbox` (`retire_subagent_result`, `retire_collected_turn_notification`) and mark `parent_notify_status = "skipped"` when the caller collects a terminal subagent turn via `claude-hub agent result` (`GET /api/subagents/{id}/turns/...`), preventing already-handled subagent results from firing obsolete turns after a long parent turn or Goal review finishes.
+- Separate subagent execution failure (`turn.status == "failed" | "timeout"`, surfaced via `SubagentSummary.last_summary` / `last_error`) from parent notification delivery failure: map cancelled parent notifications to `parent_notify_status = "skipped"` instead of `"failed"`, heal legacy `"Parent notification cancelled"` records on startup, treat already-accepted parent wakeup turns as delivered even if the parent turn is later stopped or fails, filter `lastCallerCollected` turns out of `failedDeliveries` / `pendingDeliveries` in `subagentJump.ts`, preserve failed lifecycle status for auto-closed subagents in `hubSubagentThread.ts`, and add a `Dismiss` button in `ChatSubagentWaitingFooter.vue`.
+
 ### feat(models): unify model Fast mode across Codex, Cursor, Claude Code, UI selectors, and CLI
 
 - Add unified Fast capability metadata (`supports_fast`, `fast_provider_model_id`, `current_fast`, and `ProviderSpec.fast_env_key`) across `/api/models/catalog`, `StreamCapabilities`, and all provider adapters:

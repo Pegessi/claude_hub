@@ -251,6 +251,7 @@ class SubagentSummary(BaseModel):
     last_turn_id: Optional[str]
     last_status: Optional[SubagentTurnStatus]
     last_summary: Optional[str] = None
+    last_error: Optional[str] = None
 
     @classmethod
     def of(cls, subagent: Subagent) -> "SubagentSummary":
@@ -275,5 +276,6 @@ class SubagentSummary(BaseModel):
             parent_notified_at=last.parent_notified_at if last else None,
             last_turn_id=last.turn_id if last else None,
             last_status=last.status if last else None,
-            last_summary=subagent_summary_text(last.final_text) if last else None,
+            last_summary=subagent_summary_text(last.final_text or last.error) if last else None,
+            last_error=subagent_summary_text(last.error) if (last and last.error) else None,
         )

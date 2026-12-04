@@ -16,6 +16,7 @@ export interface SubagentSummary {
   last_turn_id: string | null
   last_status: 'running' | 'completed' | 'failed' | 'timeout' | 'cancelled' | null
   last_summary: string | null
+  last_error?: string | null
   notify_parent?: 'auto' | 'always' | 'never'
   last_caller_collected?: boolean
   parent_notify_status?: 'pending' | 'queued' | 'delivered' | 'skipped' | 'failed' | null
@@ -43,6 +44,7 @@ export interface SubagentJumpChip {
   group: 'active' | 'earlier'
   createdAt: string
   lastTurnId: string | null
+  lastCallerCollected: boolean
   notifyParent: NonNullable<SubagentSummary['notify_parent']>
   parentNotifyStatus: NonNullable<SubagentSummary['parent_notify_status']> | null
   parentNotifyError: string | null
@@ -129,13 +131,21 @@ export function toSubagentJumpChip(
     agentType: summary.agent_type,
     state,
     stateLabel: STATE_LABELS[state],
-    summary: cleanSubagentSummary(summary.last_summary) || FALLBACK_SUMMARY[state],
+    summary:
+      cleanSubagentSummary(summary.last_summary ?? summary.last_error) ||
+      (state === 'closed' &&
+      summary.last_status &&
+      summary.last_status !== 'running' &&
+      summary.last_status in FALLBACK_SUMMARY
+        ? FALLBACK_SUMMARY[summary.last_status]
+        : FALLBACK_SUMMARY[state]),
     archived,
     canJump: tabId !== null,
     canOpen: tabId !== null,
     group: state === 'running' ? 'active' : 'earlier',
     createdAt: summary.created_at,
     lastTurnId: summary.last_turn_id,
+    lastCallerCollected: Boolean(summary.last_caller_collected),
     notifyParent: summary.notify_parent ?? 'auto',
     parentNotifyStatus: summary.parent_notify_status ?? null,
     parentNotifyError: summary.parent_notify_error ?? null,
@@ -236,7 +246,17 @@ export function subagentWaitingNotice(
     running,
     autoResumeExpected: hasAutoNotifyRunning || goalReviewManaged,
     goalReviewManaged,
-    failedDeliveries: chips.filter(chip => chip.state !== 'running' && chip.parentNotifyStatus === 'failed'),
-    pendingDeliveries: chips.filter(chip => chip.state !== 'running' && chip.parentNotifyStatus === 'pending'),
+    failedDeliveries: chips.filter(
+      chip =>
+        chip.state !== 'running' &&
+        chip.parentNotifyStatus === 'failed' &&
+        !chip.lastCallerCollected,
+    ),
+    pendingDeliveries: chips.filter(
+      chip =>
+        chip.state !== 'running' &&
+        chip.parentNotifyStatus === 'pending' &&
+        !chip.lastCallerCollected,
+    ),
   }
 }

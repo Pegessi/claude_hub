@@ -173,7 +173,10 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             }
         )
 
+        message_text = item.message
         if item.kind == "subagent_result":
+            from ....services.subagent_parent_notify import refresh_subagent_wakeup_message
+
             metadata = {
                 **metadata,
                 "hub_message": {
@@ -181,6 +184,7 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                     "message_id": item.message_id,
                 },
             }
+            message_text = refresh_subagent_wakeup_message(item.tab_id, metadata, item.message)
 
         # Check incarnation again inside the native send lock, then durably
         # mark possible submission immediately before touching the provider.
@@ -195,7 +199,7 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
         try:
             await manager.send_message(
                 session,
-                item.message,
+                message_text,
                 [],
                 item.turn_id,
                 turn_metadata=metadata,
