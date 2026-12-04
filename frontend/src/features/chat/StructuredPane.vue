@@ -107,7 +107,7 @@
       @recovered="reconnectStreamIfFailed"
     />
 
-    <!-- Composer -->
+    <!-- Composer (morphs in-place when voice mode is open) -->
     <ChatComposer />
 
     <ChatGoalSetup
@@ -130,12 +130,13 @@
 
 <script setup lang="ts">
 import { provide } from 'vue'
-import { chatIdentityKey, chatGoalKey, chatTimelineKey, chatActionsKey, chatDeliveryKey, chatQueueKey, chatAttachmentsKey, chatImagesKey, chatSettingsKey, chatComposerKey, chatReviewKey } from './owners'
+import { chatIdentityKey, chatGoalKey, chatTimelineKey, chatActionsKey, chatDeliveryKey, chatQueueKey, chatAttachmentsKey, chatImagesKey, chatSettingsKey, chatComposerKey, chatReviewKey, chatVoiceKey } from './owners'
 import ChatTimeline from './components/ChatTimeline.vue'
 import ChatNativeSubagentOverlay from './components/ChatNativeSubagentOverlay.vue'
 import ChatMessageInbox from './components/ChatMessageInbox.vue'
 import ChatComposer from './components/ChatComposer.vue'
 import ChatGoalSetup from './components/ChatGoalSetup.vue'
+import { useChatVoiceOwner } from './voice/useChatVoiceOwner'
 import AttachmentPreviewDialog from '@/components/AttachmentPreviewDialog.vue'
 import { provideAttachmentPreview } from '@/composables/useAttachmentPreview'
 import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
@@ -588,6 +589,15 @@ onUnmounted(() => {
   // that is on screen may clear the shared dock.
   if (isPaneActivated.value) nativeSubagentDock?.publish([])
 })
+
+// Keep the mode per Chat while the optional panel and audio are closed.
+const voiceOwner = useChatVoiceOwner(
+  () => props.tabId,
+  computed(() => !isManagedChat.value && Boolean(currentTab.value) && !currentTab.value?.archived),
+  isPaneActivated,
+)
+provide(chatVoiceKey, voiceOwner)
+
 </script>
 
 <style scoped>

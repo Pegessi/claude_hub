@@ -35,6 +35,13 @@ dev = [
     "pytest-playwright>=0.4.0",
     "pytest-rerunfailures>=14.0",
 ]
+# Optional local voice mode: VAD, speech recognition and speech synthesis.
+voice = [
+    "numpy>=1.26",
+    "sherpa-onnx>=1.12.0",
+    # Some sherpa-onnx wheels omit this runtime dependency from their metadata.
+    "sherpa-onnx-core>=1.12.0",
+]
 
 [build-system]
 requires = ["hatchling==1.32.4"]
@@ -59,6 +66,11 @@ disallow_untyped_defs = true
 [[tool.mypy.overrides]]
 module = "tests.*"
 disallow_untyped_defs = false
+
+[[tool.mypy.overrides]]
+# Optional voice extra; the native package ships no type information.
+module = ["sherpa_onnx", "sherpa_onnx.*"]
+ignore_missing_imports = true
 
 [tool.pydantic-mypy]
 # Recognize runtime defaults without weakening constructor type/field checks.

@@ -14,6 +14,7 @@ import type { useChatSettings } from './controllers/useChatSettings'
 import type { useChatComposer } from './controllers/useChatComposer'
 import type { useChatReview } from './review/useChatReview'
 import type { RuntimeStatusSample } from './worklog/runtimeStatus'
+import type { VoiceMode, VoicePendingText } from './voice/voiceProtocol'
 
 export interface ChatIdentity {
   connectionState: Ref<'idle' | 'hydrating' | 'live' | 'reconciling' | 'failed'>
@@ -54,6 +55,19 @@ export const chatImagesKey: InjectionKey<ReturnType<typeof useChatImages>> = Sym
 export const chatSettingsKey: InjectionKey<ReturnType<typeof useChatSettings>> = Symbol('chatSettings')
 export const chatComposerKey: InjectionKey<ReturnType<typeof useChatComposer>> = Symbol('chatComposer')
 export const chatReviewKey: InjectionKey<ReturnType<typeof useChatReview>> = Symbol('chatReview')
+
+export interface ChatVoice {
+  /** Whether this Chat's optional voice mode is open; always starts closed. */
+  isVoiceOpen: Ref<boolean>
+  voiceMode: Ref<VoiceMode>
+  voiceDraft: Ref<string>
+  voicePendingText: Ref<VoicePendingText | null>
+  isVoiceAvailable: ComputedRef<boolean>
+  toggleVoice: () => void
+  closeVoice: () => void
+}
+
+export const chatVoiceKey: InjectionKey<ChatVoice> = Symbol('chatVoice')
 
 export function requireChatOwner<T>(key: InjectionKey<T>): T {
   const owner = inject(key)

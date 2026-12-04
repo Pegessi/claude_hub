@@ -104,104 +104,115 @@
         @preview="(att, event) => openImageLightbox(att.data_url, att.filename, event)"
       />
 
-      <div class="composer-row">
-        <textarea
-          ref="composerTextareaEl"
-          v-model="draftMessage"
-          class="composer-textarea"
-          placeholder="Send a message…"
-          rows="1"
-          :disabled="isSending || isGoalMutating || connectionState !== 'live' || goalInputBlocked"
-          :title="goalInputBlocked ? goalComposerReason || undefined : undefined"
-          @compositionstart="isComposing = true"
-          @compositionend="isComposing = false"
-          @keydown.enter.exact="handleComposerEnter"
-          @keydown.enter.meta.exact="handleComposerEnter"
-          @keydown.enter.ctrl.exact="handleComposerEnter"
-          @input="syncComposerTextareaHeight"
-          @paste="handlePaste"
-        />
-        <div class="composer-tools">
-          <ComposerAddMenu
-            v-model:open="isAddMenuOpen"
-            :show-goal="!isManagedChat && !goal && Boolean(capabilities?.supports_goals)"
-            :show-schedule="!isManagedChat"
-            :attachment-disabled-reason="attachmentDisabledReason"
-            :goal-disabled-reason="goalSetupDisabledReason"
-            @attachment="triggerFilePicker"
-            @goal="isGoalEditing = false; isGoalSetupOpen = true"
-            @cross-review="isGoalEditing = false; isCrossReviewOpen = true"
-            @schedule="appStore.openScheduledTasks(props.tabId)"
+      <ChatVoicePanel
+        v-if="isVoiceOpen && isVoiceAvailable"
+        :tab-id="props.tabId"
+      />
+      <template v-else>
+        <div class="composer-row">
+          <textarea
+            ref="composerTextareaEl"
+            v-model="draftMessage"
+            class="composer-textarea"
+            placeholder="Send a message…"
+            rows="1"
+            :disabled="isSending || isGoalMutating || connectionState !== 'live' || goalInputBlocked"
+            :title="goalInputBlocked ? goalComposerReason || undefined : undefined"
+            @compositionstart="isComposing = true"
+            @compositionend="isComposing = false"
+            @keydown.enter.exact="handleComposerEnter"
+            @keydown.enter.meta.exact="handleComposerEnter"
+            @keydown.enter.ctrl.exact="handleComposerEnter"
+            @input="syncComposerTextareaHeight"
+            @paste="handlePaste"
           />
-          <input
-            ref="fileInputEl"
-            type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp"
-            multiple
-            class="composer-file-input"
-            @change="handleFilePick"
+          <div class="composer-tools">
+            <ComposerAddMenu
+              v-model:open="isAddMenuOpen"
+              :show-goal="!isManagedChat && !goal && Boolean(capabilities?.supports_goals)"
+              :show-schedule="!isManagedChat"
+              :attachment-disabled-reason="attachmentDisabledReason"
+              :goal-disabled-reason="goalSetupDisabledReason"
+              @attachment="triggerFilePicker"
+              @goal="isGoalEditing = false; isGoalSetupOpen = true"
+              @cross-review="isGoalEditing = false; isCrossReviewOpen = true"
+              @schedule="appStore.openScheduledTasks(props.tabId)"
+            />
+            <input
+              ref="fileInputEl"
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              multiple
+              class="composer-file-input"
+              @change="handleFilePick"
+            >
+            <ChatModePicker
+              v-if="!isManagedChat && modeOptions.length > 0"
+            />
+            <ChatModelPicker
+              v-if="isModelPickerAvailable"
+            />
+            <ChatVoiceToggle
+              v-if="isVoiceAvailable"
+            />
+          </div>
+          <button
+            v-if="stopArmed"
+            type="button"
+            class="composer-stop-btn"
+            :disabled="!canStop"
+            title="Stop the current turn (works even while reconnecting, queued, or after an error)"
+            @click="cancelActiveTurn"
           >
-          <ChatModePicker
-            v-if="!isManagedChat && modeOptions.length > 0"
-          />
-          <ChatModelPicker
-            v-if="isModelPickerAvailable"
-          />
+            {{ isCancelling ? 'Stopping…' : 'Stop' }}
+          </button>
+          <button
+            type="button"
+            class="composer-send-btn"
+            :disabled="!canSend || isSending"
+            :title="goalSteerOnly ? 'Send now as the next Goal turn' : goalComposerReason || undefined"
+            @click="() => submit(isManagedChat ? 'normal' : (goalSteerOnly ? 'steer' : 'normal'))"
+          >
+            {{ isSending ? 'Sending…' : (goalImageRecovery ? 'Recover Goal' : goalSteerOnly ? 'Steer' : (composerTurnInFlight ? 'Queue' : 'Send')) }}
+          </button>
         </div>
-        <button
-          v-if="stopArmed"
-          type="button"
-          class="composer-stop-btn"
-          :disabled="!canStop"
-          title="Stop the current turn (works even while reconnecting, queued, or after an error)"
-          @click="cancelActiveTurn"
+        <div
+          v-if="!isMobileViewport"
+          class="composer-hints"
         >
-          {{ isCancelling ? 'Stopping…' : 'Stop' }}
-        </button>
-        <button
-          type="button"
-          class="composer-send-btn"
-          :disabled="!canSend || isSending"
-          :title="goalSteerOnly ? 'Send now as the next Goal turn' : goalComposerReason || undefined"
-          @click="() => submit(isManagedChat ? 'normal' : (goalSteerOnly ? 'steer' : 'normal'))"
-        >
-          {{ isSending ? 'Sending…' : (goalImageRecovery ? 'Recover Goal' : goalSteerOnly ? 'Steer' : (composerTurnInFlight ? 'Queue' : 'Send')) }}
-        </button>
-      </div>
-      <div
-        v-if="!isMobileViewport"
-        class="composer-hints"
-      >
-        <template v-if="goalInputBlocked">
-          <span>{{ goalComposerReason }}</span>
-        </template>
-        <template v-else-if="goalSteerOnly">
-          <span>Enter queue until the Goal stops</span>
-          <span>⌘/Ctrl+Enter steer Goal</span>
-          <span>Shift+Enter newline</span>
-        </template>
-        <template v-else-if="isManagedChat">
-          <span>Enter / ⌘/Ctrl+Enter send</span>
-          <span v-if="composerTurnInFlight">Busy turn follow-ups are durable</span>
-          <span>Shift+Enter newline</span>
-        </template>
-        <template v-else>
-          <span>Enter {{ composerTurnInFlight ? 'queue' : 'send' }}</span>
-          <span>⌘/Ctrl+Enter steer</span>
-          <span>Shift+Enter newline</span>
-        </template>
-      </div>
+          <template v-if="goalInputBlocked">
+            <span>{{ goalComposerReason }}</span>
+          </template>
+          <template v-else-if="goalSteerOnly">
+            <span>Enter queue until the Goal stops</span>
+            <span>⌘/Ctrl+Enter steer Goal</span>
+            <span>Shift+Enter newline</span>
+          </template>
+          <template v-else-if="isManagedChat">
+            <span>Enter / ⌘/Ctrl+Enter send</span>
+            <span v-if="composerTurnInFlight">Busy turn follow-ups are durable</span>
+            <span>Shift+Enter newline</span>
+          </template>
+          <template v-else>
+            <span>Enter {{ composerTurnInFlight ? 'queue' : 'send' }}</span>
+            <span>⌘/Ctrl+Enter steer</span>
+            <span>Shift+Enter newline</span>
+          </template>
+        </div>
+      </template>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { requireChatOwner, chatSettingsKey, chatGoalKey, chatAttachmentsKey, chatImagesKey, chatDeliveryKey, chatQueueKey, chatComposerKey, chatIdentityKey } from '../owners'
+import { requireChatOwner, chatSettingsKey, chatGoalKey, chatAttachmentsKey, chatImagesKey, chatDeliveryKey, chatQueueKey, chatComposerKey, chatIdentityKey, chatVoiceKey } from '../owners'
 import ChatDraftQueue from '@/components/ChatDraftQueue.vue'
 import ComposerAddMenu from '@/components/ComposerAddMenu.vue'
 import ChatModelPicker from './ChatModelPicker.vue'
 import ChatModePicker from './ChatModePicker.vue'
 import ChatReviewTray from '@/features/chat/review/ChatReviewTray.vue'
+import ChatVoicePanel from '../voice/ChatVoicePanel.vue'
+import ChatVoiceToggle from '../voice/ChatVoiceToggle.vue'
 const { modeChangeError, isAddMenuOpen, modeOptions, isModelPickerAvailable } = requireChatOwner(chatSettingsKey)
 const { goalError, goal, isGoalSetupOpen, isCrossReviewOpen, hydrateGoal, isGoalMutating, goalInputBlocked, goalSteerOnly, goalComposerReason, goalSetupDisabledReason, isGoalEditing, goalImageRecovery } = requireChatOwner(chatGoalKey)
 const { attachments, isPreparingAttachments, removeAttachment, handlePaste, attachmentDisabledReason, triggerFilePicker, fileInputEl, handleFilePick } = requireChatOwner(chatAttachmentsKey)
@@ -210,6 +221,7 @@ const { isSending, composerError, isSubmissionReady, turnInFlight, composerTurnI
 const { draftQueue, isQueueSendInProgress, queuedChatState, setQueuedDraftEdit, updateQueuedDraft, cancelQueuedDraft, editQueuedDraft, sendQueuedDraft } = requireChatOwner(chatQueueKey)
 const { composerTextareaEl, isComposing, handleComposerEnter, syncComposerTextareaHeight, isMobileViewport } = requireChatOwner(chatComposerKey)
 const { isManagedChat, connectionState, capabilities, appStore, props } = requireChatOwner(chatIdentityKey)
+const { isVoiceOpen, isVoiceAvailable } = requireChatOwner(chatVoiceKey)
 </script>
 
 <style scoped>
