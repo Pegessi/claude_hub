@@ -7,6 +7,21 @@
 
 ## Released
 
+### fix(voice): upgrade sherpa-onnx to 2.0.3 and fix mixed Chinese-English prosody and OOV inflections
+
+- Upgrade `sherpa-onnx` / `sherpa-onnx-core` from `1.13.8` to `2.0.3` so Kokoro
+  multi-language TTS tokenizes mixed Chinese-English clauses continuously through
+  `lexicon-us-en.txt` + `lexicon-zh.txt` instead of fragmenting code-switched
+  words into isolated `espeak-ng` utterances with reset pitch and extra pauses.
+- Replace space-separated compound splitting with a dedicated Misaki-IPA
+  engineering lexicon (`lexicon-tech-en.txt`) plus a cached runtime English
+  morphological inflection supplement (`-s`/`-es`/`-ies`, `-d`/`-ed`/`-ied`,
+  `-ing`), preventing `TokenizeFromLexiconStr` from silently dropping inflected
+  English words (`errors`, `tokens`, `created`, `routes`, `queries`, etc.) while
+  preserving compound stress on `TypeScript`, `Playwright`, `WebSocket`,
+  `FastAPI`, `SQLite`, `pytest`, `worktree`, `CPU`, `GPU`, and `ONNX`, and
+  softening `、` enumeration pauses.
+
 ### feat(chat): optional direct and companion voice modes
 
 - Open a default-off text/voice panel, then explicitly enable microphone and

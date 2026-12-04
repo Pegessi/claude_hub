@@ -6,9 +6,12 @@ inference is CPU-bound native code, so callers run it in worker threads.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import logging
+import os
 import re
+import tempfile
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -33,65 +36,309 @@ _BACKGROUND_EVENTS = {"BGM", "Music"}
 # Kana or Hangul in a result usually means a misdetected short Mandarin phrase.
 _IMPLAUSIBLE_SCRIPT = re.compile(r"[\u3040-\u30ff\uac00-\ud7af]")
 
+_TECH_LEXICON_PATH = Path(__file__).with_name("lexicon-tech-en.txt")
+
+
+def _load_tech_lexicon_words() -> frozenset[str]:
+    if not _TECH_LEXICON_PATH.exists():
+        return frozenset()
+    words: set[str] = set()
+    for line in _TECH_LEXICON_PATH.read_text(encoding="utf-8").splitlines():
+        parts = line.strip().split()
+        if parts:
+            words.add(parts[0].lower())
+    return frozenset(words)
+
+
+_NATIVE_COMPOUND_WORDS = frozenset(
+    {
+        "typescript",
+        "javascript",
+        "playwright",
+        "subagent",
+        "codebase",
+        "markdown",
+        "middleware",
+        "callback",
+        "endpoint",
+        "payload",
+        "timeout",
+        "sql",
+        "ci",
+        "ai",
+        "io",
+        "ok",
+        "db",
+    }
+)
+_KNOWN_TECH_WORDS = _load_tech_lexicon_words() | _NATIVE_COMPOUND_WORDS
+_LEMMA_WORD_RE = re.compile(r"^[a-z]{3,18}$")
+_INFLECTION_VOWELS_OR_R = frozenset(
+    {"A", "I", "O", "W", "Y", "a", "i", "u", "æ", "ɑ", "ɔ", "ə", "ɛ", "ɜ", "ɪ", "ʊ", "ʌ", "ᵊ", "ɹ"}
+)
+_INFLECTION_SIBILANTS = frozenset({"s", "z", "ʃ", "ʒ", "ʧ", "ʤ"})
+_INFLECTION_VOICELESS_S = frozenset({"p", "t", "k", "f", "θ"})
+_INFLECTION_VOICELESS_ED = frozenset({"p", "k", "f", "θ", "s", "ʃ", "ʧ"})
+
+
+def _is_known_tech_word(low: str) -> bool:
+    if low in _KNOWN_TECH_WORDS:
+        return True
+    if low.endswith("es") and low[:-2] in _KNOWN_TECH_WORDS:
+        return True
+    if low.endswith("s") and low[:-1] in _KNOWN_TECH_WORDS:
+        return True
+    return False
+
+
+def _prev_base_phoneme(phs: List[str]) -> str:
+    for ch in reversed(phs[:-1]):
+        if ch not in ("ˈ", "ˌ"):
+            return ch
+    return ""
+
+
+def _inflect_english_s(phs: List[str]) -> List[str]:
+    last = phs[-1]
+    if last in _INFLECTION_SIBILANTS:
+        return [*phs, "ᵻ", "z"]
+    if last in _INFLECTION_VOICELESS_S:
+        return [*phs, "s"]
+    return [*phs, "z"]
+
+
+def _inflect_english_ed(phs: List[str]) -> List[str]:
+    last = phs[-1]
+    if last == "t":
+        if _prev_base_phoneme(phs) in _INFLECTION_VOWELS_OR_R:
+            return [*phs[:-1], "ɾ", "ᵻ", "d"]
+        return [*phs, "ᵻ", "d"]
+    if last == "d":
+        return [*phs, "ᵻ", "d"]
+    if last in _INFLECTION_VOICELESS_ED:
+        return [*phs, "t"]
+    return [*phs, "d"]
+
+
+def _inflect_english_ing(phs: List[str]) -> List[str]:
+    if phs[-1] == "t" and _prev_base_phoneme(phs) in _INFLECTION_VOWELS_OR_R:
+        return [*phs[:-1], "ɾ", "ɪ", "ŋ"]
+    return [*phs, "ɪ", "ŋ"]
+
+
+def _ensure_english_inflection_lexicon(
+    base_lexicon: Path, tech_lexicon: Path, cache_dir: Path
+) -> Optional[Path]:
+    """Derive regular -s/-ed/-ing forms missing from Kokoro's static lemma lexicon."""
+    sources = [p for p in (base_lexicon, tech_lexicon) if p.is_file()]
+    if not sources:
+        return None
+    hasher = hashlib.sha256(b"kokoro-en-inflections-v1\n")
+    for src in sources:
+        st = src.stat()
+        hasher.update(f"{src.name}:{st.st_size}:{st.st_mtime_ns}\n".encode("utf-8"))
+        if src == tech_lexicon:
+            hasher.update(src.read_bytes())
+    digest = hasher.hexdigest()[:12]
+    filename = f".lexicon-en-inflections-{digest}.txt"
+    target = cache_dir / filename
+    if target.is_file() and target.stat().st_size > 0:
+        return target
+
+    entries: dict[str, List[str]] = {}
+    for src in sources:
+        for line in src.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2:
+                entries[parts[0]] = parts[1:]
+    if not entries:
+        return None
+
+    derived: dict[str, List[str]] = {}
+    for word, phs in list(entries.items()):
+        if not _LEMMA_WORD_RE.match(word):
+            continue
+        if word.endswith("y") and word[-2] not in "aeiou":
+            s_form = word[:-1] + "ies"
+            ed_form = word[:-1] + "ied"
+        else:
+            s_form = word + ("es" if word.endswith(("s", "x", "z", "ch", "sh")) else "s")
+            ed_form = word + ("d" if word.endswith("e") else "ed")
+        ing_form = (
+            word[:-1] + "ing"
+            if word.endswith("e") and not word.endswith(("ee", "ye", "oe"))
+            else word + "ing"
+        )
+        if s_form not in entries and s_form not in derived:
+            derived[s_form] = _inflect_english_s(phs)
+        if ed_form not in entries and ed_form not in derived:
+            derived[ed_form] = _inflect_english_ed(phs)
+        if ing_form not in entries and ing_form not in derived:
+            derived[ing_form] = _inflect_english_ing(phs)
+
+    if not derived:
+        return None
+    payload = "".join(f"{w} {' '.join(phs)}\n" for w, phs in derived.items())
+    for directory in (cache_dir, Path(tempfile.gettempdir())):
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            out_path = directory / filename
+            if out_path.is_file() and out_path.stat().st_size > 0:
+                return out_path
+            tmp_path = directory / f"{filename}.{os.getpid()}.tmp"
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, out_path)
+            return out_path
+        except OSError:
+            continue
+    return None
+
+
+_COMMON_UPPER_WORDS = frozenset(
+    {
+        "A",
+        "I",
+        "AM",
+        "PM",
+        "IN",
+        "ON",
+        "AT",
+        "TO",
+        "OF",
+        "BY",
+        "OR",
+        "AN",
+        "AS",
+        "IS",
+        "IF",
+        "IT",
+        "BE",
+        "WE",
+        "HE",
+        "ME",
+        "MY",
+        "NO",
+        "SO",
+        "UP",
+        "GO",
+        "DO",
+        "US",
+        "UK",
+        "ALL",
+        "AND",
+        "FOR",
+        "NOT",
+        "NOW",
+        "NEW",
+        "OLD",
+        "ONE",
+        "TWO",
+        "OUT",
+        "END",
+        "RUN",
+        "SET",
+        "GET",
+        "PUT",
+        "ADD",
+        "RAW",
+        "LOG",
+        "MAX",
+        "MIN",
+        "PASS",
+        "FAIL",
+        "TRUE",
+        "NULL",
+        "NONE",
+        "VOID",
+        "MAIN",
+        "HEAD",
+        "ROOT",
+        "PORT",
+        "HOST",
+        "PATH",
+        "FILE",
+        "MODE",
+        "AUTO",
+        "FAST",
+        "SLOW",
+        "STOP",
+        "WAIT",
+        "DONE",
+        "OPEN",
+        "LIVE",
+        "TEST",
+        "SYNC",
+        "TASK",
+        "TURN",
+        "CHAT",
+        "USER",
+        "CODE",
+        "DATA",
+        "TEXT",
+        "INFO",
+        "WARN",
+    }
+)
 _CAMEL_BOUNDARY_1 = re.compile(r"([A-Z]{2,})([A-Z][a-z])")
 _CAMEL_BOUNDARY_2 = re.compile(r"([a-z0-9])([A-Z])")
-_DEV_COMPOUND_MAP = {
-    "websocket": "web socket",
-    "websockets": "web sockets",
-    "typescript": "type script",
-    "javascript": "java script",
-    "playwright": "play right",
-    "sqlite": "s q l lite",
-    "worktree": "work tree",
-    "worktrees": "work trees",
-    "typecheck": "type check",
-    "pytest": "pie test",
-    "vitest": "v i test",
-    "vite": "v i t e",
-    "pnpm": "p n p m",
-    "subagent": "sub agent",
-    "subagents": "sub agents",
-    "codebase": "code base",
-    "frontend": "front end",
-    "backend": "back end",
-    "config": "con fig",
-    "configs": "con figs",
-    "onnx": "o n n x",
-    "vue": "view",
-    "json": "jason",
-    "yaml": "y a m l",
-    "toml": "t o m l",
-    "stdin": "standard in",
-    "stdout": "standard out",
-    "stderr": "standard error",
-}
-_DEV_COMPOUND_RE = re.compile(
-    r"\b(" + "|".join(sorted(_DEV_COMPOUND_MAP, key=len, reverse=True)) + r")\b",
-    re.IGNORECASE,
+_SNAKE_INNER_RE = re.compile(r"(?<=[A-Za-z0-9])_+(?=[A-Za-z0-9])")
+_SNAKE_EDGE_RE = re.compile(r"(?<![A-Za-z0-9])_+(?=[A-Za-z0-9])|(?<=[A-Za-z0-9])_+(?![A-Za-z0-9])")
+_KEBAB_RE = re.compile(r"\b([A-Za-z]+)-([A-Za-z]+)\b")
+_ASCII_TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
+_CASE_SENSITIVE_ACRONYMS = (
+    (re.compile(r"\bMRs\b"), "mrsacr"),
+    (re.compile(r"\bMR\b"), "mracr"),
+    (re.compile(r"\bIDs\b"), "idsacr"),
+    (re.compile(r"\bID\b"), "idacr"),
+    (re.compile(r"\bOS\b"), "osacr"),
 )
-_TECH_ACRONYM_RE = re.compile(
-    r"\b(?:CPU|CPUs|GPU|GPUs|API|APIs|PR|PRs|MR|MRs|CI|CD|UI|UX|CLI|SDK|"
-    r"LLM|LLMs|ASR|TTS|VAD|SSE|WS|HTTP|HTTPS|URL|URLs|SSH|SQL|HTML|CSS|"
-    r"DOM|UUID|PID|OOM|RTF|QPS|RPS|TTFT|TTFA)\b"
-)
+
+
+def _normalize_ascii_token(token: str) -> str:
+    low = token.lower()
+    if _is_known_tech_word(low):
+        return low
+    # Split CamelCase identifiers (e.g. ChatVoicePanel -> chat voice panel) while keeping inner acronyms intact.
+    if re.search(r"[a-z0-9][A-Z]|[A-Z]{2,}[a-z]", token):
+        split_camel = _CAMEL_BOUNDARY_1.sub(r"\1 \2", token)
+        split_camel = _CAMEL_BOUNDARY_2.sub(r"\1 \2", split_camel)
+        return " ".join(_normalize_ascii_token(part) for part in split_camel.split())
+    if 2 <= len(token) <= 4 and token.isupper() and token not in _COMMON_UPPER_WORDS:
+        return " ".join(ch.lower() for ch in token)
+    return low
 
 
 def normalize_cpu_tts_text(text: str) -> str:
-    """Expand technical compounds and acronyms that Kokoro's English lexicon skips as OOV."""
-    if not text or not re.search(r"[A-Za-z]", text):
+    """Normalize English compounds, identifiers, and enumeration pauses for Kokoro TTS."""
+    if not text:
         return text
-    expanded = _DEV_COMPOUND_RE.sub(
-        lambda m: _DEV_COMPOUND_MAP[m.group(0).lower()],
-        text,
+    cleaned = text.replace("、", " ")
+    if not re.search(r"[A-Za-z]", cleaned):
+        return cleaned
+    expanded = _SNAKE_INNER_RE.sub(
+        lambda m: " ",
+        cleaned,
     )
-    expanded = _CAMEL_BOUNDARY_1.sub(r"\1 \2", expanded)
-    expanded = _CAMEL_BOUNDARY_2.sub(r"\1 \2", expanded)
-    expanded = _TECH_ACRONYM_RE.sub(
-        lambda m: " ".join(ch.lower() for ch in m.group(0)),
+    expanded = _SNAKE_EDGE_RE.sub("", expanded)
+    expanded = re.sub(
+        r"(?<=\b[a-z]{2})\s+id\b|(?<=\b[a-z]{3})\s+id\b|(?<=\b[a-z]{4})\s+id\b|(?<=\b[a-z]{5})\s+id\b|(?<=\b[a-z]{6})\s+id\b|(?<=\b[a-z]{7})\s+id\b",
+        " idacr",
         expanded,
     )
-    # sherpa-onnx C++ Kokoro lexicon-us-en.txt keys are strictly lowercase.
-    expanded = re.sub(r"[A-Za-z]+", lambda m: m.group(0).lower(), expanded)
+    expanded = _KEBAB_RE.sub(
+        lambda m: (
+            (m.group(1) + m.group(2)).lower()
+            if _is_known_tech_word((m.group(1) + m.group(2)).lower())
+            else f"{m.group(1)} {m.group(2)}"
+        ),
+        expanded,
+    )
+    for pat, repl in _CASE_SENSITIVE_ACRONYMS:
+        expanded = pat.sub(repl, expanded)
+    expanded = _ASCII_TOKEN_RE.sub(lambda m: _normalize_ascii_token(m.group(0)), expanded)
     return expanded
 
 
@@ -148,12 +395,12 @@ def split_cpu_tts_clauses(text: str, *, first_max: int = 20, max_chars: int = 28
             window = remaining[:char_limit]
             # Never split right after a short opening vocative like `主人，` or `报告主人，`.
             min_soft = 10 if not clauses else 12
-            punct_soft = [m for m in re.finditer(r"[：:，,、]", window) if m.end() >= min_soft]
+            punct_soft = [m for m in re.finditer(r"[：:，,]", window) if m.end() >= min_soft]
             if punct_soft:
                 end = punct_soft[-1].end()
             else:
                 lookahead = remaining[: char_limit + 12]
-                ahead_punct = re.search(r"[。！？!?；;：:，,、\n]", lookahead[char_limit:])
+                ahead_punct = re.search(r"[。！？!?；;：:，,\n]", lookahead[char_limit:])
                 if ahead_punct is not None:
                     end = char_limit + ahead_punct.end()
                 else:
@@ -425,7 +672,17 @@ class SherpaSpeechEngine:
             primary = root / name
             return primary if primary.exists() else fallback_root / name
 
-        lexicons = [asset("lexicon-us-en.txt"), asset("lexicon-zh.txt")]
+        en_lexicon = asset("lexicon-us-en.txt")
+        inflection_lexicon = _ensure_english_inflection_lexicon(
+            en_lexicon,
+            _TECH_LEXICON_PATH,
+            en_lexicon.parent if en_lexicon.exists() else root,
+        )
+        lexicons = [
+            p
+            for p in (en_lexicon, _TECH_LEXICON_PATH, inflection_lexicon, asset("lexicon-zh.txt"))
+            if p is not None and p.exists()
+        ]
         fsts = [asset(name) for name in ("date-zh.fst", "number-zh.fst", "phone-zh.fst")]
         config = sherpa.OfflineTtsConfig(
             model=sherpa.OfflineTtsModelConfig(
@@ -435,7 +692,7 @@ class SherpaSpeechEngine:
                     tokens=str(asset("tokens.txt")),
                     data_dir=str(asset("espeak-ng-data")),
                     dict_dir=str(asset("dict")),
-                    lexicon=",".join(str(p) for p in lexicons if p.exists()),
+                    lexicon=",".join(str(p) for p in lexicons),
                 ),
                 num_threads=s.num_threads,
                 provider=s.provider,
