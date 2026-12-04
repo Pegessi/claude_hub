@@ -553,24 +553,106 @@ class ChatMessageInbox:
             return False
 
     async def complete_steered_subagent_results(
-        self, tab_id: str, message_ids: list[str]
-    ) -> list[str]:
-        """Mark subagent_result envelopes absorbed into a user steer turn as completed."""
-        completed_ids: list[str] = []
+        self,
+        tab_id: str,
+        absorbed_targets: list[tuple[str, str | None, str | None]],
+    ) -> list[tuple[str, str, str]]:
+        """Settle subagent_result entries absorbed into a user steer turn.
+
+        Only marks an envelope ``completed`` when all of its current entries were
+        absorbed by the steer. If new subagent results coalesced into the same
+        unsent envelope while ``send_message`` was in flight, rewrites the envelope
+        to retain only the unabsorbed entries in ``queued``/``waiting`` state and
+        returns the ``(message_id, subagent_id, turn_id)`` tuples that were
+        stripped from still-pending envelopes so the caller can mark those
+        specific ``SubagentTurn`` records ``delivered``.
+        """
+        from .subagent_parent_notify import format_coalesced_subagent_wakeup
+
+        partially_absorbed: list[tuple[str, str, str]] = []
+        by_msg: dict[str, set[tuple[str | None, str | None]]] = {}
+        for msg_id, sub_id, turn_id in absorbed_targets:
+            by_msg.setdefault(msg_id, set()).add((sub_id, turn_id))
         async with self._lock:
             if self._closing:
-                return completed_ids
-            for message_id in message_ids:
+                return partially_absorbed
+            for message_id, pair_set in by_msg.items():
                 item = self.messages.get(message_id)
-                if item is None or item.tab_id != tab_id or item.kind != "subagent_result":
+                if (
+                    item is None
+                    or item.tab_id != tab_id
+                    or item.kind != "subagent_result"
+                    or item.state == "completed"
+                ):
                     continue
-                if item.state == "completed":
-                    completed_ids.append(message_id)
+                hub_meta = dict((item.turn_metadata or {}).get("hub_message") or {})
+                results = list(hub_meta.get("subagent_results") or [])
+                if not results:
+                    results = [
+                        {
+                            "subagent_id": hub_meta.get("subagent_id"),
+                            "subagent_name": str(hub_meta.get("actor") or "").removeprefix(
+                                "Sub-agent: "
+                            ),
+                            "subagent_turn_id": hub_meta.get("subagent_turn_id"),
+                            "source_tab_id": item.source_tab_id,
+                            "call_id": item.call_id,
+                            "fingerprint": item.fingerprint,
+                            "label": item.label,
+                            "message": item.message,
+                        }
+                    ]
+                match_all = (None, None) in pair_set
+                kept: list[dict[str, Any]] = []
+                removed: list[tuple[str, str, str]] = []
+                for entry in results:
+                    esub = entry.get("subagent_id")
+                    eturn = entry.get("subagent_turn_id")
+                    key = (
+                        str(esub) if isinstance(esub, str) and esub else None,
+                        str(eturn) if isinstance(eturn, str) and eturn else None,
+                    )
+                    if match_all or key in pair_set:
+                        if key[0] and key[1]:
+                            removed.append((message_id, key[0], key[1]))
+                    else:
+                        kept.append(entry)
+                if not kept:
+                    item.submission_started = True
+                    self._change(message_id, "completed")
                     continue
-                item.submission_started = True
-                self._change(message_id, "completed")
-                completed_ids.append(message_id)
-        return completed_ids
+                if not removed:
+                    continue
+                combined_message, combined_label = format_coalesced_subagent_wakeup(kept)
+                last = kept[-1]
+                hub_meta.update(
+                    {
+                        "actor": (
+                            f"Sub-agent: {last.get('subagent_name') or last.get('subagent_id')}"
+                            if len(kept) == 1
+                            else f"Sub-agents ({len(kept)})"
+                        ),
+                        "source_tab_id": last.get("source_tab_id"),
+                        "subagent_id": last.get("subagent_id"),
+                        "subagent_turn_id": last.get("subagent_turn_id"),
+                        "subagent_results": kept,
+                    }
+                )
+                item.turn_metadata = {
+                    **(item.turn_metadata or {}),
+                    "origin": "hub_message",
+                    "hub_message": hub_meta,
+                }
+                item.message = combined_message
+                item.label = combined_label
+                item.actor = hub_meta["actor"]
+                item.call_id = str(last.get("call_id") or item.call_id)
+                item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
+                item.updated_at = utc_now()
+                self._save()
+                self.wake()
+                partially_absorbed.extend(removed)
+        return partially_absorbed
 
     async def enqueue(
         self,

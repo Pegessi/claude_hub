@@ -2974,3 +2974,195 @@ async def test_steer_interrupting_inflight_wakeup_turn_across_active_and_fallbac
     fake_tailer._steer_in_progress = False
     assert await mgr.turn_in_flight(cursor_session) is False  # type: ignore[arg-type]
     await inbox.stop()
+
+
+async def test_steer_partial_absorption_preserves_late_coalesced_subagent_and_resets_steer_guard(
+    env, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api.routes.agent_stream import dispatch as dispatch_module
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.services.agent_stream.codex_jsonl import CodexJsonlAdapter
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.agent_stream.tailer import SessionTailer, TailerManager
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    chats, service, client, path = env
+    chats.behavior = FakeChats.answer
+    delivered_inbox = []
+
+    async def submit(item, before_delivery):
+        before_delivery()
+        delivered_inbox.append(item)
+
+    async def evidence(item):
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        path / "inbox-steer-partial.json",
+        lambda tab: InboxTarget("inc"),
+        submit,
+        evidence,
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+
+    # 1. Subagent s1 completes and is queued in msg_id before send_to_native(delivery="steer").
+    #    While manager.send_message() is awaiting, s_late completes and coalesces into msg_id.
+    s1 = (
+        await client.post(
+            "/api/subagents",
+            json={
+                **_body(path, prompt="early-1", notify_parent="always", keep=True),
+                "name": "Early",
+            },
+        )
+    ).json()
+    _, t1 = await service.wait_turn(s1["subagent_id"], s1["turn_id"], 5)
+    await _eventually(lambda: t1.parent_notify_status == "queued")
+    msg_id = t1.parent_notify_message_id
+    assert msg_id is not None
+
+    s_late_data: dict[str, Any] = {}
+
+    class WindowManager:
+        def get_tailer(self, session_id: str):
+            return SimpleNamespace(
+                _active_turn_id="parent-turn-1",
+                native_transport=SimpleNamespace(
+                    supports_active_steering=True,
+                    steer_active_turn=lambda text, images=None: True,
+                ),
+            )
+
+        async def send_message(self, session, text, images, client_turn_id, **kwargs):
+            # During the async send_message window, a second subagent completes and coalesces
+            # into the same unsent envelope msg_id!
+            s_late = (
+                await client.post(
+                    "/api/subagents",
+                    json={
+                        **_body(path, prompt="late-2", notify_parent="always", keep=True),
+                        "name": "Late",
+                    },
+                )
+            ).json()
+            _, t_late = await service.wait_turn(s_late["subagent_id"], s_late["turn_id"], 5)
+            await _eventually(lambda: t_late.parent_notify_status == "queued")
+            s_late_data["subagent_id"] = s_late["subagent_id"]
+            s_late_data["turn"] = t_late
+
+    parent_session = SimpleNamespace(
+        id="terminal-tab-parent",
+        workspace_id="terminal-tabs",
+        tab_id="parent",
+        agent_type=AgentType.MASO,
+    )
+    bindings = SimpleNamespace(
+        is_chat_native=lambda s: True,
+        decode_attachments=lambda atts: ([], []),
+        capabilities_for=None,
+    )
+    monkeypatch.setattr(dispatch_module, "require_tab_input_available", lambda tab_id: None)
+
+    await dispatch_module.send_to_native(
+        parent_session,  # type: ignore[arg-type]
+        dispatch_module.AgentStreamSendRequest(
+            text="Steer while late subagent finishes",
+            client_turn_id="steer-window-turn",
+            delivery="steer",
+        ),
+        WindowManager(),  # type: ignore[arg-type]
+        bindings,  # type: ignore[arg-type]
+    )
+
+    t_late = s_late_data["turn"]
+    # s1 was absorbed by the steer and marked delivered (parent_notify_message_id cleared),
+    # while s_late remains queued in msg_id and is delivered on the next pump!
+    assert t1.parent_notify_status == "delivered"
+    assert t1.parent_notify_message_id is None
+    assert t_late.parent_notify_status == "queued"
+    assert t_late.parent_notify_message_id == msg_id
+    assert inbox.messages[msg_id].state == "queued"
+    assert s1["subagent_id"] not in inbox.messages[msg_id].message
+    assert s_late_data["subagent_id"] in inbox.messages[msg_id].message
+
+    await inbox.pump("parent")
+    assert len(delivered_inbox) == 1
+    assert s_late_data["subagent_id"] in delivered_inbox[0].message
+    await inbox.completed("parent", delivered_inbox[0].turn_id, "completed")
+    assert t_late.parent_notify_status == "delivered"
+
+    # 2. _steer_in_progress is always reset to False if _cancel_active_turn_locked raises
+    #    or if send_message is cancelled before spawning _run_submit_to_provider.
+    now = datetime.now(timezone.utc)
+    real_session: Any = SimpleNamespace(
+        id="terminal-tab-parent",
+        workspace_id="terminal-tabs",
+        tab_id="parent",
+        agent_type=AgentType.CURSOR,
+        chat_mode=SimpleNamespace(value="agent"),
+        cwd=str(path),
+        created_at=now,
+        updated_at=now,
+    )
+    transport = SimpleNamespace(
+        _started=True,
+        turn_in_flight=True,
+        supports_active_steering=False,
+        active_thread_id=None,
+    )
+    tailer = SessionTailer(
+        workspace_id="terminal-tabs",
+        session_id="terminal-tab-parent",
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: real_session,
+        store=AgentStreamStore("terminal-tabs", "terminal-tab-parent"),
+        native_transport=transport,  # type: ignore[arg-type]
+    )
+    mgr = TailerManager(lambda sid: real_session)
+    monkeypatch.setattr(mgr, "_get_or_create", lambda sess: asyncio.sleep(0, result=tailer))
+
+    async def fail_cancel(*args: Any, **kwargs: Any) -> None:
+        assert tailer._steer_in_progress is True
+        raise RuntimeError("teardown failed")
+
+    monkeypatch.setattr(tailer, "_cancel_active_turn_locked", fail_cancel)
+    with pytest.raises(RuntimeError, match="teardown failed"):
+        await tailer.send_message("steer fail", [], "t-fail", delivery="steer")
+    assert tailer._steer_in_progress is False
+    transport.turn_in_flight = False
+    assert await mgr.turn_in_flight(real_session) is False
+
+    # Also test asyncio.CancelledError inside before_send after fallback teardown:
+    transport.turn_in_flight = True
+
+    async def ok_cancel(*args: Any, **kwargs: Any) -> None:
+        assert tailer._steer_in_progress is True
+        transport.turn_in_flight = False
+
+    async def cancel_before_send() -> None:
+        assert tailer._steer_in_progress is True
+        raise asyncio.CancelledError("client disconnected before submit")
+
+    monkeypatch.setattr(tailer, "_cancel_active_turn_locked", ok_cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await tailer.send_message(
+            "steer cancelled",
+            [],
+            "t-cancel",
+            delivery="steer",
+            before_send=cancel_before_send,
+        )
+    assert tailer._steer_in_progress is False
+    assert await mgr.turn_in_flight(real_session) is False
+    await inbox.stop()

@@ -221,15 +221,19 @@ def refresh_subagent_wakeup_message(
     return message or fallback_message
 
 
+SteerAbsorbedTarget = Tuple[str, Optional[str], Optional[str]]
+
+
 def peek_subagent_context_for_steer(
     parent_tab_id: str,
     *,
     active_turn_id: Optional[str] = None,
     active_turn_will_cancel: bool = False,
-) -> Tuple[str, List[str]]:
+) -> Tuple[str, List[SteerAbsorbedTarget]]:
     """Build a bounded subagent status/result context block for a user steer turn.
 
-    Returns ``(context_text, absorbed_inbox_message_ids)``. Unsent ``subagent_result``
+    Returns ``(context_text, absorbed_targets)`` where each target is
+    ``(message_id, subagent_id, subagent_turn_id)``. Unsent ``subagent_result``
     envelopes (plus an in-flight ``subagent_result`` wakeup turn that a fallback steer
     is about to cancel) are folded into the steered turn's provider prompt while the
     user's visible Chat message remains unchanged.
@@ -237,7 +241,7 @@ def peek_subagent_context_for_steer(
     if not parent_tab_id:
         return "", []
     absorbed_entries: List[Dict[str, Any]] = []
-    absorbed_ids: List[str] = []
+    absorbed_targets: List[SteerAbsorbedTarget] = []
     absorbed_subagent_ids: Set[str] = set()
     try:
         from ..api.routes.agent_stream import messages as messages_module
@@ -256,7 +260,6 @@ def peek_subagent_context_for_steer(
                 )
                 if not is_unsent and not is_interrupted_inflight:
                     continue
-                absorbed_ids.append(item.message_id)
                 hub_meta = (
                     (item.turn_metadata or {}).get("hub_message")
                     if isinstance(item.turn_metadata, dict)
@@ -282,8 +285,12 @@ def peek_subagent_context_for_steer(
                     item_entries = [{"message": item.message}]
                 for entry in item_entries:
                     sid = entry.get("subagent_id")
-                    if isinstance(sid, str) and sid:
-                        absorbed_subagent_ids.add(sid)
+                    tid = entry.get("subagent_turn_id")
+                    norm_sid = str(sid) if isinstance(sid, str) and sid else None
+                    norm_tid = str(tid) if isinstance(tid, str) and tid else None
+                    if norm_sid:
+                        absorbed_subagent_ids.add(norm_sid)
+                    absorbed_targets.append((item.message_id, norm_sid, norm_tid))
                     absorbed_entries.append(entry)
     except Exception:
         pass
@@ -303,23 +310,43 @@ def peek_subagent_context_for_steer(
         for footer in (_CLOSING_INSTRUCTION_SINGLE, _CLOSING_INSTRUCTION_BATCH):
             if wakeup_body.endswith(footer):
                 wakeup_body = wakeup_body[: -len(footer)].rstrip()
-        return f"{wakeup_body}\n\n{steer_note}", absorbed_ids
+        return f"{wakeup_body}\n\n{steer_note}", absorbed_targets
     return f"{sibling_status}\n{steer_note}", []
 
 
 async def complete_steered_subagent_notifications(
-    parent_tab_id: str, message_ids: List[str]
+    parent_tab_id: str, absorbed_targets: List[SteerAbsorbedTarget]
 ) -> None:
-    """Mark ``subagent_result`` inbox envelopes absorbed by a user steer as completed."""
-    if not parent_tab_id or not message_ids:
+    """Settle ``subagent_result`` entries absorbed by a user steer."""
+    if not parent_tab_id or not absorbed_targets:
         return
     try:
         from ..api.routes.agent_stream import messages as messages_module
+        from . import subagents as subagents_module
 
         inbox = getattr(messages_module, "_inbox", None)
         if inbox is None or getattr(inbox, "_closing", False):
             return
-        await inbox.complete_steered_subagent_results(parent_tab_id, message_ids)
+        partially_absorbed = await inbox.complete_steered_subagent_results(
+            parent_tab_id, absorbed_targets
+        )
+        if partially_absorbed:
+            service = subagents_module._service
+            if service is not None and not service._shutting_down:
+                changed = False
+                for msg_id, sub_id, turn_id in partially_absorbed:
+                    record = service._subagents.get(sub_id)
+                    if record is None:
+                        continue
+                    for turn in record.turns:
+                        if turn.turn_id == turn_id:
+                            turn.parent_notify_status = "delivered"
+                            turn.parent_notify_error = None
+                            if turn.parent_notify_message_id == msg_id:
+                                turn.parent_notify_message_id = None
+                            changed = True
+                if changed:
+                    await service._save()
     except Exception:
         return
 

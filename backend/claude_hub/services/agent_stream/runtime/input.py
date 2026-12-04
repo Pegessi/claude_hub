@@ -317,53 +317,54 @@ class InputMixin(SessionState):
             #    flight, fail fast so the in-flight turn's _active_turn_id and
             #    _run_epoch are never overwritten — unless the caller steers.
             use_active_steering = False
-            if transport.turn_in_flight:
-                active_meta = self._active_turn_metadata or {}
-                active_origin = active_meta.get("origin")
-                active_id = self._active_turn_id or ""
-                is_bg_active = bool(active_meta.get("yields_to_user")) or (
-                    active_origin not in {"web", "feishu", "hub_message"}
-                    and (
-                        active_origin in {"scheduled_task", "event_wake", "wake", "tidy", "patrol"}
-                        or (active_origin is None and active_id.startswith("scheduled-"))
-                    )
-                )
-                incoming_origin = (turn_metadata or {}).get("origin")
-                if delivery == "steer" or (is_bg_active and incoming_origin == "feishu"):
-                    # Providers with supports_active_steering (Codex turn/steer,
-                    # Claude persistent stream-json stdin) steer the active turn
-                    # in place when possible, smoothly falling back to
-                    # cancel_active_turn + send_message if unavailable/rejected.
-                    can_native_steer = (
-                        delivery == "steer"
-                        and not is_bg_active
-                        and bool(getattr(transport, "supports_active_steering", False))
-                        and callable(getattr(transport, "steer_active_turn", None))
-                    )
-                    if can_native_steer:
-                        use_active_steering = True
-                    else:
-                        # Fallback steer or user Feishu preemption of a background
-                        # turn immediately re-sends on the same transport, so its
-                        # cancel must finish tearing down the old provider turn
-                        # before delivery. Keep _steer_in_progress set across the
-                        # teardown-to-send gap so external observers never see a
-                        # false-idle window.
-                        if delivery == "steer":
-                            self._steer_in_progress = True
-                        await self._cancel_active_turn_locked(transport, await_teardown=True)
-                else:
-                    raise RuntimeError(
-                        "a turn is already in flight; wait for it to complete before "
-                        "sending another message"
-                    )
-
-            # 2. Session existence check.
-            session = self._session_getter()
-            if session is None:
-                self._steer_in_progress = False
-                raise RuntimeError("session no longer exists")
+            steer_handed_off = False
             try:
+                if transport.turn_in_flight:
+                    active_meta = self._active_turn_metadata or {}
+                    active_origin = active_meta.get("origin")
+                    active_id = self._active_turn_id or ""
+                    is_bg_active = bool(active_meta.get("yields_to_user")) or (
+                        active_origin not in {"web", "feishu", "hub_message"}
+                        and (
+                            active_origin
+                            in {"scheduled_task", "event_wake", "wake", "tidy", "patrol"}
+                            or (active_origin is None and active_id.startswith("scheduled-"))
+                        )
+                    )
+                    incoming_origin = (turn_metadata or {}).get("origin")
+                    if delivery == "steer" or (is_bg_active and incoming_origin == "feishu"):
+                        # Providers with supports_active_steering (Codex turn/steer,
+                        # Claude persistent stream-json stdin) steer the active turn
+                        # in place when possible, smoothly falling back to
+                        # cancel_active_turn + send_message if unavailable/rejected.
+                        can_native_steer = (
+                            delivery == "steer"
+                            and not is_bg_active
+                            and bool(getattr(transport, "supports_active_steering", False))
+                            and callable(getattr(transport, "steer_active_turn", None))
+                        )
+                        if can_native_steer:
+                            use_active_steering = True
+                        else:
+                            # Fallback steer or user Feishu preemption of a background
+                            # turn immediately re-sends on the same transport, so its
+                            # cancel must finish tearing down the old provider turn
+                            # before delivery. Keep _steer_in_progress set across the
+                            # teardown-to-send gap so external observers never see a
+                            # false-idle window.
+                            if delivery == "steer":
+                                self._steer_in_progress = True
+                            await self._cancel_active_turn_locked(transport, await_teardown=True)
+                    else:
+                        raise RuntimeError(
+                            "a turn is already in flight; wait for it to complete before "
+                            "sending another message"
+                        )
+
+                # 2. Session existence check.
+                session = self._session_getter()
+                if session is None:
+                    raise RuntimeError("session no longer exists")
                 if before_send is not None:
                     await before_send()
                 # 3. Preview count validation. When the frontend supplies previews,
@@ -373,331 +374,287 @@ class InputMixin(SessionState):
                     raise ValueError(
                         f"preview count ({len(previews)}) must match image count ({len(images)})"
                     )
-            except BaseException:
-                self._steer_in_progress = False
-                raise
 
-            # 4. Persist the uploaded display images.
-            attachment_metas: List[Dict[str, Any]] = []
-            saved_ids: List[str] = []
-            try:
-                if reuse_attachments is not None:
-                    # Edit-resend: the leading ``len(reuse_attachments)`` images
-                    # re-reference the original turn's existing attachment ids
-                    # (their preview slots are ignored: the bytes were passed
-                    # in as ``images`` because the provider needs them).
-                    # ``saved_ids`` stays empty for those, so a later failure
-                    # never deletes an already-existing preview.
-                    #
-                    # Images beyond that prefix are NEW images the user added to
-                    # the edited turn. They are persisted from their own
-                    # ``previews`` slot exactly like the normal branch and their
-                    # ids join ``saved_ids`` so the existing cleanup covers them.
-                    reused_count = len(reuse_attachments)
-                    attachment_metas = [dict(m) for m in reuse_attachments if isinstance(m, dict)]
-                    extra_images = images[reused_count:]
-                    extra_previews = (
-                        previews[reused_count:]
-                        if previews is not None and len(previews) > reused_count
-                        else None
-                    )
-                    for index, image in enumerate(extra_images):
-                        preview = extra_previews[index] if extra_previews is not None else None
-                        if preview is None:
-                            attachment_metas.append(
-                                {
-                                    "id": None,
-                                    "mime_type": self._deps._detect_image_mime(image)
-                                    or "image/png",
-                                    "bytes": len(image),
-                                    "width": None,
-                                    "height": None,
-                                }
-                            )
-                            continue
-                        mime = self._deps._detect_image_mime(preview) or "image/png"
-                        meta = await self.attachment_store.save(mime, preview)
-                        saved_ids.append(meta["id"])
-                        attachment_metas.append(meta)
-                elif previews is not None:
-                    for image, preview in zip(images, previews):
-                        if preview is None:
-                            attachment_metas.append(
-                                {
-                                    "id": None,
-                                    "mime_type": self._deps._detect_image_mime(image)
-                                    or "image/png",
-                                    "bytes": len(image),
-                                    "width": None,
-                                    "height": None,
-                                }
-                            )
-                            continue
-                        mime = self._deps._detect_image_mime(preview) or "image/png"
-                        meta = await self.attachment_store.save(mime, preview)
-                        saved_ids.append(meta["id"])
-                        attachment_metas.append(meta)
-                else:
-                    # No previews supplied: emit non-renderable placeholder
-                    # metadata so the turn is visible but no original bytes
-                    # are persisted. The frontend renders a "no preview"
-                    # placeholder for entries without an id.
-                    for img in images:
-                        attachment_metas.append(
-                            {
-                                "id": None,
-                                "mime_type": self._deps._detect_image_mime(img) or "image/png",
-                                "bytes": len(img),
-                                "width": None,
-                                "height": None,
-                            }
-                        )
-                if self._send_admission is not None and not self._send_admission():
-                    raise NativeInputNotSubmittedError(
-                        "service is shutting down; try again after it reconnects"
-                    )
-            except Exception:
-                self._steer_in_progress = False
-                # Partial save failure: delete any previews already persisted
-                # in this turn so we don't leak unreferenced cache entries.
-                for att_id in saved_ids:
-                    try:
-                        await self.attachment_store._delete_by_id(att_id)
-                    except Exception:
-                        logger.exception("failed to clean up preview %s after partial save", att_id)
-                raise
-
-            # 5. Authoritative turn start: publish the user's message before
-            #    the provider does anything. This guarantees the turn exists in
-            #    the store and is fanned out to subscribers.
-            superseded_turn_id: Optional[str] = None
-            superseded_epoch = self._run_epoch
-            if use_active_steering and self._active_turn_id is not None:
-                # Close the superseded Hub turn edge in the durable timeline
-                # without interrupting the provider's running tool/turn context.
-                superseded_turn_id = self._active_turn_id
+                # 4. Persist the uploaded display images.
+                attachment_metas: List[Dict[str, Any]] = []
+                saved_ids: List[str] = []
                 try:
-                    superseded_completed = await self._publish_turn_completion(
-                        turn_id=superseded_turn_id,
-                        run_epoch=superseded_epoch,
-                        status="cancelled",
-                        extra_payload={"steered": True},
-                    )
-                    self._notify_post_persist(superseded_completed)
-                except Exception:
-                    logger.exception(
-                        "agent_stream store append failed for steered turn session %s",
-                        self.session_id,
-                    )
-            self._active_turn_id = client_turn_id
-            self._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
-            if hasattr(transport, "_active_turn_metadata"):
-                transport._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
-            self._active_turn_summary = text if visible_text is None else visible_text
-            if use_active_steering:
-                self._last_event_at = asyncio.get_running_loop().time()
-                self._assistant_text = ""
-                self._visible_assistant_text = ""
-                self._final_assistant_text = ""
-                self._final_text_after_tool = False
-                self._goal_terminal_at = None
-            else:
-                self._reset_turn_watchdog_state()
-            self._goal_protocol_turn = bool(
-                turn_metadata and turn_metadata.get("protocol") == "goal-continuation-v1"
-            )
-            # Goal history is not permission to rewrite ordinary assistant
-            # output. Only this turn's trusted continuation metadata opts in.
-            self._goal_protocol_sanitizer = (
-                self._deps._GoalProtocolSanitizer() if self._goal_protocol_turn else None
-            )
-            self._run_epoch += 1
-            if use_active_steering:
-                migrate = getattr(self.adapter, "migrate_turn_state", None)
-                if callable(migrate):
-                    migrate(
-                        self.session_id,
-                        from_epoch=superseded_epoch,
-                        to_epoch=self._run_epoch,
-                        from_turn_id=superseded_turn_id,
-                        to_turn_id=client_turn_id,
-                    )
-            self._turn_completed_seen = False
-            ctx = NormalizeContext(
-                session_id=self.session_id,
-                tab_id=session.tab_id,
-                agent_type=session.agent_type,
-                run_epoch=self._run_epoch,
-                turn_id=client_turn_id,
-            )
-            # The event carries only opaque attachment metadata (id, mime_type,
-            # bytes, width, height) — never raw bytes or local paths.
-            stored_summary = text if visible_text is None else visible_text
-            turn_started_payload: Dict[str, Any] = {
-                "summary": stored_summary,
-                "attachments": attachment_metas,
-                "mode": session.chat_mode.value,
-            }
-            if turn_metadata:
-                turn_started_payload["metadata"] = dict(turn_metadata)
-            turn_started = ctx.event(
-                AgentStreamEventType.TURN_STARTED,
-                turn_started_payload,
-            )
-            turn_started = redact_event(turn_started)
-            # The persisted ``summary`` is redacted (secret-masked and bounded
-            # at MAX_CHAT_TEXT_CHARS), so it cannot identify the provider-bound
-            # text that edit-resend must match. Record a digest of the provider text
-            # (never the text itself) plus whether the stored copy is a partial
-            # view, so the composer can warn that its prefill is incomplete.
-            # Both keys are additive and keep any caller-supplied metadata.
-            provider_identity = {
-                "provider_text_sha256": hash_provider_text(text),
-                "stored_text_incomplete": (
-                    not isinstance(turn_started.payload.get("summary"), str)
-                    or turn_started.payload.get("summary") != stored_summary
-                ),
-            }
-            merged_metadata = dict(turn_started.payload.get("metadata") or {})
-            merged_metadata.update(provider_identity)
-            turn_started = turn_started.model_copy(
-                update={
-                    "payload": {**turn_started.payload, "metadata": merged_metadata},
-                }
-            )
-            try:
-                await self._publish(turn_started)
-            except Exception:
-                logger.exception(
-                    "agent_stream store append failed for turn_started session %s",
-                    self.session_id,
-                )
-                # If we cannot persist the authoritative turn_started, the turn
-                # has no identity. Delete all previews saved in this turn so we
-                # don't leak unreferenced cache entries, then fail.
-                for att_id in saved_ids:
+                    if reuse_attachments is not None:
+                        reused_count = len(reuse_attachments)
+                        attachment_metas = [
+                            dict(m) for m in reuse_attachments if isinstance(m, dict)
+                        ]
+                        extra_images = images[reused_count:]
+                        extra_previews = (
+                            previews[reused_count:]
+                            if previews is not None and len(previews) > reused_count
+                            else None
+                        )
+                        for index, image in enumerate(extra_images):
+                            preview = extra_previews[index] if extra_previews is not None else None
+                            if preview is None:
+                                attachment_metas.append(
+                                    {
+                                        "id": None,
+                                        "mime_type": self._deps._detect_image_mime(image)
+                                        or "image/png",
+                                        "bytes": len(image),
+                                        "width": None,
+                                        "height": None,
+                                    }
+                                )
+                                continue
+                            mime = self._deps._detect_image_mime(preview) or "image/png"
+                            meta = await self.attachment_store.save(mime, preview)
+                            saved_ids.append(meta["id"])
+                            attachment_metas.append(meta)
+                    elif previews is not None:
+                        for image, preview in zip(images, previews):
+                            if preview is None:
+                                attachment_metas.append(
+                                    {
+                                        "id": None,
+                                        "mime_type": self._deps._detect_image_mime(image)
+                                        or "image/png",
+                                        "bytes": len(image),
+                                        "width": None,
+                                        "height": None,
+                                    }
+                                )
+                                continue
+                            mime = self._deps._detect_image_mime(preview) or "image/png"
+                            meta = await self.attachment_store.save(mime, preview)
+                            saved_ids.append(meta["id"])
+                            attachment_metas.append(meta)
+                    else:
+                        for img in images:
+                            attachment_metas.append(
+                                {
+                                    "id": None,
+                                    "mime_type": self._deps._detect_image_mime(img) or "image/png",
+                                    "bytes": len(img),
+                                    "width": None,
+                                    "height": None,
+                                }
+                            )
+                    if self._send_admission is not None and not self._send_admission():
+                        raise NativeInputNotSubmittedError(
+                            "service is shutting down; try again after it reconnects"
+                        )
+                except BaseException:
+                    for att_id in saved_ids:
+                        try:
+                            await self.attachment_store._delete_by_id(att_id)
+                        except Exception:
+                            logger.exception(
+                                "failed to clean up preview %s after partial save", att_id
+                            )
+                    raise
+
+                # 5. Authoritative turn start: publish the user's message before
+                #    the provider does anything.
+                superseded_turn_id: Optional[str] = None
+                superseded_epoch = self._run_epoch
+                if use_active_steering and self._active_turn_id is not None:
+                    superseded_turn_id = self._active_turn_id
                     try:
-                        await self.attachment_store._delete_by_id(att_id)
+                        superseded_completed = await self._publish_turn_completion(
+                            turn_id=superseded_turn_id,
+                            run_epoch=superseded_epoch,
+                            status="cancelled",
+                            extra_payload={"steered": True},
+                        )
+                        self._notify_post_persist(superseded_completed)
                     except Exception:
                         logger.exception(
-                            "failed to clean up preview %s after publish failure",
-                            att_id,
+                            "agent_stream store append failed for steered turn session %s",
+                            self.session_id,
                         )
-                self._steer_in_progress = False
-                self._active_turn_id = None
-                self._active_turn_metadata = None
-                self._active_turn_summary = ""
-                raise
-            self._native_terminal_status = None
-
-            # 6. Deliver to the provider. Previews are retained from here on:
-            #    the user turn is durably recorded and must remain renderable
-            #    even if the provider rejects the input.  Once the durable
-            #    turn_started exists, this tailer owns submission to the
-            #    provider: a client disconnect must not cancel a partially
-            #    written provider request, skip Dot adoption/ack, or turn an
-            #    accepted/uncertain delivery into a local rejection.  Shield
-            #    only provider submission in a child task; the parent task owns
-            #    failure publication and observers so workspace mutation locks
-            #    remain re-entrant for managed Chat callers.
-            prior_delivery_uncertain = bool(getattr(transport, "_delivery_uncertain", False))
-            if hasattr(transport, "_submission_delivery_uncertain"):
-                transport._submission_delivery_uncertain = False
-            if hasattr(transport, "_submission_outcome_uncertain"):
-                transport._submission_outcome_uncertain = False
-            before_delivery_called = False
-
-            def mark_before_delivery() -> None:
-                nonlocal before_delivery_called
-                if getattr(transport, "adapter_id", None) == "cursor-native":
-                    setattr(transport, "_cursor_unsubmitted_turn_id", None)
-                if hasattr(transport, "_quarantined_turn_id"):
-                    transport._quarantined_turn_id = client_turn_id
-                if before_delivery is not None and not before_delivery_called:
-                    before_delivery_called = True
-                    before_delivery()
-
-            uses_provider_prepare = (
-                getattr(type(transport), "send_message", None) is ProviderSession.send_message
-                and "send_message" not in getattr(transport, "__dict__", {})
-                and hasattr(transport, "delivery_admission")
-            )
-
-            async def submit_to_provider() -> None:
-                if self._send_admission is not None and not self._send_admission():
-                    raise NativeInputNotSubmittedError(
-                        "service is shutting down; try again after it reconnects"
+                self._active_turn_id = client_turn_id
+                self._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
+                if hasattr(transport, "_active_turn_metadata"):
+                    transport._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
+                self._active_turn_summary = text if visible_text is None else visible_text
+                if use_active_steering:
+                    self._last_event_at = asyncio.get_running_loop().time()
+                    self._assistant_text = ""
+                    self._visible_assistant_text = ""
+                    self._final_assistant_text = ""
+                    self._final_text_after_tool = False
+                    self._goal_terminal_at = None
+                else:
+                    self._reset_turn_watchdog_state()
+                self._goal_protocol_turn = bool(
+                    turn_metadata and turn_metadata.get("protocol") == "goal-continuation-v1"
+                )
+                self._goal_protocol_sanitizer = (
+                    self._deps._GoalProtocolSanitizer() if self._goal_protocol_turn else None
+                )
+                self._run_epoch += 1
+                if use_active_steering:
+                    migrate = getattr(self.adapter, "migrate_turn_state", None)
+                    if callable(migrate):
+                        migrate(
+                            self.session_id,
+                            from_epoch=superseded_epoch,
+                            to_epoch=self._run_epoch,
+                            from_turn_id=superseded_turn_id,
+                            to_turn_id=client_turn_id,
+                        )
+                self._turn_completed_seen = False
+                ctx = NormalizeContext(
+                    session_id=self.session_id,
+                    tab_id=session.tab_id,
+                    agent_type=session.agent_type,
+                    run_epoch=self._run_epoch,
+                    turn_id=client_turn_id,
+                )
+                stored_summary = text if visible_text is None else visible_text
+                turn_started_payload: Dict[str, Any] = {
+                    "summary": stored_summary,
+                    "attachments": attachment_metas,
+                    "mode": session.chat_mode.value,
+                }
+                if turn_metadata:
+                    turn_started_payload["metadata"] = dict(turn_metadata)
+                turn_started = ctx.event(
+                    AgentStreamEventType.TURN_STARTED,
+                    turn_started_payload,
+                )
+                turn_started = redact_event(turn_started)
+                provider_identity = {
+                    "provider_text_sha256": hash_provider_text(text),
+                    "stored_text_incomplete": (
+                        not isinstance(turn_started.payload.get("summary"), str)
+                        or turn_started.payload.get("summary") != stored_summary
+                    ),
+                }
+                merged_metadata = dict(turn_started.payload.get("metadata") or {})
+                merged_metadata.update(provider_identity)
+                turn_started = turn_started.model_copy(
+                    update={
+                        "payload": {**turn_started.payload, "metadata": merged_metadata},
+                    }
+                )
+                try:
+                    await self._publish(turn_started)
+                except BaseException:
+                    logger.exception(
+                        "agent_stream store append failed for turn_started session %s",
+                        self.session_id,
                     )
-                if use_active_steering and transport.turn_in_flight:
+                    for att_id in saved_ids:
+                        try:
+                            await self.attachment_store._delete_by_id(att_id)
+                        except Exception:
+                            logger.exception(
+                                "failed to clean up preview %s after publish failure",
+                                att_id,
+                            )
+                    self._active_turn_id = None
+                    self._active_turn_metadata = None
+                    self._active_turn_summary = ""
+                    raise
+                self._native_terminal_status = None
 
-                    def steer_admission() -> None:
-                        if delivery_guard is not None:
-                            delivery_guard()
-                        mark_before_delivery()
+                # 6. Deliver to the provider.
+                prior_delivery_uncertain = bool(getattr(transport, "_delivery_uncertain", False))
+                if hasattr(transport, "_submission_delivery_uncertain"):
+                    transport._submission_delivery_uncertain = False
+                if hasattr(transport, "_submission_outcome_uncertain"):
+                    transport._submission_outcome_uncertain = False
+                before_delivery_called = False
 
-                    if hasattr(transport, "delivery_admission"):
-                        with transport.delivery_admission(steer_admission):
+                def mark_before_delivery() -> None:
+                    nonlocal before_delivery_called
+                    if getattr(transport, "adapter_id", None) == "cursor-native":
+                        setattr(transport, "_cursor_unsubmitted_turn_id", None)
+                    if hasattr(transport, "_quarantined_turn_id"):
+                        transport._quarantined_turn_id = client_turn_id
+                    if before_delivery is not None and not before_delivery_called:
+                        before_delivery_called = True
+                        before_delivery()
+
+                uses_provider_prepare = (
+                    getattr(type(transport), "send_message", None) is ProviderSession.send_message
+                    and "send_message" not in getattr(transport, "__dict__", {})
+                    and hasattr(transport, "delivery_admission")
+                )
+
+                async def submit_to_provider() -> None:
+                    if self._send_admission is not None and not self._send_admission():
+                        raise NativeInputNotSubmittedError(
+                            "service is shutting down; try again after it reconnects"
+                        )
+                    if use_active_steering and transport.turn_in_flight:
+
+                        def steer_admission() -> None:
                             if delivery_guard is not None:
                                 delivery_guard()
-                            steered = await transport.steer_active_turn(text, images)
-                    else:
-                        steer_admission()
-                        steered = await transport.steer_active_turn(text, images)
-                    if steered:
-                        return
-                    # Native active steering was unsupported or rejected at
-                    # runtime: smoothly fall back to interrupting the provider
-                    # turn, clearing any tool/approval/adapter state carried
-                    # over from the interrupted turn, and submitting as a new
-                    # provider turn.
-                    self._steer_in_progress = True
-                    await transport.cancel_active_turn()
-                    if self._pending_approvals:
-                        await self._emit_approval_resolved([])
-                    self._pending_approvals.clear()
-                    self._reset_turn_watchdog_state()
-                    self.adapter.clear_turn_state(
-                        NormalizeContext(
-                            session_id=self.session_id,
-                            tab_id=session.tab_id,
-                            agent_type=session.agent_type,
-                            run_epoch=self._run_epoch,
-                            turn_id=client_turn_id,
-                        )
-                    )
-                if not uses_provider_prepare:
-                    mark_before_delivery()
-                if delivery_guard is None and not uses_provider_prepare:
-                    await transport.send_message(text, images)
-                else:
-
-                    def combined_admission() -> None:
-                        if delivery_guard is not None:
-                            delivery_guard()
-                        if uses_provider_prepare:
                             mark_before_delivery()
 
-                    with transport.delivery_admission(combined_admission):
-                        if delivery_guard is not None:
-                            delivery_guard()
-                        if getattr(transport, "adapter_id", None) == "cursor-native":
-                            setattr(transport, "_cursor_unsubmitted_turn_id", client_turn_id)
-                        try:
-                            await transport.send_message(text, images)
-                        finally:
+                        if hasattr(transport, "delivery_admission"):
+                            with transport.delivery_admission(steer_admission):
+                                if delivery_guard is not None:
+                                    delivery_guard()
+                                steered = await transport.steer_active_turn(text, images)
+                        else:
+                            steer_admission()
+                            steered = await transport.steer_active_turn(text, images)
+                        if steered:
+                            return
+                        self._steer_in_progress = True
+                        await transport.cancel_active_turn()
+                        if self._pending_approvals:
+                            await self._emit_approval_resolved([])
+                        self._pending_approvals.clear()
+                        self._reset_turn_watchdog_state()
+                        self.adapter.clear_turn_state(
+                            NormalizeContext(
+                                session_id=self.session_id,
+                                tab_id=session.tab_id,
+                                agent_type=session.agent_type,
+                                run_epoch=self._run_epoch,
+                                turn_id=client_turn_id,
+                            )
+                        )
+                    if not uses_provider_prepare:
+                        mark_before_delivery()
+                    if delivery_guard is None and not uses_provider_prepare:
+                        await transport.send_message(text, images)
+                    else:
+
+                        def combined_admission() -> None:
+                            if delivery_guard is not None:
+                                delivery_guard()
+                            if uses_provider_prepare:
+                                mark_before_delivery()
+
+                        with transport.delivery_admission(combined_admission):
+                            if delivery_guard is not None:
+                                delivery_guard()
                             if getattr(transport, "adapter_id", None) == "cursor-native":
-                                setattr(transport, "_cursor_unsubmitted_turn_id", None)
+                                setattr(transport, "_cursor_unsubmitted_turn_id", client_turn_id)
+                            try:
+                                await transport.send_message(text, images)
+                            finally:
+                                if getattr(transport, "adapter_id", None) == "cursor-native":
+                                    setattr(transport, "_cursor_unsubmitted_turn_id", None)
 
-            async def _run_submit_to_provider() -> None:
-                try:
-                    await submit_to_provider()
-                finally:
+                async def _run_submit_to_provider() -> None:
+                    try:
+                        await submit_to_provider()
+                    finally:
+                        self._steer_in_progress = False
+
+                submit_task = asyncio.create_task(
+                    _run_submit_to_provider(),
+                    name=f"agent-stream-submit-{self.session_id[:8]}",
+                )
+                steer_handed_off = True
+            finally:
+                if not steer_handed_off:
                     self._steer_in_progress = False
-
-            submit_task = asyncio.create_task(
-                _run_submit_to_provider(),
-                name=f"agent-stream-submit-{self.session_id[:8]}",
-            )
             submit_exception: Optional[Exception] = None
             while True:
                 try:

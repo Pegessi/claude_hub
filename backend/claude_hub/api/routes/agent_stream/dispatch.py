@@ -136,7 +136,7 @@ async def send_to_native(
 
     effective_text = payload.text
     effective_visible = visible_text
-    absorbed_msg_ids: List[str] = []
+    absorbed_targets: List[tuple[str, Optional[str], Optional[str]]] = []
     if payload.delivery == "steer" and session.id == f"terminal-tab-{session.tab_id}":
         from ....services.subagent_parent_notify import (
             complete_steered_subagent_notifications,
@@ -150,7 +150,7 @@ async def send_to_native(
             getattr(transport, "supports_active_steering", False)
             and callable(getattr(transport, "steer_active_turn", None))
         )
-        steer_context, absorbed_msg_ids = peek_subagent_context_for_steer(
+        steer_context, absorbed_targets = peek_subagent_context_for_steer(
             session.tab_id,
             active_turn_id=active_turn_id,
             active_turn_will_cancel=active_turn_will_cancel,
@@ -171,12 +171,12 @@ async def send_to_native(
         allow_question_answer=False,
         before_send=question_admission,
     )
-    if absorbed_msg_ids:
+    if absorbed_targets:
         from ....services.subagent_parent_notify import (
             complete_steered_subagent_notifications,
         )
 
-        await complete_steered_subagent_notifications(session.tab_id, absorbed_msg_ids)
+        await complete_steered_subagent_notifications(session.tab_id, absorbed_targets)
 
 
 def map_send_exception(exc: Exception) -> HTTPException:
