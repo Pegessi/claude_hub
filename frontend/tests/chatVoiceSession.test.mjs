@@ -665,3 +665,25 @@ test('cpuVoices populate from ready/status and preserve stored CPU voice selecti
     assert.deepEqual(socket.sent.filter(m => m.type === 'voice').at(-1), { type: 'voice', id: 'kokoro_zh' })
   } finally { env.cleanup() }
 })
+
+test('stored fairy_cpu voice automatically upgrades to GPU Fairy voice when auto engine connects to GPU service', async () => {
+  const env = setup()
+  try {
+    env.session.setVoice('fairy_cpu')
+    await env.session.start('direct')
+    const socket = env.sockets[0]
+    socket.emit({
+      type: 'ready',
+      mode: 'direct',
+      audio_available: true,
+      voices: [{ id: 'zzz_fairy', label: 'Fairy · S1-Ultra' }, { id: 'serena', label: 'Serena' }],
+      cpu_voices: [
+        { id: 'fairy_cpu', label: 'Fairy · Lite (CPU)' },
+        { id: 'kokoro_zh', label: 'Kokoro · Xiaoxiao (CPU)' },
+      ],
+      backends: { asr: 'service:Qwen3-ASR-1.7B', tts: 'service:qwen3-tts-fairy' },
+    })
+    assert.equal(env.session.voice.value, 'zzz_fairy')
+    assert.deepEqual(socket.sent.filter(m => m.type === 'voice').at(-1), { type: 'voice', id: 'zzz_fairy' })
+  } finally { env.cleanup() }
+})

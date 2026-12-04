@@ -683,25 +683,59 @@ class HybridSpeechEngine:
             if enabled and settings.tts_service_url
             else None
         )
+        has_explicit_profiles = "voice_profiles_dir" in settings.model_fields_set or bool(
+            settings.default_voice
+        )
+        loaded_profiles: Dict[str, VoiceProfile] = (
+            load_profiles(settings.voice_profiles_dir)
+            if enabled and (settings.clone_service_url or has_explicit_profiles)
+            else {}
+        )
         self.clone_service = (
             CloneSpeechClient(settings, transport)
-            if enabled and settings.clone_service_url
+            if enabled
+            and (settings.clone_service_url or any(p.service_url for p in loaded_profiles.values()))
             else None
         )
-        self.profiles: Dict[str, VoiceProfile] = (
-            load_profiles(settings.voice_profiles_dir) if self.clone_service else {}
-        )
+        self.profiles: Dict[str, VoiceProfile] = loaded_profiles if self.clone_service else {}
+
+    def _resolve_profile(self, voice: Optional[str]) -> Optional[VoiceProfile]:
+        if not self.profiles:
+            return None
+        raw = (voice or "").strip()
+        if raw in self.profiles:
+            return self.profiles[raw]
+        lowered = raw.lower()
+        if lowered in {"serena", self.settings.service_speaker.lower()}:
+            return None
+        default_id = (self.settings.default_voice or "").strip()
+        if not raw or lowered == "default":
+            return self.profiles.get(default_id) if default_id else None
+        if lowered == "fairy_cpu":
+            if default_id and default_id in self.profiles:
+                return self.profiles[default_id]
+            for profile in self.profiles.values():
+                if profile.id == "zzz_fairy" or (profile.speaker or "").lower() == "fairy":
+                    return profile
+        return None
 
     def voices(self) -> List[Dict[str, str]]:
         """Selectable voices: the default plus profiles while their server is up."""
-        voices = [{"id": "default", "label": self.settings.service_speaker}]
+        default_id = (self.settings.default_voice or "").strip()
+        healthy_profiles: List[Dict[str, str]] = []
         if self.clone_service is not None:
-            voices += [
+            healthy_profiles = [
                 {"id": p.id, "label": p.label}
                 for p in self.profiles.values()
                 if self.clone_service.profile_healthy(p)
             ]
-        return voices
+        if default_id and any(item["id"] == default_id for item in healthy_profiles):
+            preferred = [item for item in healthy_profiles if item["id"] == default_id]
+            others = [item for item in healthy_profiles if item["id"] != default_id]
+            speaker_id = self.settings.service_speaker.lower()
+            fallback_item = {"id": speaker_id, "label": self.settings.service_speaker}
+            return [*preferred, fallback_item, *others]
+        return [{"id": "default", "label": self.settings.service_speaker}, *healthy_profiles]
 
     def cpu_voices(self) -> List[Dict[str, str]]:
         """Selectable built-in CPU voices (e.g. distilled Fairy Lite + Kokoro)."""
@@ -776,6 +810,14 @@ class HybridSpeechEngine:
             return {"asr": "cpu", "tts": "cpu"}
         result = {}
         for kind in ("asr", "tts"):
+            if kind == "tts" and self.clone_service is not None:
+                default_profile = self._resolve_profile(None)
+                if default_profile is not None and self.clone_service.profile_healthy(
+                    default_profile
+                ):
+                    model_name = default_profile.model or self.settings.clone_service_model
+                    result["tts"] = f"service:{model_name}"
+                    continue
             client = self._service_for(kind)
             health = client.health() if client else None
             if health:
@@ -805,6 +847,9 @@ class HybridSpeechEngine:
             client.health()
         if self.clone_service is not None:
             self.clone_service.health()
+            for profile in self.profiles.values():
+                if profile.service_url:
+                    self.clone_service.profile_healthy(profile)
 
     def transcribe(
         self, samples: Any, *, prefer_cpu: bool = False, overlapping: bool = False
@@ -833,7 +878,7 @@ class HybridSpeechEngine:
         # Forced CPU requests must not even probe remote health or clone profiles.
         if prefer_cpu:
             return self._local_synthesize(text, voice=voice, speed=speed)
-        profile = self.profiles.get(voice or "")
+        profile = self._resolve_profile(voice)
         clone = self.clone_service
         routes: list[tuple[str, Any]] = []
         if profile is not None and clone is not None and clone.profile_healthy(profile):
@@ -853,7 +898,10 @@ class HybridSpeechEngine:
                 else (client.base if client is not None else "")
             )
             route_key = (kind, target_id, speed is None) if client is not None else ("cpu", "")
-            key = (route_key, voice or "default", round(effective_speed, 2), text)
+            cache_voice = (
+                profile.id if kind == "clone" and profile is not None else (voice or "default")
+            )
+            key = (route_key, cache_voice, round(effective_speed, 2), text)
             if cacheable:
                 cached = self._phrase_cache.get(key)
                 if cached is not None:
@@ -884,8 +932,7 @@ class HybridSpeechEngine:
         if prefer_cpu:
             return local_streams
         if (
-            voice
-            and voice in self.profiles
+            self._resolve_profile(voice) is not None
             and self.clone_service is not None
             and self.clone_service.tts_stream
         ):
@@ -910,7 +957,7 @@ class HybridSpeechEngine:
                 text, voice=voice, speed=speed, should_abort=should_abort
             )
             return
-        profile = self.profiles.get(voice or "")
+        profile = self._resolve_profile(voice)
         clone = self.clone_service
         routes: list[tuple[str, Any]] = []
         if profile is not None and clone is not None and clone.profile_healthy(profile):
@@ -927,7 +974,10 @@ class HybridSpeechEngine:
                 else (client.base if client is not None else "")
             )
             route_key = (kind, target_id, speed is None) if client is not None else ("cpu", "")
-            key = (route_key, voice or "default", round(effective_speed, 2), text)
+            cache_voice = (
+                profile.id if kind == "clone" and profile is not None else (voice or "default")
+            )
+            key = (route_key, cache_voice, round(effective_speed, 2), text)
             if cacheable:
                 cached = self._phrase_cache.get(key)
                 if cached is not None:
@@ -997,11 +1047,39 @@ class HybridSpeechEngine:
 
 _engine: Optional[HybridSpeechEngine] = None
 _engine_lock = threading.Lock()
+_LOCAL_ENGINE_FIELDS = (
+    "enabled",
+    "models_dir",
+    "provider",
+    "num_threads",
+    "asr_model_dir",
+    "asr_language",
+    "asr_fallback_language",
+    "tts_model_dir",
+    "tts_speaker_id",
+    "tts_speed",
+    "tts_phrase_cache_size",
+    "vad_model",
+    "vad_threshold",
+    "vad_min_silence_seconds",
+    "max_utterance_seconds",
+)
+
+
+def _can_reuse_local_engine(old: VoiceSettings, new: VoiceSettings) -> bool:
+    return all(getattr(old, name) == getattr(new, name) for name in _LOCAL_ENGINE_FIELDS)
 
 
 def get_speech_engine(settings: VoiceSettings) -> HybridSpeechEngine:
     global _engine
     with _engine_lock:
         if _engine is None or _engine.settings is not settings:
-            _engine = HybridSpeechEngine(settings)
+            reusable_local = (
+                _engine.local
+                if _engine is not None and _can_reuse_local_engine(_engine.settings, settings)
+                else None
+            )
+            if reusable_local is not None and hasattr(reusable_local, "settings"):
+                reusable_local.settings = settings
+            _engine = HybridSpeechEngine(settings, local=reusable_local)
         return _engine

@@ -812,3 +812,58 @@ def test_cpu_clause_streaming_preserves_vocatives_and_adds_inter_sentence_breath
     assert len(chunks[0].pcm) == base_bytes + breath_bytes
     assert len(chunks[1].pcm) == base_bytes + breath_bytes
     assert len(chunks[2].pcm) == base_bytes
+
+
+def test_voice_settings_hot_reloads_local_runtime_settings_and_reuses_local_engine(
+    tmp_path, monkeypatch
+):
+    import os
+
+    from claude_hub.services.voice import config as voice_config
+    from claude_hub.services.voice import get_speech_engine, get_voice_settings
+
+    monkeypatch.setattr(voice_config, "resolve_runtime_home", lambda: tmp_path)
+    for key in list(os.environ):
+        if key.startswith("CLAUDE_HUB_VOICE_"):
+            monkeypatch.delenv(key, raising=False)
+    get_voice_settings.cache_clear()
+    monkeypatch.setattr(voice_service, "_engine", None)
+
+    s1 = get_voice_settings()
+    assert s1.service_url is None
+    assert s1.default_voice is None
+    eng1 = get_speech_engine(s1)
+
+    settings_file = tmp_path / "local_runtime_settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "CLAUDE_HUB_VOICE_SERVICE_URL": "http://127.0.0.1:18490",
+                "CLAUDE_HUB_VOICE_TTS_SERVICE_URL": "http://127.0.0.1:18491",
+                "CLAUDE_HUB_VOICE_CLONE_SERVICE_URL": "http://127.0.0.1:18493",
+                "CLAUDE_HUB_VOICE_DEFAULT_VOICE": "zzz_fairy",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    s2 = get_voice_settings()
+    assert s2 is not s1
+    assert s2.service_url == "http://127.0.0.1:18490"
+    assert s2.tts_service_url == "http://127.0.0.1:18491"
+    assert s2.clone_service_url == "http://127.0.0.1:18493"
+    assert s2.default_voice == "zzz_fairy"
+
+    eng2 = get_speech_engine(s2)
+    assert eng2 is not eng1
+    assert eng2.local is eng1.local
+    assert eng2.service is not None and eng2.service.base == "http://127.0.0.1:18490"
+    assert eng2.tts_service is not None and eng2.tts_service.base == "http://127.0.0.1:18491"
+
+    # Explicit environment variables take precedence over local_runtime_settings.json.
+    monkeypatch.setenv("CLAUDE_HUB_VOICE_SERVICE_URL", "http://127.0.0.1:28490")
+    s3 = get_voice_settings()
+    assert s3.service_url == "http://127.0.0.1:28490"
+    assert s3.default_voice == "zzz_fairy"
+    get_voice_settings.cache_clear()
+    monkeypatch.setattr(voice_service, "_engine", None)

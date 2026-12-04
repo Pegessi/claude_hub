@@ -70,7 +70,8 @@
   technical lexicon normalization, automatic selection of distilled
   `kokoro-fairy-v1_0` (`fairy_cpu` at `1.0×` studio cadence alongside
   `kokoro_zh`), and custom-voice endpoint routing for fine-tuned Qwen3-TTS
-  profiles.
+  profiles, with `local_runtime_settings.json` hot-reload and `CLAUDE_HUB_VOICE_DEFAULT_VOICE`
+  default GPU profile routing.
 
 ### fix(subagents,inbox): coalesce pending subagent wakeups, retire collected notifications, and fix sticky failed-deliver states
 

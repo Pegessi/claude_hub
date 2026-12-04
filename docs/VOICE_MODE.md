@@ -288,6 +288,7 @@ grant.
 | `SERVICE_SPEAKER` / `SERVICE_ASR_CONTEXT` | `Serena` / coding terms | Default service voice; recognition hint |
 | `TTS_SERVICE_URL` / `TTS_SERVICE_MODEL` | unset / `qwen3-tts` | OpenAI-compatible speech server and model name |
 | `CLONE_SERVICE_URL` / `CLONE_SERVICE_MODEL` | unset / `qwen3-tts-clone` | Voice clone server for profiles |
+| `DEFAULT_VOICE` | unset (`SERVICE_SPEAKER`) | Optional profile ID (e.g. `zzz_fairy`) used as the default GPU voice when healthy |
 | `VOICE_PROFILES_DIR` | `~/.cache/claude-hub/voice-profiles` | Cloned voice profiles |
 | `SPEAKER_GUARD_THRESHOLD` / `SPEAKER_GUARD_RETRIES` | `0.45` / `2` | Drift check for cloned voices |
 | `ASR_FALLBACK_LANGUAGE` | `zh` | Re-decode language for implausible script or short overlapping utterances; empty disables |

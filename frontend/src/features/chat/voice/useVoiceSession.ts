@@ -342,7 +342,15 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
       voices.value = message.voices ?? []
       if (message.cpu_voices?.length) cpuVoices.value = message.cpu_voices
       const knownVoices = [...voices.value, ...cpuVoices.value]
-      if (knownVoices.length > 0 && !knownVoices.some(option => option.id === voice.value)) voice.value = 'default'
+      const activeBackends = message.backends ?? capabilities.value?.backends
+      const gpuActive = backendMode.value === 'auto'
+        && Boolean(activeBackends?.tts?.startsWith('service:') || activeBackends?.asr?.startsWith('service:'))
+      if (knownVoices.length > 0 && !knownVoices.some(option => option.id === voice.value)) {
+        voice.value = voices.value[0]?.id ?? 'default'
+      } else if (gpuActive && voice.value === 'fairy_cpu') {
+        const gpuFairy = voices.value.find(option => option.id.toLowerCase().includes('fairy'))
+        if (gpuFairy) voice.value = gpuFairy.id
+      }
       control({ type: 'voice', id: voice.value })
       if (backendMode.value !== 'auto') control({ type: 'backend', mode: backendMode.value })
       if (speechSpeed.value !== 1) control({ type: 'speed', speed: speechSpeed.value })
