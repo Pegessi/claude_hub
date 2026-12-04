@@ -457,6 +457,7 @@ class InputMixin(SessionState):
                         "service is shutting down; try again after it reconnects"
                     )
             except Exception:
+                self._steer_in_progress = False
                 # Partial save failure: delete any previews already persisted
                 # in this turn so we don't leak unreferenced cache entries.
                 for att_id in saved_ids:
@@ -582,6 +583,7 @@ class InputMixin(SessionState):
                             "failed to clean up preview %s after publish failure",
                             att_id,
                         )
+                self._steer_in_progress = False
                 self._active_turn_id = None
                 self._active_turn_metadata = None
                 self._active_turn_summary = ""
@@ -791,6 +793,7 @@ class InputMixin(SessionState):
                         self.session_id,
                     )
                 self._terminalize_native_runtime("failed")
+                self._steer_in_progress = False
                 self._active_turn_id = None
                 self._active_turn_metadata = None
                 self._active_turn_summary = ""

@@ -431,12 +431,6 @@ class ChatMessageInbox:
                     self._save()
                     self.wake()
                 return existing.receipt()
-            if (
-                len(pending) >= self.max_pending
-                or sum(len(m.message.encode()) for m in pending) + len(payload.message.encode())
-                > self.max_bytes
-            ):
-                raise InboxError(429, "Chat inbox backlog limit reached")
             message_id, now = str(uuid.uuid4()), utc_now()
             turn_metadata["hub_message"]["message_id"] = message_id
             item = ChatMessageEnvelope(
