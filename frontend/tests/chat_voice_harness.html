@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Chat voice harness</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ch-color-app-bg: #1b1b1c;
+      --ch-color-main-bg: #181818;
+      --ch-color-surface: #1d1d1f;
+      --ch-color-surface-raised: #242426;
+      --ch-color-surface-soft: #202022;
+      --ch-color-surface-sunken: #151516;
+      --ch-color-surface-control: #29292c;
+      --ch-color-surface-control-hover: #313135;
+      --ch-color-border: #2f2f33;
+      --ch-color-border-muted: #28282c;
+      --ch-color-border-strong: #3a3a40;
+      --ch-color-text: #ececef;
+      --ch-color-text-strong: #f9f9fa;
+      --ch-color-text-muted: #adadb5;
+      --ch-color-text-subtle: #88888f;
+      --ch-color-accent: #7cb7ff;
+      --ch-color-accent-strong: #3276ba;
+      --ch-color-accent-fill-hover: #3478bb;
+      --ch-color-accent-ring: #7cb7ff;
+      --ch-color-accent-soft: rgba(90, 156, 240, 0.16);
+      --ch-color-success: #4ade80;
+      --ch-color-success-bg: rgba(74, 222, 128, 0.14);
+      --ch-color-warning-bg: rgba(251, 191, 36, 0.14);
+      --ch-color-danger: #f87171;
+      --ch-color-danger-strong: #fca5a5;
+      --ch-color-danger-bg: rgba(239, 68, 68, 0.15);
+      --ch-color-danger-border: rgba(239, 68, 68, 0.4);
+      --ch-radius-sm: 6px;
+      --ch-radius-md: 8px;
+    }
+    body { margin: 0; background: var(--ch-color-main-bg); color: var(--ch-color-text); font: 14px system-ui, sans-serif; }
+    main { max-width: 820px; margin: 0 auto; padding: 8px; box-sizing: border-box; }
+    nav { display: flex; flex-wrap: wrap; padding: 8px 0; gap: 8px; }
+    nav button, .top-btn { min-height: 36px; padding: 0 12px; border-radius: 6px; border: 1px solid var(--ch-color-border); background: var(--ch-color-surface); color: var(--ch-color-text); cursor: pointer; }
+    .pane { border: 1px solid var(--ch-color-border); border-radius: 10px; padding: 12px; margin-bottom: 12px; background: var(--ch-color-surface); }
+    .pane h2 { margin: 0 0 10px; font-size: 13px; color: var(--ch-color-text-muted); }
+    .composer { display: flex; gap: 8px; padding: 6px; align-items: center; border: 1px solid var(--ch-color-border-strong); border-radius: 10px; background: var(--ch-color-app-bg); }
+    .composer input { flex: 1; min-width: 0; min-height: 36px; border: 0; background: transparent; color: var(--ch-color-text); outline: none; font: inherit; padding: 0 6px; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script type="module">
+    import { createApp, h, ref, computed, provide, KeepAlive, onActivated, onDeactivated } from 'vue'
+    import ChatVoicePanel from '/src/features/chat/voice/ChatVoicePanel.vue'
+    import ChatVoiceToggle from '/src/features/chat/voice/ChatVoiceToggle.vue'
+    import { chatVoiceKey } from '/src/features/chat/owners.ts'
+    import { useChatVoiceOwner } from '/src/features/chat/voice/useChatVoiceOwner.ts'
+    const activeTab = ref('chat-a')
+    const split = ref(false)
+    const Pane = {
+      props: ['tabId'],
+      setup(props) {
+        const active = ref(true)
+        onActivated(() => { active.value = true })
+        onDeactivated(() => { active.value = false })
+        const owner = useChatVoiceOwner(() => props.tabId, computed(() => true), active)
+        provide(chatVoiceKey, owner)
+        const draft = ref('')
+        return () => h('section', { class: 'pane' }, [
+          h('h2', props.tabId),
+          owner.isVoiceOpen.value
+            ? h(ChatVoicePanel, { tabId: props.tabId })
+            : h('div', { class: 'composer' }, [
+                h('input', { 'aria-label': 'Original Chat message', value: draft.value, onInput: event => { draft.value = event.target.value } }),
+                h(ChatVoiceToggle),
+              ]),
+        ])
+      },
+    }
+    createApp({ setup() { return () => h('main', [
+      h('button', { class: 'top-btn', onClick: () => { split.value = !split.value } }, split.value ? 'Hide second pane' : 'Show second pane'),
+      h('nav', ['chat-a', 'chat-b', 'dot'].map(id => h('button', { onClick: () => { activeTab.value = id } }, id))),
+      h(KeepAlive, null, { default: () => h(Pane, { key: activeTab.value, tabId: activeTab.value }) }),
+      split.value ? h(Pane, { key: 'side-chat', tabId: 'side-chat' }) : null,
+    ]) } }).mount('#app')
+  </script>
+</body>
+</html>

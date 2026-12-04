@@ -7,6 +7,71 @@
 
 ## Released
 
+### feat(chat): optional direct and companion voice modes
+
+- Open a default-off text/voice panel, then explicitly enable microphone and
+  playback. Direct mode talks to the existing Chat agent; Dot uses direct mode
+  exclusively. Ordinary Chats can select a companion to discuss and relay work.
+- Companion history and actual delivery receipts survive closing. Incremental
+  worker updates, bounded compaction and original-record lookup preserve context
+  without keeping a companion running for every Chat.
+- Local Silero VAD, SenseVoice ASR and Kokoro TTS run through the optional
+  sherpa-onnx voice extra. Text remains usable when audio is unavailable.
+- Durable delivery acknowledgments preserve unconfirmed drafts. Truncated model
+  output cannot relay partial commands, speech failures do not block delivery,
+  and interrupting playback does not cancel accepted work. Pane changes release
+  resources, with one microphone owner across active panes.
+- Companion model settings and opt-in prompt caching are documented in
+  [VOICE_MODE](docs/VOICE_MODE.md).
+- Long replies use acknowledged playback frames instead of overflowing the
+  browser buffer or truncating the answer. VAD alone no longer stops narration;
+  non-speech events and playback echoes are filtered, explicit stop phrases
+  affect only audio, and uncertain overlapping speech needs confirmation.
+- Optional GPU voice service (`scripts/voice-service.sh`): Qwen3-ASR-1.7B with a
+  coding-term context cuts recognition error from 0.177 to 0.109 CER. The Hub
+  uses it while healthy and falls back to its CPU models per request, so hosts
+  without a GPU are unaffected. GPU speech uses Qwen3-TTS-1.7B (voice Serena)
+  through vLLM-Omni's OpenAI-compatible speech API, at about 0.09 real-time
+  factor; Kokoro remains the CPU fallback.
+- Cloned voice profiles: a Voice selector offers fixed voices served by Qwen3-TTS
+  Base. Profiles come from a voice description or an owned recording. A
+  speaker-embedding check regenerates sentences that drift to another voice.
+- Voice v2 UI, latency, accuracy and CPU mode: redesigned voice panel with live
+  microphone input meter, `GPU`/`CPU` engine badge, per-browser `Engine`
+  (`Auto`/`CPU`) and `Speed` (`1×`/`1.15×`/`1.3×`) selectors, `Hold to talk`
+  with instant utterance `flush`, candidate `Edit` into draft, and collapsible
+  transcript. Progressive first-clause TTS synthesis + 1-ahead prefetch,
+  non-blocking background history compaction, short-phrase LRU caching, SQLite
+  stream-summary caching, homophone echo suppression, expanded wake-word/stop
+  recognition, and natural speech normalization for commits/URLs/units/flags/pipes.
+  `scripts/voice-service.sh` and `scripts/voice_service/server.py` also support
+  standalone CPU operation (`VOICE_DEVICE=cpu`, ONNX or tuned PyTorch CPU) with
+  HTTP/1.1 keep-alive and `/v1/audio/speech`.
+- Streaming speech overlap, two-stage barge-in intent, per-Chat/global companion
+  provider & model selection, and ZZZ Fairy-style voice presets: Direct mode
+  narrates primary `text_delta` clauses incrementally via `DirectStreamNarrator`
+  while the agent is still generating (skipping code, tables, and Hub Goal
+  control blocks), `_speak_pending` overlaps synthesis across queued sentences
+  without waiting for browser drain between clauses, and `OpenAISpeechClient` /
+  `CloneSpeechClient` stream `speech.audio.delta` SSE PCM chunks (~240 ms first
+  audio). Overlapping speech uses a 0 ms deterministic noise/backchannel/echo
+  and command gate plus a bounded 0.6 s zero-thinking LLM classifier to separate
+  active interruptions, stops, room side-talk/noise, and uncertain candidates,
+  paired with 180 ms debounced playback ducking. Companion mode adds persisted
+  per-Chat and global-default Provider/Model selection (`PUT /api/voice/companion-llm`
+  and live WebSocket switching, highlighting low-latency fast-relay companion
+  models with thinking disabled at ~280 ms TTFT), and `profiles.py` /
+  `scripts/voice-profile.py` add `zzz-fairy` AI persona presets, profile
+  ordering, and `fairy_comms` digital-terminal vocal FX.
+- CPU low-latency streaming and distilled Fairy CPU voice: `SherpaSpeechEngine`
+  streams sentence-preserving clauses (`split_cpu_tts_clauses`) with `~390 ms`
+  first-audio latency, `240 ms` natural inter-sentence breath pauses, C++
+  native `callback` early abort on barge-in (`~375 ms` release), zero-OOV
+  technical lexicon normalization, automatic selection of distilled
+  `kokoro-fairy-v1_0` (`fairy_cpu` at `1.0×` studio cadence alongside
+  `kokoro_zh`), and custom-voice endpoint routing for fine-tuned Qwen3-TTS
+  profiles.
+
 ### fix(subagents,inbox): coalesce pending subagent wakeups, retire collected notifications, and fix sticky failed-deliver states
 
 - Coalesce multiple unsent (`queued` / `waiting`) `subagent_result` notifications for the same parent Chat tab into a single consolidated wakeup envelope in `ChatMessageInbox.enqueue_subagent_result()`, and refresh `[Parent Sub-agents Status]` at dispatch time (`messages.py`, `subagent_parent_notify.py`) so the parent Chat receives all ready subagent results plus live sibling subagent statuses in one turn instead of serially queueing $N$ separate turns.

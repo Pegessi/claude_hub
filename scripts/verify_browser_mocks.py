@@ -34,6 +34,7 @@ RUNNERS = (
     ("browser_sidebar_status.py", ""),
     ("browser_native_subagent_dock.py", ""),
     ("browser_chat_composer.py", ""),
+    ("browser_chat_voice.py", "/tests/chat_voice_harness.html"),
     ("browser_managed_chat_question.py", ""),
     ("browser_feishu_provenance.py", ""),
     ("browser_feishu_bot_components.py", "/tests/feishu_bot_components_harness.html"),
