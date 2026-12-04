@@ -244,7 +244,19 @@ const liveState = computed(() => (lookup.value
   ? subthreadStatusClass(lookup.value.thread)
   : row.value?.state))
 const liveStateLabel = computed(() => {
-  if (liveHubChip.value) return liveHubChip.value.stateLabel
+  const chip = liveHubChip.value
+  if (chip) {
+    if (chip.state === 'closed' && chip.lastStatus && chip.lastStatus !== 'running') {
+      const labels: Record<string, string> = {
+        completed: 'Completed',
+        failed: 'Failed',
+        timeout: 'Timeout',
+        cancelled: 'Cancelled',
+      }
+      if (labels[chip.lastStatus]) return labels[chip.lastStatus]
+    }
+    return chip.stateLabel
+  }
   return lookup.value
     ? subthreadStatusLabel(lookup.value.thread)
     : row.value?.stateLabel ?? ''

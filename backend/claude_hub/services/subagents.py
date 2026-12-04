@@ -243,6 +243,7 @@ class SubagentService:
         self._subagents: Dict[str, Subagent] = {}
         self._tasks: Dict[str, asyncio.Task[None]] = {}  # running turn_id -> task
         self._done: Dict[str, asyncio.Event] = {}  # turn_id -> completion event
+        self._result_polled_turns: set[str] = set()
         self._locks: Dict[str, List[Any]] = {}  # key -> [lock, holders+waiters]
         # Every task this service spawns (turns, closes), so stop() can join them.
         self._background: set[asyncio.Task[Any]] = set()
@@ -492,6 +493,8 @@ class SubagentService:
         turn = self._turn(record, turn_id)
         was_terminal = turn.status in TERMINAL_SUBAGENT_TURN_STATUSES
         wait = min(max(wait_seconds, 0.0), SUBAGENT_MAX_WAIT_SECONDS)
+        if collect and (turn_id is None or wait == 0.0):
+            self._result_polled_turns.add(turn.turn_id)
         if turn.status == SubagentTurnStatus.RUNNING and wait > 0:
             event = self._done.get(turn.turn_id)
             if event is not None:
@@ -500,6 +503,12 @@ class SubagentService:
                 except asyncio.TimeoutError:
                     pass
         if collect and turn.status in TERMINAL_SUBAGENT_TURN_STATUSES:
+            direct_result_poll = (
+                turn_id is None
+                or (was_terminal and wait == 0.0)
+                or (turn.turn_id in self._result_polled_turns)
+            )
+            self._result_polled_turns.discard(turn.turn_id)
             dirty = False
             if turn.caller_collected_at is None:
                 turn.caller_collected_at = utc_now()
@@ -508,9 +517,7 @@ class SubagentService:
                 self,
                 record,
                 turn,
-                was_terminal=was_terminal,
-                wait_seconds=wait,
-                requested_turn_id=turn_id,
+                direct_result_poll=direct_result_poll,
             ):
                 dirty = True
             if dirty:

@@ -2465,7 +2465,8 @@ async def test_caller_collection_retires_unsent_inbox_notifications_and_avoids_s
     assert shared_msg_id == t2.parent_notify_message_id
 
     # Parent collects s1 via `GET /api/subagents/{id}/turns/latest` (like `claude-hub agent result`):
-    # s1 is removed from the coalesced inbox message and marked skipped, while s2 stays queued.
+    # s1 is removed from the coalesced inbox message and marked skipped, while s2 stays queued,
+    # and any stale `[Parent Sub-agents Status]` block referencing s2 is stripped when s2 is the sole entry.
     res1 = await client.get(f"/api/subagents/{s1['subagent_id']}/turns/latest")
     assert res1.status_code == 200
     assert t1.parent_notify_status == "skipped"
@@ -2473,6 +2474,7 @@ async def test_caller_collection_retires_unsent_inbox_notifications_and_avoids_s
     assert t2.parent_notify_status == "queued"
     assert inbox.messages[shared_msg_id].state == "queued"
     assert s1["subagent_id"] not in inbox.messages[shared_msg_id].message
+    assert "[Parent Sub-agents Status]" not in inbox.messages[shared_msg_id].message
 
     # Parent also collects s2 before the parent turn finishes: the inbox envelope is retired
     # completely and no obsolete wakeup turn is dispatched when `first` completes.
@@ -2480,6 +2482,31 @@ async def test_caller_collection_retires_unsent_inbox_notifications_and_avoids_s
     assert res2.status_code == 200
     assert t2.parent_notify_status == "skipped"
     assert inbox.messages[shared_msg_id].state == "cancelled"
+
+    # Also verify `claude-hub agent result <id> --wait` pattern: initial `wait=0` poll while
+    # running followed by a `wait>0` poll on `/turns/{turn_id}` retires the notification.
+    gate3 = asyncio.Event()
+
+    async def slow3(tab_id: str, text: str, turn_id: str, timeout: float) -> str:
+        await gate3.wait()
+        return "worker 3 done"
+
+    env[0].behavior = slow3
+    s3 = (
+        await client.post(
+            "/api/subagents",
+            json={**_body(path, notify_parent="always", keep=True), "name": "Worker 3"},
+        )
+    ).json()
+    poll0 = await client.get(f"/api/subagents/{s3['subagent_id']}/turns/latest")
+    assert poll0.status_code == 200 and poll0.json()["status"] == "running"
+    gate3.set()
+    poll_wait = await client.get(
+        f"/api/subagents/{s3['subagent_id']}/turns/{s3['turn_id']}", params={"wait": 5}
+    )
+    assert poll_wait.status_code == 200 and poll_wait.json()["status"] == "completed"
+    t3 = service.get(s3["subagent_id"]).turns[0]
+    await _eventually(lambda: t3.parent_notify_status == "skipped")
 
     await inbox.completed("parent", first.turn_id, "completed")
     await inbox.pump("parent")

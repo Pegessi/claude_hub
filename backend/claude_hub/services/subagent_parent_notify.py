@@ -147,7 +147,7 @@ def format_coalesced_subagent_wakeup(
             only.get("label")
             or f"Sub-agent result: {only.get('subagent_name') or only.get('subagent_id') or 'subagent'}"
         )[:200]
-        if not status_block:
+        if not status_block and "\n\n[Parent Sub-agents Status]\n" not in raw:
             return _truncate_utf8(raw, 60_000), label
         trimmed = _trim_single_entry_body(
             raw,
@@ -306,33 +306,29 @@ async def retire_collected_turn_notification(
     record: Subagent,
     turn: SubagentTurn,
     *,
-    was_terminal: bool,
-    wait_seconds: float,
-    requested_turn_id: Optional[str] = None,
+    direct_result_poll: bool = False,
 ) -> bool:
     """Retire an unsent parent notification when the caller collects a terminal turn."""
-    if not record.parent_tab_id or turn.parent_notify_status not in {"pending", "queued"}:
+    if not record.parent_tab_id or not direct_result_poll:
         return False
-    direct_result_poll = requested_turn_id is None or (was_terminal and wait_seconds == 0.0)
-    if turn.parent_notify_status == "pending":
-        if not direct_result_poll:
+    async with service._keyed(f"notify:{turn.turn_id}"):
+        if turn.parent_notify_status not in {"pending", "queued"}:
             return False
-        turn.parent_notify_status = "skipped"
-        turn.parent_notify_error = None
-        return True
-    if not direct_result_poll:
+        if turn.parent_notify_status == "pending":
+            turn.parent_notify_status = "skipped"
+            turn.parent_notify_error = None
+            return True
+        if await retire_unsent_subagent_notification(
+            record.parent_tab_id,
+            message_id=turn.parent_notify_message_id,
+            subagent_id=record.id,
+            turn_id=turn.turn_id,
+        ):
+            turn.parent_notify_status = "skipped"
+            turn.parent_notify_message_id = None
+            turn.parent_notify_error = None
+            return True
         return False
-    if await retire_unsent_subagent_notification(
-        record.parent_tab_id,
-        message_id=turn.parent_notify_message_id,
-        subagent_id=record.id,
-        turn_id=turn.turn_id,
-    ):
-        turn.parent_notify_status = "skipped"
-        turn.parent_notify_message_id = None
-        turn.parent_notify_error = None
-        return True
-    return False
 
 
 def apply_parent_notification_terminal(
