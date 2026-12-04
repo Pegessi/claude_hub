@@ -295,12 +295,27 @@ _CASE_SENSITIVE_ACRONYMS = (
     (re.compile(r"\bID\b"), "idacr"),
     (re.compile(r"\bOS\b"), "osacr"),
 )
+_SHORTHAND_WORDS = (
+    (re.compile(r"\be2e\b", re.IGNORECASE), "end to end"),
+    (re.compile(r"\bk8s\b", re.IGNORECASE), "kubernetes"),
+    (re.compile(r"\bi18n\b", re.IGNORECASE), "internationalization"),
+    (re.compile(r"\ba11y\b", re.IGNORECASE), "accessibility"),
+    (re.compile(r"\bsha(?=\d+\b)", re.IGNORECASE), "s h a "),
+)
+_ALNUM_PART_RE = re.compile(r"[A-Za-z]+|\d+")
 
 
 def _normalize_ascii_token(token: str) -> str:
     low = token.lower()
     if _is_known_tech_word(low):
         return low
+    # Split mixed letter+digit identifiers (e.g. P0 -> p 0, fp16 -> fp 16, int8 -> int 8, base64 -> base 64).
+    if re.search(r"[A-Za-z]\d|\d[A-Za-z]", token):
+        parts = _ALNUM_PART_RE.findall(token)
+        if len(parts) > 1:
+            return " ".join(
+                part if part.isdigit() else _normalize_ascii_token(part) for part in parts
+            )
     # Split CamelCase identifiers (e.g. ChatVoicePanel -> chat voice panel) while keeping inner acronyms intact.
     if re.search(r"[a-z0-9][A-Z]|[A-Z]{2,}[a-z]", token):
         split_camel = _CAMEL_BOUNDARY_1.sub(r"\1 \2", token)
@@ -312,17 +327,16 @@ def _normalize_ascii_token(token: str) -> str:
 
 
 def normalize_cpu_tts_text(text: str) -> str:
-    """Normalize English compounds, identifiers, and enumeration pauses for Kokoro TTS."""
-    if not text:
+    """Normalize English compounds, identifiers, and mixed alphanumeric terms for Kokoro TTS."""
+    if not text or not re.search(r"[A-Za-z]", text):
         return text
-    cleaned = text.replace("、", " ")
-    if not re.search(r"[A-Za-z]", cleaned):
-        return cleaned
     expanded = _SNAKE_INNER_RE.sub(
         lambda m: " ",
-        cleaned,
+        text,
     )
     expanded = _SNAKE_EDGE_RE.sub("", expanded)
+    for pat, repl in _SHORTHAND_WORDS:
+        expanded = pat.sub(repl, expanded)
     expanded = re.sub(
         r"(?<=\b[a-z]{2})\s+id\b|(?<=\b[a-z]{3})\s+id\b|(?<=\b[a-z]{4})\s+id\b|(?<=\b[a-z]{5})\s+id\b|(?<=\b[a-z]{6})\s+id\b|(?<=\b[a-z]{7})\s+id\b",
         " idacr",
@@ -343,6 +357,11 @@ def normalize_cpu_tts_text(text: str) -> str:
 
 
 _SENTENCE_END_CHARS = frozenset("。！？!?；;\n")
+_COLON_PAUSE_CHARS = frozenset("：:")
+_COMMA_PAUSE_CHARS = frozenset("，,")
+_DUNHAO_PAUSE_CHARS = frozenset("、")
+_NON_WORD_SPACE_RE = re.compile(r"(?<![A-Za-z0-9])\s+|\s+(?![A-Za-z0-9])")
+_ASCII_PHRASE_SPAN_RE = re.compile(r"[A-Za-z0-9]+(?:[\s._/-]+[A-Za-z0-9]+)*")
 
 
 def _clause_units(text: str) -> float:
@@ -362,17 +381,31 @@ def _unit_window_end(text: str, budget: float) -> int:
     return limit
 
 
+def _avoid_mid_ascii_cut(text: str, pos: int) -> int:
+    """Never cut inside an English word or adjacent English phrase such as 'Stop turn'."""
+    if pos <= 0 or pos >= len(text):
+        return pos
+    for m in _ASCII_PHRASE_SPAN_RE.finditer(text):
+        if m.start() < pos < m.end():
+            return m.end()
+    return pos
+
+
 def split_cpu_tts_clauses(text: str, *, first_max: int = 20, max_chars: int = 28) -> List[str]:
-    """Split text into prosodic clauses while preserving full sentences and vocatives."""
+    """Split text into prosodic clauses while preserving full sentences, vocatives, and English phrases."""
     stripped = text.strip()
     if not stripped:
         return []
-    if _clause_units(stripped) <= 26:
-        return [stripped]
+    if _clause_units(stripped) <= 27:
+        inner_strong_fast = [
+            m for m in re.finditer(r"[。！？!?；;\n]|\.(?=\s)", stripped[:-1]) if m.end() >= 4
+        ]
+        if not inner_strong_fast:
+            return [stripped]
     clauses: List[str] = []
     remaining = stripped
     while remaining:
-        strong_budget = float(max(first_max + 6, 26) if not clauses else max(max_chars + 2, 30))
+        strong_budget = float(max(first_max + 7, 27) if not clauses else max(max_chars + 2, 30))
         soft_budget = float(first_max if not clauses else max_chars)
         if _clause_units(remaining) <= strong_budget:
             # Keep a single final sentence intact so vocative pauses (`…，主人。`) stay whole.
@@ -395,21 +428,29 @@ def split_cpu_tts_clauses(text: str, *, first_max: int = 20, max_chars: int = 28
             window = remaining[:char_limit]
             # Never split right after a short opening vocative like `主人，` or `报告主人，`.
             min_soft = 10 if not clauses else 12
-            punct_soft = [m for m in re.finditer(r"[：:，,]", window) if m.end() >= min_soft]
+            punct_soft = [m for m in re.finditer(r"[：:，,、]", window) if m.end() >= min_soft]
             if punct_soft:
                 end = punct_soft[-1].end()
             else:
-                lookahead = remaining[: char_limit + 12]
-                ahead_punct = re.search(r"[。！？!?；;：:，,\n]", lookahead[char_limit:])
+                lookahead = remaining[: char_limit + 18]
+                ahead_punct = re.search(r"[。！？!?；;：:，,、\n]", lookahead[char_limit:])
                 if ahead_punct is not None:
                     end = char_limit + ahead_punct.end()
                 else:
-                    space_soft = [
-                        m
-                        for m in re.finditer(r"\s", window)
-                        if m.end() >= (10 if not clauses else 18)
-                    ]
-                    end = space_soft[-1].end() if space_soft else char_limit
+                    colon_soft = [m for m in re.finditer(r"：|:(?!\d)", window) if m.end() >= 5]
+                    if colon_soft:
+                        end = colon_soft[-1].end()
+                    else:
+                        space_soft = [
+                            m
+                            for m in _NON_WORD_SPACE_RE.finditer(window)
+                            if m.end() >= (10 if not clauses else 18)
+                        ]
+                        end = (
+                            space_soft[-1].end()
+                            if space_soft
+                            else _avoid_mid_ascii_cut(remaining, char_limit)
+                        )
         piece = remaining[:end].strip()
         if piece:
             clauses.append(piece)
@@ -827,6 +868,50 @@ class SherpaSpeechEngine:
             self._tts_supports_callback = supported
         return supported
 
+    @staticmethod
+    def _declick_f32(samples: Any, sample_rate: int) -> Any:
+        import numpy as np
+
+        arr = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+        if arr.size < max(int(sample_rate * 0.04), 32):
+            return arr
+        fade = min(int(round(sample_rate * 0.004)), arr.size // 4)
+        if fade <= 1:
+            return arr
+        ramp = (
+            0.5 * (1.0 - np.cos(np.pi * np.arange(fade, dtype=np.float32) / float(fade)))
+        ).astype(np.float32)
+        out = arr.copy()
+        out[:fade] *= ramp
+        out[-fade:] *= ramp[::-1]
+        return out
+
+    @classmethod
+    def _stitch_subchunks_f32(cls, chunks: List[Any], sample_rate: int) -> Any:
+        import numpy as np
+
+        if not chunks:
+            return np.zeros(0, dtype=np.float32)
+        smoothed = [cls._declick_f32(c, sample_rate) for c in chunks if len(c) > 0]
+        if not smoothed:
+            return np.zeros(0, dtype=np.float32)
+        if len(smoothed) == 1:
+            return smoothed[0]
+        # When sherpa-onnx C++ splits internally at punctuation, ensure at least ~135ms breath.
+        min_gap = int(round(sample_rate * 0.135))
+        parts: List[Any] = [smoothed[0]]
+        for nxt in smoothed[1:]:
+            prev = parts[-1]
+            prev_active = np.flatnonzero(np.abs(prev) >= 0.006)
+            nxt_active = np.flatnonzero(np.abs(nxt) >= 0.006)
+            trail = int(prev.size - 1 - prev_active[-1]) if prev_active.size else int(prev.size)
+            lead = int(nxt_active[0]) if nxt_active.size else int(nxt.size)
+            pad = max(0, min_gap - (trail + lead))
+            if pad > 0:
+                parts.append(np.zeros(pad, dtype=np.float32))
+            parts.append(nxt)
+        return np.concatenate(parts)
+
     def synthesize(
         self,
         text: str,
@@ -835,8 +920,6 @@ class SherpaSpeechEngine:
         speed: Optional[float] = None,
         prefer_cpu: bool = False,
     ) -> Speech:
-        import numpy as np
-
         norm_text = normalize_cpu_tts_text(text)
         sid = self._resolve_speaker_id(voice)
         effective_speed = self._effective_speed(sid, speed)
@@ -855,17 +938,56 @@ class SherpaSpeechEngine:
                     return cached
             actual_sid = self._clamp_sid(sid, tts)
             audio = tts.generate(norm_text, sid=actual_sid, speed=effective_speed)
-            samples = np.clip(np.asarray(audio.samples, dtype=np.float32), -1.0, 1.0)
-            speech = Speech((samples * 32767).astype("<i2").tobytes(), int(audio.sample_rate))
+            sr = int(audio.sample_rate)
+            samples = self._declick_f32(audio.samples, sr)
+            speech = Speech((samples * 32767).astype("<i2").tobytes(), sr)
             return self._phrase_cache.put(key, speech) if cacheable else speech
 
     @staticmethod
     def _with_sentence_breath(speech: Speech, clause: str, has_next: bool) -> Speech:
-        if not has_next or not speech.pcm or not clause or clause[-1] not in _SENTENCE_END_CHARS:
+        if not speech.pcm or not clause:
             return speech
-        # Restore Fairy's calm ~240ms inter-sentence pause stripped at OfflineTts boundaries.
-        pad_samples = int(round(speech.sample_rate * 0.24))
-        return Speech(speech.pcm + (b"\x00\x00" * pad_samples), speech.sample_rate)
+        stripped = clause.rstrip()
+        if not stripped:
+            return speech
+        last_ch = stripped[-1]
+        sr = speech.sample_rate
+        total_samples = len(speech.pcm) // 2
+        if total_samples < max(int(sr * 0.04), 32):
+            if not has_next or last_ch not in _SENTENCE_END_CHARS:
+                return speech
+            pad_samples = int(round(sr * 0.24))
+            return Speech(speech.pcm + (b"\x00\x00" * pad_samples), sr)
+
+        import numpy as np
+
+        pcm_i16 = np.frombuffer(speech.pcm, dtype="<i2")
+        active = np.flatnonzero(np.abs(pcm_i16.astype(np.int32)) >= 196)
+        lead_quiet = int(active[0]) if active.size else total_samples
+        trail_quiet = int(total_samples - 1 - active[-1]) if active.size else total_samples
+
+        min_lead = int(round(sr * 0.018))
+        lead_pad = max(0, min_lead - lead_quiet)
+
+        if last_ch in _SENTENCE_END_CHARS or last_ch == ".":
+            target_trail = int(round(sr * 0.24))
+        elif last_ch in _COLON_PAUSE_CHARS:
+            target_trail = int(round(sr * 0.18))
+        elif last_ch in _COMMA_PAUSE_CHARS:
+            target_trail = int(round(sr * 0.15))
+        elif last_ch in _DUNHAO_PAUSE_CHARS:
+            target_trail = int(round(sr * 0.115))
+        elif has_next:
+            target_trail = int(round(sr * 0.09))
+        else:
+            target_trail = 0
+        trail_pad = max(0, target_trail - trail_quiet)
+        if lead_pad == 0 and trail_pad == 0:
+            return speech
+        return Speech(
+            (b"\x00\x00" * lead_pad) + speech.pcm + (b"\x00\x00" * trail_pad),
+            sr,
+        )
 
     def synthesize_stream(
         self,
@@ -898,7 +1020,7 @@ class SherpaSpeechEngine:
                     continue
             tts = self._synthesizer_for_sid(sid)
             aborted = False
-            sub_chunks: List[bytes] = []
+            sub_arrays: List[Any] = []
             sample_rate = 24000
             with self._tts_lock:
                 if should_abort is not None and should_abort():
@@ -917,9 +1039,9 @@ class SherpaSpeechEngine:
                             aborted = True
                             # sherpa-onnx C++ contract: 1 continues generation, 0 aborts immediately.
                             return 0
-                        arr = np.clip(np.asarray(samples_chunk, dtype=np.float32), -1.0, 1.0)
+                        arr = np.asarray(samples_chunk, dtype=np.float32)
                         if arr.size:
-                            sub_chunks.append((arr * 32767).astype("<i2").tobytes())
+                            sub_arrays.append(arr.copy())
                         return 1
 
                     audio = tts.generate(
@@ -929,19 +1051,20 @@ class SherpaSpeechEngine:
                         callback=_on_chunk,
                     )
                     sample_rate = int(getattr(audio, "sample_rate", 24000) or 24000)
-                    if not sub_chunks and not aborted:
-                        arr = np.clip(np.asarray(audio.samples, dtype=np.float32), -1.0, 1.0)
+                    if not sub_arrays and not aborted:
+                        arr = np.asarray(audio.samples, dtype=np.float32)
                         if arr.size:
-                            sub_chunks.append((arr * 32767).astype("<i2").tobytes())
+                            sub_arrays.append(arr)
                 else:
                     audio = tts.generate(norm_clause, sid=actual_sid, speed=effective_speed)
                     sample_rate = int(audio.sample_rate)
-                    arr = np.clip(np.asarray(audio.samples, dtype=np.float32), -1.0, 1.0)
+                    arr = np.asarray(audio.samples, dtype=np.float32)
                     if arr.size:
-                        sub_chunks.append((arr * 32767).astype("<i2").tobytes())
+                        sub_arrays.append(arr)
                 if aborted or (should_abort is not None and should_abort()):
                     return
-                pcm = b"".join(sub_chunks)
+                merged = self._stitch_subchunks_f32(sub_arrays, sample_rate)
+                pcm = (merged * 32767).astype("<i2").tobytes() if merged.size else b""
                 speech = Speech(pcm, sample_rate)
                 if cacheable and pcm:
                     self._phrase_cache.put(key, speech)
