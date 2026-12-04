@@ -90,6 +90,7 @@ class SessionState(ABC):
         self._active_turn_id: Optional[str] = None
         self._active_turn_metadata: Optional[Dict[str, Any]] = None
         self._active_turn_summary: str = ""
+        self._steer_in_progress: bool = False
         self._assistant_text: str = ""
         # Approval cards (``approval_required``) awaiting an answer, keyed by
         # the card's ``call_id``. Each entry captures the turn the card was

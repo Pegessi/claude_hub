@@ -134,18 +134,49 @@ async def send_to_native(
 
         answers.guard_input(session.id, payload.client_turn_id)
 
+    effective_text = payload.text
+    effective_visible = visible_text
+    absorbed_msg_ids: List[str] = []
+    if payload.delivery == "steer" and session.id == f"terminal-tab-{session.tab_id}":
+        from ....services.subagent_parent_notify import (
+            complete_steered_subagent_notifications,
+            peek_subagent_context_for_steer,
+        )
+
+        tailer = manager.get_tailer(session.id) if hasattr(manager, "get_tailer") else None
+        active_turn_id = getattr(tailer, "_active_turn_id", None) if tailer is not None else None
+        transport = getattr(tailer, "native_transport", None) if tailer is not None else None
+        active_turn_will_cancel = not bool(
+            getattr(transport, "supports_active_steering", False)
+            and callable(getattr(transport, "steer_active_turn", None))
+        )
+        steer_context, absorbed_msg_ids = peek_subagent_context_for_steer(
+            session.tab_id,
+            active_turn_id=active_turn_id,
+            active_turn_will_cancel=active_turn_will_cancel,
+        )
+        if steer_context:
+            effective_visible = payload.text if visible_text is None else visible_text
+            effective_text = f"{payload.text}\n\n{steer_context}" if payload.text else steer_context
+
     await manager.send_message(
         session,
-        payload.text,
+        effective_text,
         images,
         payload.client_turn_id,
         previews=previews,
         delivery=payload.delivery,
-        visible_text=visible_text,
+        visible_text=effective_visible,
         turn_metadata=turn_metadata,
         allow_question_answer=False,
         before_send=question_admission,
     )
+    if absorbed_msg_ids:
+        from ....services.subagent_parent_notify import (
+            complete_steered_subagent_notifications,
+        )
+
+        await complete_steered_subagent_notifications(session.tab_id, absorbed_msg_ids)
 
 
 def map_send_exception(exc: Exception) -> HTTPException:

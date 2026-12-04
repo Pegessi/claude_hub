@@ -221,6 +221,109 @@ def refresh_subagent_wakeup_message(
     return message or fallback_message
 
 
+def peek_subagent_context_for_steer(
+    parent_tab_id: str,
+    *,
+    active_turn_id: Optional[str] = None,
+    active_turn_will_cancel: bool = False,
+) -> Tuple[str, List[str]]:
+    """Build a bounded subagent status/result context block for a user steer turn.
+
+    Returns ``(context_text, absorbed_inbox_message_ids)``. Unsent ``subagent_result``
+    envelopes (plus an in-flight ``subagent_result`` wakeup turn that a fallback steer
+    is about to cancel) are folded into the steered turn's provider prompt while the
+    user's visible Chat message remains unchanged.
+    """
+    if not parent_tab_id:
+        return "", []
+    absorbed_entries: List[Dict[str, Any]] = []
+    absorbed_ids: List[str] = []
+    absorbed_subagent_ids: Set[str] = set()
+    try:
+        from ..api.routes.agent_stream import messages as messages_module
+
+        inbox = getattr(messages_module, "_inbox", None)
+        if inbox is not None and not getattr(inbox, "_closing", False):
+            for item in sorted(inbox.messages.values(), key=lambda m: m.sequence):
+                if item.tab_id != parent_tab_id or item.kind != "subagent_result":
+                    continue
+                is_unsent = item.state in {"queued", "waiting"} and not item.submission_started
+                is_interrupted_inflight = bool(
+                    active_turn_will_cancel
+                    and active_turn_id
+                    and item.turn_id == active_turn_id
+                    and item.state in {"dispatching", "accepted"}
+                )
+                if not is_unsent and not is_interrupted_inflight:
+                    continue
+                absorbed_ids.append(item.message_id)
+                hub_meta = (
+                    (item.turn_metadata or {}).get("hub_message")
+                    if isinstance(item.turn_metadata, dict)
+                    else None
+                )
+                raw_results = (
+                    hub_meta.get("subagent_results") if isinstance(hub_meta, dict) else None
+                )
+                if isinstance(raw_results, list) and raw_results:
+                    item_entries = [dict(e) for e in raw_results if isinstance(e, dict)]
+                elif isinstance(hub_meta, dict) and hub_meta.get("subagent_id"):
+                    item_entries = [
+                        {
+                            "subagent_id": hub_meta.get("subagent_id"),
+                            "subagent_name": str(hub_meta.get("actor") or "").removeprefix(
+                                "Sub-agent: "
+                            ),
+                            "subagent_turn_id": hub_meta.get("subagent_turn_id") or "",
+                            "message": item.message,
+                        }
+                    ]
+                else:
+                    item_entries = [{"message": item.message}]
+                for entry in item_entries:
+                    sid = entry.get("subagent_id")
+                    if isinstance(sid, str) and sid:
+                        absorbed_subagent_ids.add(sid)
+                    absorbed_entries.append(entry)
+    except Exception:
+        pass
+    sibling_status = format_sibling_subagent_status(
+        parent_tab_id, exclude_subagent_ids=absorbed_subagent_ids
+    )
+    if not absorbed_entries and not sibling_status:
+        return "", []
+    steer_note = (
+        "The user steered this Chat. Prioritize the user's message above; use the "
+        "sub-agent results and status above as current context."
+    )
+    if absorbed_entries:
+        wakeup_body, _ = format_coalesced_subagent_wakeup(
+            absorbed_entries, sibling_status_text=sibling_status
+        )
+        for footer in (_CLOSING_INSTRUCTION_SINGLE, _CLOSING_INSTRUCTION_BATCH):
+            if wakeup_body.endswith(footer):
+                wakeup_body = wakeup_body[: -len(footer)].rstrip()
+        return f"{wakeup_body}\n\n{steer_note}", absorbed_ids
+    return f"{sibling_status}\n{steer_note}", []
+
+
+async def complete_steered_subagent_notifications(
+    parent_tab_id: str, message_ids: List[str]
+) -> None:
+    """Mark ``subagent_result`` inbox envelopes absorbed by a user steer as completed."""
+    if not parent_tab_id or not message_ids:
+        return
+    try:
+        from ..api.routes.agent_stream import messages as messages_module
+
+        inbox = getattr(messages_module, "_inbox", None)
+        if inbox is None or getattr(inbox, "_closing", False):
+            return
+        await inbox.complete_steered_subagent_results(parent_tab_id, message_ids)
+    except Exception:
+        return
+
+
 async def auto_notify_parent_after_grace(
     service: Any,
     record: Subagent,

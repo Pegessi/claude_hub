@@ -346,7 +346,11 @@ class InputMixin(SessionState):
                         # Fallback steer or user Feishu preemption of a background
                         # turn immediately re-sends on the same transport, so its
                         # cancel must finish tearing down the old provider turn
-                        # before delivery.
+                        # before delivery. Keep _steer_in_progress set across the
+                        # teardown-to-send gap so external observers never see a
+                        # false-idle window.
+                        if delivery == "steer":
+                            self._steer_in_progress = True
                         await self._cancel_active_turn_locked(transport, await_teardown=True)
                 else:
                     raise RuntimeError(
@@ -357,17 +361,21 @@ class InputMixin(SessionState):
             # 2. Session existence check.
             session = self._session_getter()
             if session is None:
+                self._steer_in_progress = False
                 raise RuntimeError("session no longer exists")
-            if before_send is not None:
-                await before_send()
-
-            # 3. Preview count validation. When the frontend supplies previews,
-            #    there must be exactly one per image. When previews is None,
-            #    originals are sent but NOT cached (placeholder metadata only).
-            if previews is not None and len(previews) != len(images):
-                raise ValueError(
-                    f"preview count ({len(previews)}) must match image count ({len(images)})"
-                )
+            try:
+                if before_send is not None:
+                    await before_send()
+                # 3. Preview count validation. When the frontend supplies previews,
+                #    there must be exactly one per image. When previews is None,
+                #    originals are sent but NOT cached (placeholder metadata only).
+                if previews is not None and len(previews) != len(images):
+                    raise ValueError(
+                        f"preview count ({len(previews)}) must match image count ({len(images)})"
+                    )
+            except BaseException:
+                self._steer_in_progress = False
+                raise
 
             # 4. Persist the uploaded display images.
             attachment_metas: List[Dict[str, Any]] = []
@@ -640,6 +648,7 @@ class InputMixin(SessionState):
                     # turn, clearing any tool/approval/adapter state carried
                     # over from the interrupted turn, and submitting as a new
                     # provider turn.
+                    self._steer_in_progress = True
                     await transport.cancel_active_turn()
                     if self._pending_approvals:
                         await self._emit_approval_resolved([])
@@ -677,8 +686,14 @@ class InputMixin(SessionState):
                             if getattr(transport, "adapter_id", None) == "cursor-native":
                                 setattr(transport, "_cursor_unsubmitted_turn_id", None)
 
+            async def _run_submit_to_provider() -> None:
+                try:
+                    await submit_to_provider()
+                finally:
+                    self._steer_in_progress = False
+
             submit_task = asyncio.create_task(
-                submit_to_provider(),
+                _run_submit_to_provider(),
                 name=f"agent-stream-submit-{self.session_id[:8]}",
             )
             submit_exception: Optional[Exception] = None

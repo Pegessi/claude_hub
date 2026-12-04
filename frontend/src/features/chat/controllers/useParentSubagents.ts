@@ -114,7 +114,12 @@ export function useParentSubagents(tabId: Ref<string>) {
   function schedulePoll() {
     if (!polling) return
     if (timer !== null) clearTimeout(timer)
-    const delay = chips.value.some(chip => chip.state === 'running' || chip.parentNotifyStatus === 'pending')
+    const delay = chips.value.some(
+      chip =>
+        chip.state === 'running' ||
+        chip.parentNotifyStatus === 'pending' ||
+        chip.parentNotifyStatus === 'queued',
+    )
       ? subagentActivePollIntervalMs() : subagentPollIntervalMs()
     const current = generation
     timer = setTimeout(async () => {
@@ -138,9 +143,18 @@ export function useParentSubagents(tabId: Ref<string>) {
     timer = null
   }
 
-  watch(() => chips.value.some(chip => chip.state === 'running' || chip.parentNotifyStatus === 'pending'), () => {
-    if (timer !== null) schedulePoll()
-  })
+  watch(
+    () =>
+      chips.value.some(
+        chip =>
+          chip.state === 'running' ||
+          chip.parentNotifyStatus === 'pending' ||
+          chip.parentNotifyStatus === 'queued',
+      ),
+    () => {
+      if (timer !== null) schedulePoll()
+    },
+  )
 
   // The owner (TerminalPane) is never deactivated: other app modes hide the
   // terminal shell with v-show. Pause while that shell or the page is hidden,

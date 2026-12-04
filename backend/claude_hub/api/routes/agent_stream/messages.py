@@ -283,7 +283,12 @@ async def stop_inbox() -> None:
 async def observe_completion(event: AgentStreamEvent) -> None:
     if _inbox is not None and event.type == AgentStreamEventType.TURN_COMPLETED and event.turn_id:
         if not event.payload.get("delivery_rejected"):
-            await _inbox.completed(event.tab_id, event.turn_id, str(event.payload.get("status")))
+            await _inbox.completed(
+                event.tab_id,
+                event.turn_id,
+                str(event.payload.get("status")),
+                steered=bool(event.payload.get("steered")),
+            )
 
 
 def register_message_routes(router: APIRouter) -> None:

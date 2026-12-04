@@ -255,7 +255,7 @@ export function subagentWaitingNotice(
     pendingDeliveries: chips.filter(
       chip =>
         chip.state !== 'running' &&
-        chip.parentNotifyStatus === 'pending' &&
+        (chip.parentNotifyStatus === 'pending' || chip.parentNotifyStatus === 'queued') &&
         !chip.lastCallerCollected,
     ),
   }

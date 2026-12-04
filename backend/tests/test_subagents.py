@@ -2584,3 +2584,393 @@ async def test_accepted_wakeup_cancelled_or_failed_in_parent_and_legacy_healed(
     assert healed.parent_notify_error is None
     await restarted.stop()
     await inbox.stop()
+
+
+async def test_inbox_subagent_result_same_turn_reentry_and_reconcile_failed_proof(
+    env, monkeypatch
+) -> None:
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    _, service, client, path = env
+    proof_state = "absent"
+
+    async def submit(item, before_delivery):
+        before_delivery()
+
+    async def evidence(item):
+        return InboxEvidence(proof_state)  # type: ignore[arg-type]
+
+    inbox = ChatMessageInbox(
+        path / "inbox-p2-edges.json",
+        lambda tab: InboxTarget("inc"),
+        submit,
+        evidence,
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+
+    # 1. P2-1: Same (subagent_id, turn_id) re-entering enqueue_subagent_result with a new call_id
+    # (e.g. after crash recovery) returns the existing receipt without creating a duplicate envelope.
+    r1 = await inbox.enqueue_subagent_result(
+        "parent",
+        subagent_id="sa-dup",
+        subagent_name="Worker Dup",
+        turn_id="turn-dup-1",
+        source_tab_id="sub-tab-dup",
+        call_id="subagent-result:sa-dup:turn-dup-1:attempt-1",
+        message="Result body",
+        label="Sub-agent result: Worker Dup",
+    )
+    r2 = await inbox.enqueue_subagent_result(
+        "parent",
+        subagent_id="sa-dup",
+        subagent_name="Worker Dup",
+        turn_id="turn-dup-1",
+        source_tab_id="sub-tab-dup",
+        call_id="subagent-result:sa-dup:turn-dup-1:attempt-2",
+        message="Result body",
+        label="Sub-agent result: Worker Dup",
+    )
+    assert r2.message_id == r1.message_id
+    assert len(inbox.messages) == 1
+    await inbox.cancel("parent", r1.message_id, "subagent")
+
+    # 2. P2-2: reconcile() on an accepted subagent_result whose parent turn ended with
+    # proof.state == "failed" converges to "completed" (and subagent notify status "delivered"),
+    # matching completed().
+    s1 = (
+        await client.post("/api/subagents", json=_body(path, notify_parent="always", keep=True))
+    ).json()
+    _, t1 = await service.wait_turn(s1["subagent_id"], s1["turn_id"], 5)
+    await _eventually(lambda: t1.parent_notify_status == "queued")
+    await inbox.pump("parent")
+    msg_id = t1.parent_notify_message_id
+    assert msg_id is not None
+    assert inbox.messages[msg_id].state == "accepted"
+    assert inbox.messages[msg_id].submission_started is True
+
+    proof_state = "failed"
+    await inbox.reconcile()
+    assert inbox.messages[msg_id].state == "completed"
+    assert t1.parent_notify_status == "delivered"
+    assert t1.parent_notify_error is None
+    await inbox.stop()
+
+
+async def test_user_steer_absorbs_queued_subagent_results_and_syncs_running_siblings(
+    env, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api.routes.agent_stream import dispatch as dispatch_module
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.models import AgentStreamEvent, AgentStreamEventType, ManagedSession
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    chats, service, client, path = env
+    delivered_inbox = []
+
+    async def submit(item, before_delivery):
+        before_delivery()
+        delivered_inbox.append(item)
+
+    async def evidence(item):
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        path / "inbox-steer-absorb.json",
+        lambda tab: InboxTarget("inc"),
+        submit,
+        evidence,
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+
+    # Spawn 3 subagents:
+    # - s1 completes quickly (queued in inbox)
+    # - s2 fails with API quota error (coalesced into the same queued inbox envelope)
+    # - s3 stays running while the user steers the parent Chat
+    gate3 = asyncio.Event()
+
+    async def mixed_behavior(tab_id: str, text: str, turn_id: str, timeout: float) -> str:
+        prompt_tail = text.rsplit("\n", 1)[-1]
+        if "slow-running" in prompt_tail:
+            await gate3.wait()
+            return "slow worker finished after steer"
+        if "api-crash" in prompt_tail:
+            raise RuntimeError("MASO run failed: 429 rate limit exceeded")
+        return "fast worker finished before steer"
+
+    chats.behavior = mixed_behavior
+    s1 = (
+        await client.post(
+            "/api/subagents",
+            json={
+                **_body(path, prompt="fast-done", notify_parent="always", keep=True),
+                "name": "Fast Worker",
+            },
+        )
+    ).json()
+    s2 = (
+        await client.post(
+            "/api/subagents",
+            json={
+                **_body(path, prompt="api-crash", notify_parent="always", keep=True),
+                "name": "Quota Worker",
+            },
+        )
+    ).json()
+    s3 = (
+        await client.post(
+            "/api/subagents",
+            json={
+                **_body(path, prompt="slow-running", notify_parent="always", keep=True),
+                "name": "Running Worker",
+            },
+        )
+    ).json()
+
+    _, t1 = await service.wait_turn(s1["subagent_id"], s1["turn_id"], 5)
+    _, t2 = await service.wait_turn(s2["subagent_id"], s2["turn_id"], 5)
+    await _eventually(
+        lambda: t1.parent_notify_status == "queued" and t2.parent_notify_status == "queued"
+    )
+    coalesced_msg_id = t1.parent_notify_message_id
+    assert coalesced_msg_id is not None and coalesced_msg_id == t2.parent_notify_message_id
+
+    # User steers the parent Chat via send_to_native(delivery="steer").
+    sent_calls: list[dict[str, Any]] = []
+
+    class FakeManager:
+        def get_tailer(self, session_id: str):
+            return SimpleNamespace(
+                _active_turn_id="parent-turn-1",
+                native_transport=SimpleNamespace(
+                    supports_active_steering=True,
+                    steer_active_turn=lambda text, images=None: True,
+                ),
+            )
+
+        async def send_message(self, session, text, images, client_turn_id, **kwargs):
+            sent_calls.append(
+                {
+                    "text": text,
+                    "visible_text": kwargs.get("visible_text"),
+                    "delivery": kwargs.get("delivery"),
+                    "client_turn_id": client_turn_id,
+                }
+            )
+
+    parent_session = SimpleNamespace(
+        id="terminal-tab-parent",
+        workspace_id="terminal-tabs",
+        tab_id="parent",
+        agent_type=AgentType.MASO,
+    )
+    bindings = SimpleNamespace(
+        is_chat_native=lambda s: True,
+        decode_attachments=lambda atts: ([], []),
+        capabilities_for=None,
+    )
+    monkeypatch.setattr(dispatch_module, "require_tab_input_available", lambda tab_id: None)
+
+    await dispatch_module.send_to_native(
+        parent_session,  # type: ignore[arg-type]
+        dispatch_module.AgentStreamSendRequest(
+            text="Prioritize branch cleanup and report subagent status",
+            client_turn_id="steer-turn-2",
+            delivery="steer",
+        ),
+        FakeManager(),  # type: ignore[arg-type]
+        bindings,  # type: ignore[arg-type]
+    )
+
+    assert len(sent_calls) == 1
+    call = sent_calls[0]
+    # Visible bubble text stays 100% the clean user steering message:
+    assert call["visible_text"] == "Prioritize branch cleanup and report subagent status"
+    # Provider-bound prompt includes absorbed subagent results + live running sibling status:
+    assert "Prioritize branch cleanup and report subagent status" in call["text"]
+    assert "[Hub Sub-agent Results (2)]" in call["text"]
+    assert "fast worker finished before steer" in call["text"]
+    assert "MASO run failed: 429 rate limit exceeded" in call["text"]
+    assert "[Parent Sub-agents Status]" in call["text"]
+    assert f"Still running (1): {s3['subagent_id']} (Running Worker)" in call["text"]
+
+    # Queued inbox envelope was absorbed and marked completed -> both subagents show "delivered"
+    # and no stale wakeup turn fires when the steered turn finishes!
+    assert inbox.messages[coalesced_msg_id].state == "completed"
+    assert t1.parent_notify_status == "delivered"
+    assert t2.parent_notify_status == "delivered"
+    assert t2.parent_notify_error is None
+
+    await inbox.pump("parent")
+    assert delivered_inbox == []
+
+    # When the remaining running subagent (s3) later finishes, it still notifies the parent normally.
+    gate3.set()
+    _, t3 = await service.wait_turn(s3["subagent_id"], s3["turn_id"], 5)
+    await _eventually(lambda: t3.parent_notify_status == "queued")
+    await inbox.pump("parent")
+    assert len(delivered_inbox) == 1
+    assert s3["subagent_id"] in delivered_inbox[0].message
+    await inbox.stop()
+
+
+async def test_steer_interrupting_inflight_wakeup_turn_across_active_and_fallback_providers(
+    env, monkeypatch
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api.routes.agent_stream import dispatch as dispatch_module
+    from claude_hub.api.routes.agent_stream import messages
+    from claude_hub.models import AgentStreamEvent, AgentStreamEventType, ManagedSession
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    chats, service, client, path = env
+    chats.behavior = FakeChats.answer
+    delivered_inbox = []
+
+    async def submit(item, before_delivery):
+        before_delivery()
+        delivered_inbox.append(item)
+
+    async def evidence(item):
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        path / "inbox-steer-inflight.json",
+        lambda tab: InboxTarget("inc"),
+        submit,
+        evidence,
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    async def notify(tab_id, **kwargs):
+        return (await messages.get_inbox().enqueue_subagent_result(tab_id, **kwargs)).message_id
+
+    service.runtime.notify_parent_tab = notify
+
+    # Scenario A/C (1): Active-steer provider (MASO/Codex/Claude) emits TURN_COMPLETED(status="cancelled", steered=True)
+    # on an in-flight subagent_result wakeup turn -> marked completed / delivered, never failed or skipped.
+    s1 = (
+        await client.post("/api/subagents", json=_body(path, notify_parent="always", keep=True))
+    ).json()
+    _, t1 = await service.wait_turn(s1["subagent_id"], s1["turn_id"], 5)
+    await _eventually(lambda: t1.parent_notify_status == "queued")
+    await inbox.pump("parent")
+    assert len(delivered_inbox) == 1
+    wakeup_1 = delivered_inbox[-1]
+    inbox._wakeup.clear()
+
+    await messages.observe_completion(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-parent",
+            tab_id="parent",
+            agent_type=AgentType.MASO,
+            turn_id=wakeup_1.turn_id,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            payload={"status": "cancelled", "steered": True},
+            created_at=datetime.now(timezone.utc),
+        )
+    )
+    assert inbox.messages[wakeup_1.message_id].state == "completed"
+    assert t1.parent_notify_status == "delivered"
+    assert t1.parent_notify_error is None
+    assert not inbox._wakeup.is_set()
+
+    # Scenario A/C (2): Fallback-steer provider (Cursor, supports_active_steering=False) interrupts
+    # an in-flight subagent_result wakeup turn -> carries the interrupted wakeup context into the
+    # replacement turn and marks the notification delivered.
+    s2 = (
+        await client.post(
+            "/api/subagents",
+            json={**_body(path, notify_parent="always", keep=True), "name": "Cursor Child"},
+        )
+    ).json()
+    _, t2 = await service.wait_turn(s2["subagent_id"], s2["turn_id"], 5)
+    await _eventually(lambda: t2.parent_notify_status == "queued")
+    await inbox.pump("parent")
+    assert len(delivered_inbox) == 2
+    wakeup_2 = delivered_inbox[-1]
+
+    sent_fallback: list[dict[str, Any]] = []
+
+    class FallbackCursorManager:
+        def get_tailer(self, session_id: str):
+            return SimpleNamespace(
+                _active_turn_id=wakeup_2.turn_id,
+                native_transport=SimpleNamespace(supports_active_steering=False),
+            )
+
+        async def send_message(self, session, text, images, client_turn_id, **kwargs):
+            # Fallback steer cancels the active turn before starting the replacement turn
+            await inbox.completed("parent", wakeup_2.turn_id, "cancelled", steered=False)
+            sent_fallback.append({"text": text, "visible_text": kwargs.get("visible_text")})
+
+    cursor_session = SimpleNamespace(
+        id="terminal-tab-parent",
+        workspace_id="terminal-tabs",
+        tab_id="parent",
+        agent_type=AgentType.CURSOR,
+    )
+    bindings = SimpleNamespace(
+        is_chat_native=lambda s: True,
+        decode_attachments=lambda atts: ([], []),
+        capabilities_for=None,
+    )
+    monkeypatch.setattr(dispatch_module, "require_tab_input_available", lambda tab_id: None)
+
+    await dispatch_module.send_to_native(
+        cursor_session,  # type: ignore[arg-type]
+        dispatch_module.AgentStreamSendRequest(
+            text="Focus on the regression test instead",
+            client_turn_id="cursor-steer-turn",
+            delivery="steer",
+        ),
+        FallbackCursorManager(),  # type: ignore[arg-type]
+        bindings,  # type: ignore[arg-type]
+    )
+    assert len(sent_fallback) == 1
+    assert sent_fallback[0]["visible_text"] == "Focus on the regression test instead"
+    assert s2["subagent_id"] in sent_fallback[0]["text"]
+    assert inbox.messages[wakeup_2.message_id].state == "completed"
+    assert t2.parent_notify_status == "delivered"
+    assert t2.parent_notify_error is None
+
+    # Scenario A/C (3): TailerManager.turn_in_flight remains True while _steer_in_progress
+    # bridges the fallback-steer teardown-to-send gap.
+    from claude_hub.services.agent_stream.tailer import TailerManager
+
+    mgr = TailerManager(lambda sid: None)
+    fake_tailer = SimpleNamespace(
+        _native_transport=SimpleNamespace(turn_in_flight=False),
+        _steer_in_progress=True,
+    )
+    monkeypatch.setattr(mgr, "_get_or_create", lambda sess: asyncio.sleep(0, result=fake_tailer))
+    assert await mgr.turn_in_flight(cursor_session) is True  # type: ignore[arg-type]
+    fake_tailer._steer_in_progress = False
+    assert await mgr.turn_in_flight(cursor_session) is False  # type: ignore[arg-type]
+    await inbox.stop()

@@ -258,7 +258,10 @@ class TailerManager(EditResendMixin):
         """Return the authoritative native transport turn guard."""
         tailer = await self._get_or_create(session)
         transport = tailer._native_transport
-        return bool(transport is not None and transport.turn_in_flight)
+        return bool(
+            (transport is not None and transport.turn_in_flight)
+            or getattr(tailer, "_steer_in_progress", False)
+        )
 
     async def accepts_question_followup(
         self,

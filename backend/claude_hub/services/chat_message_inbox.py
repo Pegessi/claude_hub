@@ -72,9 +72,10 @@ async def inspect_chat_delivery(
                 started = True  # synthetic rejection is never absence evidence
                 continue
             status = event.payload.get("status")
+            steered = bool(event.payload.get("steered"))
             return InboxEvidence(
                 "completed"
-                if status in {"completed", "success", "ok"}
+                if status in {"completed", "success", "ok"} or steered
                 else ("cancelled" if status in {"cancelled", "canceled"} else "failed")
             )
         elif legacy_errors_terminal and event.type == AgentStreamEventType.ERROR:
@@ -360,7 +361,13 @@ class ChatMessageInbox:
                 ),
                 None,
             )
-            if existing is not None and len(pending) < self.max_pending:
+            if (
+                len(pending) >= self.max_pending
+                or sum(len(m.message.encode()) for m in pending) + len(payload.message.encode())
+                > self.max_bytes
+            ):
+                raise InboxError(429, "Chat inbox backlog limit reached")
+            if existing is not None:
                 hub_meta = dict((existing.turn_metadata or {}).get("hub_message") or {})
                 results = list(hub_meta.get("subagent_results") or [])
                 if not results:
@@ -423,7 +430,7 @@ class ChatMessageInbox:
                     existing.updated_at = utc_now()
                     self._save()
                     self.wake()
-                    return existing.receipt()
+                return existing.receipt()
             if (
                 len(pending) >= self.max_pending
                 or sum(len(m.message.encode()) for m in pending) + len(payload.message.encode())
@@ -550,6 +557,26 @@ class ChatMessageInbox:
                 self.wake()
                 return True
             return False
+
+    async def complete_steered_subagent_results(
+        self, tab_id: str, message_ids: list[str]
+    ) -> list[str]:
+        """Mark subagent_result envelopes absorbed into a user steer turn as completed."""
+        completed_ids: list[str] = []
+        async with self._lock:
+            if self._closing:
+                return completed_ids
+            for message_id in message_ids:
+                item = self.messages.get(message_id)
+                if item is None or item.tab_id != tab_id or item.kind != "subagent_result":
+                    continue
+                if item.state == "completed":
+                    completed_ids.append(message_id)
+                    continue
+                item.submission_started = True
+                self._change(message_id, "completed")
+                completed_ids.append(message_id)
+        return completed_ids
 
     async def enqueue(
         self,
@@ -694,7 +721,9 @@ class ChatMessageInbox:
 
         self._retry_handles[tab_id] = asyncio.get_running_loop().call_later(seconds, retry)
 
-    async def completed(self, tab_id: str, turn_id: str, status: str) -> None:
+    async def completed(
+        self, tab_id: str, turn_id: str, status: str, *, steered: bool = False
+    ) -> None:
         async with self._lock:
             if self._closing:
                 return
@@ -703,6 +732,7 @@ class ChatMessageInbox:
                     state: ChatMessageState = (
                         "completed"
                         if status == "completed"
+                        or (steered and item.submission_started)
                         or (item.scheduled_run_id and status in {"success", "ok"})
                         or (
                             item.kind == "subagent_result"
@@ -713,7 +743,8 @@ class ChatMessageInbox:
                     )
                     self._change(item.message_id, state)
                     break
-        self.wake()
+        if not steered:
+            self.wake()
 
     def _before_delivery(self, message_id: str) -> None:
         # Synchronous event-loop callback: no writer can interleave this write.
@@ -817,7 +848,16 @@ class ChatMessageInbox:
                         continue
                     self._restart_recovery.discard(item.message_id)
                     if proof.state in {"completed", "failed", "cancelled"}:
-                        self._change(item.message_id, cast(ChatMessageState, proof.state))
+                        reconciled_state: ChatMessageState = (
+                            "completed"
+                            if (
+                                item.kind == "subagent_result"
+                                and item.submission_started
+                                and proof.state not in {"cancelled", "canceled"}
+                            )
+                            else cast(ChatMessageState, proof.state)
+                        )
+                        self._change(item.message_id, reconciled_state)
                     elif item.scheduled_run_id:
                         if liveness != "dead":
                             continue

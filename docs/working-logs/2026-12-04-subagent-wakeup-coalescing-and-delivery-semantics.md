@@ -105,4 +105,78 @@ recurring multi-agent collaboration issues:
      `ChatSubagentWaitingFooter.vue`, and `ChatNativeSubagentOverlay.vue`
      preserve failed/timeout status across auto-close, exclude
      `lastCallerCollected` chips from `failedDeliveries` / `pendingDeliveries`,
-     and provide a `Dismiss` action on failed delivery notices.
+     include `parentNotifyStatus === 'queued'` in `pendingDeliveries` and active
+     2s polling (`useParentSubagents.ts`), and provide a `Dismiss` action on
+     failed delivery notices.
+
+### 3. User `steer` Interrupting Parent Chat × Multi-Agent Collaboration (Scenarios A, B, C)
+
+Read-only forensic analysis across all 37 parent tabs with subagents in
+`~/.claude_hub/storage.sqlite3` identified 10 parent tabs where user `steer`
+interacted with subagents (`5825312d-1ffd-42a7-bcce-6ab4fe1020e2`,
+`e348ba19-5b7c-46eb-aae8-83c1a892d7eb`, `7afbf890-7709-4256-b363-179d2e9f394c`,
+`1a291503`, `5860990e`, `604b4ad3`, `dd1f7341`, `f10c81d9`, `f5283d3e`,
+`f5e8d038`), exposing three failure modes across Scenarios A, B, and C:
+
+- **Scenario A & B — Pre-steer queued `subagent_result` envelopes hijacked the conversation after the steered turn finished (`5825312d`)**:
+  In `5825312d`, subagent `sa-0c86a70b7410` timed out at `07:38:16Z` while
+  parent turn `6bcdffe2` was running, queueing `57c1e4ad` in `ChatMessageInbox`.
+  The user steered `6bcdffe2` at `07:43:27Z` (`fdecb6cf`,
+  `"这个agent还没整理出来分支吗。。"`) and steered again at `07:43:34Z`
+  (`63e4e05a`, `"我们优先把分支整理出来"`). Because Web/Goal `steer` dispatches
+  directly via `send_to_native` without consulting `ChatMessageInbox`, the
+  steered parent turns had no visibility into the queued `subagent_result` or
+  live subagent states, and as soon as `63e4e05a` stopped at `07:44:52Z`,
+  `ChatMessageInbox` pumped the stale pre-steer `57c1e4ad` at `07:44:54Z`
+  (`seq=1163`), hijacking the session for 13 minutes until the user steered it
+  again at `07:58:14Z` (`seq=1341`).
+- **Scenario A & C — Active-steer vs fallback-steer provider lifecycle divergence on in-flight `subagent_result` wakeup turns**:
+  - On active-steer providers (`supports_active_steering=True`: MASO
+    `send_timing="next_turn"`, Codex `turn/steer`, Claude persistent stdin),
+    steering an in-flight `subagent_result` wakeup turn emits
+    `TURN_COMPLETED(status="cancelled", steered=True)` while the provider turn
+    continues in-place. `observe_completion()` and `inspect_chat_delivery()`
+    previously ignored `steered=True`, treating the in-place steered wakeup turn
+    as `"cancelled"` (`parent_notify_status="skipped"`) and calling
+    `inbox.wake()` mid-steer.
+  - On fallback-steer providers (`supports_active_steering=False`, e.g., Cursor,
+    or when `steer_active_turn()` returns `False`), `SessionTailer.send_message`
+    calls `_cancel_active_turn_locked(await_teardown=True)` before starting the
+    replacement turn. During the teardown-to-send gap, `transport.turn_in_flight`
+    dropped to `False` (opening a race window for `default_is_tab_busy()` and
+    `inbox.pump()`), and an interrupted in-flight `subagent_result` wakeup turn
+    lost its context when replaced by the steered turn.
+
+#### Fixes for `steer` × Sub-agent Collaboration & P2 Inbox Edge Cases
+
+- **Steer subagent context absorption (`subagent_parent_notify.py`, `dispatch.py`, `chat_message_inbox.py`)**:
+  When a parent Chat turn is dispatched with `delivery="steer"` in
+  `send_to_native()`, `peek_subagent_context_for_steer()` collects any unsent
+  (`queued` / `waiting`) `subagent_result` envelopes for that tab (plus any
+  in-flight `subagent_result` wakeup turn being replaced by a fallback steer)
+  together with live `[Parent Sub-agents Status]` for running siblings, and
+  appends the bounded context block to the provider-bound prompt while keeping
+  `visible_text` equal to the user's clean steering message. Once
+  `manager.send_message()` succeeds, `complete_steered_subagent_notifications()`
+  marks the absorbed inbox envelopes `"completed"`
+  (`parent_notify_status = "delivered"`), preventing stale post-steer wakeup
+  replay.
+- **Cross-provider steer lifecycle alignment (`messages.py`, `chat_message_inbox.py`, `session_state.py`, `input.py`, `manager.py`)**:
+  - `observe_completion()` and `inspect_chat_delivery()` now honor
+    `event.payload.get("steered")`: an accepted turn completed with
+    `steered=True` is recorded as `"completed"` (`parent_notify_status = "delivered"`)
+    and does not trigger a spurious `inbox.wake()` mid-steer.
+  - `SessionTailer` tracks `_steer_in_progress` across the fallback-steer
+    teardown-to-send transition, and `TailerManager.turn_in_flight()` includes
+    `_steer_in_progress` so `default_is_tab_busy()` and `inbox.pump()` never
+    observe a false-idle gap during fallback steering.
+- **Inbox P2 boundary fixes (`chat_message_inbox.py`)**:
+  - In `enqueue_subagent_result()`, `return existing.receipt()` is executed for
+    both new and `same_turn` coalesced entries (after `max_pending` / `max_bytes`
+    validation) so a crash-recovered re-entry for the same `(subagent_id, turn_id)`
+    with a new `call_id` returns the existing receipt idempotently instead of
+    falling through to create a duplicate envelope.
+  - In `reconcile()`, an accepted (`submission_started=True`) `subagent_result`
+    envelope whose parent turn evidence is `proof.state == "failed"` now
+    converges to `"completed"` (`parent_notify_status = "delivered"`), matching
+    `completed()`.

@@ -234,10 +234,11 @@ test('delivery projection defaults and terminal eligibility', async () => {
   }
   const failed = toSubagentJumpChip(summary({ last_status: 'completed', parent_notify_status: 'failed', parent_notify_error: 'oops' }), liveSets())
   const pending = toSubagentJumpChip(summary({ last_status: 'completed', parent_notify_status: 'pending' }), liveSets())
-  const notice = subagentWaitingNotice([running, failed, pending])
+  const queued = toSubagentJumpChip(summary({ id: 'sa-queued', last_status: 'completed', parent_notify_status: 'queued' }), liveSets())
+  const notice = subagentWaitingNotice([running, failed, pending, queued])
   assert.equal(notice.autoResumeExpected, true)
   assert.deepEqual(notice.failedDeliveries, [failed])
-  assert.deepEqual(notice.pendingDeliveries, [pending])
+  assert.deepEqual(notice.pendingDeliveries, [pending, queued])
   assert.equal(subagentWaitingNotice([{ ...running, notifyParent: 'never' }]).autoResumeExpected, false)
 
   // Goal strict-review subagents use notifyParent='never' because the Goal
