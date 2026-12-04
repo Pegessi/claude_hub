@@ -716,9 +716,9 @@ def test_cpu_tts_text_normalization_expands_oov_acronyms_and_compounds(tmp_path)
     assert normalize_cpu_tts_text("one") == "one"
     assert normalize_cpu_tts_text("x" * 65) == "x" * 65
     assert normalize_cpu_tts_text("纯中文句子不改写。") == "纯中文句子不改写。"
-    assert normalize_cpu_tts_text("陪你聊、帮你整理思路") == "陪你聊 帮你整理思路"
+    assert normalize_cpu_tts_text("陪你聊、帮你整理思路") == "陪你聊、帮你整理思路"
     normalized = normalize_cpu_tts_text(
-        "检查 CPU 和 GPU 上的 ONNX WebSocket TypeScript worktree config Vue PRs MR Mr. tab_id ChatVoicePanel DataClasses cherry-pick RBAC"
+        "检查 CPU 和 GPU 上的 ONNX WebSocket TypeScript worktree config Vue PRs MR Mr. tab_id ChatVoicePanel DataClasses cherry-pick RBAC e2e k8s sha256 P0 fp16 int8 SFC"
     )
     assert "cpu" in normalized
     assert "gpu" in normalized
@@ -736,6 +736,13 @@ def test_cpu_tts_text_normalization_expands_oov_acronyms_and_compounds(tmp_path)
     assert "dataclasses" in normalized
     assert "cherrypick" in normalized
     assert "r b a c" in normalized
+    assert "end to end" in normalized
+    assert "kubernetes" in normalized
+    assert "s h a 256" in normalized
+    assert "p 0" in normalized
+    assert "fp 16" in normalized
+    assert "int 8" in normalized
+    assert "sfc" in normalized
 
     base_lex = tmp_path / "lexicon-us-en.txt"
     base_lex.write_text(
@@ -861,6 +868,77 @@ def test_cpu_clause_streaming_preserves_vocatives_and_adds_inter_sentence_breath
     assert len(chunks[0].pcm) == base_bytes + breath_bytes
     assert len(chunks[1].pcm) == base_bytes + breath_bytes
     assert len(chunks[2].pcm) == base_bytes
+
+
+def test_cpu_clause_continuity_keeps_english_phrases_and_calibrates_streamed_breaths(
+    monkeypatch,
+):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from claude_hub.services.voice.engine import (
+        SherpaSpeechEngine,
+        split_cpu_tts_clauses,
+    )
+
+    mixed_sentence = (
+        "最该先做三件事：给语音模式接上 Stop turn、把后台监听失败变成可见提示、"
+        "修复打断后状态错误回到 listening。"
+    )
+    clauses = split_cpu_tts_clauses(mixed_sentence)
+    assert any("Stop turn" in c for c in clauses)
+    assert all(not c.endswith("Stop") and not c.startswith("turn") for c in clauses)
+
+    dunhao_sentence = (
+        "界面上还建议把三个同权重按钮改成一主一次、精简头部、小屏隐藏状态文本，"
+        "并把输入框改成自增高文本域。"
+    )
+    dunhao_clauses = split_cpu_tts_clauses(dunhao_sentence)
+    assert dunhao_clauses[0].endswith("、")
+
+    unpunctuated_mixed = "这是一段没有任何标点符号但中间包含 Stop turn 与 Claude Hub 的较长测试句子用于验证绝不拆断英文词组"
+    unpunct_clauses = split_cpu_tts_clauses(unpunctuated_mixed)
+    assert any("Stop turn" in c for c in unpunct_clauses)
+    assert any("Claude Hub" in c for c in unpunct_clauses)
+
+    # Real-length (>=40ms) single-sentence streamed outputs receive click-free ramps,
+    # leading onset cushion (>=18ms), internal C++ subchunk gap calibration (>=135ms),
+    # and trailing punctuation breath even when has_next is False.
+    sr = 24000
+    engine = SherpaSpeechEngine(VoiceSettings(_env_file=None, tts_phrase_cache_size=0))
+
+    def generate(text, sid, speed, callback=None):
+        part1 = np.full(int(sr * 0.2), 0.15, dtype=np.float32)
+        part2 = np.full(int(sr * 0.2), -0.15, dtype=np.float32)
+        if callback is not None:
+            callback(part1, 0.5)
+            callback(part2, 1.0)
+        return SimpleNamespace(samples=np.concatenate([part1, part2]), sample_rate=sr)
+
+    monkeypatch.setattr(
+        engine,
+        "_synthesizer",
+        lambda: SimpleNamespace(generate=generate, num_speakers=55),
+    )
+    streamed = list(
+        engine.synthesize_stream(
+            "修复打断后状态错误回到 listening。",
+            should_abort=lambda: False,
+        )
+    )
+    assert len(streamed) == 1
+    pcm_i16 = np.frombuffer(streamed[0].pcm, dtype="<i2")
+    assert int(pcm_i16[0]) == 0
+    assert int(pcm_i16[-1]) == 0
+    active = np.flatnonzero(np.abs(pcm_i16.astype(np.int32)) >= 196)
+    lead_ms = active[0] * 1000.0 / sr
+    trail_ms = (pcm_i16.size - 1 - active[-1]) * 1000.0 / sr
+    assert lead_ms >= 17.5
+    assert trail_ms >= 238.0
+    # Internal gap between the two C++ callback subchunks is padded to >=135ms.
+    diffs = np.diff(active)
+    assert diffs.max() * 1000.0 / sr >= 134.0
 
 
 def test_voice_settings_hot_reloads_local_runtime_settings_and_reuses_local_engine(

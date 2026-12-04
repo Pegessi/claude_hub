@@ -116,6 +116,7 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
   let request: AbortController | null = null
   let connectionTimeout: ReturnType<typeof setTimeout> | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let keepaliveTimer: ReturnType<typeof setInterval> | null = null
   let connectionTabId: string | null = null
   const sources = new Set<AudioBufferSourceNode>()
 
@@ -213,6 +214,8 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     connectionTabId = null
     if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnectTimer = null
+    if (keepaliveTimer) clearInterval(keepaliveTimer)
+    keepaliveTimer = null
     clearTimeout(duckTimer)
     duckTimer = undefined
     clearTimeout(restoreTimer)
@@ -324,11 +327,16 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
       view.value = { ...view.value, error: message.message }
       return
     }
+    if (message.type === 'pong') return
     if (message.type === 'ready') {
       if (connectionTabId) recentlyClosedConnections.delete(connectionTabId)
       if (connectionTimeout) clearTimeout(connectionTimeout)
       connectionTimeout = null
       connected.value = true
+      if (keepaliveTimer) clearInterval(keepaliveTimer)
+      keepaliveTimer = setInterval(() => {
+        if (connected.value) control({ type: 'ping' })
+      }, 25000)
       if (capabilities.value) {
         if (message.audio_available !== undefined) capabilities.value.available = message.audio_available
         if (message.companion_llm) capabilities.value.companion_llm = message.companion_llm

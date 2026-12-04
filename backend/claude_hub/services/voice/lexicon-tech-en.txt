@@ -50,21 +50,14 @@ pytorch p ˈ I t ˌ ɔ ɹ ʧ
 openai ˈ O p ə n ˌ A ˈ I
 endpoints ˈ ɛ n d p Y n t s
 callbacks k ˈ ɔ l b ˌ æ k s
-hotfix h ˈ ɑ t f ˌ ɪ k s
-rollout ɹ ˈ O l ˌ W t
-failover f ˈ A l ˌ O v ə ɹ
 healthcheck h ˈ ɛ l θ ʧ ˌ ɛ k
 bargein b ˈ ɑ ɹ ʤ ˌ ɪ n
-kokoro k o k ˈ ɔ ɹ O
-sherpa ʃ ˈ ɜ ɹ p ə
 qwen k w ˈ ɛ n
 vllm v ˌ i ˌ ɛ l ˌ ɛ l ˈ ɛ m
 cpu s ˌ i p ˌ i j ˈ u
-cpus s ˌ i p ˌ i j ˈ u z
 gpu ʤ ˌ i p ˌ i j ˈ u
 gpus ʤ ˌ i p ˌ i j ˈ u z
 api ˌ A p ˌ i ˈ I
-apis ˌ A p ˌ i ˈ I z
 pr p ˌ i ˈ ɑ ɹ
 prs p ˌ i ˈ ɑ ɹ z
 mracr ˌ ɛ m ˈ ɑ ɹ
@@ -88,7 +81,6 @@ urls j ˌ u ˌ ɑ ɹ ˈ ɛ l z
 ssh ˌ ɛ s ˌ ɛ s ˈ A ʧ
 html ˌ A ʧ t ˌ i ˌ ɛ m ˈ ɛ l
 css s ˌ i ˌ ɛ s ˈ ɛ s
-dom d ˌ i ˌ O ˈ ɛ m
 uuid j ˌ u j ˌ u ˌ I d ˈ i
 pid p ˌ i ˌ I d ˈ i
 oom ˌ O ˌ O ˈ ɛ m
@@ -169,7 +161,15 @@ monorepo m ˈ ɑ n O ɹ ˌ i p O
 submodule s ˈ ʌ b m ˌ ɑ d j u l
 cherrypick ʧ ˈ ɛ ɹ i p ˌ ɪ k
 mainline m ˈ A n l ˌ I n
-review ɹ ɪ v j ˈ u
 reviews ɹ ɪ v j ˈ u z
 reviewed ɹ ɪ v j ˈ u d
-reviewing ɹ ɪ v j ˈ u ɪ ŋ
+sfc ˌ ɛ s ˌ ɛ f s ˈ i
+eof ˌ i ˌ O ˈ ɛ f
+eol ˌ i ˌ O ˈ ɛ l
+ssr ˌ ɛ s ˌ ɛ s ˈ ɑ ɹ
+csr s ˌ i ˌ ɛ s ˈ ɑ ɹ
+hmr ˌ A ʧ ˌ ɛ m ˈ ɑ ɹ
+uint j ˈ u ˌ ɪ n t
+utf j ˌ u t ˌ i ˈ ɛ f
+bf b ˌ i ˈ ɛ f
+fp ˌ ɛ f p ˈ i

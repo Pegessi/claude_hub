@@ -128,6 +128,7 @@ export type VoiceServerMessage =
   | { type: 'relay'; ok: boolean; text: string; error?: string; state?: string }
   | { type: 'worker'; running: boolean }
   | { type: 'stop_audio' }
+  | { type: 'pong' }
   | { type: 'error'; message: string; fatal?: boolean; call_id?: string }
 
 export const MAX_VOICE_LINES = 40

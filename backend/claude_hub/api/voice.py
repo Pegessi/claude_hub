@@ -791,6 +791,8 @@ async def voice_websocket(
                         session.set_voice(control["id"][:64])
                     elif kind == "audio_played" and type(control.get("id")) is int:
                         session.audio_played(control["id"])
+                    elif kind == "ping":
+                        await session.send({"type": "pong"})
                     elif kind == "companion_llm":
                         if _is_dot(tab_id):
                             await session.send(
