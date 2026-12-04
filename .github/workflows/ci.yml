@@ -52,7 +52,7 @@ jobs:
         run: ./scripts/verify.sh ${{ matrix.target }}
       - name: Upload backend coverage to Codecov
         if: matrix.target == 'backend-tests'
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: ./backend/coverage.xml
           flags: backend
