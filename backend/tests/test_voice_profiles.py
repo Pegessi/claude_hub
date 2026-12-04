@@ -395,3 +395,65 @@ def test_sft_profile_speed_applies_streaming_wsola_without_disabling_stream(tmp_
     stream_pcm = b"".join(c.pcm for c in stream_chunks)
     assert len(stream_pcm) % 2 == 0
     assert 0.78 * len(tone) <= len(stream_pcm) <= 0.94 * len(tone)
+
+
+def test_default_voice_profile_and_cpu_fairy_alias_route_to_gpu_fairy_endpoint(tmp_path):
+    fairy_srv = CloneServer()
+    tts_bodies: list[dict] = []
+
+    def tts_srv(request):
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "healthy"})
+        if request.url.path == "/v1/audio/speech":
+            tts_bodies.append(json.loads(request.content))
+            return httpx.Response(200, content=b"\x05\x00" * 8)
+        return httpx.Response(404)
+
+    _profile(tmp_path, "zzz_fairy")
+    (tmp_path / "zzz_fairy" / "profile.json").write_text(
+        json.dumps(
+            {
+                "label": "Fairy · S1-Ultra 标准原速",
+                "ref_text": "系统启动完成。",
+                "service_url": "http://fairy-sft.local",
+                "model": "qwen3-tts-fairy",
+                "speaker": "fairy",
+                "order": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def route(request):
+        if request.url.host == "fairy-sft.local":
+            return fairy_srv(request)
+        if request.url.host == "tts.local":
+            return tts_srv(request)
+        return httpx.Response(500)
+
+    # Even without clone_service_url set, default_voice loads profile with its own service_url.
+    config = VoiceSettings(
+        _env_file=None,
+        tts_service_url="http://tts.local",
+        default_voice="zzz_fairy",
+        voice_profiles_dir=tmp_path,
+        models_dir=tmp_path / "no-models",
+    )
+    engine = HybridSpeechEngine(config, local=LocalEngine(), transport=httpx.MockTransport(route))
+    assert engine.backends() == {"asr": "cpu", "tts": "service:qwen3-tts-fairy"}
+    assert engine.voices() == [
+        {"id": "zzz_fairy", "label": "Fairy · S1-Ultra 标准原速"},
+        {"id": "serena", "label": "Serena"},
+    ]
+    assert engine.can_stream_tts() is True
+
+    # Default (None / "default") and CPU-stored ("fairy_cpu") voice IDs route to GPU Fairy SFT.
+    assert engine.synthesize("默认直连测试。").pcm == bytes([1, 0]) * 8
+    assert engine.synthesize("CPU切GPU测试。", voice="fairy_cpu").pcm == bytes([2, 0]) * 8
+    assert len(fairy_srv.bodies) == 2
+    assert all(b["model"] == "qwen3-tts-fairy" and b["voice"] == "fairy" for b in fairy_srv.bodies)
+
+    # Explicit "serena" selection routes to the standard CustomVoice TTS server.
+    assert engine.synthesize("切回标准女声。", voice="serena").pcm == b"\x05\x00" * 8
+    assert len(tts_bodies) == 1
+    assert tts_bodies[0]["voice"] == "Serena"

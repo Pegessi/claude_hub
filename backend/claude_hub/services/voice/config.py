@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import os
-from functools import lru_cache
+import threading
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from ..runtime_isolation import resolve_runtime_home
 
 DEFAULT_MODELS_DIR = Path.home() / ".cache" / "claude-hub" / "voice-models"
 DEFAULT_TTS_MODEL_DIR = "kokoro-multi-lang-v1_0"
@@ -69,6 +72,8 @@ class VoiceSettings(BaseSettings):
     # Cloned voices (Qwen3-TTS Base via an OpenAI-compatible server) and their profiles.
     clone_service_url: Optional[str] = None
     clone_service_model: str = "qwen3-tts-clone"
+    # Optional profile ID (e.g. "zzz_fairy") used as the default GPU voice when healthy.
+    default_voice: Optional[str] = None
     voice_profiles_dir: Path = Path.home() / ".cache" / "claude-hub" / "voice-profiles"
     # Speaker-embedding model used to catch a clone drifting to another voice.
     speaker_model: str = "3dspeaker_speech_eres2net_base_sv_zh-cn_3dspeaker_16k.onnx"
@@ -107,6 +112,71 @@ class VoiceSettings(BaseSettings):
         return self.model_path(self.tts_model_dir)
 
 
-@lru_cache(maxsize=1)
+_ENV_PREFIX = "CLAUDE_HUB_VOICE_"
+_settings_lock = threading.Lock()
+_cached_settings: Optional[VoiceSettings] = None
+_cached_signature: Optional[tuple[Any, ...]] = None
+
+
+def _file_signature(path: Path) -> Optional[tuple[int, int]]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _runtime_voice_overrides(explicit_fields: set[str]) -> dict[str, Any]:
+    path = resolve_runtime_home() / "local_runtime_settings.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    overrides: dict[str, Any] = {}
+    for key, value in data.items():
+        if not isinstance(key, str) or not key.startswith(_ENV_PREFIX):
+            continue
+        field_name = key[len(_ENV_PREFIX) :].lower()
+        if field_name not in VoiceSettings.model_fields or field_name in explicit_fields:
+            continue
+        if isinstance(value, str) and not value.strip():
+            continue
+        if value is not None:
+            overrides[field_name] = value
+    return overrides
+
+
+def _clear_voice_settings_cache() -> None:
+    global _cached_settings, _cached_signature
+    with _settings_lock:
+        _cached_settings = None
+        _cached_signature = None
+
+
 def get_voice_settings() -> VoiceSettings:
-    return VoiceSettings()
+    global _cached_settings, _cached_signature
+    env_sig = tuple(sorted((k, v) for k, v in os.environ.items() if k.startswith(_ENV_PREFIX)))
+    dotenv_sig = _file_signature(Path(".env"))
+    runtime_sig = _file_signature(resolve_runtime_home() / "local_runtime_settings.json")
+    signature = (env_sig, dotenv_sig, runtime_sig)
+    with _settings_lock:
+        if _cached_settings is not None and _cached_signature == signature:
+            return _cached_settings
+        base = VoiceSettings()
+        overrides = _runtime_voice_overrides(set(base.model_fields_set))
+        if overrides:
+            try:
+                explicit = {name: getattr(base, name) for name in base.model_fields_set}
+                resolved = VoiceSettings(**{**overrides, **explicit})
+            except Exception:
+                resolved = base
+        else:
+            resolved = base
+        _cached_settings = resolved
+        _cached_signature = signature
+        return resolved
+
+
+get_voice_settings.cache_clear = _clear_voice_settings_cache  # type: ignore[attr-defined]
