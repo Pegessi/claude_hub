@@ -38,9 +38,9 @@ dev = [
 # Optional local voice mode: VAD, speech recognition and speech synthesis.
 voice = [
     "numpy>=1.26",
-    "sherpa-onnx>=1.12.0",
+    "sherpa-onnx>=2.0.3",
     # Some sherpa-onnx wheels omit this runtime dependency from their metadata.
-    "sherpa-onnx-core>=1.12.0",
+    "sherpa-onnx-core>=2.0.3",
 ]
 
 [build-system]

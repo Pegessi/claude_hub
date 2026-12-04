@@ -1,0 +1,175 @@
+websocket w ˈ ɛ b s ˌ ɑ k ə t
+websockets w ˈ ɛ b s ˌ ɑ k ə t s
+sqlite ˌ ɛ s k j ˌ u ˌ ɛ l ˈ I t
+worktree w ˈ ɜ ɹ k t ɹ ˌ i
+worktrees w ˈ ɜ ɹ k t ɹ ˌ i z
+typecheck t ˈ I p ʧ ˌ ɛ k
+typechecks t ˈ I p ʧ ˌ ɛ k s
+fastapi f ˈ æ s t ˌ A p ˌ i ˈ I
+uvicorn j ˈ u v ɪ k ˌ ɔ ɹ n
+pydantic p I d ˈ æ n t ɪ k
+localhost l ˈ O k ə l h ˌ O s t
+pytest p ˈ I t ˌ ɛ s t
+vitest v ˈ i t ˌ ɛ s t
+vite v ˈ i t
+vue v j ˈ u
+pinia p ˈ i n j ə
+pnpm p ˌ i ˌ ɛ n p ˌ i ˈ ɛ m
+npm ˌ ɛ n p ˌ i ˈ ɛ m
+subagents s ˌ ʌ b ˈ A ʤ ᵊ n t s
+frontend f ɹ ˈ ʌ n t ˌ ɛ n d
+backend b ˈ æ k ˌ ɛ n d
+backends b ˈ æ k ˌ ɛ n d z
+config k ə n f ˈ ɪ ɡ
+configs k ə n f ˈ ɪ ɡ z
+onnx ˌ O ˌ ɛ n ˌ ɛ n ˈ ɛ k s
+onnxruntime ˌ O ˌ ɛ n ˌ ɛ n ˈ ɛ k s ɹ ˈ ʌ n t ˌ I m
+json ʤ ˈ A s ᵊ n
+jsonl ʤ ˈ A s ᵊ n ˌ ɛ l
+yaml j ˈ æ m ə l
+yml j ˈ æ m ə l
+toml t ˈ ɑ m ə l
+stdin s t ˈ æ n d ə ɹ d ˈ ɪ n
+stdout s t ˈ æ n d ə ɹ d ˈ W t
+stderr s t ˈ æ n d ə ɹ d ˈ ɛ ɹ ə ɹ
+github ɡ ˈ ɪ t h ˌ ʌ b
+gitlab ɡ ˈ ɪ t l ˌ æ b
+redis ɹ ˈ ɛ d ɪ s
+postgres p ˈ O s t ɡ ɹ ˌ ɛ s
+postgresql p ˈ O s t ɡ ɹ ˌ ɛ s k j ˌ u ˈ ɛ l
+readme ɹ ˈ i d m ˌ i
+worklog w ˈ ɜ ɹ k l ˌ ɔ ɡ
+worklogs w ˈ ɜ ɹ k l ˌ ɔ ɡ z
+changelog ʧ ˈ A n ʤ l ˌ ɔ ɡ
+webhook w ˈ ɛ b h ˌ ʊ k
+webhooks w ˈ ɛ b h ˌ ʊ k s
+tmux t ˈ i m ˌ ʌ k s
+ttyd t ˌ i t ˌ i w ˌ I d ˈ i
+macos m ˈ æ k ˌ O ˈ ɛ s
+pytorch p ˈ I t ˌ ɔ ɹ ʧ
+openai ˈ O p ə n ˌ A ˈ I
+endpoints ˈ ɛ n d p Y n t s
+callbacks k ˈ ɔ l b ˌ æ k s
+hotfix h ˈ ɑ t f ˌ ɪ k s
+rollout ɹ ˈ O l ˌ W t
+failover f ˈ A l ˌ O v ə ɹ
+healthcheck h ˈ ɛ l θ ʧ ˌ ɛ k
+bargein b ˈ ɑ ɹ ʤ ˌ ɪ n
+kokoro k o k ˈ ɔ ɹ O
+sherpa ʃ ˈ ɜ ɹ p ə
+qwen k w ˈ ɛ n
+vllm v ˌ i ˌ ɛ l ˌ ɛ l ˈ ɛ m
+cpu s ˌ i p ˌ i j ˈ u
+cpus s ˌ i p ˌ i j ˈ u z
+gpu ʤ ˌ i p ˌ i j ˈ u
+gpus ʤ ˌ i p ˌ i j ˈ u z
+api ˌ A p ˌ i ˈ I
+apis ˌ A p ˌ i ˈ I z
+pr p ˌ i ˈ ɑ ɹ
+prs p ˌ i ˈ ɑ ɹ z
+mracr ˌ ɛ m ˈ ɑ ɹ
+mrsacr ˌ ɛ m ˈ ɑ ɹ z
+cd s ˌ i d ˈ i
+ui j ˌ u ˈ I
+ux j ˌ u ˈ ɛ k s
+cli s ˌ i ˌ ɛ l ˈ I
+sdk ˌ ɛ s d ˌ i k ˈ A
+llm ˌ ɛ l ˌ ɛ l ˈ ɛ m
+llms ˌ ɛ l ˌ ɛ l ˈ ɛ m z
+asr ˌ A ˌ ɛ s ˈ ɑ ɹ
+tts t ˌ i t ˌ i ˈ ɛ s
+vad v ˌ i ˌ A d ˈ i
+sse ˌ ɛ s ˌ ɛ s ˈ i
+ws d ˌ ʌ b ᵊ l j u ˈ ɛ s
+http ˌ A ʧ t ˌ i t ˌ i p ˈ i
+https ˌ A ʧ t ˌ i t ˌ i p ˌ i ˈ ɛ s
+url j ˌ u ˌ ɑ ɹ ˈ ɛ l
+urls j ˌ u ˌ ɑ ɹ ˈ ɛ l z
+ssh ˌ ɛ s ˌ ɛ s ˈ A ʧ
+html ˌ A ʧ t ˌ i ˌ ɛ m ˈ ɛ l
+css s ˌ i ˌ ɛ s ˈ ɛ s
+dom d ˌ i ˌ O ˈ ɛ m
+uuid j ˌ u j ˌ u ˌ I d ˈ i
+pid p ˌ i ˌ I d ˈ i
+oom ˌ O ˌ O ˈ ɛ m
+rtf ˌ ɑ ɹ t ˌ i ˈ ɛ f
+qps k j ˌ u p ˌ i ˈ ɛ s
+rps ˌ ɑ ɹ p ˌ i ˈ ɛ s
+ttft t ˌ i t ˌ i ˌ ɛ f t ˈ i
+ttfa t ˌ i t ˌ i ˌ ɛ f ˈ A
+jwt ʤ ˌ A d ˌ ʌ b ᵊ l j u t ˈ i
+cors k ˈ ɔ ɹ z
+grpc ʤ ˌ i ˌ ɑ ɹ p ˌ i s ˈ i
+tcp t ˌ i s ˌ i p ˈ i
+udp j ˌ u d ˌ i p ˈ i
+dns d ˌ i ˌ ɛ n ˈ ɛ s
+ipv4 ˌ I p ˌ i v ˌ i f ˈ ɔ ɹ
+ipv6 ˌ I p ˌ i v ˌ i s ˈ ɪ k s
+tls t ˌ i ˌ ɛ l ˈ ɛ s
+ssl ˌ ɛ s ˌ ɛ s ˈ ɛ l
+sft ˌ ɛ s ˌ ɛ f t ˈ i
+rvq ˌ ɑ ɹ v ˌ i k j ˈ u
+ip ˌ I p ˈ i
+qa k j ˌ u ˈ A
+idacr ˌ I d ˈ i
+idsacr ˌ I d ˈ i z
+osacr ˌ O ˈ ɛ s
+dev d ˈ ɛ v
+devs d ˈ ɛ v z
+repos ɹ ˈ i p ˌ O z
+util j u t ˈ ɪ l
+utils j u t ˈ ɪ l z
+param p ə ɹ ˈ æ m
+params p ə ɹ ˈ æ m z
+arg ˈ ɑ ɹ ɡ
+args ˈ ɑ ɹ ɡ z
+dir d ˈ ɜ ɹ
+dirs d ˈ ɜ ɹ z
+var v ˈ ɑ ɹ
+vars v ˈ ɑ ɹ z
+kwargs k j ˌ u ˈ ɑ ɹ ɡ z
+envs ˈ ɛ n v z
+serializer s ˈ ɪ ɹ i ə l ˌ I z ə ɹ
+deserializer d ˌ i s ˈ ɪ ɹ i ə l ˌ I z ə ɹ
+validator v ˈ æ l ɪ d ˌ A ɾ ə ɹ
+optimizer ˈ ɑ p t ə m ˌ I z ə ɹ
+tokenizer t ˈ O k ə n ˌ I z ə ɹ
+devbox d ˈ ɛ v b ˌ ɑ k s
+feishu f ˈ A ʃ ˈ u
+sglang ˌ ɛ s ʤ ˌ i l ˈ æ ŋ
+cuda k ˈ u d ə
+numpy n ˈ ʌ m p ˌ I
+gunicorn ʤ ˌ i j ˈ u n ɪ k ˌ ɔ ɹ n
+sqlalchemy ˌ ɛ s k j ˌ u ˌ ɛ l ˈ æ l k ə m i
+graphql ɡ ɹ ˈ æ f k j ˌ u ˈ ɛ l
+asyncio ˌ A s ˈ ɪ ŋ k ˌ I ˈ O
+aiohttp ˌ A ˌ I ˌ O ˌ A ʧ t ˌ i t ˌ i p ˈ i
+httpx ˌ A ʧ t ˌ i t ˌ i p ˌ i ˈ ɛ k s
+dockerfile d ˈ ɑ k ə ɹ f ˌ I l
+makefile m ˈ A k f ˌ I l
+symlink s ˈ ɪ m l ˌ ɪ ŋ k
+loopback l ˈ u p b ˌ æ k
+tailscale t ˈ A l s k ˌ A l
+cloudflare k l ˈ W d f l ˌ ɛ ɹ
+grafana ɡ ɹ ə f ˈ ɑ n ə
+kubernetes k ˌ u b ə ɹ n ˈ ɛ ɾ i z
+debian d ˈ ɛ b i ə n
+fullstack f ˈ ʊ l s t ˌ æ k
+cron k ɹ ˈ ɑ n
+mutex m j ˈ u t ˌ ɛ k s
+coroutine k ˈ O ɹ u t ˌ i n
+coroutines k ˈ O ɹ u t ˌ i n z
+subprocess s ˈ ʌ b p ɹ ˌ ɑ s ɛ s
+dataclass d ˈ A ɾ ə k l ˌ æ s
+dataclasses d ˈ A ɾ ə k l ˌ æ s ᵻ z
+formatter f ˈ ɔ ɹ m ˌ æ ɾ ə ɹ
+transpiler t ɹ æ n s p ˈ I l ə ɹ
+minifier m ˈ ɪ n ɪ f ˌ I ə ɹ
+monorepo m ˈ ɑ n O ɹ ˌ i p O
+submodule s ˈ ʌ b m ˌ ɑ d j u l
+cherrypick ʧ ˈ ɛ ɹ i p ˌ ɪ k
+mainline m ˈ A n l ˌ I n
+review ɹ ɪ v j ˈ u
+reviews ɹ ɪ v j ˈ u z
+reviewed ɹ ɪ v j ˈ u d
+reviewing ɹ ɪ v j ˈ u ɪ ŋ

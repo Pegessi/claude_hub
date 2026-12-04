@@ -705,24 +705,73 @@ def test_distilled_fairy_cpu_model_auto_selected_and_voices_switch_cleanly(tmp_p
     assert calls[-1] == ("再次确认。", 50, 1.1)
 
 
-def test_cpu_tts_text_normalization_expands_oov_acronyms_and_compounds():
-    from claude_hub.services.voice.engine import normalize_cpu_tts_text
+def test_cpu_tts_text_normalization_expands_oov_acronyms_and_compounds(tmp_path):
+    from claude_hub.services.voice.engine import (
+        _TECH_LEXICON_PATH,
+        _ensure_english_inflection_lexicon,
+        normalize_cpu_tts_text,
+    )
 
+    assert _TECH_LEXICON_PATH.is_file()
     assert normalize_cpu_tts_text("one") == "one"
     assert normalize_cpu_tts_text("x" * 65) == "x" * 65
     assert normalize_cpu_tts_text("纯中文句子不改写。") == "纯中文句子不改写。"
+    assert normalize_cpu_tts_text("陪你聊、帮你整理思路") == "陪你聊 帮你整理思路"
     normalized = normalize_cpu_tts_text(
-        "检查 CPU 和 GPU 上的 ONNX WebSocket TypeScript worktree config Vue PRs"
+        "检查 CPU 和 GPU 上的 ONNX WebSocket TypeScript worktree config Vue PRs MR Mr. tab_id ChatVoicePanel DataClasses cherry-pick RBAC"
     )
-    assert "c p u" in normalized
-    assert "g p u" in normalized
-    assert "o n n x" in normalized
-    assert "web socket" in normalized
-    assert "type script" in normalized
-    assert "work tree" in normalized
-    assert "con fig" in normalized
-    assert "view" in normalized
-    assert "p r s" in normalized
+    assert "cpu" in normalized
+    assert "gpu" in normalized
+    assert "onnx" in normalized
+    assert "websocket" in normalized
+    assert "typescript" in normalized
+    assert "worktree" in normalized
+    assert "config" in normalized
+    assert "vue" in normalized
+    assert "prs" in normalized
+    assert "mracr" in normalized
+    assert "mr." in normalized
+    assert "tab idacr" in normalized
+    assert "chat voice panel" in normalized
+    assert "dataclasses" in normalized
+    assert "cherrypick" in normalized
+    assert "r b a c" in normalized
+
+    base_lex = tmp_path / "lexicon-us-en.txt"
+    base_lex.write_text(
+        "\n".join(
+            [
+                "error ˈ ɛ ɹ ə ɹ",
+                "token t ˈ O k ᵊ n",
+                "create k ɹ i ˈ A t",
+                "package p ˈ æ k ɪ ʤ",
+                "query k w ˈ ɪ ɹ i",
+                "route ɹ ˈ u t",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    derived_path = _ensure_english_inflection_lexicon(base_lex, _TECH_LEXICON_PATH, tmp_path)
+    assert derived_path is not None and derived_path.is_file()
+    # Second call reuses cached file deterministically.
+    assert (
+        _ensure_english_inflection_lexicon(base_lex, _TECH_LEXICON_PATH, tmp_path) == derived_path
+    )
+    derived_map = {
+        line.split()[0]: " ".join(line.split()[1:])
+        for line in derived_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    }
+    assert derived_map["errors"] == "ˈ ɛ ɹ ə ɹ z"
+    assert derived_map["tokens"] == "t ˈ O k ᵊ n z"
+    assert derived_map["created"] == "k ɹ i ˈ A ɾ ᵻ d"
+    assert derived_map["creating"] == "k ɹ i ˈ A ɾ ɪ ŋ"
+    assert derived_map["packages"] == "p ˈ æ k ɪ ʤ ᵻ z"
+    assert derived_map["queries"] == "k w ˈ ɪ ɹ i z"
+    assert derived_map["queried"] == "k w ˈ ɪ ɹ i d"
+    assert derived_map["routes"] == "ɹ ˈ u t s"
+    assert derived_map["devboxes"] == "d ˈ ɛ v b ˌ ɑ k s ᵻ z"
 
 
 def test_cpu_clause_streaming_emits_short_first_clause_and_aborts_native_callback(
