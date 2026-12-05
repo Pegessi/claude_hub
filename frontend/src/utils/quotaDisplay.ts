@@ -97,7 +97,7 @@ export interface QuotaViewOptions {
 }
 
 export const QUOTA_ENDPOINT = '/api/quota'
-export const QUOTA_PROVIDERS = ['codex', 'maso', 'antigravity'] as const
+export const QUOTA_PROVIDERS = ['codex', 'maso', 'cursor', 'antigravity'] as const
 export type QuotaProviderKey = typeof QUOTA_PROVIDERS[number]
 
 const MINUTE_MS = 60_000
@@ -147,6 +147,7 @@ const MISSING_VALUE_TEXT: Record<QuotaDisplayState, string> = {
 export const PROVIDER_TITLES: Record<string, string> = {
   codex: 'Codex',
   maso: 'MASO',
+  cursor: 'Cursor',
   antigravity: 'Antigravity',
 }
 
@@ -270,10 +271,14 @@ function buildNotes(provider: ProviderQuota): string[] {
   const notes: string[] = []
   if (provider.plan) notes.push(`Plan: ${provider.plan}`)
   if (provider.credit_balance) {
-    // Keep the provider's exact decimal value without converting it to a
-    // floating-point number just to remove insignificant trailing zeroes.
-    const balance = provider.credit_balance.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
-    notes.push(`Prepaid credit: ${balance} (unit not reported)`)
+    if (provider.credit_balance.startsWith('$')) {
+      notes.push(`Credit balance: ${provider.credit_balance}`)
+    } else {
+      // Keep the provider's exact decimal value without converting it to a
+      // floating-point number just to remove insignificant trailing zeroes.
+      const balance = provider.credit_balance.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '')
+      notes.push(`Prepaid credit: ${balance} (unit not reported)`)
+    }
   }
   if (provider.enforcing === false) {
     notes.push('Reaching a limit does not refuse requests here, so these percentages are advisory.')

@@ -229,6 +229,8 @@ export interface CatalogQuotaSummary {
   available: boolean
   stale: boolean
   enforcing?: boolean | null
+  plan?: string | null
+  credit_balance?: string | null
   limits: CatalogQuotaLimit[]
 }
 

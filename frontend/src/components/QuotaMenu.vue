@@ -57,7 +57,7 @@
               <h3 id="quota-modal-title">
                 Provider quota
               </h3>
-              <span>Codex, MASO, and Antigravity</span>
+              <span>Codex, MASO, Cursor, and Antigravity</span>
             </div>
             <div class="quota-modal-actions">
               <button
@@ -261,6 +261,7 @@ interface ProviderRequestState {
 const providerRequests = ref<Record<QuotaProviderKey, ProviderRequestState>>({
   codex: { loading: false, error: null, refresh: false },
   maso: { loading: false, error: null, refresh: false },
+  cursor: { loading: false, error: null, refresh: false },
   antigravity: { loading: false, error: null, refresh: false },
 })
 const isLoading = computed(() => QUOTA_PROVIDERS.some(key => providerRequests.value[key].loading))

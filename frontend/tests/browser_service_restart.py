@@ -295,7 +295,7 @@ async def main(browser_run: BrowserRun) -> None:
                     provider = query.get("provider", [None])[0]
                     refresh = query.get("refresh") == ["true"]
                     quota_requests.append({"provider": provider, "refresh": refresh})
-                    if provider not in {"codex", "maso", "antigravity"}:
+                    if provider not in {"codex", "maso", "cursor", "antigravity"}:
                         report["unknown_requests"].append([request.method, request.url])
                         await route.fulfill(status=501, body="expected a single quota provider")
                         return
@@ -313,6 +313,7 @@ async def main(browser_run: BrowserRun) -> None:
                     remaining = {
                         "codex": 75 if refresh else 85,
                         "maso": 60 if refresh else 80,
+                        "cursor": 70 if refresh else 82,
                         "antigravity": 94 if refresh else 96,
                     }[provider]
                     labels = {
@@ -320,6 +321,7 @@ async def main(browser_run: BrowserRun) -> None:
                         # MASO labels a row with the model a person selects; an
                         # endpoint it does not list is named for what it is.
                         "maso": "Unlisted endpoint · b8c6q",
+                        "cursor": "Spend limit · $820 / $1,000",
                         "antigravity": "Gemini Models · Weekly limit",
                     }
                     body = {
@@ -424,7 +426,7 @@ async def main(browser_run: BrowserRun) -> None:
             await expect(antigravity_quota).to_have_attribute("aria-busy", "true")
             await expect(refresh_quota_btn).to_be_disabled()
             assert quota_requests[-1] == {"provider": "maso", "refresh": True}
-            assert len(quota_requests) == 4, "retry must not wait for or restart another provider"
+            assert len(quota_requests) == 5, "retry must not wait for or restart another provider"
             report["quota_200_unavailable_retry_while_pending"] = True
             # The retry button disappears after recovery. Keyboard navigation
             # must still reach the only enabled dialog action while loading.
@@ -433,7 +435,7 @@ async def main(browser_run: BrowserRun) -> None:
             assert not quota_release.is_set()
             assert await quota_dialog.locator(".quota-provider").evaluate_all(
                 "nodes => nodes.map(node => node.dataset.provider)"
-            ) == ["codex", "maso", "antigravity"]
+            ) == ["codex", "maso", "cursor", "antigravity"]
             await expect(close_quota_btn).to_be_in_viewport()
             await expect(refresh_quota_btn).to_be_in_viewport()
             await page.screenshot(path=str(output / "quota-progressive-1280.png"))
@@ -468,13 +470,14 @@ async def main(browser_run: BrowserRun) -> None:
             assert quota_requests[-1] == {"provider": "antigravity", "refresh": True}
             assert [row["provider"] for row in quota_requests].count("codex") == 2
             assert [row["provider"] for row in quota_requests].count("maso") == 3
+            assert [row["provider"] for row in quota_requests].count("cursor") == 2
             assert [row["provider"] for row in quota_requests].count("antigravity") == 3
             await close_quota_btn.click()
             await expect(quota_dialog).not_to_be_visible()
             await extensions_trigger.click()
             await page.get_by_role("button", name="Provider quota", exact=True).click()
             await expect(antigravity_quota).to_contain_text("94% left")
-            assert len(quota_requests) == 8, "reopening must reuse the existing readings"
+            assert len(quota_requests) == 10, "reopening must reuse the existing readings"
             await page.keyboard.press("Escape")
             await expect(quota_dialog).not_to_be_visible()
             await expect(extensions_trigger).to_be_focused()

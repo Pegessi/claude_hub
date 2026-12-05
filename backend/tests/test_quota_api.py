@@ -69,6 +69,8 @@ def clear_quota_cache(tmp_path: Path, monkeypatch: MonkeyPatch):
     pq._QUOTA_CACHE.clear()
     pq._QUOTA_IN_FLIGHT.clear()
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path / "antigravity-empty"))
+    monkeypatch.setenv("CURSOR_HOME", str(tmp_path / "cursor-empty"))
+    monkeypatch.delenv("CURSOR_AUTH_TOKEN", raising=False)
     yield
     pq._QUOTA_CACHE.clear()
     pq._QUOTA_IN_FLIGHT.clear()
@@ -116,9 +118,12 @@ async def test_quota_returns_both_providers_in_order(
     assert [provider["provider"] for provider in providers] == [
         "codex",
         "maso",
+        "cursor",
         "antigravity",
     ]
-    codex, maso, antigravity = providers
+    codex, maso, cursor, antigravity = providers
+    assert cursor["available"] is False
+    assert cursor["state"] == "not_configured"
     assert codex["available"] is True
     assert codex["state"] == "within"
     assert codex["plan"] == "pro"
@@ -161,10 +166,11 @@ async def test_quota_keeps_serving_when_maso_cannot_be_discovered(
     response = await client.get("/api/quota")
 
     assert response.status_code == 200
-    codex, maso, antigravity = response.json()["providers"]
+    codex, maso, cursor, antigravity = response.json()["providers"]
     assert codex["available"] is True and codex["limits"]
     assert maso["available"] is False
     assert maso["state"] == "unavailable"
+    assert cursor["state"] == "not_configured"
     assert maso["limits"] == []
     assert "MASO" in maso["message"]
     assert antigravity["state"] == "not_configured"
@@ -192,10 +198,11 @@ async def test_quota_reports_an_absent_maso_as_not_configured(
     response = await client.get("/api/quota")
 
     assert response.status_code == 200
-    codex, maso, antigravity = response.json()["providers"]
+    codex, maso, cursor, antigravity = response.json()["providers"]
     assert codex["available"] is True and codex["limits"]
     assert maso["available"] is False
     assert maso["state"] == "not_configured"
+    assert cursor["state"] == "not_configured"
     assert maso["limits"] == [] and maso["as_of"] is None
     assert "No MASO service is configured" in maso["message"]
     assert "Start MASO" not in maso["message"]
@@ -209,9 +216,10 @@ async def test_quota_keeps_serving_when_codex_has_no_reading(
     response = await client.get("/api/quota")
 
     assert response.status_code == 200
-    codex, maso, antigravity = response.json()["providers"]
+    codex, maso, cursor, antigravity = response.json()["providers"]
     assert codex["available"] is False
     assert codex["state"] == "no_data"
+    assert cursor["state"] == "not_configured"
     assert codex["message"]
     assert maso["available"] is True and maso["limits"]
     assert antigravity["state"] == "not_configured"
@@ -263,7 +271,7 @@ async def test_single_provider_does_not_wait_for_slow_antigravity(
     finally:
         release.set()
         response = await asyncio.wait_for(all_providers, 1)
-    assert len(response.json()["providers"]) == 3
+    assert len(response.json()["providers"]) == 4
 
 
 @pytest.mark.asyncio
@@ -276,6 +284,7 @@ async def test_single_provider_refresh_does_not_query_others(
         pytest.fail("A Codex-only request queried a different provider")
 
     monkeypatch.setattr(pq, "read_maso_quota", unrelated)
+    monkeypatch.setattr(pq, "read_cursor_quota", unrelated)
     monkeypatch.setattr(pq, "read_antigravity_quota", unrelated)
     await client.get("/api/quota?provider=codex")
     _write_codex_reading(codex_home, used_percent=70.0)

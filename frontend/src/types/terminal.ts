@@ -138,11 +138,11 @@ export interface ProviderQuota {
   as_of: string | null
   stale: boolean
   limits: QuotaLimit[]
-  /** Codex subscription plan, e.g. `pro`. */
+  /** Provider subscription plan, e.g. `pro` or `Enterprise`. */
   plan: string | null
-  /** Codex prepaid balance as reported; the unit is not part of the contract. */
+  /** Prepaid credit or USD balance string when reported by the provider. */
   credit_balance: string | null
-  /** MASO: whether reaching a limit actually refuses requests. */
+  /** Whether reaching a limit actually refuses requests. */
   enforcing: boolean | null
 }
 

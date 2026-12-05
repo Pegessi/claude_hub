@@ -383,6 +383,46 @@ test('computes live quota badges and <15% reserve auto-skip flags accurately', (
   assert.equal(cursorReserve5.label, '8% left')
   assert.equal(cursorReserve5.willAutoSkip, false)
 
+  // Cursor Enterprise spend_limit + team_pool prefers personal spend_limit unless team_pool is over
+  const cursorEnterprise = catalog.normalizeProviderCatalogEntry({
+    provider: 'cursor',
+    label: 'Cursor',
+    models: ['gpt-5.4-high'],
+    quota_state: 'within',
+    quota_summary: {
+      state: 'within',
+      available: true,
+      stale: false,
+      enforcing: true,
+      plan: 'Enterprise',
+      credit_balance: '$2,055.20 / $5,000',
+      limits: [
+        {
+          scope: 'spend_limit',
+          label: 'Spend limit · $2,055.20 / $5,000',
+          state: 'within',
+          used_percent: 59,
+          remaining_percent: 41,
+          resets_at: '2027-01-01T00:00:00Z',
+        },
+        {
+          scope: 'team_pool',
+          label: 'Team pool · $1,200,000 / $10,000,000',
+          state: 'near',
+          used_percent: 88,
+          remaining_percent: 12,
+          resets_at: '2027-01-01T00:00:00Z',
+        },
+      ],
+    },
+  })
+  const cursorEnterpriseBadge = catalog.computeProviderQuotaBadge(cursorEnterprise, 15)
+  assert.equal(cursorEnterpriseBadge.state, 'within')
+  assert.equal(cursorEnterpriseBadge.remainingPercent, 41)
+  assert.equal(cursorEnterpriseBadge.label, '41% left')
+  assert.ok(cursorEnterpriseBadge.tooltip.includes('Spend limit · $2,055.20 / $5,000'))
+  assert.equal(cursorEnterpriseBadge.willAutoSkip, false)
+
   const claudeOver = catalog.computeProviderQuotaBadge(byId.get('claude'), 15)
   assert.equal(claudeOver.state, 'over')
   assert.equal(claudeOver.label, 'Exhausted')

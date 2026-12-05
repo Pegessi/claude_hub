@@ -278,7 +278,7 @@
     "model_configurable_in_managed": false,
     "model_env_key": "CURSOR_MODEL",
     "plan_mode": "cli_flag_probed",
-    "quota": "none",
+    "quota": "http_accounting",
     "reasoning_effort": "model_id_suffix",
     "remote_terminal": true,
     "resume": {

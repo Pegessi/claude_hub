@@ -7,6 +7,22 @@
 
 ## Released
 
+### feat(quota): Cursor balance and spend-limit quota collection and UI display
+
+- Query Cursor's read-only ConnectRPC `aiserver.v1.DashboardService`
+  (`GetCurrentPeriodUsage` with `includePooledUsage`, `GetPlanInfo`, and
+  `GetCreditGrantsBalance`) using local Cursor CLI credentials
+  (`~/.config/cursor/auth.json` / `~/.cursor/cli-config.json` / `CURSOR_HOME`),
+  normalizing USD cent balances (`spendLimitUsage`, `planUsage`, and
+  `creditGrantsBalance`) into `ProviderQuota` (`plan`, `credit_balance`,
+  `enforcing`, and `QuotaLimit` windows).
+- Expose `cursor` across `GET /api/quota`, `GET /api/models/catalog`,
+  `claude-hub quota [--provider cursor]`, `QuotaMenu.vue`,
+  `UnifiedModelSelector.vue`, `ChatModelPicker.vue`, and quota-reserve routing
+  (`is_candidate_below_reserve` / `computeProviderQuotaBadge`), prioritizing
+  personal spend/included limits over shared team pools unless the team pool is
+  exhausted.
+
 ### fix(config): allow shared backend/.env keys across Settings and VoiceSettings
 
 - Set `extra="ignore"` on `claude_hub.config.Settings.model_config` so a shared

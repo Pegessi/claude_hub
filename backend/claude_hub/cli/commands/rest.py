@@ -144,12 +144,20 @@ def _echo_provider_quota(provider: Dict[str, Any]) -> None:
 
 @click.command("quota")
 @click.option("--refresh", is_flag=True, default=False, help="Bypass the cached reading.")
+@click.option(
+    "--provider",
+    type=click.Choice(["codex", "maso", "cursor", "antigravity"], case_sensitive=False),
+    default=None,
+    help="Read only this provider.",
+)
 @click.pass_context
-def quota(ctx: click.Context, refresh: bool) -> None:
-    """Show remaining provider quota (Codex, MASO, and Antigravity)."""
+def quota(ctx: click.Context, refresh: bool, provider: Optional[str]) -> None:
+    """Show remaining provider quota (Codex, MASO, Cursor, and Antigravity)."""
     try:
         with cli_main.get_client(ctx) as client:
-            data = client.get_quota(refresh=refresh)
+            data = client.get_quota(
+                refresh=refresh, provider=provider.lower() if provider else None
+            )
     except HubError as e:
         raise click.ClickException(str(e)) from e
     if cli_main.as_json(ctx):

@@ -1,6 +1,6 @@
 """Read-only remaining-quota panel for every provider Hub can observe.
 
-A passive display surface: it reports what Codex, MASO, and Antigravity last
+A passive display surface: it reports what Codex, MASO, Cursor, and Antigravity last
 published and why a reading is missing, so a single unreadable provider
 degrades to an explained entry instead of an error status.
 """

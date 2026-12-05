@@ -279,14 +279,19 @@ class HubClient:
         """POST /api/auth/logout."""
         return self._request("POST", "/api/auth/logout")
 
-    def get_quota(self, refresh: bool = False) -> Any:
+    def get_quota(self, refresh: bool = False, provider: Optional[str] = None) -> Any:
         """GET /api/quota."""
         # Allow the server's 30s Antigravity budget to return its own timeout
         # reading instead of losing all providers to the HTTP client's deadline.
+        params: Dict[str, str] = {}
+        if refresh:
+            params["refresh"] = "true"
+        if provider:
+            params["provider"] = provider
         return self._request(
             "GET",
             "/api/quota",
-            params={"refresh": "true"} if refresh else None,
+            params=params or None,
             timeout=35.0,
         )
 
