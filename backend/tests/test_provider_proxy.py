@@ -467,3 +467,87 @@ async def test_auto_mode_preserves_configured_provider_proxy_when_direct_edge_is
     ambient_env = await CursorNativeSession(ambient_session)._build_provider_env()
     assert calls == [("https://api2.cursor.sh", None)]
     assert "HTTPS_PROXY" not in ambient_env
+
+
+def test_shared_dotenv_with_voice_and_subsystem_keys_loads_in_both_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.services.voice.config import VoiceSettings
+
+    for key in list(os.environ):
+        if key.startswith("CLAUDE_HUB_VOICE_") or key in {
+            "FRONTEND_URL",
+            "CLAUDE_HUB_PORT",
+            "PORT",
+            "CLAUDE_HUB_TRUSTED_PROXIES",
+        }:
+            monkeypatch.delenv(key, raising=False)
+
+    shared_dotenv = tmp_path / ".env"
+    shared_dotenv.write_text(
+        "\n".join(
+            [
+                "FRONTEND_URL=https://hub.example.test",
+                "CLAUDE_HUB_PORT=18173",
+                f"CURSOR_PROXY_URL={PROXY}",
+                "CURSOR_NO_PROXY=localhost,127.0.0.1,::1,.internal.test",
+                "CURSOR_MODELS_PROBE_TIMEOUT_SECONDS=9",
+                "CLAUDE_HUB_TRUSTED_PROXIES=127.0.0.0/8,::1,10.10.0.0/24",
+                "CLAUDE_HUB_VOICE_BACKEND=auto",
+                "CLAUDE_HUB_VOICE_SERVICE_URL=http://127.0.0.1:18490",
+                "CLAUDE_HUB_VOICE_TTS_SERVICE_URL=http://127.0.0.1:18491",
+                "CLAUDE_HUB_VOICE_CLONE_SERVICE_URL=http://127.0.0.1:18493",
+                "CLAUDE_HUB_VOICE_DEFAULT_VOICE=zzz_fairy",
+                "CLAUDE_HUB_VOICE_SERVICE_SPEAKER=Serena",
+                "CLAUDE_HUB_VOICE_TTS_STREAM=false",
+                "CLAUDE_HUB_HOST=127.0.0.1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    core = Settings(_env_file=shared_dotenv)
+    voice = VoiceSettings(_env_file=shared_dotenv)
+
+    assert core.frontend_url == "https://hub.example.test"
+    assert core.port == 18173
+    assert core.cursor_proxy_url is not None
+    assert core.cursor_proxy_url.get_secret_value() == PROXY
+    assert core.cursor_models_probe_timeout_seconds == 9.0
+    assert len(core.trusted_proxy_networks) == 3
+
+    assert voice.backend == "auto"
+    assert voice.service_url == "http://127.0.0.1:18490"
+    assert voice.tts_service_url == "http://127.0.0.1:18491"
+    assert voice.clone_service_url == "http://127.0.0.1:18493"
+    assert voice.default_voice == "zzz_fairy"
+    assert voice.service_speaker == "Serena"
+    assert voice.tts_stream is False
+
+
+@pytest.mark.parametrize(
+    "invalid_line",
+    [
+        "CURSOR_PROXY_URL=socks5://user:private-password@bad.example.test",
+        "CURSOR_MODELS_PROBE_TIMEOUT_SECONDS=0",
+        "CLAUDE_HUB_TRUSTED_PROXIES=127.0.0.0/8,not-an-ip",
+        "BACKEND_LOG_MAX_BYTES=0",
+        "CLAUDE_HUB_FEISHU_MESSAGE_FUTURE_SKEW_SECONDS=-1",
+    ],
+)
+def test_shared_dotenv_still_validates_invalid_core_settings_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, invalid_line: str
+) -> None:
+    key = invalid_line.split("=", 1)[0]
+    monkeypatch.delenv(key, raising=False)
+    shared_dotenv = tmp_path / "invalid.env"
+    shared_dotenv.write_text(
+        "CLAUDE_HUB_VOICE_SERVICE_URL=http://127.0.0.1:18490\n"
+        "CLAUDE_HUB_VOICE_DEFAULT_VOICE=zzz_fairy\n"
+        f"{invalid_line}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValidationError) as caught:
+        Settings(_env_file=shared_dotenv)
+    assert "private-password" not in str(caught.value)

@@ -281,6 +281,9 @@ grant.
 
 ## Configuration (`CLAUDE_HUB_VOICE_*`)
 
+Read from the process environment and `backend/.env` (shared with core Hub
+`Settings`; process environment variables take precedence).
+
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `ENABLED` | `true` | Enable the optional panel |
@@ -292,7 +295,7 @@ grant.
 | `BACKEND` | `auto` | `auto` (allows per-session UI `Auto`/`CPU` toggle), `cpu` or `service` |
 | `SERVICE_URL` | unset | Voice service URL (GPU or standalone CPU), e.g. `http://127.0.0.1:18490` |
 | `SERVICE_SPEAKER` / `SERVICE_ASR_CONTEXT` | `Serena` / coding terms | Default service voice; recognition hint |
-| `TTS_SERVICE_URL` / `TTS_SERVICE_MODEL` | unset / `qwen3-tts` | OpenAI-compatible speech server and model name |
+| `TTS_SERVICE_URL` / `TTS_SERVICE_MODEL` / `TTS_STREAM` | unset / `qwen3-tts` / `true` | OpenAI-compatible speech server, model name and SSE audio delta streaming |
 | `CLONE_SERVICE_URL` / `CLONE_SERVICE_MODEL` | unset / `qwen3-tts-clone` | Voice clone server for profiles |
 | `DEFAULT_VOICE` | unset (`SERVICE_SPEAKER`) | Optional profile ID (e.g. `zzz_fairy`) used as the default GPU voice when healthy |
 | `VOICE_PROFILES_DIR` | `~/.cache/claude-hub/voice-profiles` | Cloned voice profiles |

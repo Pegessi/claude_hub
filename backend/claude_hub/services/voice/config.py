@@ -68,6 +68,7 @@ class VoiceSettings(BaseSettings):
     tts_service_url: Optional[str] = None
     tts_service_model: str = "qwen3-tts"
     tts_service_sample_rate: int = Field(default=24000, ge=8000, le=48000)
+    tts_stream: bool = True
     service_speaker: str = "Serena"
     # Cloned voices (Qwen3-TTS Base via an OpenAI-compatible server) and their profiles.
     clone_service_url: Optional[str] = None
