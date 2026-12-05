@@ -562,7 +562,26 @@ def test_rest_status_and_put_companion_llm_manage_global_and_tab_scope(
     assert reset_t2.json()["companion_llm"]["scope"] == "default"
     assert reset_t2.json()["llm"]["model"] == SUPER_RELAY_FAST_MODEL
 
-    # Rejects unusable preset, invalid custom model, and Dot tab
+    # Dot tab also supports Companion status and per-tab/global LLM selection
+    dot_status = client.get("/api/voice/status", params={"tab_id": "dot"}).json()
+    assert dot_status["is_dot"] is True
+    assert dot_status["modes"] == ["direct", "companion"]
+    assert dot_status["llm"]["model"] == SUPER_RELAY_FAST_MODEL
+    assert dot_status["companion_llm"]["scope"] == "default"
+
+    put_dot = client.put(
+        "/api/voice/companion-llm",
+        json={"tab_id": "dot", "source": "preset", "preset": "dpsk", "model": "deepseek-flash"},
+    )
+    assert put_dot.status_code == 200
+    assert put_dot.json()["companion_llm"]["scope"] == "tab"
+    assert put_dot.json()["llm"] == {
+        "protocol": "openai",
+        "model": "deepseek-flash",
+        "source": "preset:custom-dpsk",
+    }
+
+    # Rejects unusable preset and invalid custom model
     assert (
         client.put(
             "/api/voice/companion-llm",
@@ -576,13 +595,6 @@ def test_rest_status_and_put_companion_llm_manage_global_and_tab_scope(
             json={"tab_id": "tab", "source": "tab", "model": "invalid model name"},
         ).status_code
         == 400
-    )
-    assert (
-        client.put(
-            "/api/voice/companion-llm",
-            json={"tab_id": "dot", "source": "preset", "preset": "day1"},
-        ).status_code
-        == 409
     )
 
 
@@ -670,6 +682,32 @@ def test_websocket_switches_companion_llm_in_place_without_losing_history(
         history = ws.receive_json()
         assert {"role": "user", "text": "记住暗号是海豚"} in history["lines"]
         assert {"role": "user", "text": "刚才的暗号是什么？"} in history["lines"]
+
+    # Dot tab can also open Companion WebSocket and switch companion_llm live
+    with client.websocket_connect(
+        f"/api/voice/tabs/dot/ws?ticket={_ticket(client, 'dot', mode='companion')}"
+    ) as ws:
+        ready_dot = ws.receive_json()
+        assert ready_dot["mode"] == "companion"
+        assert ready_dot["llm"]["model"] == SUPER_RELAY_FAST_MODEL
+        assert ws.receive_json() == {"type": "history", "lines": []}
+        ws.send_json(
+            {
+                "type": "companion_llm",
+                "source": "preset",
+                "preset": "custom-dpsk",
+                "model": "deepseek-flash",
+            }
+        )
+        switched_dot = _receive_until(
+            ws, lambda item: isinstance(item, dict) and item.get("type") == "companion_llm"
+        )[-1]
+        assert switched_dot["llm"] == {
+            "protocol": "openai",
+            "model": "deepseek-flash",
+            "source": "preset:custom-dpsk",
+        }
+        assert switched_dot["companion_llm"]["scope"] == "tab"
 
 
 async def test_stream_reply_fast_retries_pre_token_read_timeout_on_fresh_connection() -> None:

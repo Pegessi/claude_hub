@@ -9,12 +9,12 @@ The normal Chat conversation continues independently.
 
 | Mode | Conversation | When it runs |
 | --- | --- | --- |
-| Direct (default) | Original text or transcription goes to this Chat's existing agent. Dot always uses this mode. | The panel observes new replies; the existing agent receives messages through its normal inbox. |
-| Companion (optional, ordinary Chats) | A separate model discusses progress and relays explicit decisions to the working agent. | Only while the panel is connected; no companion process, polling or model calls remain after closing. |
+| Direct (default) | Original text or transcription goes to this Chat's existing agent (**Dot** on the Dot Chat, **This Chat** on ordinary Chats). | The panel observes new replies; the existing agent receives messages through its normal inbox. |
+| Companion (optional) | A separate model discusses progress and relays explicit decisions to the working agent (ordinary Chats and Dot). | Only while the panel is connected; no companion process, polling or model calls remain after closing. |
 
 Direct mode requires no companion model or credentials. Dot keeps its native
-conversation and coordination tools. A new user message yields Dot's own system
-turn after the message is durably queued. It does not create another coordinator.
+conversation and coordination tools. Both direct messages and companion-relayed
+instructions yield Dot's own system turn after the message is durably queued.
 
 Companion mode supports text with the microphone off. Mode selection is remembered
 while that Chat's pane remains mounted, and recent status capabilities are cached
@@ -75,7 +75,7 @@ after disconnection and is never automatically resent.
 ## Panel controls and audio pipeline
 
 Opening voice mode morphs the Chat composer in place: a single header strip
-shows **This Chat / Companion** routing (locked to **Dot** for Dot sessions),
+shows **This Chat / Companion** routing (**Dot / Companion** on the Dot Chat),
 live input waveform metering, status, active `GPU` / `CPU` engine badge,
 **History (N)** transcript toggle, playback mute, **Voice settings** popover,
 and close. Inside **Voice settings**, each session configures **Voice**

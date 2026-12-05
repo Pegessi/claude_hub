@@ -776,21 +776,40 @@ def test_missing_speech_engine_keeps_typed_input_available(voice_app, monkeypatc
         assert bridge.directed == [("继续", "voice-fallback")]
 
 
-def test_dot_uses_direct_session_without_companion_llm(voice_app, monkeypatch):
+def test_dot_supports_both_direct_and_companion_sessions(voice_app, monkeypatch):
     client, bridge = voice_app
-    monkeypatch.setattr(
-        voice_api,
-        "resolve_endpoint",
-        lambda *args: pytest.fail("Dot already owns its conversation"),
-    )
     status = client.get("/api/voice/status", params={"tab_id": "dot"}).json()
-    assert status["is_dot"] and status["modes"] == ["direct"] and "llm" not in status
-    assert client.post("/api/voice/tabs/dot/ticket", json={"mode": "companion"}).status_code == 409
+    assert status["is_dot"] is True
+    assert status["modes"] == ["direct", "companion"]
+    assert status["llm"] == {"protocol": "anthropic", "model": "fast", "source": "t"}
+    assert "companion_llm" in status
+
     with client.websocket_connect(f"/api/voice/tabs/dot/ws?ticket={_ticket(client, 'dot')}") as ws:
-        assert ws.receive_json()["mode"] == "direct"
+        ready_direct = ws.receive_json()
+        assert ready_direct["mode"] == "direct" and "llm" not in ready_direct
         ws.send_json({"type": "text", "text": "安排测试", "call_id": "dot-message"})
         _receive_until(ws, lambda item: isinstance(item, dict) and item.get("type") == "delivery")
         assert bridge.directed == [("安排测试", "voice-dot-message")]
+
+    async def fake_relay_reply(endpoint, system, messages, **kwargs):
+        yield "好的，已转达给 Dot。\n[[RELAY]] 检查最新任务状态"
+
+    monkeypatch.setattr(voice_api, "stream_reply", fake_relay_reply)
+    with client.websocket_connect(
+        f"/api/voice/tabs/dot/ws?ticket={_ticket(client, 'dot', mode='companion')}"
+    ) as ws:
+        ready_comp = ws.receive_json()
+        assert ready_comp["mode"] == "companion" and ready_comp["llm"]["model"] == "fast"
+        assert ws.receive_json() == {"type": "history", "lines": []}
+        ws.send_json(
+            {"type": "text", "text": "帮我催一下 Dot 检查最新任务状态", "call_id": "dot-comp-1"}
+        )
+        seen = _receive_until(
+            ws, lambda item: isinstance(item, dict) and item.get("type") == "relay"
+        )
+        assert _has(seen, "reply", text="好的，已转达给 Dot。")
+        assert _has(seen, "relay", ok=True, text="检查最新任务状态")
+        assert bridge.relayed == ["检查最新任务状态"]
 
 
 # ---- real local models (optional) -------------------------------------------
@@ -883,7 +902,7 @@ def test_second_connection_cannot_replace_an_active_chat_voice_session(voice_app
         assert _has(seen, "delivery", state="queued", call_id="owner")
 
 
-async def test_dot_direct_delivery_wakes_existing_inbox_without_companion(monkeypatch):
+async def test_dot_direct_and_relay_delivery_yield_and_wake_inbox(monkeypatch):
     from claude_hub.api import agent_stream
     from claude_hub.api.routes.agent_stream import dispatch, messages
 
@@ -915,6 +934,20 @@ async def test_dot_direct_delivery_wakes_existing_inbox_without_companion(monkey
     assert receipt["state"] == "queued"
     assert calls == [
         ("enqueue", "dot", "voice input", "Arrange tests", "id-1"),
+        ("yield", "dot"),
+        ("wake",),
+    ]
+    calls.clear()
+    relay_receipt = await bridge.relay("dot", "Run full verification", "id-2")
+    assert relay_receipt["state"] == "queued"
+    assert calls == [
+        (
+            "enqueue",
+            "dot",
+            "voice companion",
+            voice_api.RELAY_PREFIX + "Run full verification",
+            "id-2",
+        ),
         ("yield", "dot"),
         ("wake",),
     ]

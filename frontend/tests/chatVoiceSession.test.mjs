@@ -687,3 +687,47 @@ test('stored fairy_cpu voice automatically upgrades to GPU Fairy voice when auto
     assert.deepEqual(socket.sent.filter(m => m.type === 'voice').at(-1), { type: 'voice', id: 'zzz_fairy' })
   } finally { env.cleanup() }
 })
+
+test('Dot tab honors companion mode without forcing direct and populates companion LLM state', async () => {
+  const env = setup()
+  try {
+    env.tab('dot')
+    const normalFetch = globalThis.fetch
+    globalThis.fetch = async (url, init) => {
+      if (url.includes('/status')) {
+        env.requests.push({ url, init })
+        return {
+          ok: true,
+          json: async () => ({
+            available: true,
+            is_dot: true,
+            modes: ['direct', 'companion'],
+            llm: { protocol: 'anthropic', model: 'model_api/fast-reasoning', source: 'preset:custom-day1' },
+            companion_llm: {
+              selection: { source: 'preset', preset: 'custom-day1', model: 'model_api/fast-reasoning' },
+              default_selection: { source: 'preset', preset: 'custom-day1', model: 'model_api/fast-reasoning' },
+              scope: 'default',
+              resolved: { protocol: 'anthropic', model: 'model_api/fast-reasoning', source: 'preset:custom-day1' },
+              providers: [],
+            },
+          }),
+        }
+      }
+      return normalFetch(url, init)
+    }
+
+    await env.session.start('companion')
+    assert.equal(env.session.capabilities.value?.is_dot, true)
+    assert.equal(env.session.view.value.mode, 'companion')
+    assert.equal(env.session.view.value.model, 'model_api/fast-reasoning')
+    assert.deepEqual(JSON.parse(env.requests.filter(r => r.url.endsWith('/ticket')).at(-1).init.body), { mode: 'companion' })
+    const socket = env.sockets.at(-1)
+    socket.ready()
+    assert.equal(env.session.connected.value, true)
+    assert.equal(env.session.view.value.mode, 'companion')
+
+    await env.session.start('direct')
+    assert.equal(env.session.view.value.mode, 'direct')
+    assert.deepEqual(JSON.parse(env.requests.filter(r => r.url.endsWith('/ticket')).at(-1).init.body), { mode: 'direct' })
+  } finally { env.cleanup() }
+})

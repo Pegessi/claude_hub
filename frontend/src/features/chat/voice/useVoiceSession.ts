@@ -514,7 +514,7 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
       }
       capabilities.value = status
       if (status.cpu_voices?.length) cpuVoices.value = status.cpu_voices
-      const selectedMode = status.is_dot ? 'direct' : mode
+      const selectedMode = mode
       if (!status.modes.includes(selectedMode)) throw new Error('This conversation mode is unavailable')
       view.value = {
         ...view.value,

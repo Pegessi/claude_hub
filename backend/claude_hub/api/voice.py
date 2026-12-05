@@ -144,8 +144,8 @@ def _require_tab(tab_id: str) -> str:
 
 
 def _validate_mode(tab_id: str, mode: VoiceMode) -> None:
-    if mode == "companion" and _is_dot(tab_id):
-        raise HTTPException(409, "Talk directly to Dot; it already coordinates your work")
+    if mode not in ("direct", "companion"):
+        raise HTTPException(400, "Invalid voice mode")
 
 
 def _issue_ticket(tab_id: str, user: User, mode: VoiceMode, incarnation: str) -> str:
@@ -352,23 +352,22 @@ class HubChatBridge:
             )
         except InboxError as exc:
             raise RuntimeError(exc.detail) from None
-        return receipt.model_dump(mode="json")
-
-    async def relay(self, tab_id: str, text: str, call_id: str) -> Dict[str, Any]:
-        return await self._enqueue(tab_id, RELAY_PREFIX + text, call_id, "voice companion")
-
-    async def direct(self, tab_id: str, text: str, call_id: str) -> Dict[str, Any]:
-        receipt = await self._enqueue(tab_id, text, call_id, "voice input")
-        if _is_dot(tab_id) and receipt["state"] in {"queued", "waiting"}:
+        result = receipt.model_dump(mode="json")
+        if _is_dot(tab_id) and result["state"] in {"queued", "waiting"}:
             from . import agent_stream as stream
             from .routes.agent_stream.dispatch import yield_dot_turn
-            from .routes.agent_stream.messages import get_inbox
 
             session = stream._terminal_tab_session_or_404(tab_id)
             await yield_dot_turn(tab_id, session, stream._get_tab_tailer_manager())
             # Completion of a yielded system turn wakes the existing inbox pump.
             get_inbox().wake()
-        return receipt
+        return result
+
+    async def relay(self, tab_id: str, text: str, call_id: str) -> Dict[str, Any]:
+        return await self._enqueue(tab_id, RELAY_PREFIX + text, call_id, "voice companion")
+
+    async def direct(self, tab_id: str, text: str, call_id: str) -> Dict[str, Any]:
+        return await self._enqueue(tab_id, text, call_id, "voice input")
 
     async def receipt(self, tab_id: str, message_id: str) -> Dict[str, Any]:
         from .routes.agent_stream.messages import get_inbox
@@ -496,18 +495,17 @@ async def voice_status(
     if tab_id:
         _require_tab(tab_id)
         is_dot = _is_dot(tab_id)
-        result.update(is_dot=is_dot, modes=["direct"] if is_dot else ["direct", "companion"])
-        if not is_dot:
-            runtime_home = resolve_runtime_home()
-            resolved_ep: Optional[LLMEndpoint] = None
-            try:
-                resolved_ep = resolve_endpoint(settings, runtime_home, tab_id)
-                result["llm"] = _public_endpoint(resolved_ep)
-            except VoiceLLMError as exc:
-                result["llm_error"] = str(exc)
-            result["companion_llm"] = await asyncio.to_thread(
-                _build_companion_llm_status, settings, runtime_home, tab_id, resolved_ep
-            )
+        result.update(is_dot=is_dot, modes=["direct", "companion"])
+        runtime_home = resolve_runtime_home()
+        resolved_ep: Optional[LLMEndpoint] = None
+        try:
+            resolved_ep = resolve_endpoint(settings, runtime_home, tab_id)
+            result["llm"] = _public_endpoint(resolved_ep)
+        except VoiceLLMError as exc:
+            result["llm_error"] = str(exc)
+        result["companion_llm"] = await asyncio.to_thread(
+            _build_companion_llm_status, settings, runtime_home, tab_id, resolved_ep
+        )
     return result
 
 
@@ -674,17 +672,14 @@ async def voice_websocket(
                     )
                 if not classifier_probed:
                     classifier_probed = True
-                    if not _is_dot(tab_id):
-                        with contextlib.suppress(VoiceLLMError):
-                            direct_endpoint = resolve_endpoint(
-                                settings, resolve_runtime_home(), tab_id
-                            )
-                            classifier_endpoint = direct_endpoint
-                            resolved_classifier = make_llm_barge_in_classifier(
-                                direct_endpoint,
-                                client=client_for(direct_endpoint),
-                                timeout=settings.barge_in_classifier_timeout_seconds,
-                            )
+                    with contextlib.suppress(VoiceLLMError):
+                        direct_endpoint = resolve_endpoint(settings, resolve_runtime_home(), tab_id)
+                        classifier_endpoint = direct_endpoint
+                        resolved_classifier = make_llm_barge_in_classifier(
+                            direct_endpoint,
+                            client=client_for(direct_endpoint),
+                            timeout=settings.barge_in_classifier_timeout_seconds,
+                        )
                 if resolved_classifier is None:
                     return "confirm"
                 return await resolved_classifier(utterance, spoken_text)
@@ -803,14 +798,6 @@ async def voice_websocket(
                     elif kind == "ping":
                         await session.send({"type": "pong"})
                     elif kind == "companion_llm":
-                        if _is_dot(tab_id):
-                            await session.send(
-                                {
-                                    "type": "error",
-                                    "message": "Talk directly to Dot; it already coordinates your work",
-                                }
-                            )
-                            continue
                         try:
                             raw_source = control.get("source", "default")
                             raw_preset = control.get("preset")

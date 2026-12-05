@@ -185,26 +185,16 @@ async def main(browser_run: BrowserRun) -> None:
             if url.path == "/api/voice/status":
                 tab = parse_qs(url.query)["tab_id"][0]
                 is_dot = tab == "dot"
-                companion_llm = (
-                    None
-                    if is_dot
-                    else await request.frame.page.evaluate(
-                        "(t) => window.voiceFixture.buildCompanionStatus(t)", tab
-                    )
+                companion_llm = await request.frame.page.evaluate(
+                    "(t) => window.voiceFixture.buildCompanionStatus(t)", tab
                 )
                 await route.fulfill(
                     json={
                         "available": True,
                         "is_dot": is_dot,
-                        "modes": (["direct"] if is_dot else ["direct", "companion"]),
-                        **(
-                            {
-                                "llm": companion_llm["resolved"],
-                                "companion_llm": companion_llm,
-                            }
-                            if companion_llm
-                            else {}
-                        ),
+                        "modes": ["direct", "companion"],
+                        "llm": companion_llm["resolved"],
+                        "companion_llm": companion_llm,
                     }
                 )
             elif url.path == "/api/voice/companion-llm" and request.method == "PUT":
@@ -394,8 +384,22 @@ async def main(browser_run: BrowserRun) -> None:
         await page.get_by_role("button", name="dot", exact=True).click()
         await page.get_by_role("button", name="Open voice mode", exact=True).click()
         await expect(page.get_by_label("Message Dot", exact=True)).to_be_enabled()
-        await expect(mode_group.get_by_role("button", name="Dot", exact=True)).to_be_disabled()
-        await expect(mode_group.locator("button")).to_have_count(1)
+        await expect(mode_group.get_by_role("button", name="Dot", exact=True)).to_be_enabled()
+        await expect(mode_group.get_by_role("button", name="Dot", exact=True)).to_have_attribute(
+            "aria-pressed", "true"
+        )
+        await expect(mode_group.get_by_role("button", name="Companion", exact=True)).to_be_enabled()
+        await expect(mode_group.locator("button")).to_have_count(2)
+        assert tickets[-1] == {"mode": "direct"}
+        await mode_group.get_by_role("button", name="Companion", exact=True).click()
+        await expect(page.get_by_label("Message Companion", exact=True)).to_be_enabled()
+        assert tickets[-1] == {"mode": "companion"}
+        await page.get_by_role("button", name="Voice settings", exact=True).click()
+        await expect(page.get_by_label("Companion provider", exact=True)).to_be_visible()
+        await expect(page.get_by_label("Companion model", exact=True)).to_be_visible()
+        await page.keyboard.press("Escape")
+        await mode_group.get_by_role("button", name="Dot", exact=True).click()
+        await expect(page.get_by_label("Message Dot", exact=True)).to_be_enabled()
         assert tickets[-1] == {"mode": "direct"}
         await page.get_by_role("button", name="Show second pane", exact=True).click()
         main_pane = page.locator("section.pane").first
