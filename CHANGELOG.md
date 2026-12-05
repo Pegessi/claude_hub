@@ -7,6 +7,15 @@
 
 ## Released
 
+### fix(config): allow shared backend/.env keys across Settings and VoiceSettings
+
+- Set `extra="ignore"` on `claude_hub.config.Settings.model_config` so a shared
+  `backend/.env` containing `CLAUDE_HUB_VOICE_*` or other subsystem/launcher
+  variables loads cleanly during startup without raising `ValidationError:
+  extra_forbidden`, while preserving validation on all declared `Settings` fields.
+- Declare `tts_stream: bool = True` on `VoiceSettings` so `CLAUDE_HUB_VOICE_TTS_STREAM`
+  is parsed directly from the process environment or `backend/.env`.
+
 ### fix(voice): upgrade sherpa-onnx to 2.0.3 and refine CPU mixed-language prosody
 
 - Upgrade `sherpa-onnx` / `sherpa-onnx-core` from `1.13.8` to `2.0.3` so Kokoro

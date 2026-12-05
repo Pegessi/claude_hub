@@ -1010,3 +1010,66 @@ def test_voice_settings_hot_reloads_local_runtime_settings_and_reuses_local_engi
     assert s3.default_voice == "zzz_fairy"
     get_voice_settings.cache_clear()
     monkeypatch.setattr(voice_service, "_engine", None)
+
+
+def test_shared_backend_dotenv_loads_both_core_settings_and_voice_settings(tmp_path, monkeypatch):
+    import os
+
+    from claude_hub.config import Settings
+    from claude_hub.services.voice import config as voice_config
+    from claude_hub.services.voice import get_speech_engine, get_voice_settings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(voice_config, "resolve_runtime_home", lambda: tmp_path / "runtime")
+    for key in list(os.environ):
+        if key.startswith("CLAUDE_HUB_VOICE_") or key in {
+            "FRONTEND_URL",
+            "CLAUDE_HUB_PORT",
+            "PORT",
+            "CURSOR_PROXY_URL",
+        }:
+            monkeypatch.delenv(key, raising=False)
+    get_voice_settings.cache_clear()
+    monkeypatch.setattr(voice_service, "_engine", None)
+
+    dotenv = tmp_path / ".env"
+    dotenv.write_text(
+        "\n".join(
+            [
+                "FRONTEND_URL=https://hub.example.test",
+                "CLAUDE_HUB_PORT=18173",
+                "CURSOR_PROXY_URL=direct",
+                "CLAUDE_HUB_VOICE_BACKEND=auto",
+                "CLAUDE_HUB_VOICE_SERVICE_URL=http://127.0.0.1:18490",
+                "CLAUDE_HUB_VOICE_TTS_SERVICE_URL=http://127.0.0.1:18491",
+                "CLAUDE_HUB_VOICE_CLONE_SERVICE_URL=http://127.0.0.1:18493",
+                "CLAUDE_HUB_VOICE_DEFAULT_VOICE=zzz_fairy",
+                "CLAUDE_HUB_VOICE_SERVICE_SPEAKER=Serena",
+                "CLAUDE_HUB_VOICE_TTS_STREAM=false",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    core = Settings()
+    assert core.frontend_url == "https://hub.example.test"
+    assert core.port == 18173
+    assert core.cursor_proxy_url is not None
+    assert core.cursor_proxy_url.get_secret_value() == "direct"
+
+    voice = get_voice_settings()
+    assert voice.backend == "auto"
+    assert voice.service_url == "http://127.0.0.1:18490"
+    assert voice.tts_service_url == "http://127.0.0.1:18491"
+    assert voice.clone_service_url == "http://127.0.0.1:18493"
+    assert voice.default_voice == "zzz_fairy"
+    assert voice.service_speaker == "Serena"
+    assert voice.tts_stream is False
+
+    engine = get_speech_engine(voice)
+    assert engine.tts_service is not None and engine.tts_service.tts_stream is False
+    assert engine.clone_service is not None and engine.clone_service.tts_stream is False
+
+    get_voice_settings.cache_clear()
+    monkeypatch.setattr(voice_service, "_engine", None)
