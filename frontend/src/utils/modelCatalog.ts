@@ -1188,10 +1188,36 @@ export function computeProviderQuotaBadge(
       }
     }
     if (providerEntry.provider === 'cursor' && candidateLimits.length > 1) {
-      const personal = candidateLimits.filter(
-        limit => limit.scope !== 'team_pool' || (limit.state ?? '').toLowerCase() === 'over',
-      )
-      if (personal.length > 0) candidateLimits = personal
+      const hasSpendHeadroom = candidateLimits.some((limit) => {
+        if (limit.scope !== 'spend_limit' && limit.scope !== 'on_demand') return false
+        if ((limit.state ?? '').toLowerCase() === 'over') return false
+        const rem = limit.remaining ?? limit.remaining_percent ?? (
+          limit.used != null ? Math.max(0, 100 - limit.used)
+            : limit.used_percent != null ? Math.max(0, 100 - limit.used_percent) : null
+        )
+        return rem === null || rem > 0
+      })
+      const filtered = candidateLimits.filter((limit) => {
+        if (limit.scope === 'team_pool' && (limit.state ?? '').toLowerCase() !== 'over') {
+          return false
+        }
+        if (limit.scope === 'included' && hasSpendHeadroom) {
+          return false
+        }
+        return true
+      })
+      if (filtered.length > 0) {
+        candidateLimits = filtered
+        if (filtered.every(item => (item.state ?? '').toLowerCase() === 'no_limit')) {
+          rawState = 'no_limit'
+        } else if (filtered.some(item => (item.state ?? '').toLowerCase() === 'over')) {
+          rawState = 'over'
+        } else if (filtered.some(item => (item.state ?? '').toLowerCase() === 'near')) {
+          rawState = 'near'
+        } else if (filtered.some(item => (item.state ?? '').toLowerCase() === 'within')) {
+          rawState = 'within'
+        }
+      }
     }
     for (const limit of candidateLimits) {
       const rem = limit.remaining ?? limit.remaining_percent ?? (

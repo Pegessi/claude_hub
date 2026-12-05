@@ -271,7 +271,7 @@ function buildNotes(provider: ProviderQuota): string[] {
   const notes: string[] = []
   if (provider.plan) notes.push(`Plan: ${provider.plan}`)
   if (provider.credit_balance) {
-    if (provider.credit_balance.startsWith('$')) {
+    if (/^-?\$/.test(provider.credit_balance)) {
       notes.push(`Credit balance: ${provider.credit_balance}`)
     } else {
       // Keep the provider's exact decimal value without converting it to a

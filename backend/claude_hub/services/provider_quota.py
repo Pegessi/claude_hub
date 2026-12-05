@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,7 +37,8 @@ from .agent_stream.maso_http import (
     pinned_deployment_labels,
 )
 from .maso_discovery import discover_maso_service, local_maso_registry_ports
-from .proxy_rules import environment_proxy_for_url
+from .provider_proxy import provider_subprocess_env, redact_provider_proxy_diagnostic
+from .proxy_rules import create_async_client
 
 logger = logging.getLogger(__name__)
 
@@ -773,8 +775,12 @@ def _cursor_auth_paths() -> Tuple[Path, ...]:
     if xdg_config:
         candidates.append(Path(xdg_config).expanduser() / "cursor" / "auth.json")
     home = Path.home()
-    candidates.append(home / ".config" / "cursor" / "auth.json")
-    candidates.append(home / ".cursor" / "auth.json")
+    if sys.platform == "darwin":
+        candidates.append(home / ".cursor" / "auth.json")
+        candidates.append(home / ".config" / "cursor" / "auth.json")
+    else:
+        candidates.append(home / ".config" / "cursor" / "auth.json")
+        candidates.append(home / ".cursor" / "auth.json")
     return tuple(dict.fromkeys(candidates))
 
 
@@ -973,17 +979,10 @@ async def _fetch_cursor_dashboard(
         except (httpx.HTTPError, TimeoutError, ValueError):
             return None
 
-    proxy = environment_proxy_for_url(base_url)
-    client_kwargs: Dict[str, Any] = {
-        "base_url": base_url,
-        "timeout": _CURSOR_TIMEOUT_S,
-        "trust_env": False,
-        "follow_redirects": False,
-    }
-    if proxy is not None:
-        client_kwargs["proxy"] = proxy
-
-    async with httpx.AsyncClient(**client_kwargs) as client:
+    proxy_env = provider_subprocess_env("cursor", os.environ)
+    async with create_async_client(
+        base_url, timeout=_CURSOR_TIMEOUT_S, proxies=proxy_env
+    ) as client:
         usage_resp, plan_payload, grants_payload = await asyncio.gather(
             client.post(
                 "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
@@ -1019,10 +1018,16 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
             base_url, access_token, team_id
         )
     except (TimeoutError, httpx.TimeoutException) as exc:
-        logger.debug("Cursor quota probe timed out at %s: %s", base_url, exc)
+        logger.debug(
+            "Cursor quota probe timed out: %s",
+            redact_provider_proxy_diagnostic(f"{base_url}: {exc}"),
+        )
         return _cursor_unavailable(_CURSOR_TIMEOUT_MESSAGE)
     except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
-        logger.debug("Cursor quota probe failed at %s: %s", base_url, exc)
+        logger.debug(
+            "Cursor quota probe failed: %s",
+            redact_provider_proxy_diagnostic(f"{base_url}: {exc}"),
+        )
         return _cursor_unavailable()
 
     now = time.time()
@@ -1061,11 +1066,11 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
     primary_balance: Optional[str] = None
 
     plan_usage = usage_payload.get("planUsage")
+    raw_total_pct = plan_usage.get("totalPercentUsed") if isinstance(plan_usage, dict) else None
     if isinstance(plan_usage, dict):
         inc_limit = _cursor_int(plan_usage.get("limit"))
         inc_used = _cursor_int(plan_usage.get("includedSpend"))
         inc_rem = _cursor_int(plan_usage.get("remaining"))
-        raw_total_pct = plan_usage.get("totalPercentUsed")
         if inc_limit is not None and inc_limit > 0:
             used_c = (
                 inc_used
@@ -1073,8 +1078,6 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
                 else max(0, _cursor_int(plan_usage.get("totalSpend")) or 0)
             )
             rem_c = inc_rem if inc_rem is not None else max(0, inc_limit - used_c)
-            # When included allowance is exhausted and an on-demand spend limit is
-            # configured, let the active on-demand window drive remaining quota.
             if rem_c > 0 or not has_spend_limit:
                 limits.append(
                     _cursor_cents_limit(
@@ -1092,10 +1095,7 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
         elif (
             isinstance(raw_total_pct, (int, float))
             and not isinstance(raw_total_pct, bool)
-            and (
-                raw_total_pct > 0
-                or (not has_spend_limit and not (pooled_limit is not None and pooled_limit > 0))
-            )
+            and raw_total_pct > 0
         ):
             used_pct = None if expired else _percent(raw_total_pct)
             rem_pct = None if used_pct is None else 100 - used_pct
@@ -1149,7 +1149,7 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
                 expired=expired,
             )
         )
-        if primary_balance is None:
+        if primary_balance is None or rem_c > 0:
             primary_balance = f"{_format_usd_cents(rem_c)} / {_format_usd_cents(ind_limit)}"
 
     if pooled_limit is not None and pooled_limit > 0 and pooled_limit != overall_limit:
@@ -1199,11 +1199,60 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
                 primary_balance = f"{primary_balance} (+{_format_usd_cents(grant_rem)} grant)"
 
     if not limits:
-        return _cursor_unavailable()
+        has_valid_uncapped_period = (
+            usage_payload.get("enabled") is True
+            or isinstance(spend_usage, dict)
+            or isinstance(plan_usage, dict)
+        )
+        if not has_valid_uncapped_period:
+            return _cursor_unavailable()
+        used_total_c = (
+            overall_used
+            if overall_used is not None and overall_used > 0
+            else (
+                ind_used
+                if ind_used is not None and ind_used > 0
+                else (
+                    _cursor_int(spend_dict.get("totalSpend"))
+                    if (_cursor_int(spend_dict.get("totalSpend")) or 0) > 0
+                    else (
+                        _cursor_int(plan_usage.get("totalSpend"))
+                        if isinstance(plan_usage, dict)
+                        and (_cursor_int(plan_usage.get("totalSpend")) or 0) > 0
+                        else None
+                    )
+                )
+            )
+        )
+        no_limit_label = (
+            f"Monthly spend · {_format_usd_cents(used_total_c)} used"
+            if used_total_c is not None and used_total_c > 0
+            else "Monthly spend"
+        )
+        limits.append(
+            QuotaLimit(
+                scope="spend_limit",
+                label=no_limit_label,
+                state="no_limit",
+                used_percent=None,
+                remaining_percent=None,
+                resets_at=resets_at,
+            )
+        )
 
+    has_active_spend_headroom = any(
+        limit.scope in {"spend_limit", "on_demand"}
+        and limit.state != "over"
+        and (limit.remaining_percent is None or limit.remaining_percent > 0)
+        for limit in limits
+    )
     governing_limits = [
-        limit for limit in limits if limit.scope != "team_pool" or limit.state == "over"
+        limit
+        for limit in limits
+        if (limit.scope != "team_pool" or limit.state == "over")
+        and not (limit.scope == "included" and has_active_spend_headroom)
     ] or limits
+    enforcing = not all(limit.state == "no_limit" for limit in governing_limits)
     return ProviderQuota(
         provider="cursor",
         available=True,
@@ -1213,7 +1262,7 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
         limits=limits,
         plan=plan,
         credit_balance=primary_balance,
-        enforcing=True,
+        enforcing=enforcing,
     )
 
 
