@@ -1,6 +1,5 @@
 websocket w ˈ ɛ b s ˌ ɑ k ə t
 websockets w ˈ ɛ b s ˌ ɑ k ə t s
-sqlite ˌ ɛ s k j ˌ u ˌ ɛ l ˈ I t
 worktree w ˈ ɜ ɹ k t ɹ ˌ i
 worktrees w ˈ ɜ ɹ k t ɹ ˌ i z
 typecheck t ˈ I p ʧ ˌ ɛ k
@@ -10,7 +9,7 @@ uvicorn j ˈ u v ɪ k ˌ ɔ ɹ n
 pydantic p I d ˈ æ n t ɪ k
 localhost l ˈ O k ə l h ˌ O s t
 pytest p ˈ I t ˌ ɛ s t
-vitest v ˈ i t ˌ ɛ s t
+vitest v ˈ I t ˌ ɛ s t
 vite v ˈ i t
 vue v j ˈ u
 pinia p ˈ i n j ə
@@ -22,7 +21,8 @@ backend b ˈ æ k ˌ ɛ n d
 backends b ˈ æ k ˌ ɛ n d z
 config k ə n f ˈ ɪ ɡ
 configs k ə n f ˈ ɪ ɡ z
-onnx ˌ O ˌ ɛ n ˌ ɛ n ˈ ɛ k s
+onnx ˈ O ˈ ɛ n ˌ ɛ n ˈ ɛ k s
+shaacr ˈ ɛ s ˈ A ʧ ˈ A
 onnxruntime ˌ O ˌ ɛ n ˌ ɛ n ˈ ɛ k s ɹ ˈ ʌ n t ˌ I m
 json ʤ ˈ A s ᵊ n
 jsonl ʤ ˈ A s ᵊ n ˌ ɛ l
@@ -51,7 +51,10 @@ openai ˈ O p ə n ˌ A ˈ I
 endpoints ˈ ɛ n d p Y n t s
 callbacks k ˈ ɔ l b ˌ æ k s
 healthcheck h ˈ ɛ l θ ʧ ˌ ɛ k
-bargein b ˈ ɑ ɹ ʤ ˌ ɪ n
+barge b ˈ ɑ ɹ ʤ
+bargein b ˈ ɑ ɹ ʤ ˈ ɪ n
+int ˈ ɪ n t
+ints ˈ ɪ n t s
 qwen k w ˈ ɛ n
 vllm v ˌ i ˌ ɛ l ˌ ɛ l ˈ ɛ m
 cpu s ˌ i p ˌ i j ˈ u
@@ -72,7 +75,6 @@ llms ˌ ɛ l ˌ ɛ l ˈ ɛ m z
 asr ˌ A ˌ ɛ s ˈ ɑ ɹ
 tts t ˌ i t ˌ i ˈ ɛ s
 vad v ˌ i ˌ A d ˈ i
-sse ˌ ɛ s ˌ ɛ s ˈ i
 ws d ˌ ʌ b ᵊ l j u ˈ ɛ s
 http ˌ A ʧ t ˌ i t ˌ i p ˈ i
 https ˌ A ʧ t ˌ i t ˌ i p ˌ i ˈ ɛ s
@@ -95,8 +97,7 @@ grpc ʤ ˌ i ˌ ɑ ɹ p ˌ i s ˈ i
 tcp t ˌ i s ˌ i p ˈ i
 udp j ˌ u d ˌ i p ˈ i
 dns d ˌ i ˌ ɛ n ˈ ɛ s
-ipv4 ˌ I p ˌ i v ˌ i f ˈ ɔ ɹ
-ipv6 ˌ I p ˌ i v ˌ i s ˈ ɪ k s
+ipv ˌ I p ˌ i v ˈ i
 tls t ˌ i ˌ ɛ l ˈ ɛ s
 ssl ˌ ɛ s ˌ ɛ s ˈ ɛ l
 sft ˌ ɛ s ˌ ɛ f t ˈ i
@@ -173,3 +174,5 @@ uint j ˈ u ˌ ɪ n t
 utf j ˌ u t ˌ i ˈ ɛ f
 bf b ˌ i ˈ ɛ f
 fp ˌ ɛ f p ˈ i
+ms ˌ ɛ m ˈ ɛ s
+oauth ˈ O ˌ ɔ θ

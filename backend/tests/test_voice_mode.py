@@ -984,6 +984,21 @@ def test_splitter_uses_first_clause_budget_then_normal_budget():
     assert short.feed("嗯，" + "长" * 25) == []
     colon = SentenceSplitter()
     assert colon.feed("我先解释当前的情况：" + "长" * 20) == ["我先解释当前的情况："]
+    # When a sentence has an earlier primary comma followed by `、` enumeration items,
+    # SentenceSplitter prefers the primary comma instead of slicing inside the `、` list.
+    enum_sp = SentenceSplitter()
+    j798_text = (
+        "晚上好。刚才那份语音界面分析已经完成，核心是三个 P0：接 Stop turn、"
+        "监听失败要可见、打断后别错误回到 listening。你想继续听细节，还是决定下一步验证或修复？"
+    )
+    chunks = []
+    for i in range(0, len(j798_text), 4):
+        chunks.extend(enum_sp.feed(j798_text[i : i + 4]))
+    chunks.extend(enum_sp.finish())
+    assert any(
+        "核心是三个 P0：接 Stop turn、监听失败要可见、打断后别错误回到 listening" in c
+        for c in chunks
+    )
 
 
 def test_splitter_first_clause_preserves_split_control_directive():

@@ -738,11 +738,27 @@ def test_cpu_tts_text_normalization_expands_oov_acronyms_and_compounds(tmp_path)
     assert "r b a c" in normalized
     assert "end to end" in normalized
     assert "kubernetes" in normalized
-    assert "s h a 256" in normalized
+    assert "shaacr 256" in normalized
     assert "p 0" in normalized
     assert "fp 16" in normalized
     assert "int 8" in normalized
     assert "sfc" in normalized
+    assert "i p v 6" in normalize_cpu_tts_text("请求 IPv6 和 IPv4 回环端口")
+    assert "bargein" in normalize_cpu_tts_text("barge_in 触发时清空队列")
+    assert "s q l lite" in normalize_cpu_tts_text("检查 SQLite 锁状态")
+    assert "s s e" in normalize_cpu_tts_text("确认 SSE 与 JWT 响应头")
+    assert (
+        normalize_cpu_tts_text("通过率从 320/390 提升到 378/390")
+        == "通过率从 320 390 提升到 378 390"
+    )
+    assert normalize_cpu_tts_text("后端接口重构、重试与断线重连") == "后端接口崇构、崇试与断线崇连"
+    camel2 = normalize_cpu_tts_text("校验 XPath DBus IPython QWidget GZip UIKit 组件")
+    assert "x path" in camel2
+    assert "d bus" in camel2
+    assert "i python" in camel2
+    assert "q widget" in camel2
+    assert "g zip" in camel2
+    assert "ui kit" in camel2
 
     base_lex = tmp_path / "lexicon-us-en.txt"
     base_lex.write_text(
