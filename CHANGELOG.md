@@ -7,20 +7,25 @@
 
 ## Released
 
-### fix(voice): upgrade sherpa-onnx to 2.0.3 and fix mixed Chinese-English prosody and OOV inflections
+### fix(voice): upgrade sherpa-onnx to 2.0.3 and refine CPU mixed-language prosody
 
 - Upgrade `sherpa-onnx` / `sherpa-onnx-core` from `1.13.8` to `2.0.3` so Kokoro
   multi-language TTS tokenizes mixed Chinese-English clauses continuously through
   `lexicon-us-en.txt` + `lexicon-zh.txt` instead of fragmenting code-switched
   words into isolated `espeak-ng` utterances with reset pitch and extra pauses.
 - Replace space-separated compound splitting with a dedicated Misaki-IPA
-  engineering lexicon (`lexicon-tech-en.txt`) plus a cached runtime English
-  morphological inflection supplement (`-s`/`-es`/`-ies`, `-d`/`-ed`/`-ied`,
-  `-ing`), preventing `TokenizeFromLexiconStr` from silently dropping inflected
-  English words (`errors`, `tokens`, `created`, `routes`, `queries`, etc.) while
-  preserving compound stress on `TypeScript`, `Playwright`, `WebSocket`,
-  `FastAPI`, `SQLite`, `pytest`, `worktree`, `CPU`, `GPU`, and `ONNX`, and
-  softening `、` enumeration pauses.
+  engineering lexicon (`lexicon-tech-en.txt`) ordered ahead of `lexicon-us-en.txt`
+  plus a cached runtime English morphological inflection supplement (`-s`/`-es`/`-ies`,
+  `-d`/`-ed`/`-ied`, `-ing`), preventing `TokenizeFromLexiconStr` from dropping
+  inflected words or misreading technical acronyms while guarding 2-letter
+  uppercase prefixes (`XPath`, `UIKit`) against recursive CamelCase splitting.
+- Smooth multi-clause CPU streaming prosody: keep `、` enumerations intact in
+  `SentenceSplitter`, balance `>20`-unit unpunctuated spans at syntactic Chinese
+  conjunction boundaries before C++ Kokoro hard-splits them, normalize `IPv4`/`IPv6`
+  and `重` (`chóng`) technical polyphones, replace abrupt inter-clause boundary jumps
+  with cosine micro-fades, capped silences and natural breath pauses, add a 20 s
+  WebSocket `ping`/`pong` keepalive, and support SHA-256 atomic in-place upgrades of
+  `kokoro-fairy-v1_0` via `CLAUDE_HUB_FAIRY_CPU_MODEL_SRC` in `scripts/voice-models.sh`.
 
 ### feat(chat): optional direct and companion voice modes
 
