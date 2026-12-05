@@ -200,46 +200,35 @@
             aria-label="Conversation mode"
           >
             <button
-              v-if="capabilities?.is_dot"
               type="button"
-              class="voice-route-btn is-active"
-              aria-pressed="true"
-              disabled
+              class="voice-route-btn"
+              :class="{ 'is-active': voiceMode === 'direct' }"
+              :aria-pressed="voiceMode === 'direct'"
+              :disabled="!capabilities || Boolean(pendingText)"
+              @click="selectMode('direct')"
             >
-              Dot
+              {{ capabilities?.is_dot ? 'Dot' : 'This Chat' }}
             </button>
-            <template v-else>
-              <button
-                type="button"
-                class="voice-route-btn"
-                :class="{ 'is-active': voiceMode === 'direct' }"
-                :aria-pressed="voiceMode === 'direct'"
-                :disabled="!capabilities || Boolean(pendingText)"
-                @click="selectMode('direct')"
+            <button
+              v-if="!capabilities || capabilities.modes.includes('companion')"
+              type="button"
+              class="voice-route-btn is-companion"
+              :class="{ 'is-active': voiceMode === 'companion' }"
+              :aria-pressed="voiceMode === 'companion'"
+              :disabled="!capabilities || Boolean(pendingText)"
+              @click="selectMode('companion')"
+            >
+              <svg
+                viewBox="0 0 16 16"
+                width="11"
+                height="11"
+                fill="currentColor"
+                aria-hidden="true"
               >
-                This Chat
-              </button>
-              <button
-                v-if="!capabilities || capabilities.modes.includes('companion')"
-                type="button"
-                class="voice-route-btn is-companion"
-                :class="{ 'is-active': voiceMode === 'companion' }"
-                :aria-pressed="voiceMode === 'companion'"
-                :disabled="!capabilities || Boolean(pendingText)"
-                @click="selectMode('companion')"
-              >
-                <svg
-                  viewBox="0 0 16 16"
-                  width="11"
-                  height="11"
-                  fill="currentColor"
-                  aria-hidden="true"
-                >
-                  <path d="M8 1.6l1.55 4.25L13.8 7.4l-4.25 1.55L8 13.2 6.45 8.95 2.2 7.4l4.25-1.55L8 1.6z" />
-                </svg>
-                <span>Companion</span>
-              </button>
-            </template>
+                <path d="M8 1.6l1.55 4.25L13.8 7.4l-4.25 1.55L8 13.2 6.45 8.95 2.2 7.4l4.25-1.55L8 1.6z" />
+              </svg>
+              <span>Companion</span>
+            </button>
           </div>
 
           <div class="voice-acoustic">
@@ -729,7 +718,6 @@ const companionState = computed(() => view.value.companionLlm ?? capabilities.va
 const companionProviders = computed(() => companionState.value?.providers ?? [])
 const showCompanionBar = computed(() =>
   voiceMode.value === 'companion'
-  && !capabilities.value?.is_dot
   && Boolean(companionState.value && (companionProviders.value.length > 0 || companionState.value.resolved || companionState.value.default_selection)),
 )
 
@@ -824,7 +812,13 @@ const isCompanionDefault = computed(() =>
 
 const canSetCompanionDefault = computed(() => Boolean(effectiveCurrentSelection.value))
 
-const targetLabel = computed(() => capabilities.value?.is_dot ? 'Dot' : voiceMode.value === 'companion' ? 'Companion' : 'This Chat')
+const targetLabel = computed(() =>
+  voiceMode.value === 'companion'
+    ? 'Companion'
+    : capabilities.value?.is_dot
+      ? 'Dot'
+      : 'This Chat',
+)
 
 const inputPlaceholder = computed(() => {
   if (voiceMode.value === 'companion') {
@@ -1207,7 +1201,6 @@ watch([() => view.value.lines, transcriptExpanded], async () => {
 })
 watch(voiceMode, restart)
 watch(() => props.tabId, () => { stop(); closeVoice() })
-watch(() => capabilities.value?.is_dot, isDot => { if (isDot) voiceMode.value = 'direct' })
 onMounted(() => {
   document.addEventListener('pointerdown', onDocumentPointerDown)
   window.addEventListener('keydown', onWindowKeyDown)

@@ -7,6 +7,19 @@
 
 ## Released
 
+### feat(voice): enable Voice Companion mode on Dot Chat tabs
+
+- Remove the `is_dot` direct-only restriction across `backend/claude_hub/api/voice.py`
+  (`_validate_mode`, `GET /api/voice/status`, `PUT /api/voice/companion-llm`,
+  `POST /api/voice/tabs/{tab_id}/ticket`, and WebSocket `companion_llm` /
+  barge-in classifier handling) while ensuring `HubChatBridge.relay()` also
+  yields Dot's system turn and wakes the inbox pump when a relayed instruction
+  is durably queued or waiting on a Dot tab.
+- Update `ChatVoicePanel.vue` and `useVoiceSession.ts` so Dot tabs display the
+  **Dot / Companion** route switcher and **Companion provider / model** selector,
+  honor `mode === 'companion'` without forcing `'direct'`, and label the message
+  target `Dot` in direct mode and `Companion` in companion mode.
+
 ### feat(quota): Cursor balance and spend-limit quota collection and UI display
 
 - Query Cursor's read-only ConnectRPC `aiserver.v1.DashboardService`

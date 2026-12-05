@@ -401,9 +401,15 @@ async def test_dot_yields_only_after_durable_enqueue(monkeypatch):
     await bridge.direct("dot", "Arrange tests", "one")
     assert order == ["durable enqueue", "yield Dot system turn", "wake existing pump"]
     order.clear()
+    await bridge.relay("dot", "Relay tests to Dot", "relay-one")
+    assert order == ["durable enqueue", "yield Dot system turn", "wake existing pump"]
+    order.clear()
     inbox.fail = True
     with pytest.raises(RuntimeError, match="queue unavailable"):
         await bridge.direct("dot", "Arrange tests", "two")
+    assert order == []
+    with pytest.raises(RuntimeError, match="queue unavailable"):
+        await bridge.relay("dot", "Relay tests to Dot", "relay-two")
     assert order == []
 
 
