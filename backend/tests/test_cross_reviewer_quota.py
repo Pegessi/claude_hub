@@ -409,3 +409,33 @@ def test_cursor_reserve_prefers_personal_limit_unless_team_pool_is_over() -> Non
     }
     assert is_candidate_quota_exhausted(cursor_cand, quota_pool_over) is True
     assert is_candidate_below_reserve(cursor_cand, quota_pool_over, 10) is True
+
+    # Included allowance low (5%) or exhausted (0%) while on_demand has headroom (100% / 75%)
+    # must neither mark Cursor exhausted nor trigger below-reserve skip.
+    for inc_state, inc_rem in (("near", 5), ("over", 0)):
+        quota_with_on_demand = {
+            "cursor": ProviderQuota(
+                provider="cursor",
+                available=True,
+                state="within",
+                enforcing=True,
+                limits=[
+                    QuotaLimit(
+                        scope="included",
+                        label="Included usage · $1 / $20",
+                        state=inc_state,
+                        used_percent=100 - inc_rem,
+                        remaining_percent=inc_rem,
+                    ),
+                    QuotaLimit(
+                        scope="on_demand",
+                        label="On-demand limit · $75 / $100",
+                        state="within",
+                        used_percent=25,
+                        remaining_percent=75,
+                    ),
+                ],
+            )
+        }
+        assert is_candidate_quota_exhausted(cursor_cand, quota_with_on_demand) is False
+        assert is_candidate_below_reserve(cursor_cand, quota_with_on_demand, 15) is False

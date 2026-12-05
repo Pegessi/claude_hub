@@ -15,7 +15,13 @@ import re
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Literal, Mapping, Sequence
 
-from claude_hub.models import AgentType, ProviderQuota, SessionKind, StreamModelOption
+from claude_hub.models import (
+    AgentType,
+    ProviderQuota,
+    QuotaLimit,
+    SessionKind,
+    StreamModelOption,
+)
 from claude_hub.models.goal_run import CrossReviewModelPreference
 from claude_hub.models.schema_domains.runtime import REASONING_EFFORTS
 from claude_hub.services import maso_discovery
@@ -371,10 +377,33 @@ def is_candidate_quota_exhausted(
 
     quota = quota_by_provider.get(provider)
     if quota is not None and not quota.stale and quota.available and quota.enforcing is not False:
+        limits_to_check = (
+            _cursor_governing_limits(quota.limits)
+            if provider == "cursor" and quota.limits
+            else list(quota.limits or [])
+        )
+        if limits_to_check:
+            return any(limit.state == "over" for limit in limits_to_check)
         if quota.state == "over":
             return True
-        return any(limit.state == "over" for limit in (quota.limits or []))
     return False
+
+
+def _cursor_governing_limits(limits: Sequence[QuotaLimit]) -> list[QuotaLimit]:
+    """Return the Cursor limits that govern exhaustion and reserve headroom."""
+    has_spend_headroom = any(
+        lim.scope in {"spend_limit", "on_demand"}
+        and lim.state != "over"
+        and (lim.remaining_percent is None or lim.remaining_percent > 0)
+        for lim in limits
+    )
+    filtered = [
+        lim
+        for lim in limits
+        if (lim.scope != "team_pool" or lim.state == "over")
+        and not (lim.scope == "included" and has_spend_headroom)
+    ]
+    return filtered or list(limits)
 
 
 def is_candidate_ineligible(
@@ -414,15 +443,13 @@ def is_candidate_below_reserve(
     ):
         return False
     model = candidate.model or (candidate.env or {}).get("MASO_MODEL", "")
-    for limit in quota.limits:
+    limits_to_check = (
+        _cursor_governing_limits(quota.limits)
+        if provider == "cursor" and quota.limits
+        else list(quota.limits)
+    )
+    for limit in limits_to_check:
         if limit.state in {"no_limit", "unknown", "no_data"}:
-            continue
-        if (
-            provider == "cursor"
-            and limit.scope == "team_pool"
-            and limit.state != "over"
-            and any(other.scope != "team_pool" for other in quota.limits)
-        ):
             continue
         if provider == "maso" and not _maso_limit_matches_model(limit.label, limit.scope, model):
             continue

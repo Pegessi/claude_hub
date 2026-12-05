@@ -105,14 +105,25 @@ def environment_proxy_for_url(
 ) -> Optional[str]:
     """Resolve the proxy for ``url``, or ``None`` when it must be reached directly.
 
-    ``proxies`` is keyed like :func:`urllib.request.getproxies` (``http``,
-    ``https``, ``all``, ``no``), the same mapping HTTPX reads from the
-    environment, so an explicit mapping keeps tests away from process state.
+    ``proxies`` may be keyed like :func:`urllib.request.getproxies` (``http``,
+    ``https``, ``all``, ``no``) or like an environment mapping (``http_proxy``,
+    ``https_proxy``, ``all_proxy``, ``no_proxy``), so an explicit mapping keeps
+    callers and tests away from process state.
     """
     parsed = urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValueError("proxy selection requires an absolute HTTP or HTTPS URL")
-    available = getproxies() if proxies is None else dict(proxies)
+    if proxies is None:
+        available = getproxies()
+    else:
+        available = dict(proxies)
+        for prefix in ("http", "https", "all", "no"):
+            if prefix not in available:
+                for env_key in (f"{prefix}_proxy", f"{prefix.upper()}_PROXY"):
+                    val = available.get(env_key)
+                    if isinstance(val, str):
+                        available[prefix] = val
+                        break
     if bypasses_proxy(parsed, available.get("no")):
         return None
     candidate = available.get(parsed.scheme) or available.get("all")
@@ -125,13 +136,14 @@ def create_async_client(
     *,
     timeout: float | httpx.Timeout,
     follow_redirects: bool = False,
+    proxies: Optional[Mapping[str, str]] = None,
 ) -> httpx.AsyncClient:
     """Create an async client for ``api_base_url`` without HTTPX reading ``NO_PROXY``.
 
     Raises :class:`ValueError` when ``api_base_url`` is not an absolute HTTP or
     HTTPS URL, because the proxy decision has no host to match otherwise.
     """
-    proxy = environment_proxy_for_url(api_base_url)
+    proxy = environment_proxy_for_url(api_base_url, proxies=proxies)
     options: dict[str, Any] = {
         "base_url": api_base_url,
         "timeout": timeout,

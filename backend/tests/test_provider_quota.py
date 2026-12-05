@@ -1230,31 +1230,129 @@ async def test_cursor_pro_included_allowance_and_on_demand_transition(
     assert pro_quota.limits[0].used_percent == 25
     assert pro_quota.limits[0].remaining_percent == 75
 
-    # When included allowance reaches $0 but a $100 on-demand spend limit has $75 remaining,
-    # Cursor is not falsely marked over/exhausted.
+    # When included allowance is at $1 / $20 (5% left, near) and $100 on-demand has $100 left,
+    # the active on-demand headroom governs state and credit_balance without a sawtooth jump.
     state["usage"] = {
         "billingCycleStart": "1796083200000",
         "billingCycleEnd": "4102444800000",
         "planUsage": {
             "limit": 2000,
-            "includedSpend": 2000,
-            "remaining": 0,
-            "totalPercentUsed": 100.0,
+            "includedSpend": 1900,
+            "remaining": 100,
+            "totalPercentUsed": 95.0,
         },
         "spendLimitUsage": {
             "individualLimit": 10000,
-            "individualUsed": 2500,
-            "individualRemaining": 7500,
+            "individualUsed": 0,
+            "individualRemaining": 10000,
         },
     }
-    on_demand_quota = await pq.read_cursor_quota()
-    assert on_demand_quota.available is True
-    assert on_demand_quota.state == "within"
-    assert on_demand_quota.credit_balance == "$75 / $100"
-    assert len(on_demand_quota.limits) == 1
-    assert on_demand_quota.limits[0].scope == "spend_limit"
-    assert on_demand_quota.limits[0].label == "Spend limit · $75 / $100"
-    assert on_demand_quota.limits[0].remaining_percent == 75
+    coexisting_quota = await pq.read_cursor_quota()
+    assert coexisting_quota.available is True
+    assert coexisting_quota.state == "within"
+    assert coexisting_quota.credit_balance == "$100 / $100"
+    assert [lim.scope for lim in coexisting_quota.limits] == ["included", "on_demand"]
+    assert coexisting_quota.limits[0].remaining_percent == 5
+    assert coexisting_quota.limits[1].remaining_percent == 100
+
+    # When included allowance reaches $0 (or percentage-only totalPercentUsed=100) but a $100
+    # on-demand spend limit has $75 remaining, Cursor is not falsely marked over/exhausted.
+    for plan_usage_exhausted in (
+        {"limit": 2000, "includedSpend": 2000, "remaining": 0, "totalPercentUsed": 100.0},
+        {"totalPercentUsed": 100.0},
+    ):
+        state["usage"] = {
+            "billingCycleStart": "1796083200000",
+            "billingCycleEnd": "4102444800000",
+            "planUsage": plan_usage_exhausted,
+            "spendLimitUsage": {
+                "individualLimit": 10000,
+                "individualUsed": 2500,
+                "individualRemaining": 7500,
+            },
+        }
+        on_demand_quota = await pq.read_cursor_quota()
+        assert on_demand_quota.available is True
+        assert on_demand_quota.state == "within"
+        assert on_demand_quota.credit_balance == "$75 / $100"
+
+    # Uncapped Team/Enterprise account (totalPercentUsed=0, no positive caps) reports no_limit
+    # rather than a fake 100% left or unavailable.
+    state["plan"] = {"planInfo": {"planName": "Enterprise"}}
+    state["usage"] = {
+        "billingCycleStart": "1796083200000",
+        "billingCycleEnd": "4102444800000",
+        "planUsage": {"totalPercentUsed": 0.0, "autoPercentUsed": 0.0, "apiPercentUsed": 0.0},
+        "spendLimitUsage": {"totalSpend": 12500, "limitType": "team"},
+        "enabled": True,
+    }
+    uncapped_quota = await pq.read_cursor_quota()
+    assert uncapped_quota.available is True
+    assert uncapped_quota.state == "no_limit"
+    assert uncapped_quota.enforcing is False
+    assert len(uncapped_quota.limits) == 1
+    assert uncapped_quota.limits[0].state == "no_limit"
+    assert uncapped_quota.limits[0].label == "Monthly spend · $125 used"
+    assert uncapped_quota.limits[0].used_percent is None
+    assert uncapped_quota.limits[0].remaining_percent is None
+
+
+@pytest.mark.asyncio
+async def test_cursor_dashboard_honors_deployment_proxy_and_darwin_auth_order(
+    tmp_path, monkeypatch
+) -> None:
+    from pydantic import SecretStr
+
+    from claude_hub.config import settings
+
+    monkeypatch.delenv("CURSOR_HOME", raising=False)
+    monkeypatch.delenv("CURSOR_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    darwin_paths = pq._cursor_auth_paths()
+    assert darwin_paths[0] == tmp_path / ".cursor" / "auth.json"
+    assert darwin_paths[1] == tmp_path / ".config" / "cursor" / "auth.json"
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    linux_paths = pq._cursor_auth_paths()
+    assert linux_paths[0] == tmp_path / ".config" / "cursor" / "auth.json"
+    assert linux_paths[1] == tmp_path / ".cursor" / "auth.json"
+
+    captured_proxies: list[dict[str, str] | None] = []
+
+    class DummyClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, path, json=None, headers=None):
+            return httpx.Response(
+                200,
+                json=CURSOR_USAGE_ENTERPRISE,
+                request=httpx.Request("POST", f"https://api2.cursor.sh{path}"),
+            )
+
+    def fake_create_async_client(api_base_url, *, timeout, follow_redirects=False, proxies=None):
+        captured_proxies.append(dict(proxies) if proxies is not None else None)
+        return DummyClient()
+
+    monkeypatch.setattr(
+        settings, "cursor_proxy_url", SecretStr("http://user:secretpass@proxy.internal.local:8080")
+    )
+    monkeypatch.setattr(settings, "cursor_no_proxy", SecretStr("localhost,127.0.0.1"))
+    monkeypatch.setattr(pq, "create_async_client", fake_create_async_client)
+
+    usage, _plan, _grants = await pq._fetch_cursor_dashboard("https://api2.cursor.sh", "tok", 42)
+    assert usage == CURSOR_USAGE_ENTERPRISE
+    assert captured_proxies and captured_proxies[0] is not None
+    assert captured_proxies[0]["https_proxy"] == "http://user:secretpass@proxy.internal.local:8080"
+    assert "secretpass" not in pq.redact_provider_proxy_diagnostic(
+        "http://user:secretpass@proxy.internal.local:8080 failed"
+    )
 
 
 @pytest.mark.asyncio

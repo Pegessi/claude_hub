@@ -127,6 +127,47 @@ def test_quota_json(monkeypatch):
     assert captured[0].extensions["timeout"]["read"] == 35.0
 
 
+def test_quota_provider_filter_passes_query_param(monkeypatch):
+    cursor_payload = {
+        "providers": [
+            {
+                "provider": "cursor",
+                "available": True,
+                "state": "within",
+                "message": "",
+                "as_of": "2026-12-05T06:00:00Z",
+                "stale": False,
+                "limits": [
+                    {
+                        "scope": "spend_limit",
+                        "label": "Spend limit · $2,055.20 / $5,000",
+                        "state": "within",
+                        "used_percent": 59,
+                        "remaining_percent": 41,
+                        "resets_at": "2027-01-01T00:00:00Z",
+                    }
+                ],
+                "plan": "Enterprise",
+                "credit_balance": "$2,055.20 / $5,000",
+                "enforcing": True,
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=cursor_payload)
+
+    captured = patch_get_client(monkeypatch, handler)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["quota", "--provider", "Cursor"])
+    assert result.exit_code == 0, result.output
+    assert captured[0].url.path == "/api/quota"
+    assert captured[0].url.params["provider"] == "cursor"
+    assert "cursor: within" in result.output
+    assert "plan=Enterprise" in result.output
+    assert "credit_balance=$2,055.20 / $5,000" in result.output
+
+
 def test_quota_table_shows_limits_and_unavailable_reason(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=QUOTA_SAMPLE)

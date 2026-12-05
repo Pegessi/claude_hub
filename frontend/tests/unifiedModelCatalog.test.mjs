@@ -423,6 +423,45 @@ test('computes live quota badges and <15% reserve auto-skip flags accurately', (
   assert.ok(cursorEnterpriseBadge.tooltip.includes('Spend limit · $2,055.20 / $5,000'))
   assert.equal(cursorEnterpriseBadge.willAutoSkip, false)
 
+  // Cursor included (<10% left) + active on_demand (100% left) uses on_demand without sawtooth auto-skip
+  const cursorIncludedPlusOnDemand = catalog.normalizeProviderCatalogEntry({
+    provider: 'cursor',
+    label: 'Cursor',
+    models: ['gpt-5.4-high'],
+    quota_state: 'near',
+    quota_summary: {
+      state: 'near',
+      available: true,
+      stale: false,
+      enforcing: true,
+      plan: 'Pro',
+      credit_balance: '$100 / $100',
+      limits: [
+        {
+          scope: 'included',
+          label: 'Included usage · $1 / $20',
+          state: 'near',
+          used_percent: 95,
+          remaining_percent: 5,
+          resets_at: '2027-01-01T00:00:00Z',
+        },
+        {
+          scope: 'on_demand',
+          label: 'On-demand limit · $100 / $100',
+          state: 'within',
+          used_percent: 0,
+          remaining_percent: 100,
+          resets_at: '2027-01-01T00:00:00Z',
+        },
+      ],
+    },
+  })
+  const cursorCoexistingBadge = catalog.computeProviderQuotaBadge(cursorIncludedPlusOnDemand, 15)
+  assert.equal(cursorCoexistingBadge.state, 'within')
+  assert.equal(cursorCoexistingBadge.remainingPercent, 100)
+  assert.equal(cursorCoexistingBadge.label, '100% left')
+  assert.equal(cursorCoexistingBadge.willAutoSkip, false)
+
   const claudeOver = catalog.computeProviderQuotaBadge(byId.get('claude'), 15)
   assert.equal(claudeOver.state, 'over')
   assert.equal(claudeOver.label, 'Exhausted')
