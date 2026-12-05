@@ -266,7 +266,13 @@ per-request fallback:
 | **B. CPU Hub + remote GPU voice pool (recommended for CPU VMs)** | CPU-only Hub host with HTTP reachability to a GPU voice host | Run Tier A for local VAD + fallback, then set `CLAUDE_HUB_VOICE_BACKEND=auto`, `CLAUDE_HUB_VOICE_SERVICE_URL=http://<gpu-host>:18490`, `CLAUDE_HUB_VOICE_TTS_SERVICE_URL=http://<gpu-host>:18491`, `CLAUDE_HUB_VOICE_CLONE_SERVICE_URL=http://<gpu-host>:18493` | Full GPU `Qwen3-ASR-1.7B`, streaming `Qwen3-TTS`, and cloned / SFT voices (`Fairy`, etc.); seamless fallback to local CPU Kokoro if the GPU host restarts. |
 | **C. All-in-one GPU host** | Host with NVIDIA GPU(s) | Run Tier A + `scripts/voice-service.sh setup && scripts/voice-service.sh start` | Same as Tier B over `127.0.0.1:18490/18491/18493`. |
 
-Models in `~/.cache/claude-hub/voice-models` use about `1.5 GB`. Missing speech
+Models in `~/.cache/claude-hub/voice-models` use about `1.5 GB` (`~1.85 GB`
+when the optional distilled `kokoro-fairy-v1_0` CPU voice overlay is installed).
+Because binary model weights (`~338 MB` for `model.onnx` + `voices.bin`) live
+outside Git, install or atomically upgrade `kokoro-fairy-v1_0` from a local/shared
+directory, `.tar.gz` archive, or release asset URL with
+`CLAUDE_HUB_FAIRY_CPU_MODEL_SRC=<dir|archive|https-url> ./scripts/voice-models.sh`.
+Missing speech
 packages/models disable audio controls while text interaction remains available.
 `GET /api/voice/status?tab_id=…` reports availability, supported modes, active
 backends, selectable voices and the optional companion model without exposing

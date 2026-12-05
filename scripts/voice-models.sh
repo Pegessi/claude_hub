@@ -38,17 +38,85 @@ for archive in \
 done
 
 # Optional distilled Fairy CPU model overlay (kokoro-fairy-v1_0, speaker id 54).
-# When CLAUDE_HUB_FAIRY_CPU_MODEL_SRC points to a directory or archive containing
-# model.onnx + voices.bin, install it and link shared Kokoro lexicon/espeak assets.
-fairy_src="${CLAUDE_HUB_FAIRY_CPU_MODEL_SRC:-}"
-if [ -n "$fairy_src" ] && [ ! -f kokoro-fairy-v1_0/model.onnx ]; then
-  echo "Installing distilled Fairy CPU model from $fairy_src…"
-  mkdir -p kokoro-fairy-v1_0
-  if [ -d "$fairy_src" ]; then
-    cp -f "$fairy_src/model.onnx" "$fairy_src/voices.bin" kokoro-fairy-v1_0/
+# Model weights (~338 MB) live outside Git. Pass CLAUDE_HUB_FAIRY_CPU_MODEL_SRC
+# as a directory, local .tar.gz/.tar.bz2 archive, or https:// release archive URL
+# to install or atomically upgrade kokoro-fairy-v1_0/{model.onnx,voices.bin}.
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
   else
-    tar xzf "$fairy_src" -C kokoro-fairy-v1_0
+    shasum -a 256 "$1" | awk '{print $1}'
   fi
+}
+
+fairy_src="${CLAUDE_HUB_FAIRY_CPU_MODEL_SRC:-}"
+if [ -n "$fairy_src" ]; then
+  stage_dir="$(mktemp -d "$dest/.fairy-stage.XXXXXX")"
+  cleanup_stage() { rm -rf "$stage_dir"; }
+  trap cleanup_stage EXIT
+
+  src_dir=""
+  case "$fairy_src" in
+    http://*|https://*)
+      echo "Downloading distilled Fairy CPU model from $fairy_src…"
+      archive_file="$stage_dir/fairy_model_archive"
+      fetch "$fairy_src" "$archive_file"
+      mkdir -p "$stage_dir/extracted"
+      case "$fairy_src" in
+        *.tar.bz2|*.tbz2) tar xjf "$archive_file" -C "$stage_dir/extracted" ;;
+        *) tar xzf "$archive_file" -C "$stage_dir/extracted" ;;
+      esac
+      src_dir="$stage_dir/extracted"
+      ;;
+    *)
+      if [ -d "$fairy_src" ]; then
+        src_dir="$fairy_src"
+      elif [ -f "$fairy_src" ]; then
+        mkdir -p "$stage_dir/extracted"
+        case "$fairy_src" in
+          *.tar.bz2|*.tbz2) tar xjf "$fairy_src" -C "$stage_dir/extracted" ;;
+          *) tar xzf "$fairy_src" -C "$stage_dir/extracted" ;;
+        esac
+        src_dir="$stage_dir/extracted"
+      else
+        echo "CLAUDE_HUB_FAIRY_CPU_MODEL_SRC not found: $fairy_src" >&2
+        exit 1
+      fi
+      ;;
+  esac
+
+  if [ -f "$src_dir/kokoro-fairy-v1_0/model.onnx" ] && [ ! -f "$src_dir/model.onnx" ]; then
+    src_dir="$src_dir/kokoro-fairy-v1_0"
+  fi
+  for req in model.onnx voices.bin; do
+    if [ ! -f "$src_dir/$req" ]; then
+      echo "Missing $req in $fairy_src" >&2
+      exit 1
+    fi
+  done
+
+  mkdir -p kokoro-fairy-v1_0
+  need_install=1
+  if [ -f kokoro-fairy-v1_0/model.onnx ] && [ -f kokoro-fairy-v1_0/voices.bin ]; then
+    if [ "$(file_sha256 "$src_dir/model.onnx")" = "$(file_sha256 kokoro-fairy-v1_0/model.onnx)" ] && \
+       [ "$(file_sha256 "$src_dir/voices.bin")" = "$(file_sha256 kokoro-fairy-v1_0/voices.bin)" ]; then
+      need_install=0
+    fi
+  fi
+
+  if [ "$need_install" -eq 1 ]; then
+    echo "Installing/updating distilled Fairy CPU model in $dest/kokoro-fairy-v1_0…"
+    for asset in model.onnx voices.bin metadata.json; do
+      if [ -f "$src_dir/$asset" ]; then
+        cp -f "$src_dir/$asset" "kokoro-fairy-v1_0/$asset.tmp.$$"
+        mv -f "kokoro-fairy-v1_0/$asset.tmp.$$" "kokoro-fairy-v1_0/$asset"
+      fi
+    done
+  else
+    echo "kokoro-fairy-v1_0 already up to date"
+  fi
+  rm -rf "$stage_dir"
+  trap - EXIT
 fi
 if [ -d kokoro-fairy-v1_0 ] && [ -d kokoro-multi-lang-v1_0 ]; then
   for shared in tokens.txt espeak-ng-data dict lexicon-us-en.txt lexicon-zh.txt date-zh.fst number-zh.fst phone-zh.fst; do
