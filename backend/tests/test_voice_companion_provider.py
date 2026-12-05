@@ -711,3 +711,224 @@ async def test_stream_reply_fast_retries_pre_token_read_timeout_on_fresh_connect
     assert "".join(chunks) == "晚上好！"
     assert len(calls) == 2
     assert calls[1].get("connection") == "close"
+
+
+IPV6_NO_PROXY = "localhost,127.0.0.1,::1,fe80::/10,fd00::/8"
+TEST_PROXY_URL = "http://127.0.0.1:9"
+
+
+def _apply_ipv6_no_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("http_proxy", TEST_PROXY_URL)
+    monkeypatch.setenv("https_proxy", TEST_PROXY_URL)
+    monkeypatch.setenv("no_proxy", IPV6_NO_PROXY)
+
+
+def test_websocket_direct_and_companion_open_and_switch_endpoints_under_ipv6_no_proxy(
+    companion_provider_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.services import proxy_rules
+    from tests.test_proxy_rules import resolved_proxy
+
+    _apply_ipv6_no_proxy_env(monkeypatch)
+    with pytest.raises(httpx.InvalidURL, match="Invalid port: ':'"):
+        httpx.AsyncClient()
+
+    client, _ = companion_provider_app
+    created_clients: list[tuple[str, httpx.AsyncClient]] = []
+    real_factory = proxy_rules.create_async_client
+
+    def recording_factory(api_base_url: str, **kwargs):
+        built = real_factory(api_base_url, **kwargs)
+        created_clients.append((api_base_url, built))
+        return built
+
+    monkeypatch.setattr(voice_api, "create_async_client", recording_factory)
+
+    observed_calls: list[tuple[str, str | None, bool]] = []
+
+    async def inspect_stream_reply(
+        endpoint: LLMEndpoint, system: str, messages: list[dict], **kwargs
+    ):
+        http_client = kwargs.get("client")
+        assert isinstance(http_client, httpx.AsyncClient)
+        observed_calls.append(
+            (
+                endpoint.base_url,
+                resolved_proxy(http_client, endpoint.base_url),
+                bool(http_client.trust_env),
+            )
+        )
+        yield f"来自 {endpoint.base_url} 的回复。"
+
+    monkeypatch.setattr(voice_api, "stream_reply", inspect_stream_reply)
+
+    # (a.1) Direct mode WebSocket opens and emits ready under IPv6 NO_PROXY.
+    with client.websocket_connect(f"/api/voice/tabs/tab/ws?ticket={_ticket(client)}") as ws:
+        ready_direct = ws.receive_json()
+        assert ready_direct["type"] == "ready"
+        assert ready_direct["mode"] == "direct"
+
+    # (a.2) Companion mode WebSocket opens, emits ready, and switches active_endpoint[0]
+    # mid-session between external HTTPS (proxied + SSL_CERT_FILE trust_env) and local
+    # loopback IPv4/IPv6 URLs (direct, proxy bypassed).
+    with client.websocket_connect(
+        f"/api/voice/tabs/tab/ws?ticket={_ticket(client, mode='companion')}"
+    ) as ws:
+        ready_comp = ws.receive_json()
+        assert ready_comp["type"] == "ready"
+        assert ready_comp["mode"] == "companion"
+        assert ws.receive_json() == {"type": "history", "lines": []}
+
+        # Initial endpoint is https://relay.example.invalid (external HTTPS -> proxied).
+        ws.send_json({"type": "text", "text": "第一轮外网", "call_id": "turn-ext-1"})
+        _receive_until(ws, lambda item: isinstance(item, dict) and item.get("type") == "reply")
+        _receive_until(
+            ws,
+            lambda item: isinstance(item, dict)
+            and item.get("type") == "state"
+            and item.get("state") == "listening",
+        )
+
+        # Switch active_endpoint[0] mid-session to local MASO IPv4 loopback (direct).
+        voice_api._companion_endpoints["tab"][0] = LLMEndpoint(
+            "openai",
+            "http://127.0.0.1:11004/v1",
+            "local-key",
+            "maso-local",
+            "local-maso-v4",
+            bearer=True,
+        )
+        ws.send_json({"type": "text", "text": "第二轮本地v4", "call_id": "turn-v4"})
+        _receive_until(ws, lambda item: isinstance(item, dict) and item.get("type") == "reply")
+        _receive_until(
+            ws,
+            lambda item: isinstance(item, dict)
+            and item.get("type") == "state"
+            and item.get("state") == "listening",
+        )
+
+        # Switch active_endpoint[0] mid-session to local IPv6 loopback (direct).
+        voice_api._companion_endpoints["tab"][0] = LLMEndpoint(
+            "openai",
+            "http://[::1]:11004/v1",
+            "local-key",
+            "maso-local-v6",
+            "local-maso-v6",
+            bearer=True,
+        )
+        ws.send_json({"type": "text", "text": "第三轮本地v6", "call_id": "turn-v6"})
+        _receive_until(ws, lambda item: isinstance(item, dict) and item.get("type") == "reply")
+        _receive_until(
+            ws,
+            lambda item: isinstance(item, dict)
+            and item.get("type") == "state"
+            and item.get("state") == "listening",
+        )
+
+        # Switch back to external HTTPS endpoint via WebSocket companion_llm frame (proxied).
+        ws.send_json(
+            {
+                "type": "companion_llm",
+                "source": "preset",
+                "preset": "custom-day1",
+                "model": SUPER_RELAY_FAST_MODEL,
+            }
+        )
+        _receive_until(
+            ws, lambda item: isinstance(item, dict) and item.get("type") == "companion_llm"
+        )
+        ws.send_json({"type": "text", "text": "第四轮切回外网", "call_id": "turn-ext-2"})
+        _receive_until(ws, lambda item: isinstance(item, dict) and item.get("type") == "reply")
+        _receive_until(
+            ws,
+            lambda item: isinstance(item, dict)
+            and item.get("type") == "state"
+            and item.get("state") == "listening",
+        )
+
+    assert observed_calls == [
+        ("https://relay.example.invalid", TEST_PROXY_URL, True),
+        ("http://127.0.0.1:11004/v1", None, True),
+        ("http://[::1]:11004/v1", None, True),
+        ("https://relay.example.invalid", TEST_PROXY_URL, True),
+    ]
+    assert [url for url, _ in created_clients] == [
+        "https://relay.example.invalid",
+        "http://127.0.0.1:11004/v1",
+        "http://[::1]:11004/v1",
+    ]
+    assert all(c.is_closed for _, c in created_clients)
+
+
+async def test_stream_reply_without_client_routes_through_proxy_rules_under_ipv6_no_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from claude_hub.services import proxy_rules
+    from claude_hub.services.voice import llm as voice_llm
+    from tests.test_proxy_rules import resolved_proxy
+
+    _apply_ipv6_no_proxy_env(monkeypatch)
+    with pytest.raises(httpx.InvalidURL, match="Invalid port: ':'"):
+        httpx.AsyncClient()
+
+    real_factory = proxy_rules.create_async_client
+    recorded_proxies: list[tuple[str, str | None, bool]] = []
+
+    def wrapped_factory(api_base_url: str, **kwargs) -> httpx.AsyncClient:
+        built = real_factory(api_base_url, **kwargs)
+        recorded_proxies.append(
+            (api_base_url, resolved_proxy(built, api_base_url), bool(built.trust_env))
+        )
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                text=_openai_ok_sse("通过代理规则"),
+            )
+
+        built._mounts.clear()
+        built._transport = httpx.MockTransport(handler)
+        return built
+
+    monkeypatch.setattr(voice_llm, "create_async_client", wrapped_factory)
+
+    local_ep = LLMEndpoint("openai", "http://127.0.0.1:11004/v1", "k", "maso-model", "local")
+    external_ep = LLMEndpoint("openai", "https://api.openai.com/v1", "k", "gpt-4o-mini", "external")
+    local_chunks = [
+        c
+        async for c in stream_reply(
+            local_ep,
+            "sys",
+            [{"role": "user", "content": "hi"}],
+            max_tokens=32,
+            timeout=10.0,
+        )
+    ]
+    external_chunks = [
+        c
+        async for c in stream_reply(
+            external_ep,
+            "sys",
+            [{"role": "user", "content": "hi"}],
+            max_tokens=32,
+            timeout=10.0,
+        )
+    ]
+    assert "".join(local_chunks) == "通过代理规则"
+    assert "".join(external_chunks) == "通过代理规则"
+    assert recorded_proxies == [
+        ("http://127.0.0.1:11004/v1", None, True),
+        ("https://api.openai.com/v1", TEST_PROXY_URL, True),
+    ]

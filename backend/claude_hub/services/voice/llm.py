@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 import httpx
 
+from ..proxy_rules import create_async_client
 from .config import VoiceSettings
 from .preferences import CompanionLLMSelection, VoicePreferencesStore, normalize_model_name
 
@@ -536,7 +537,9 @@ async def stream_reply(
             body["cache_control"] = {"type": "ephemeral"}
 
     owned = client is None
-    http = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=10.0))
+    http = client or create_async_client(
+        endpoint.base_url, timeout=httpx.Timeout(timeout, connect=10.0)
+    )
     fast_non_thinking = disable_thinking and timeout >= 5.0
     read_schedule = (2.0, 3.0, 5.0, 8.0) if fast_non_thinking else (timeout, timeout)
     max_attempts = len(read_schedule)

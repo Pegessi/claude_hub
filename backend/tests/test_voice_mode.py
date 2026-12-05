@@ -594,7 +594,9 @@ def voice_app(monkeypatch, tmp_path):
     monkeypatch.setattr(voice_api, "_tickets", {})
     monkeypatch.setattr(voice_api, "_connections", {})
     monkeypatch.setattr(
-        voice_api, "resolve_endpoint", lambda *a: LLMEndpoint("anthropic", "u", "k", "fast", "t")
+        voice_api,
+        "resolve_endpoint",
+        lambda *a: LLMEndpoint("anthropic", "https://llm.example", "k", "fast", "t"),
     )
     monkeypatch.setattr(voice_api, "HubChatBridge", lambda user: bridge)
     monkeypatch.setattr(
