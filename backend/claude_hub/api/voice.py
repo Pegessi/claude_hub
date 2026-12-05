@@ -28,6 +28,7 @@ from ..models.schemas import User
 from ..services.agent_stream.store import AgentStreamStore, read_stream_summary_sync
 from ..services.chat_message_inbox import InboxError
 from ..services.local_storage import storage_location
+from ..services.proxy_rules import create_async_client
 from ..services.runtime_isolation import resolve_runtime_home
 from ..services.ttyd_manager import ttyd_manager
 from ..services.voice import (
@@ -590,9 +591,17 @@ async def voice_websocket(
         endpoint: Optional[LLMEndpoint] = None
         active_endpoint: list[Optional[LLMEndpoint]] = [None]
         companion: Optional[VoiceCompanion] = None
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(settings.llm_timeout_seconds, connect=10.0)
-        ) as client:
+        llm_timeout = httpx.Timeout(settings.llm_timeout_seconds, connect=10.0)
+        clients: dict[str, httpx.AsyncClient] = {}
+
+        def client_for(target: LLMEndpoint) -> httpx.AsyncClient:
+            existing = clients.get(target.base_url)
+            if existing is None:
+                existing = create_async_client(target.base_url, timeout=llm_timeout)
+                clients[target.base_url] = existing
+            return existing
+
+        try:
             if entry.mode == "companion":
                 runtime_home = resolve_runtime_home()
                 endpoint = resolve_endpoint(settings, runtime_home, tab_id)
@@ -608,7 +617,7 @@ async def voice_websocket(
                         messages,
                         max_tokens=settings.llm_max_tokens,
                         timeout=settings.llm_timeout_seconds,
-                        client=client,
+                        client=client_for(current_endpoint),
                         prompt_cache=settings.llm_prompt_cache,
                     )
 
@@ -621,7 +630,7 @@ async def voice_websocket(
                         messages,
                         max_tokens=max(2048, settings.llm_max_tokens),
                         timeout=settings.llm_timeout_seconds,
-                        client=client,
+                        client=client_for(current_endpoint),
                         prompt_cache=settings.llm_prompt_cache,
                     )
 
@@ -642,7 +651,7 @@ async def voice_websocket(
             resolved_classifier: Optional[BargeInClassifier] = (
                 make_llm_barge_in_classifier(
                     endpoint,
-                    client=client,
+                    client=client_for(endpoint),
                     timeout=settings.barge_in_classifier_timeout_seconds,
                 )
                 if endpoint is not None
@@ -660,7 +669,7 @@ async def voice_websocket(
                     classifier_probed = True
                     resolved_classifier = make_llm_barge_in_classifier(
                         current_endpoint,
-                        client=client,
+                        client=client_for(current_endpoint),
                         timeout=settings.barge_in_classifier_timeout_seconds,
                     )
                 if not classifier_probed:
@@ -673,7 +682,7 @@ async def voice_websocket(
                             classifier_endpoint = direct_endpoint
                             resolved_classifier = make_llm_barge_in_classifier(
                                 direct_endpoint,
-                                client=client,
+                                client=client_for(direct_endpoint),
                                 timeout=settings.barge_in_classifier_timeout_seconds,
                             )
                 if resolved_classifier is None:
@@ -852,6 +861,10 @@ async def voice_websocket(
                         return_exceptions=True,
                     )
                     await session.aclose()
+        finally:
+            with anyio.CancelScope(shield=True):
+                for http_client in clients.values():
+                    await http_client.aclose()
     except WebSocketDisconnect:
         pass
     except (VoiceLLMError, HTTPException) as exc:

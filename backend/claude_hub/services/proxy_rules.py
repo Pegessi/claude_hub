@@ -123,7 +123,7 @@ def environment_proxy_for_url(
 def create_async_client(
     api_base_url: str,
     *,
-    timeout: float,
+    timeout: float | httpx.Timeout,
     follow_redirects: bool = False,
 ) -> httpx.AsyncClient:
     """Create an async client for ``api_base_url`` without HTTPX reading ``NO_PROXY``.

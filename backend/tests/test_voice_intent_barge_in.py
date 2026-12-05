@@ -859,3 +859,63 @@ async def test_long_multi_clause_speech_coalesces_queued_utterances_without_busy
     finally:
         release.set()
         await _stop(session, runner)
+
+
+@pytest.mark.asyncio
+async def test_classify_barge_in_without_client_routes_through_proxy_rules_under_ipv6_no_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from claude_hub.services import proxy_rules
+    from claude_hub.services.voice import intent as voice_intent
+    from tests.test_proxy_rules import resolved_proxy
+
+    for key in (
+        "http_proxy",
+        "HTTP_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "no_proxy",
+        "NO_PROXY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    proxy_url = "http://127.0.0.1:9"
+    monkeypatch.setenv("http_proxy", proxy_url)
+    monkeypatch.setenv("https_proxy", proxy_url)
+    monkeypatch.setenv("no_proxy", "localhost,127.0.0.1,::1,fe80::/10,fd00::/8")
+
+    with pytest.raises(httpx.InvalidURL, match="Invalid port: ':'"):
+        httpx.AsyncClient()
+
+    real_factory = proxy_rules.create_async_client
+    recorded_proxies: list[tuple[str, str | None, bool]] = []
+
+    def wrapped_factory(api_base_url: str, **kwargs) -> httpx.AsyncClient:
+        built = real_factory(api_base_url, **kwargs)
+        recorded_proxies.append(
+            (api_base_url, resolved_proxy(built, api_base_url), bool(built.trust_env))
+        )
+        body = _sse(
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "INTERRUPT"}}
+        )
+        built._mounts.clear()
+        built._transport = httpx.MockTransport(
+            lambda req: httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=body
+            )
+        )
+        return built
+
+    monkeypatch.setattr(voice_intent, "create_async_client", wrapped_factory)
+
+    ext_ep = LLMEndpoint("anthropic", "https://relay.example.invalid", "k", "haiku", "test")
+    local_ep = LLMEndpoint("anthropic", "http://[::1]:11004", "k", "haiku", "local")
+
+    assert await classify_barge_in("不对，重来。", SPOKEN, ext_ep) == "send"
+    classifier = make_llm_barge_in_classifier(local_ep)
+    assert await classifier("不对，重来。", SPOKEN) == "send"
+    assert recorded_proxies == [
+        ("https://relay.example.invalid", proxy_url, True),
+        ("http://[::1]:11004", None, True),
+    ]

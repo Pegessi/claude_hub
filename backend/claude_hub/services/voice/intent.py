@@ -23,6 +23,7 @@ from typing import Awaitable, Callable, Dict, Literal, Optional
 
 import httpx
 
+from ..proxy_rules import create_async_client
 from .llm import LLMEndpoint, VoiceLLMError, _openai_supports_reasoning_effort, _sse_data
 
 IntentAction = Literal["ignore", "stop", "send", "confirm"]
@@ -768,9 +769,10 @@ async def classify_barge_in(
         f"Microphone speech: {cleaned}"
     )
     owned = client is None
-    http = client or httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=min(timeout, 2.0)))
+    http: Optional[httpx.AsyncClient] = client
 
     async def _attempt() -> IntentAction:
+        assert http is not None
         use_disable_thinking = True if _thinking_state is None else _thinking_state[0]
         status, raw = await _request_barge_in_label(
             endpoint,
@@ -794,13 +796,18 @@ async def classify_barge_in(
         return _parse_classifier_label(raw)
 
     try:
+        if http is None:
+            http = create_async_client(
+                endpoint.base_url,
+                timeout=httpx.Timeout(timeout, connect=min(timeout, 2.0)),
+            )
         return await asyncio.wait_for(_attempt(), timeout=timeout)
     except asyncio.CancelledError:
         raise
     except (TimeoutError, httpx.HTTPError, VoiceLLMError, Exception):
         return "confirm"
     finally:
-        if owned:
+        if owned and http is not None:
             await http.aclose()
 
 
