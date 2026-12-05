@@ -90,7 +90,7 @@ class QuotaSource(str, Enum):
     NONE = "none"
     LOCAL_ROLLOUT = "local_rollout"  # codex
     CLI_USAGE_COMMAND = "cli_usage_command"  # antigravity
-    HTTP_ACCOUNTING = "http_accounting"  # maso
+    HTTP_ACCOUNTING = "http_accounting"  # maso, cursor
 
 
 class Surface(str, Enum):
@@ -463,7 +463,7 @@ REGISTRY: Mapping[AgentType, ProviderSpec] = MappingProxyType(
                 completion_event_scope="any",
                 surfaces=frozenset({Surface.DIRECT_CHAT}),
             ),
-            quota=QuotaSource.NONE,
+            quota=QuotaSource.HTTP_ACCOUNTING,
             auth=AuthSpec(
                 kind=AuthKind.ENV_OR_SETTINGS,
                 endpoint_env_names=("CURSOR_API_ENDPOINT",),

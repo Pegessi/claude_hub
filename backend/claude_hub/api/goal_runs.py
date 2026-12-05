@@ -425,6 +425,10 @@ async def _provider_catalog(*, wait_for_probes: bool = False) -> list[dict[str, 
                 "limits": [],
             }
         )
+        if quota is not None and quota.credit_balance is not None:
+            quota_summary["credit_balance"] = quota.credit_balance
+        if quota is not None and quota.plan is not None:
+            quota_summary["plan"] = quota.plan
         # The quota reader reports normalized percentages rather than raw units.
         # Expose these as used/remaining too, without inventing missing readings.
         for limit in quota_summary["limits"]:

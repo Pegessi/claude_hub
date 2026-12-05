@@ -8,6 +8,7 @@ from claude_hub.models import AgentType, ProviderQuota, QuotaLimit, StreamModelO
 from claude_hub.services.cross_reviewer import (
     CrossReviewCandidate,
     canonical_maso_base_model,
+    is_candidate_below_reserve,
     is_candidate_quota_exhausted,
     resolve_cross_reviewer_target,
     select_cross_reviewer_candidates,
@@ -317,3 +318,94 @@ async def test_resolve_cross_reviewer_target_skips_exhausted_maso_family() -> No
     )
     assert target_for_claude is not None
     assert target_for_claude.env["MASO_MODEL"] == "astra-example"
+
+
+def test_cursor_reserve_prefers_personal_limit_unless_team_pool_is_over() -> None:
+    cursor_cand = CrossReviewCandidate(provider="cursor", model="gpt-5.4-high")
+    # Personal spend limit has 41% left (above 10% and 15% reserve); even if team_pool is at 12%,
+    # personal allowance governs reserve until team_pool is actually exhausted ('over').
+    quota_healthy_personal = {
+        "cursor": ProviderQuota(
+            provider="cursor",
+            available=True,
+            state="within",
+            enforcing=True,
+            plan="Enterprise",
+            credit_balance="$2,055.20 / $5,000",
+            limits=[
+                QuotaLimit(
+                    scope="spend_limit",
+                    label="Spend limit · $2,055.20 / $5,000",
+                    state="within",
+                    used_percent=59,
+                    remaining_percent=41,
+                ),
+                QuotaLimit(
+                    scope="team_pool",
+                    label="Team pool · $1,200,000 / $10,000,000",
+                    state="near",
+                    used_percent=88,
+                    remaining_percent=12,
+                ),
+            ],
+        )
+    }
+    assert is_candidate_below_reserve(cursor_cand, quota_healthy_personal, 15) is False
+    assert is_candidate_below_reserve(cursor_cand, quota_healthy_personal, 10) is False
+    assert is_candidate_quota_exhausted(cursor_cand, quota_healthy_personal) is False
+
+    # Personal spend limit drops to 8% (<10% and <15% reserve) -> below reserve
+    quota_low_personal = {
+        "cursor": ProviderQuota(
+            provider="cursor",
+            available=True,
+            state="near",
+            enforcing=True,
+            limits=[
+                QuotaLimit(
+                    scope="spend_limit",
+                    label="Spend limit · $400 / $5,000",
+                    state="near",
+                    used_percent=92,
+                    remaining_percent=8,
+                ),
+                QuotaLimit(
+                    scope="team_pool",
+                    label="Team pool · $7,887,557.86 / $10,285,650",
+                    state="within",
+                    used_percent=23,
+                    remaining_percent=77,
+                ),
+            ],
+        )
+    }
+    assert is_candidate_below_reserve(cursor_cand, quota_low_personal, 10) is True
+    assert is_candidate_below_reserve(cursor_cand, quota_low_personal, 15) is True
+
+    # Team pool exhausted ('over') blocks even when personal spend limit has remaining balance
+    quota_pool_over = {
+        "cursor": ProviderQuota(
+            provider="cursor",
+            available=True,
+            state="over",
+            enforcing=True,
+            limits=[
+                QuotaLimit(
+                    scope="spend_limit",
+                    label="Spend limit · $2,055.20 / $5,000",
+                    state="within",
+                    used_percent=59,
+                    remaining_percent=41,
+                ),
+                QuotaLimit(
+                    scope="team_pool",
+                    label="Team pool · $0 / $10,285,650",
+                    state="over",
+                    used_percent=100,
+                    remaining_percent=0,
+                ),
+            ],
+        )
+    }
+    assert is_candidate_quota_exhausted(cursor_cand, quota_pool_over) is True
+    assert is_candidate_below_reserve(cursor_cand, quota_pool_over, 10) is True

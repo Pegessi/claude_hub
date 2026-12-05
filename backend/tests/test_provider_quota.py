@@ -104,6 +104,10 @@ def clear_quota_cache(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("CLAUDE_HUB_MASO_DEPLOYMENT_LABELS_FILE", str(labels))
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path / "antigravity-empty"))
+    monkeypatch.setenv("CURSOR_HOME", str(tmp_path / "cursor-empty"))
+    monkeypatch.delenv("CURSOR_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("CURSOR_API_ENDPOINT", raising=False)
+    monkeypatch.delenv("CURSOR_API_BASE_URL", raising=False)
     yield
     pq._QUOTA_CACHE.clear()
     pq._QUOTA_IN_FLIGHT.clear()
@@ -1070,12 +1074,219 @@ async def test_antigravity_configured_but_failing_reports_unavailable(
     assert missing_bin.state == "unavailable"
 
 
+# -- Cursor ----------------------------------------------------------------
+
+CURSOR_USAGE_ENTERPRISE = {
+    "billingCycleStart": "1796083200000",
+    "billingCycleEnd": "4102444800000",
+    "planUsage": {
+        "totalSpend": 294480,
+        "includedSpend": 0,
+        "bonusSpend": 0,
+        "autoPercentUsed": 0.0,
+        "apiPercentUsed": 0.0,
+        "totalPercentUsed": 0.0,
+        "remainingBonus": False,
+    },
+    "spendLimitUsage": {
+        "totalSpend": 239809214,
+        "pooledLimit": "1028565000",
+        "pooledUsed": 239809214,
+        "pooledRemaining": "788755786",
+        "individualLimit": 0,
+        "individualUsed": 294480,
+        "individualRemaining": 0,
+        "limitType": "team",
+        "overallLimit": 500000,
+        "overallUsed": 294480,
+        "overallRemaining": 205520,
+    },
+    "displayThreshold": 50,
+    "enabled": True,
+    "displayMessage": "You've used 59% of your included usage",
+}
+
+CURSOR_PLAN_ENTERPRISE = {
+    "planInfo": {
+        "planName": "Enterprise",
+        "includedAmountCents": 0,
+        "price": "Custom",
+        "billingCycleEnd": "4102444800000",
+    }
+}
+
+
+@pytest.fixture
+def cursor_service(tmp_path, monkeypatch):
+    """Redirect Cursor home and mock ConnectRPC DashboardService transport."""
+    cursor_home = tmp_path / "cursor"
+    cursor_home.mkdir(parents=True, exist_ok=True)
+    (cursor_home / "auth.json").write_text(
+        json.dumps({"accessToken": "cursor-test-token", "refreshToken": "cursor-refresh"})
+    )
+    (cursor_home / "cli-config.json").write_text(json.dumps({"authInfo": {"activeTeamId": 4242}}))
+    monkeypatch.setenv("CURSOR_HOME", str(cursor_home))
+    monkeypatch.setenv("CURSOR_API_ENDPOINT", "https://cursor.test")
+
+    state = {
+        "usage": CURSOR_USAGE_ENTERPRISE,
+        "usage_status": 200,
+        "plan": CURSOR_PLAN_ENTERPRISE,
+        "plan_status": 200,
+        "grants": {"hasCreditGrants": False, "creditBalanceCents": "0", "totalCents": "0"},
+        "grants_status": 200,
+        "error": None,
+    }
+    requests_seen: list[tuple[str, dict, dict]] = []
+
+    async def fake_fetch(base_url: str, access_token: str, team_id: int | None):
+        requests_seen.append(
+            (
+                base_url,
+                {"access_token": access_token, "team_id": team_id},
+                {},
+            )
+        )
+        if state["error"] is not None:
+            raise state["error"]
+        if state["usage_status"] != 200:
+            raise httpx.HTTPStatusError(
+                "upstream error",
+                request=httpx.Request("POST", f"{base_url}/GetCurrentPeriodUsage"),
+                response=httpx.Response(state["usage_status"]),
+            )
+        return (
+            state["usage"],
+            state["plan"] if state["plan_status"] == 200 else None,
+            state["grants"] if state["grants_status"] == 200 else None,
+        )
+
+    monkeypatch.setattr(pq, "_fetch_cursor_dashboard", fake_fetch)
+    return state, requests_seen, cursor_home
+
+
+@pytest.mark.asyncio
+async def test_cursor_reading_maps_enterprise_spend_and_pooled_limits(
+    cursor_service,
+) -> None:
+    _state, requests_seen, _home = cursor_service
+
+    quota = await pq.read_cursor_quota()
+
+    assert quota.provider == "cursor"
+    assert quota.available is True
+    assert quota.state == "within"
+    assert quota.plan == "Enterprise"
+    assert quota.credit_balance == "$2,055.20 / $5,000"
+    assert quota.enforcing is True
+    assert len(quota.limits) == 2
+    spend, pool = quota.limits
+    assert spend.scope == "spend_limit"
+    assert spend.label == "Spend limit · $2,055.20 / $5,000"
+    assert spend.state == "within"
+    assert spend.used_percent == 59
+    assert spend.remaining_percent == 41
+    assert spend.resets_at == "2100-01-01T00:00:00Z"
+    assert pool.scope == "team_pool"
+    assert pool.label == "Team pool · $7,887,557.86 / $10,285,650"
+    assert pool.state == "within"
+    assert pool.used_percent == 23
+    assert pool.remaining_percent == 77
+    assert pool.resets_at == "2100-01-01T00:00:00Z"
+    assert requests_seen == [
+        ("https://cursor.test", {"access_token": "cursor-test-token", "team_id": 4242}, {})
+    ]
+
+
+@pytest.mark.asyncio
+async def test_cursor_pro_included_allowance_and_on_demand_transition(
+    cursor_service,
+) -> None:
+    state, _requests, _home = cursor_service
+    state["plan"] = {"planInfo": {"planName": "Pro"}}
+    state["usage"] = {
+        "billingCycleStart": "1796083200000",
+        "billingCycleEnd": "4102444800000",
+        "planUsage": {
+            "limit": 2000,
+            "includedSpend": 500,
+            "remaining": 1500,
+            "totalPercentUsed": 25.0,
+        },
+        "spendLimitUsage": {
+            "individualLimit": 0,
+            "individualUsed": 0,
+            "individualRemaining": 0,
+        },
+    }
+
+    pro_quota = await pq.read_cursor_quota()
+    assert pro_quota.available is True
+    assert pro_quota.plan == "Pro"
+    assert pro_quota.credit_balance == "$15 / $20"
+    assert len(pro_quota.limits) == 1
+    assert pro_quota.limits[0].scope == "included"
+    assert pro_quota.limits[0].label == "Included usage · $15 / $20"
+    assert pro_quota.limits[0].used_percent == 25
+    assert pro_quota.limits[0].remaining_percent == 75
+
+    # When included allowance reaches $0 but a $100 on-demand spend limit has $75 remaining,
+    # Cursor is not falsely marked over/exhausted.
+    state["usage"] = {
+        "billingCycleStart": "1796083200000",
+        "billingCycleEnd": "4102444800000",
+        "planUsage": {
+            "limit": 2000,
+            "includedSpend": 2000,
+            "remaining": 0,
+            "totalPercentUsed": 100.0,
+        },
+        "spendLimitUsage": {
+            "individualLimit": 10000,
+            "individualUsed": 2500,
+            "individualRemaining": 7500,
+        },
+    }
+    on_demand_quota = await pq.read_cursor_quota()
+    assert on_demand_quota.available is True
+    assert on_demand_quota.state == "within"
+    assert on_demand_quota.credit_balance == "$75 / $100"
+    assert len(on_demand_quota.limits) == 1
+    assert on_demand_quota.limits[0].scope == "spend_limit"
+    assert on_demand_quota.limits[0].label == "Spend limit · $75 / $100"
+    assert on_demand_quota.limits[0].remaining_percent == 75
+
+
+@pytest.mark.asyncio
+async def test_cursor_absent_vs_corrupt_vs_timeout(cursor_service) -> None:
+    state, _requests, cursor_home = cursor_service
+    state["error"] = TimeoutError("deadline exceeded")
+
+    timed_out = await pq.read_cursor_quota()
+    assert timed_out.available is False
+    assert timed_out.state == "unavailable"
+    assert "timed out" in timed_out.message
+
+    # Corrupt auth.json (file exists on disk -> deployment has Cursor, but token unreadable)
+    (cursor_home / "auth.json").write_text("{not-json")
+    corrupt = await pq.read_cursor_quota()
+    assert corrupt.available is False
+    assert corrupt.state == "unavailable"
+
+    # No auth.json at all -> not_configured
+    (cursor_home / "auth.json").unlink()
+    absent = await pq.read_cursor_quota()
+    assert absent.available is False
+    assert absent.state == "not_configured"
+    assert "No Cursor CLI login is configured" in absent.message
+
+
 # -- Combined reading ------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_providers_are_returned_in_a_fixed_order(
-    codex_home, maso_service, antigravity_service
+    codex_home, maso_service, cursor_service, antigravity_service
 ) -> None:
     _write_rollout(codex_home, "rollout-a.jsonl", [_token_count_line()], mtime=1000.0)
 
@@ -1084,6 +1295,7 @@ async def test_providers_are_returned_in_a_fixed_order(
     assert [provider.provider for provider in response.providers] == [
         "codex",
         "maso",
+        "cursor",
         "antigravity",
     ]
     assert all(provider.available for provider in response.providers)
@@ -1118,9 +1330,10 @@ async def test_unexpected_provider_failure_does_not_fail_the_reading(
 
     response = await pq.read_provider_quota()
 
-    codex, maso, antigravity = response.providers
+    codex, maso, cursor, antigravity = response.providers
     assert codex.available is False and codex.state == "unavailable"
     assert maso.available is True
+    assert cursor.state == "not_configured"
     assert antigravity.available is True
 
 
@@ -1311,6 +1524,9 @@ async def test_snapshot_and_best_effort_quota_do_not_drop_fast_providers_on_slow
     async def fast_maso(_refresh: bool) -> pq.ProviderQuota:
         return pq.ProviderQuota(provider="maso", available=True, state="near")
 
+    async def fast_cursor(_refresh: bool) -> pq.ProviderQuota:
+        return pq.ProviderQuota(provider="cursor", available=True, state="within")
+
     async def slow_agy(_refresh: bool) -> pq.ProviderQuota:
         nonlocal slow_cancelled
         slow_started.set()
@@ -1323,6 +1539,7 @@ async def test_snapshot_and_best_effort_quota_do_not_drop_fast_providers_on_slow
 
     monkeypatch.setattr(pq, "_safe_read_codex_quota", fast_codex)
     monkeypatch.setattr(pq, "_safe_read_maso_quota", fast_maso)
+    monkeypatch.setattr(pq, "_safe_read_cursor_quota", fast_cursor)
     monkeypatch.setattr(pq, "_safe_read_antigravity_quota", slow_agy)
 
     try:
@@ -1331,20 +1548,21 @@ async def test_snapshot_and_best_effort_quota_do_not_drop_fast_providers_on_slow
         assert cold_snapshot == {}
         await asyncio.wait_for(slow_started.wait(), timeout=1.0)
 
-        # 2. Best-effort returns codex + maso within timeout without cancelling slow antigravity.
+        # 2. Best-effort returns fast providers within timeout without cancelling slow antigravity.
         best_effort = await pq.read_provider_quota_best_effort(timeout=0.05)
-        assert set(best_effort) == {"codex", "maso"}
+        assert set(best_effort) == {"codex", "maso", "cursor"}
         assert best_effort["codex"].state == "within"
         assert best_effort["maso"].state == "near"
+        assert best_effort["cursor"].state == "within"
         assert slow_cancelled is False
 
-        # 3. Once slow antigravity completes in background, snapshot includes all 3 immediately.
+        # 3. Once slow antigravity completes in background, snapshot includes all 4 immediately.
         slow_release.set()
         in_flight = pq._QUOTA_IN_FLIGHT.get("antigravity")
         if in_flight is not None:
             await asyncio.wait_for(in_flight[1], timeout=1.0)
         warm_snapshot = pq.snapshot_cached_provider_quota(trigger_refresh=False)
-        assert set(warm_snapshot) == {"codex", "maso", "antigravity"}
+        assert set(warm_snapshot) == {"codex", "maso", "cursor", "antigravity"}
         assert warm_snapshot["antigravity"].stale is False
 
         # 4. Expired entries remain available as stale while background refresh is scheduled.

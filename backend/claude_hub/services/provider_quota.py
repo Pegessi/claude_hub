@@ -1,13 +1,15 @@
-"""Read-only remaining-quota readings for Codex, MASO, and Antigravity.
+"""Read-only remaining-quota readings for Codex, MASO, Cursor, and Antigravity.
 
-Three independent sources, one shared vocabulary. Codex publishes no API, so its
+Four independent sources, one shared vocabulary. Codex publishes no API, so its
 reading is salvaged from the newest ``token_count`` record in the local rollout
 files it writes per turn; MASO owns its own quota accounting and is asked over
-HTTP; Antigravity is queried via its built-in ``agyx -p /usage`` command. None
-of these paths creates a chat session, mutates provider state, or decides
-anything: this module only reports what each provider last said, plus why a
-reading is missing. A provider that cannot be read degrades to an unavailable
-reading with an actionable message; it never raises at the caller.
+HTTP; Cursor exposes period usage, spend limits, plan info, and credit grants
+over its ConnectRPC ``DashboardService`` using local CLI credentials; Antigravity
+is queried via its built-in ``agyx -p /usage`` command. None of these paths
+creates a chat session, mutates provider state, or decides anything: this module
+only reports what each provider last said, plus why a reading is missing. A
+provider that cannot be read degrades to an unavailable reading with an
+actionable message; it never raises at the caller.
 """
 
 from __future__ import annotations
@@ -34,6 +36,7 @@ from .agent_stream.maso_http import (
     pinned_deployment_labels,
 )
 from .maso_discovery import discover_maso_service, local_maso_registry_ports
+from .proxy_rules import environment_proxy_for_url
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +70,8 @@ _CODEX_MAX_FILES_VISITED = 20000
 # keeps a shared panel from re-running service discovery on every poll.
 _QUOTA_CACHE_TTL = 30.0
 _MASO_TIMEOUT_S = 3.0
+_CURSOR_TIMEOUT_S = 5.0
+_CURSOR_DEFAULT_BASE_URL = "https://api2.cursor.sh"
 # agyx performs auth/network initialization even for /usage; successful warm
 # calls can exceed 10s. Independent provider requests keep this budget off the
 # fast providers' critical path.
@@ -86,14 +91,21 @@ _MASO_UNAVAILABLE_MESSAGE = "MASO quota is unavailable. Check the MASO service, 
 _MASO_NOT_CONFIGURED_MESSAGE = (
     "No MASO service is configured for this Hub, so there is no MASO quota to report."
 )
+_CURSOR_UNAVAILABLE_MESSAGE = (
+    "Cursor quota is unavailable. Check the Cursor CLI login or network connection, then refresh."
+)
+_CURSOR_TIMEOUT_MESSAGE = "Cursor quota timed out after 5 seconds. Refresh to try again."
+_CURSOR_NOT_CONFIGURED_MESSAGE = (
+    "No Cursor CLI login is configured for this Hub, so there is no Cursor quota to report."
+)
 _ANTIGRAVITY_UNAVAILABLE_MESSAGE = "Antigravity quota is unavailable. Check the Antigravity CLI /usage command or proxy, then refresh."
 _ANTIGRAVITY_TIMEOUT_MESSAGE = "Antigravity quota query timed out. The CLI or its upstream connection may be slow; try refreshing again."
 _ANTIGRAVITY_NOT_CONFIGURED_MESSAGE = (
     "No Antigravity CLI is configured for this Hub, so there is no Antigravity quota to report."
 )
 
-QuotaProviderName = Literal["codex", "maso", "antigravity"]
-_QUOTA_PROVIDERS: Tuple[QuotaProviderName, ...] = ("codex", "maso", "antigravity")
+QuotaProviderName = Literal["codex", "maso", "cursor", "antigravity"]
+_QUOTA_PROVIDERS: Tuple[QuotaProviderName, ...] = ("codex", "maso", "cursor", "antigravity")
 
 # Process-local, bounded to the three providers. Aggregate and single-provider
 # requests share readings and work; a slow provider never delays another's cache.
@@ -747,6 +759,472 @@ async def _safe_read_maso_quota(refresh: bool) -> ProviderQuota:
         return _maso_unavailable(_MASO_UNAVAILABLE_MESSAGE)
 
 
+def _cursor_auth_paths() -> Tuple[Path, ...]:
+    """Candidate Cursor CLI ``auth.json`` paths in lookup order."""
+    override = os.environ.get("CURSOR_HOME", "").strip()
+    if override:
+        base = Path(override).expanduser()
+        return (base / "auth.json",)
+    candidates: List[Path] = []
+    config_dir = os.environ.get("CURSOR_CONFIG_DIR", "").strip()
+    if config_dir:
+        candidates.append(Path(config_dir).expanduser() / "auth.json")
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        candidates.append(Path(xdg_config).expanduser() / "cursor" / "auth.json")
+    home = Path.home()
+    candidates.append(home / ".config" / "cursor" / "auth.json")
+    candidates.append(home / ".cursor" / "auth.json")
+    return tuple(dict.fromkeys(candidates))
+
+
+def _cursor_cli_config_paths() -> Tuple[Path, ...]:
+    """Candidate Cursor CLI ``cli-config.json`` paths in lookup order."""
+    override = os.environ.get("CURSOR_HOME", "").strip()
+    if override:
+        base = Path(override).expanduser()
+        return (base / "cli-config.json",)
+    candidates: List[Path] = []
+    config_dir = os.environ.get("CURSOR_CONFIG_DIR", "").strip()
+    if config_dir:
+        candidates.append(Path(config_dir).expanduser() / "cli-config.json")
+    xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_config:
+        candidates.append(Path(xdg_config).expanduser() / "cursor" / "cli-config.json")
+    home = Path.home()
+    candidates.append(home / ".cursor" / "cli-config.json")
+    candidates.append(home / ".config" / "cursor" / "cli-config.json")
+    return tuple(dict.fromkeys(candidates))
+
+
+def _cursor_absent_from_deployment() -> bool:
+    """Whether no Cursor CLI sign-in state exists on this host."""
+    if os.environ.get("CURSOR_AUTH_TOKEN", "").strip():
+        return False
+    return not any(path.exists() for path in _cursor_auth_paths())
+
+
+def _cursor_unavailable(message: str = _CURSOR_UNAVAILABLE_MESSAGE) -> ProviderQuota:
+    return ProviderQuota(
+        provider="cursor",
+        available=False,
+        state="unavailable",
+        message=message,
+    )
+
+
+def _cursor_not_configured() -> ProviderQuota:
+    return ProviderQuota(
+        provider="cursor",
+        available=False,
+        state="not_configured",
+        message=_CURSOR_NOT_CONFIGURED_MESSAGE,
+    )
+
+
+def _read_cursor_credentials() -> Tuple[Optional[str], Optional[int], str]:
+    """Read ``(access_token, team_id, base_url)`` from local Cursor CLI state."""
+    base_url = (
+        os.environ.get("CURSOR_API_ENDPOINT", "").strip()
+        or os.environ.get("CURSOR_API_BASE_URL", "").strip()
+        or _CURSOR_DEFAULT_BASE_URL
+    ).rstrip("/")
+    token: Optional[str] = os.environ.get("CURSOR_AUTH_TOKEN", "").strip() or None
+    if token is None:
+        for path in _cursor_auth_paths():
+            if not path.is_file():
+                continue
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict):
+                raw_tok = data.get("accessToken")
+                if isinstance(raw_tok, str) and raw_tok.strip():
+                    token = raw_tok.strip()
+                    break
+    team_id: Optional[int] = None
+    for path in _cursor_cli_config_paths():
+        if not path.is_file():
+            continue
+        try:
+            cfg = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(cfg, dict):
+            continue
+        auth_info = cfg.get("authInfo")
+        if isinstance(auth_info, dict):
+            for key in ("activeTeamId", "teamId"):
+                val = auth_info.get(key)
+                if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                    team_id = val
+                    break
+        if team_id is not None:
+            break
+    return token, team_id, base_url
+
+
+def _cursor_int(value: Any) -> Optional[int]:
+    """Parse a Cursor protobuf int32/int64 field (JSON int, float, or numeric string)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(round(value)) if not (value != value) else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped and (
+            stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit())
+        ):
+            try:
+                return int(stripped)
+            except ValueError:
+                return None
+    return None
+
+
+def _format_usd_cents(cents: int | float) -> str:
+    """Format a USD cent amount as ``$X`` when whole dollars, or ``$X.XX``."""
+    rounded = int(round(float(cents)))
+    sign = "-" if rounded < 0 else ""
+    abs_cents = abs(rounded)
+    if abs_cents % 100 == 0:
+        return f"{sign}${abs_cents // 100:,}"
+    return f"{sign}${abs_cents / 100.0:,.2f}"
+
+
+def _cursor_cents_limit(
+    *,
+    scope: str,
+    title: str,
+    used_cents: int,
+    remaining_cents: int,
+    limit_cents: int,
+    resets_at: Optional[str],
+    expired: bool,
+    raw_percent_used: Any = None,
+) -> QuotaLimit:
+    balance_pair = f"{_format_usd_cents(remaining_cents)} / {_format_usd_cents(limit_cents)}"
+    label = f"{title} · {balance_pair}"
+    if expired or limit_cents <= 0:
+        used_pct: Optional[int] = None
+    elif remaining_cents <= 0 or used_cents >= limit_cents:
+        used_pct = 100
+    else:
+        if isinstance(raw_percent_used, (int, float)) and not isinstance(raw_percent_used, bool):
+            raw_pct = float(raw_percent_used)
+        else:
+            raw_pct = (float(used_cents) / float(limit_cents)) * 100.0
+        if used_cents > 0:
+            used_pct = max(1, min(99, _percent(raw_pct) or 1))
+        else:
+            used_pct = max(0, min(99, _percent(raw_pct) or 0))
+    rem_pct = None if used_pct is None else 100 - used_pct
+    if used_pct is None:
+        state = "unknown"
+    elif used_pct >= CODEX_OVER_PERCENT:
+        state = "over"
+    elif used_pct >= CODEX_NEAR_PERCENT:
+        state = "near"
+    else:
+        state = "within"
+    return QuotaLimit(
+        scope=scope,
+        label=label,
+        state=state,
+        used_percent=used_pct,
+        remaining_percent=rem_pct,
+        resets_at=resets_at,
+    )
+
+
+async def _fetch_cursor_dashboard(
+    base_url: str, access_token: str, team_id: Optional[int]
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    """Query Cursor's ConnectRPC DashboardService for usage, plan, and credit grants."""
+    headers: Dict[str, str] = {
+        "Authorization": f"Bearer {access_token}",
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "User-Agent": "connect-es/1.6.1",
+        "x-cursor-client-type": "cli",
+        "x-ghost-mode": "true",
+    }
+    if team_id is not None:
+        headers["x-cursor-team-id"] = str(team_id)
+
+    usage_req: Dict[str, Any] = {"includePooledUsage": True}
+    grants_req: Dict[str, Any] = {"includeAllProducts": True, "includePersonalTeam": True}
+    if team_id is not None:
+        usage_req["teamId"] = team_id
+        grants_req["teamId"] = team_id
+
+    async def _optional_post(
+        client: httpx.AsyncClient, path: str, body: Dict[str, Any]
+    ) -> Optional[Dict[str, Any]]:
+        try:
+            resp = await client.post(path, json=body, headers=headers)
+            if resp.status_code != 200:
+                return None
+            parsed = resp.json()
+            return parsed if isinstance(parsed, dict) else None
+        except (httpx.HTTPError, TimeoutError, ValueError):
+            return None
+
+    proxy = environment_proxy_for_url(base_url)
+    client_kwargs: Dict[str, Any] = {
+        "base_url": base_url,
+        "timeout": _CURSOR_TIMEOUT_S,
+        "trust_env": False,
+        "follow_redirects": False,
+    }
+    if proxy is not None:
+        client_kwargs["proxy"] = proxy
+
+    async with httpx.AsyncClient(**client_kwargs) as client:
+        usage_resp, plan_payload, grants_payload = await asyncio.gather(
+            client.post(
+                "/aiserver.v1.DashboardService/GetCurrentPeriodUsage",
+                json=usage_req,
+                headers=headers,
+            ),
+            _optional_post(client, "/aiserver.v1.DashboardService/GetPlanInfo", {}),
+            _optional_post(
+                client,
+                "/aiserver.v1.DashboardService/GetCreditGrantsBalance",
+                grants_req,
+            ),
+        )
+        usage_resp.raise_for_status()
+        usage_payload = usage_resp.json()
+    if not isinstance(usage_payload, dict):
+        raise ValueError("cursor usage response is not a JSON object")
+    return usage_payload, plan_payload, grants_payload
+
+
+async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
+    """Query Cursor's ConnectRPC DashboardService using local CLI credentials."""
+    del refresh  # Callers bypass _QUOTA_CACHE before invoking this reader.
+    if _cursor_absent_from_deployment():
+        return _cursor_not_configured()
+
+    access_token, team_id, base_url = _read_cursor_credentials()
+    if not access_token:
+        return _cursor_unavailable()
+
+    try:
+        usage_payload, plan_payload, grants_payload = await _fetch_cursor_dashboard(
+            base_url, access_token, team_id
+        )
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        logger.debug("Cursor quota probe timed out at %s: %s", base_url, exc)
+        return _cursor_unavailable(_CURSOR_TIMEOUT_MESSAGE)
+    except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
+        logger.debug("Cursor quota probe failed at %s: %s", base_url, exc)
+        return _cursor_unavailable()
+
+    now = time.time()
+    plan_info = plan_payload.get("planInfo") if isinstance(plan_payload, dict) else None
+    raw_plan = plan_info.get("planName") if isinstance(plan_info, dict) else None
+    plan = raw_plan.strip() if isinstance(raw_plan, str) and raw_plan.strip() else None
+
+    start_ms = _cursor_int(usage_payload.get("billingCycleStart"))
+    end_ms = _cursor_int(usage_payload.get("billingCycleEnd"))
+    if end_ms is None or end_ms <= 0 or (start_ms is not None and end_ms == start_ms):
+        if isinstance(plan_info, dict):
+            end_ms = _cursor_int(plan_info.get("billingCycleEnd")) or _cursor_int(
+                plan_info.get("includedUsageResetsAt")
+            )
+    resets_epoch = (float(end_ms) / 1000.0) if (end_ms is not None and end_ms > 0) else None
+    expired = resets_epoch is not None and now > resets_epoch
+    resets_at = _iso_utc(resets_epoch) if resets_epoch is not None else None
+
+    spend_usage = usage_payload.get("spendLimitUsage")
+    spend_dict = spend_usage if isinstance(spend_usage, dict) else {}
+    overall_limit = _cursor_int(spend_dict.get("overallLimit"))
+    overall_used = _cursor_int(spend_dict.get("overallUsed"))
+    overall_rem = _cursor_int(spend_dict.get("overallRemaining"))
+    ind_limit = _cursor_int(spend_dict.get("individualLimit"))
+    ind_used = _cursor_int(spend_dict.get("individualUsed"))
+    ind_rem = _cursor_int(spend_dict.get("individualRemaining"))
+    pooled_limit = _cursor_int(spend_dict.get("pooledLimit"))
+    pooled_used = _cursor_int(spend_dict.get("pooledUsed"))
+    pooled_rem = _cursor_int(spend_dict.get("pooledRemaining"))
+
+    has_spend_limit = (overall_limit is not None and overall_limit > 0) or (
+        ind_limit is not None and ind_limit > 0
+    )
+
+    limits: List[QuotaLimit] = []
+    primary_balance: Optional[str] = None
+
+    plan_usage = usage_payload.get("planUsage")
+    if isinstance(plan_usage, dict):
+        inc_limit = _cursor_int(plan_usage.get("limit"))
+        inc_used = _cursor_int(plan_usage.get("includedSpend"))
+        inc_rem = _cursor_int(plan_usage.get("remaining"))
+        raw_total_pct = plan_usage.get("totalPercentUsed")
+        if inc_limit is not None and inc_limit > 0:
+            used_c = (
+                inc_used
+                if inc_used is not None
+                else max(0, _cursor_int(plan_usage.get("totalSpend")) or 0)
+            )
+            rem_c = inc_rem if inc_rem is not None else max(0, inc_limit - used_c)
+            # When included allowance is exhausted and an on-demand spend limit is
+            # configured, let the active on-demand window drive remaining quota.
+            if rem_c > 0 or not has_spend_limit:
+                limits.append(
+                    _cursor_cents_limit(
+                        scope="included",
+                        title="Included usage",
+                        used_cents=used_c,
+                        remaining_cents=rem_c,
+                        limit_cents=inc_limit,
+                        resets_at=resets_at,
+                        expired=expired,
+                        raw_percent_used=raw_total_pct,
+                    )
+                )
+                primary_balance = f"{_format_usd_cents(rem_c)} / {_format_usd_cents(inc_limit)}"
+        elif (
+            isinstance(raw_total_pct, (int, float))
+            and not isinstance(raw_total_pct, bool)
+            and (
+                raw_total_pct > 0
+                or (not has_spend_limit and not (pooled_limit is not None and pooled_limit > 0))
+            )
+        ):
+            used_pct = None if expired else _percent(raw_total_pct)
+            rem_pct = None if used_pct is None else 100 - used_pct
+            if used_pct is None:
+                inc_state = "unknown"
+            elif used_pct >= CODEX_OVER_PERCENT:
+                inc_state = "over"
+            elif used_pct >= CODEX_NEAR_PERCENT:
+                inc_state = "near"
+            else:
+                inc_state = "within"
+            limits.append(
+                QuotaLimit(
+                    scope="included",
+                    label="Included usage",
+                    state=inc_state,
+                    used_percent=used_pct,
+                    remaining_percent=rem_pct,
+                    resets_at=resets_at,
+                )
+            )
+
+    if overall_limit is not None and overall_limit > 0:
+        used_c = overall_used if overall_used is not None else max(0, ind_used or 0)
+        rem_c = overall_rem if overall_rem is not None else max(0, overall_limit - used_c)
+        limits.append(
+            _cursor_cents_limit(
+                scope="spend_limit",
+                title="Spend limit",
+                used_cents=used_c,
+                remaining_cents=rem_c,
+                limit_cents=overall_limit,
+                resets_at=resets_at,
+                expired=expired,
+            )
+        )
+        primary_balance = f"{_format_usd_cents(rem_c)} / {_format_usd_cents(overall_limit)}"
+
+    if ind_limit is not None and ind_limit > 0 and ind_limit != overall_limit:
+        used_c = ind_used if ind_used is not None else 0
+        rem_c = ind_rem if ind_rem is not None else max(0, ind_limit - used_c)
+        has_prior_window = bool(limits)
+        limits.append(
+            _cursor_cents_limit(
+                scope="on_demand" if has_prior_window else "spend_limit",
+                title="On-demand limit" if has_prior_window else "Spend limit",
+                used_cents=used_c,
+                remaining_cents=rem_c,
+                limit_cents=ind_limit,
+                resets_at=resets_at,
+                expired=expired,
+            )
+        )
+        if primary_balance is None:
+            primary_balance = f"{_format_usd_cents(rem_c)} / {_format_usd_cents(ind_limit)}"
+
+    if pooled_limit is not None and pooled_limit > 0 and pooled_limit != overall_limit:
+        used_c = (
+            pooled_used
+            if pooled_used is not None
+            else max(0, _cursor_int(spend_dict.get("totalSpend")) or 0)
+        )
+        rem_c = pooled_rem if pooled_rem is not None else max(0, pooled_limit - used_c)
+        limits.append(
+            _cursor_cents_limit(
+                scope="team_pool",
+                title="Team pool",
+                used_cents=used_c,
+                remaining_cents=rem_c,
+                limit_cents=pooled_limit,
+                resets_at=resets_at,
+                expired=expired,
+            )
+        )
+        if primary_balance is None:
+            primary_balance = f"{_format_usd_cents(rem_c)} / {_format_usd_cents(pooled_limit)}"
+
+    if isinstance(grants_payload, dict) and grants_payload.get("hasCreditGrants") is True:
+        grant_total = _cursor_int(grants_payload.get("totalCents"))
+        grant_rem = _cursor_int(grants_payload.get("creditBalanceCents"))
+        grant_used = _cursor_int(grants_payload.get("usedCents"))
+        if grant_total is not None and grant_total > 0 and grant_rem is not None:
+            if not limits:
+                used_c = grant_used if grant_used is not None else max(0, grant_total - grant_rem)
+                limits.append(
+                    _cursor_cents_limit(
+                        scope="credit_grants",
+                        title="Credit grants",
+                        used_cents=used_c,
+                        remaining_cents=grant_rem,
+                        limit_cents=grant_total,
+                        resets_at=resets_at,
+                        expired=expired,
+                    )
+                )
+            if primary_balance is None:
+                primary_balance = (
+                    f"{_format_usd_cents(grant_rem)} / {_format_usd_cents(grant_total)}"
+                )
+            elif grant_rem > 0:
+                primary_balance = f"{primary_balance} (+{_format_usd_cents(grant_rem)} grant)"
+
+    if not limits:
+        return _cursor_unavailable()
+
+    governing_limits = [
+        limit for limit in limits if limit.scope != "team_pool" or limit.state == "over"
+    ] or limits
+    return ProviderQuota(
+        provider="cursor",
+        available=True,
+        state=_worst_state([limit.state for limit in governing_limits]),
+        as_of=_iso_utc(now),
+        stale=False,
+        limits=limits,
+        plan=plan,
+        credit_balance=primary_balance,
+        enforcing=True,
+    )
+
+
+async def _safe_read_cursor_quota(refresh: bool) -> ProviderQuota:
+    try:
+        return await read_cursor_quota(refresh=refresh)
+    except Exception:
+        logger.exception("cursor quota: unexpected read failure")
+        return _cursor_unavailable(_CURSOR_UNAVAILABLE_MESSAGE)
+
+
 async def _safe_read_antigravity_quota(refresh: bool) -> ProviderQuota:
     try:
         return await read_antigravity_quota(refresh=refresh)
@@ -828,6 +1306,8 @@ async def _fetch_and_cache_quota(provider: QuotaProviderName, refresh: bool) -> 
             reading = await _safe_read_codex_quota()
         elif provider == "maso":
             reading = await _safe_read_maso_quota(refresh)
+        elif provider == "cursor":
+            reading = await _safe_read_cursor_quota(refresh)
         else:
             reading = await _safe_read_antigravity_quota(refresh)
         previous = _QUOTA_CACHE.get(provider)

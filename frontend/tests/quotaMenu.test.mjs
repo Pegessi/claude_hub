@@ -453,6 +453,27 @@ test('plan and prepaid credit are shown, and the credit unit is not invented', (
   const [codex] = viewOf(fullPayload)
   assert.ok(codex.notes.includes('Plan: pro'))
   assert.ok(codex.notes.includes('Prepaid credit: 62500 (unit not reported)'))
+
+  const [cursorView] = viewOf({
+    providers: [provider({
+      provider: 'cursor',
+      plan: 'Enterprise',
+      credit_balance: '$2,055.20 / $5,000',
+      enforcing: true,
+      limits: [limit({
+        scope: 'spend_limit',
+        label: 'Spend limit · $2,055.20 / $5,000',
+        used_percent: 59,
+        remaining_percent: 41,
+      })],
+    })],
+  })
+  assert.equal(cursorView.title, 'Cursor')
+  assert.deepEqual(cursorView.notes, [
+    'Plan: Enterprise',
+    'Credit balance: $2,055.20 / $5,000',
+    'Requests are refused once a limit is reached.',
+  ])
 })
 
 test('prepaid credit drops decimal padding without rounding the provider value', () => {
@@ -623,7 +644,7 @@ function deferredReads(http) {
 const open = state => state.openModal()
 const close = state => state.closeModal()
 
-test('the panel starts three requests on first open and reuses them on reopen', async t => {
+test('the panel starts four requests on first open and reuses them on reopen', async t => {
   const http = fetchHarness(t)
   const { state } = mountMenu(t)
   assert.equal(http.calls.length, 0, 'a closed panel must not call the provider API')
@@ -634,18 +655,19 @@ test('the panel starts three requests on first open and reuses them on reopen', 
   await flush()
 
   assert.deepEqual(http.calls.map(call => call.url), [
-    '/api/quota?provider=codex', '/api/quota?provider=maso', '/api/quota?provider=antigravity',
+    '/api/quota?provider=codex', '/api/quota?provider=maso',
+    '/api/quota?provider=cursor', '/api/quota?provider=antigravity',
   ])
   assert.equal(state.isLoading, false)
   assert.equal(state.hasLoadError, false)
-  assert.deepEqual(state.providerPanels.map(panel => panel.title), ['Codex', 'MASO', 'Antigravity'])
+  assert.deepEqual(state.providerPanels.map(panel => panel.title), ['Codex', 'MASO', 'Cursor', 'Antigravity'])
   assert.equal(state.providerViews[0].rows[0].value, '42% left')
   assert.equal(state.summaryText, 'Lowest 42% left')
 
   close(state)
   open(state)
   await flush()
-  assert.equal(http.calls.length, 3, 'reopening must reuse readings already loaded')
+  assert.equal(http.calls.length, 4, 'reopening must reuse readings already loaded')
 })
 
 test('Refresh bypasses each provider cache and does not launch duplicates while loading', async t => {
@@ -656,9 +678,9 @@ test('Refresh bypasses each provider cache and does not launch duplicates while 
   const reads = deferredReads(http)
   state.refreshQuota()
   state.refreshQuota()
-  assert.deepEqual(http.calls.slice(3).map(call => call.url), [
+  assert.deepEqual(http.calls.slice(4).map(call => call.url), [
     '/api/quota?provider=codex&refresh=true', '/api/quota?provider=maso&refresh=true',
-    '/api/quota?provider=antigravity&refresh=true',
+    '/api/quota?provider=cursor&refresh=true', '/api/quota?provider=antigravity&refresh=true',
   ])
   assert.equal(state.providerViews[0].rows[0].value, '42% left', 'refresh must retain existing rows')
   for (const key of display.QUOTA_PROVIDERS) reads.resolve(key)
@@ -671,10 +693,10 @@ test('fast providers render before Antigravity returns and keep fixed panel orde
   const reads = deferredReads(http)
   const { state, tree } = mountMenu(t, { withTemplate: true })
   open(state)
-  assert.equal(reads.pending.size, 3, 'requests must start in parallel')
+  assert.equal(reads.pending.size, 4, 'requests must start in parallel')
   await vue.nextTick()
-  assert.deepEqual(state.providerPanels.map(panel => panel.key), ['codex', 'maso', 'antigravity'])
-  assert.equal(renderedText(tree).filter(text => text === 'Loading quota...').length, 3)
+  assert.deepEqual(state.providerPanels.map(panel => panel.key), ['codex', 'maso', 'cursor', 'antigravity'])
+  assert.equal(renderedText(tree).filter(text => text === 'Loading quota...').length, 4)
 
   reads.resolve('maso')
   await flush()
@@ -683,15 +705,16 @@ test('fast providers render before Antigravity returns and keep fixed panel orde
   assert.equal(state.providerRequests.antigravity.loading, true)
   assert.match(state.summaryText, /Loading/)
   reads.resolve('codex')
+  reads.resolve('cursor')
   await flush()
   assert.ok(renderedText(tree).includes('42% left'))
-  assert.deepEqual(state.providerViews.map(view => view.key), ['codex', 'maso'])
+  assert.deepEqual(state.providerViews.map(view => view.key), ['codex', 'maso', 'cursor'])
   assert.equal(renderedText(tree).filter(text => text === 'Loading quota...').length, 1)
 
   reads.resolve('antigravity')
   await flush()
   assert.equal(state.isLoading, false)
-  assert.deepEqual(state.providerViews.map(view => view.key), ['codex', 'maso', 'antigravity'])
+  assert.deepEqual(state.providerViews.map(view => view.key), ['codex', 'maso', 'cursor', 'antigravity'])
 })
 
 test('an unchanged reading notice updates independently and survives a failed refresh', async t => {
@@ -745,9 +768,10 @@ test('one failed provider retries independently while another is still loading',
 
   state.retryQuota('codex')
   state.retryQuota('codex')
-  assert.equal(http.calls.length, 4, 'retry must not restart pending or successful providers')
+  assert.equal(http.calls.length, 5, 'retry must not restart pending or successful providers')
   assert.equal(http.calls.at(-1).url, '/api/quota?provider=codex', 'retry keeps the initial cache intent')
   reads.resolve('codex')
+  reads.resolve('cursor')
   await flush()
   assert.equal(state.providerRequests.codex.error, null)
   assert.equal(state.providerRequests.antigravity.loading, true)
@@ -762,6 +786,7 @@ test('an HTTP 200 unavailable reading retries with refresh while another provide
   const { state, tree } = mountMenu(t, { withTemplate: true })
   open(state)
   reads.resolve('codex')
+  reads.resolve('cursor')
   reads.resolve('maso', { providers: [provider({
     ...masoProvider,
     available: false,
@@ -780,7 +805,7 @@ test('an HTTP 200 unavailable reading retries with refresh while another provide
 
   state.retryQuota('maso')
   state.retryQuota('maso')
-  assert.equal(http.calls.length, 4)
+  assert.equal(http.calls.length, 5)
   assert.equal(http.calls.at(-1).url, '/api/quota?provider=maso&refresh=true',
     'provider-level retry must bypass the cached unavailable reading')
   reads.resolve('maso')
@@ -800,7 +825,7 @@ test('not configured and healthy providers do not offer or execute a retry', asy
   assert.ok(!renderedText(tree).includes('Retry'))
   for (const key of display.QUOTA_PROVIDERS) state.retryQuota(key)
   await flush()
-  assert.equal(http.calls.length, 3)
+  assert.equal(http.calls.length, 4)
 })
 
 test('a schema failure takes retry precedence over a previously unavailable reading', async t => {
@@ -832,13 +857,13 @@ test('all first-load failures remain distinct and reopening does not silently re
   close(state)
   open(state)
   await flush()
-  assert.equal(http.calls.length, 3)
+  assert.equal(http.calls.length, 4)
 
   http.setPayload(livePayload())
   for (const key of display.QUOTA_PROVIDERS) state.retryQuota(key)
   await flush()
   assert.equal(state.hasLoadError, false)
-  assert.equal(state.providerViews.length, 3)
+  assert.equal(state.providerViews.length, 4)
 })
 
 test('a mismatched provider response is rejected without replacing another provider', async t => {
@@ -868,6 +893,7 @@ test('a superseded response cannot overwrite the newer reading or clear its load
   assert.equal(state.quota, null)
   reads.resolve('codex', { providers: [provider({ limits: [limit({ remaining_percent: 20 })] })] })
   reads.resolve('maso')
+  reads.resolve('cursor')
   reads.resolve('antigravity')
   await flush()
   assert.equal(state.providerViews[0].rows[0].value, '20% left')

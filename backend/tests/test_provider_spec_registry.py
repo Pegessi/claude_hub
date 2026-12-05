@@ -246,6 +246,15 @@ def test_dot_hot_env_keys_equivalence() -> None:
             assert provider.value not in tabs_api._DOT_MODEL_HOT_ENV_KEYS
 
 
+def test_quota_providers_equivalence() -> None:
+    from claude_hub.services import provider_quota
+    from claude_hub.services.agent_stream.providers.spec import QuotaSource
+
+    assert set(provider_quota._QUOTA_PROVIDERS) == {
+        agent.value for agent, spec in all_specs().items() if spec.quota is not QuotaSource.NONE
+    }
+
+
 def test_dot_providers_equivalence_and_order() -> None:
     assert dot_execution.PROVIDERS == (
         AgentType.CLAUDE,

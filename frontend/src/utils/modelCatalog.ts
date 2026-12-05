@@ -511,7 +511,7 @@ export function normalizeQuotaSummary(raw: unknown): CatalogQuotaSummary | null 
   const limits = Array.isArray(record.limits)
     ? record.limits.map(normalizeQuotaLimit).filter((item): item is CatalogQuotaLimit => item !== null)
     : []
-  return {
+  const summary: CatalogQuotaSummary = {
     state,
     available: typeof record.available === 'boolean'
       ? record.available
@@ -520,6 +520,13 @@ export function normalizeQuotaSummary(raw: unknown): CatalogQuotaSummary | null 
     enforcing: typeof record.enforcing === 'boolean' ? record.enforcing : null,
     limits,
   }
+  if (typeof record.plan === 'string' && record.plan.trim()) {
+    summary.plan = record.plan.trim()
+  }
+  if (typeof record.credit_balance === 'string' && record.credit_balance.trim()) {
+    summary.credit_balance = record.credit_balance.trim()
+  }
+  return summary
 }
 
 export function normalizeProviderCatalogEntry(raw: unknown): ProviderCatalogEntry | null {
@@ -1179,6 +1186,12 @@ export function computeProviderQuotaBadge(
         candidateLimits = []
         rawState = 'unknown'
       }
+    }
+    if (providerEntry.provider === 'cursor' && candidateLimits.length > 1) {
+      const personal = candidateLimits.filter(
+        limit => limit.scope !== 'team_pool' || (limit.state ?? '').toLowerCase() === 'over',
+      )
+      if (personal.length > 0) candidateLimits = personal
     }
     for (const limit of candidateLimits) {
       const rem = limit.remaining ?? limit.remaining_percent ?? (

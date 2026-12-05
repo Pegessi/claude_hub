@@ -417,6 +417,13 @@ def is_candidate_below_reserve(
     for limit in quota.limits:
         if limit.state in {"no_limit", "unknown", "no_data"}:
             continue
+        if (
+            provider == "cursor"
+            and limit.scope == "team_pool"
+            and limit.state != "over"
+            and any(other.scope != "team_pool" for other in quota.limits)
+        ):
+            continue
         if provider == "maso" and not _maso_limit_matches_model(limit.label, limit.scope, model):
             continue
         if provider == "antigravity":
