@@ -34,6 +34,7 @@ RECALL_MARKER = "[[RECALL]]"
 _CONTROL_MARKERS = (RELAY_MARKER, RECALL_MARKER)
 _SENTENCE_END = re.compile(r"(?<=[。！？!?；;\n])|(?<=[.:])(?=\s)")
 _SOFT_BREAK = re.compile(r"[，,、：:]")
+_PRIMARY_SOFT_BREAK = re.compile(r"[，,；;]")
 _SPEAKABLE = re.compile(r"[^\W_]")
 
 SYSTEM_PROMPT = """You are the optional conversation companion for a coding Chat in Claude Hub.
@@ -182,9 +183,19 @@ class SentenceSplitter:
             breaks = [m.end() for m in _SOFT_BREAK.finditer(self.buffer, 0, limit)]
             if not breaks or (not self._emitted and breaks[-1] < 8):
                 break
-            out.append(self.buffer[: breaks[-1]])
+            cut = breaks[-1]
+            # Avoid slicing inside a `、` enumeration when an earlier primary comma exists.
+            if self._emitted and self.buffer[cut - 1] == "、":
+                primary = [
+                    m.end()
+                    for m in _PRIMARY_SOFT_BREAK.finditer(self.buffer, 0, limit)
+                    if m.end() >= 10
+                ]
+                if primary:
+                    cut = primary[-1]
+            out.append(self.buffer[:cut])
             self._emitted = True
-            self.buffer = self.buffer[breaks[-1] :]
+            self.buffer = self.buffer[cut:]
         if final and self.buffer.strip():
             out.append(self.buffer)
             self._emitted = True
