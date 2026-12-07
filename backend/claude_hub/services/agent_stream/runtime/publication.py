@@ -9,6 +9,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
 
 from ....models import AgentStreamEvent, AgentStreamEventType, AgentType
 from ..base import NormalizeContext
+from ..interrupted_turn import is_background_turn_metadata
 from ..native import ProviderSession
 from ..redaction import redact_event
 from .session_state import SessionState
@@ -88,13 +89,20 @@ class PublicationMixin(SessionState):
             # persistent app-servers and one-shot CLIs whose subprocess lingers
             # (e.g. a long-running tool child). Done under the send lock so a
             # concurrent send cannot start a turn before the release.
+            completed_bg = is_background_turn_metadata(
+                self._active_turn_id or completion_turn_id,
+                self._active_turn_metadata,
+            )
             self._active_turn_id = None
             self._active_turn_metadata = None
             self._active_turn_summary = ""
             self._active_turn_provider_text = ""
             self._active_turn_images = []
             self._active_turn_carried_interrupted_turns = []
-            if event.payload.get("status") in {"completed", "success"}:
+            if not completed_bg and event.payload.get("status") in {
+                "completed",
+                "success",
+            }:
                 self._pending_interrupted_turns.clear()
             self._clear_turn_tracking_state()
             transport.acknowledge_turn_complete()

@@ -774,6 +774,11 @@ def recover_retired_workspace_sessions(
 
     _k13 = "chat_id session_id title provider model surface role workspace_id workspace_name archived parent_chat_id agent_session_id created_at".split()
     _mk_sm = lambda *vals: dict(zip(_k13, vals))
+    existing_chat_ids = {
+        str(m["chat_id"])
+        for m in session_meta.values()
+        if isinstance(m, dict) and isinstance(m.get("chat_id"), str) and m["chat_id"]
+    }
     for sid, sd in streams_by_session.items():
         if sid in session_meta or not sd.turns:
             continue
@@ -794,6 +799,8 @@ def recover_retired_workspace_sessions(
             continue
         mod = next((tr.model for tr in sd.turns if tr.model), None)
         orig_tab_id = next((tr.tab_id for tr in sd.turns if tr.tab_id), None)
+        if r_ws == "terminal-tabs" and orig_tab_id and orig_tab_id in existing_chat_ids:
+            continue
         if not r_ws:
             if sid.startswith("terminal-tab-"):
                 tid = orig_tab_id or sid.removeprefix("terminal-tab-")
@@ -812,6 +819,7 @@ def recover_retired_workspace_sessions(
                     None,
                     ca,
                 )
+                existing_chat_ids.add(tid)
             continue
         ws_n = _resolve_workspace_display_name(r_ws, ws_states.get(r_ws, {}), tabs_ws_names)
         session_meta[sid] = _mk_sm(
@@ -829,6 +837,7 @@ def recover_retired_workspace_sessions(
             None,
             ca,
         )
+        existing_chat_ids.add(orig_tab_id or sid)
 
     for sid, (t_ws, role, t_ca, t_at) in task_session_roles.items():
         if sid in session_meta or not t_at or t_at == "terminal":
