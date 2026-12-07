@@ -2001,6 +2001,37 @@ async def test_always_notifies_failures_but_never_cancellation(env, status) -> N
     assert not service.has_running_for_parent("parent")
 
 
+async def test_subagent_prune_retains_lineage_archive(env) -> None:
+    """Closed subagents evicted by _prune() retain their parent/child/task lineage in lineage_archive."""
+    from datetime import datetime, timedelta, timezone
+
+    from claude_hub.services.local_storage import read_document
+
+    _chats, service, client, path = env
+    resp = await client.post("/api/subagents", json=_body(path, keep=False))
+    assert resp.status_code == 201
+    sa_id = resp.json()["subagent_id"]
+    record = service.get(sa_id)
+    await service.wait_turn(sa_id, record.turns[0].turn_id, 5)
+    await _eventually(lambda: record.closed)
+
+    # Backdate closed_at past retention window and trigger _prune() + _save()
+    record.closed_at = datetime.now(timezone.utc) - timedelta(days=30)
+    service._prune()
+    await service._save()
+
+    assert sa_id not in service._subagents
+    assert sa_id in service._archived_lineage
+    arch_entry = service._archived_lineage[sa_id]
+    assert arch_entry["id"] == sa_id
+    assert arch_entry["tab_id"] == record.tab_id
+    assert arch_entry["parent_tab_id"] == "parent"
+
+    raw_doc = read_document(service.path)
+    assert isinstance(raw_doc, dict)
+    assert sa_id in (raw_doc.get("archived_lineage") or {})
+
+
 async def test_manual_notification_and_terminal_receipts(env) -> None:
     from unittest.mock import AsyncMock
 

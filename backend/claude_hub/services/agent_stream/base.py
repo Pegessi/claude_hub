@@ -449,6 +449,11 @@ class AgentStreamAdapter:
             return (False, 0)
         return (state.saw_message_scope, max(0, state.open_assistant_messages))
 
+    def consume_turn_usage(self, ctx: NormalizeContext) -> Optional[Dict[str, Any]]:
+        """Consume and return any accumulated per-turn token usage before clearing state."""
+
+        return None
+
     def clear_turn_state(self, ctx: NormalizeContext) -> None:
         """Drop all per-turn accumulators (including the message lifecycle).
 

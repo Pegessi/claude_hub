@@ -247,6 +247,8 @@ class SubagentService:
         self._locks: Dict[str, List[Any]] = {}  # key -> [lock, holders+waiters]
         # Every task this service spawns (turns, closes), so stop() can join them.
         self._background: set[asyncio.Task[Any]] = set()
+        # Compact lineage stubs retained when closed records are pruned.
+        self._archived_lineage: Dict[str, Dict[str, Any]] = {}
         # Records whose close is in progress (claimed before the tab is archived).
         self._closing: set[str] = set()
         self._save_lock = asyncio.Lock()
@@ -272,6 +274,11 @@ class SubagentService:
             except OSError:
                 pass
             return
+        raw_arch = payload.get("archived_lineage") if isinstance(payload, dict) else None
+        if isinstance(raw_arch, dict):
+            for k, v in raw_arch.items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    self._archived_lineage[k] = dict(v)
         raw = payload.get("subagents") if isinstance(payload, dict) else None
         if not isinstance(raw, dict):
             return
@@ -282,6 +289,7 @@ class SubagentService:
                 logger.warning("Dropping malformed subagent record %s", key)
                 continue
             self._subagents[record.id] = record
+            self._archived_lineage.pop(record.id, None)
 
     async def _save(self, pending: Optional[Subagent] = None) -> None:
         """Persist all records (plus ``pending``, not yet published) atomically.
@@ -302,10 +310,12 @@ class SubagentService:
             records = dict(self._subagents)
             if pending is not None:
                 records[pending.id] = pending
-            state = {
+            state: Dict[str, Any] = {
                 "version": _STATE_VERSION,
                 "subagents": {key: value.model_dump(mode="json") for key, value in records.items()},
             }
+            if self._archived_lineage:
+                state["archived_lineage"] = dict(self._archived_lineage)
             write = asyncio.ensure_future(asyncio.to_thread(self._write_state, state))
             cancellation: Optional[asyncio.CancelledError] = None
             while not write.done():
@@ -336,6 +346,14 @@ class SubagentService:
         for index, record in enumerate(closed):
             if index >= _CLOSED_RETENTION_MAX or (record.closed_at or record.created_at) < cutoff:
                 self._subagents.pop(record.id, None)
+                inc = set(
+                    "id name tab_id parent_tab_id caller_tab_id caller_subagent_id workspace_id agent_type model depth created_at closed_at".split()
+                )
+                d = record.model_dump(mode="json", include=inc)
+                d["call_id"] = getattr(record, "call_id", None) or next(
+                    (t.call_id for t in record.turns if t.call_id), None
+                )
+                self._archived_lineage[record.id] = d
 
     @staticmethod
     def _trim_turns(record: Subagent) -> None:

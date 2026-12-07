@@ -23,6 +23,7 @@ from ...models import AgentStreamEvent, AgentStreamEventType, AgentType, Managed
 from ...models.agent_stream import (
     accumulate_provider_usage,
     combine_turn_usage_breakdown,
+    diff_provider_usage,
     normalize_provider_usage,
 )
 from ..ttyd_manager import (
@@ -223,11 +224,27 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
             state.messages_by_key[msg_key] = (ctx.sub_thread_id, usage)
         else:
             state.unkeyed_messages.append((ctx.sub_thread_id, usage))
-        # Recompute turn aggregates from deduplicated latest message entries
+        self._recompute_claude_turn_usage(state)
+
+    def consume_turn_usage(self, ctx: NormalizeContext) -> Optional[Dict[str, Any]]:
+        return self._finalize_claude_turn_usage({}, ctx)
+
+    def _recompute_claude_turn_usage(self, state: _ClaudeTurnUsage) -> None:
         state.main = None
         state.children.clear()
         state.by_model.clear()
-        for sub_tid, u_item in [*state.messages_by_key.values(), *state.unkeyed_messages]:
+        streamed_sub_tids = {
+            sub_tid
+            for mkey, (sub_tid, _) in state.messages_by_key.items()
+            if sub_tid and ":agent-" not in mkey
+        }
+        for mkey, (sub_tid, u_item) in list(state.messages_by_key.items()):
+            if sub_tid and ":agent-" in mkey and sub_tid in streamed_sub_tids:
+                state.messages_by_key.pop(mkey, None)
+        for sub_tid, u_item in [
+            *state.messages_by_key.values(),
+            *state.unkeyed_messages,
+        ]:
             resolved_model = u_item.get("model")
             if isinstance(resolved_model, str) and resolved_model:
                 if not sub_tid:
@@ -269,6 +286,47 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
                     result_by_model[model_name.strip()] = norm_entry
                     if primary_model is None:
                         primary_model = model_name.strip()
+        if state and state.children:
+            inferred_c_mod: Optional[str] = None
+            for m_k, m_ent in result_by_model.items():
+                if diff_provider_usage(m_ent, state.by_model.get(m_k)) is not None:
+                    inferred_c_mod = m_k
+                    if m_k != state.last_model:
+                        break
+            fallback_c_mod = inferred_c_mod or primary_model
+            if fallback_c_mod:
+                recomp = False
+                for mkey, (sub_tid, u_item) in list(state.messages_by_key.items()):
+                    if sub_tid and not u_item.get("model"):
+                        state.messages_by_key[mkey] = (
+                            sub_tid,
+                            {**u_item, "model": fallback_c_mod},
+                        )
+                        recomp = True
+                if recomp:
+                    self._recompute_claude_turn_usage(state)
+        if result_by_model and state and state.children:
+            target_sum = state.main
+            for c_u in state.children.values():
+                target_sum = accumulate_provider_usage(target_sum, c_u, source="claude") or c_u
+            bm_sum: Optional[Dict[str, Any]] = None
+            for bm_u in result_by_model.values():
+                bm_sum = accumulate_provider_usage(bm_sum, bm_u, source="claude") or bm_u
+            shortfall = diff_provider_usage(target_sum, bm_sum) if target_sum else None
+            if shortfall is not None:
+                tur_mod: Optional[str] = None
+                for mkey, (sub_tid, u_item) in state.messages_by_key.items():
+                    if sub_tid and ":agent-" in mkey and isinstance(u_item.get("model"), str):
+                        tur_mod = u_item["model"]
+                        break
+                c_mod = tur_mod or primary_model
+                if isinstance(c_mod, str) and c_mod:
+                    result_by_model[c_mod] = (
+                        accumulate_provider_usage(
+                            result_by_model.get(c_mod), shortfall, source="claude"
+                        )
+                        or shortfall
+                    )
         by_model = result_by_model or (state.by_model if state else {})
         children = dict(state.children) if state else {}
         if state and children:
@@ -444,14 +502,16 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
             events.extend(self._normalize_assistant(msg, ctx))
         elif top_type == "user":
             tur = raw.get("toolUseResult")
-            if (
-                isinstance(tur, dict)
-                and isinstance(tur.get("agentId"), str)
-                and tur["agentId"].strip()
-            ):
-                aid = tur["agentId"].strip()
+            if isinstance(tur, dict):
+                aid = (
+                    tur["agentId"].strip()
+                    if isinstance(tur.get("agentId"), str) and tur["agentId"].strip()
+                    else ""
+                )
+                tur_u_raw = tur.get("usage")
                 raw_c = msg.get("content")
                 c_list: List[Any] = raw_c if isinstance(raw_c, list) else []
+                tur_u_recorded = False
                 for blk in c_list:
                     if (
                         isinstance(blk, dict)
@@ -460,8 +520,17 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
                     ):
                         t_uid = blk["tool_use_id"].strip()
                         st = self._get_claude_turn_usage(ctx)
-                        st.seen_message_ids.add(f"{t_uid}:agent-{aid}")
-                        st.seen_message_ids.add(f"{t_uid}:{aid}")
+                        if aid:
+                            st.seen_message_ids.add(f"{t_uid}:agent-{aid}")
+                            st.seen_message_ids.add(f"{t_uid}:{aid}")
+                        if isinstance(tur_u_raw, dict) and not tur_u_recorded:
+                            u_in = dict(tur_u_raw)
+                            norm_tur_u = normalize_provider_usage(u_in, "claude")
+                            if norm_tur_u is not None:
+                                mkey = f"{t_uid}:agent-{aid or t_uid}"
+                                st.messages_by_key[mkey] = (t_uid, norm_tur_u)
+                                self._recompute_claude_turn_usage(st)
+                                tur_u_recorded = True
             events.extend(self._normalize_user(msg, ctx))
         return events
 
@@ -565,7 +634,10 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
             state.pending_tool_inputs[index] += partial
 
     def _handle_tool_use_stop(
-        self, event: Dict[str, Any], ctx: NormalizeContext, events: List[AgentStreamEvent]
+        self,
+        event: Dict[str, Any],
+        ctx: NormalizeContext,
+        events: List[AgentStreamEvent],
     ) -> None:
         """Emit ``TOOL_CALL_STARTED`` once a tool_use block's input is complete."""
 

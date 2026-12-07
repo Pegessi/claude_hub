@@ -120,16 +120,13 @@ class _CountersAccum:
             setattr(self, k, getattr(self, k) + getattr(other, k))
 
     def subtract_accum(self, other: "_CountersAccum") -> "_CountersAccum":
-        d = lambda k: max(0, getattr(self, k) - getattr(other, k))
-        inp, uncached, cached = d("input"), d("uncached_input"), d("cached")
-        cwrite, out, reas = d("cache_write"), d("output"), d("reasoning")
-        if inp < cached + uncached:
-            inp = cached + uncached
-        tot = uncached + out if (inp or out or cached) else max(0, self.total - other.total)
-        gross = (
-            inp + out if (inp or out or cached) else max(0, self.gross_total - other.gross_total)
-        )
-        return _CountersAccum(inp, uncached, cached, cwrite, out, reas, tot, gross)
+        inp = max(0, self.input - other.input)
+        cached = min(inp, max(0, self.cached - other.cached))
+        unc, cw = max(0, inp - cached), max(0, self.cache_write - other.cache_write)
+        out, reas = max(0, self.output - other.output), max(0, self.reasoning - other.reasoning)
+        tot = unc + out if (inp or out or cached) else max(0, self.total - other.total)
+        grs = inp + out if (inp or out or cached) else max(0, self.gross_total - other.gross_total)
+        return _CountersAccum(inp, unc, cached, cw, out, reas, tot, grs)
 
     def is_nonzero(self) -> bool:
         return any(getattr(self, k) > 0 for k in _COUNTER_FIELDS)
@@ -143,6 +140,16 @@ def _sum_acc(*items: _CountersAccum) -> _CountersAccum:
     for it in items:
         acc.add_accum(it)
     return acc
+
+
+def _min_accum(a: _CountersAccum, b: _CountersAccum) -> _CountersAccum:
+    unc, cached = min(a.uncached_input, b.uncached_input), min(a.cached, b.cached)
+    inp = (unc + cached) if (unc or cached) else min(a.input, b.input)
+    unc, cw = ((inp - cached) if inp > unc + cached else unc), min(a.cache_write, b.cache_write)
+    out, reas = min(a.output, b.output), min(a.reasoning, b.reasoning)
+    tot = (unc + out) if (inp or out or cached) else min(a.total, b.total)
+    grs = (inp + out) if (inp or out or cached) else min(a.gross_total, b.gross_total)
+    return _CountersAccum(inp, unc, cached, cw, out, reas, tot, grs)
 
 
 def _coverage_for_counts(turns: int, metered_turns: int) -> _tu.TokenUsageCoverageState:
@@ -194,6 +201,7 @@ class _TurnUsageRecord:
     )
     by_model: Dict[str, Tuple[_CountersAccum, _CountersAccum]] = field(default_factory=dict)
     child_message_ids: Dict[str, Set[str]] = field(default_factory=dict)
+    tab_id: Optional[str] = None
 
 
 @dataclass
@@ -266,6 +274,8 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
     payload: Dict[str, Any] = raw_pl if isinstance(raw_pl, dict) else {}
     t_id = raw_ev.get("turn_id")
     turn_id_str = t_id if isinstance(t_id, str) and t_id else None
+    raw_tab_id = raw_ev.get("tab_id")
+    tab_id_str = raw_tab_id.strip() if isinstance(raw_tab_id, str) and raw_tab_id.strip() else None
     seq, c_at = int(raw_ev.get("stream_sequence") or 0), raw_ev.get("created_at")
     created_at_str = str(c_at) if c_at is not None else None
     status, provider = str(payload.get("status") or "completed"), str(
@@ -276,7 +286,14 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
     usage_raw = payload.get("usage")
     if not isinstance(usage_raw, dict):
         return _TurnUsageRecord(
-            turn_id_str, seq, created_at_str, status, provider, default_model, False
+            turn_id_str,
+            seq,
+            created_at_str,
+            status,
+            provider,
+            default_model,
+            False,
+            tab_id=tab_id_str,
         )
 
     u_mod = usage_raw.get("model")
@@ -320,23 +337,49 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
     by_m_raw = usage_raw.get("by_model")
     if isinstance(by_m_raw, dict) and by_m_raw:
         c_m_bucks: Dict[str, _CountersAccum] = {}
+        rem_c_ov = _CountersAccum()
         for _, (c_acc, c_mod) in children_by_thread.items():
-            if c_mod or default_model:
-                c_m_bucks.setdefault(str(c_mod or default_model), _CountersAccum()).add_accum(c_acc)
-        if not children_by_thread and child_accum.is_nonzero() and (children_mod or default_model):
-            c_m_bucks.setdefault(str(children_mod or default_model), _CountersAccum()).add_accum(
-                child_accum
-            )
+            if c_mod:
+                c_m_bucks.setdefault(str(c_mod), _CountersAccum()).add_accum(c_acc)
+            else:
+                rem_c_ov.add_accum(c_acc)
+        if not children_by_thread and child_accum.is_nonzero():
+            if children_mod:
+                c_m_bucks.setdefault(str(children_mod), _CountersAccum()).add_accum(child_accum)
+            else:
+                rem_c_ov.add_accum(child_accum)
         for m_name, m_u in by_m_raw.items():
             if isinstance(m_name, str) and m_name.strip() and isinstance(m_u, dict):
-                tot_m = _CountersAccum()
+                mk, tot_m = m_name.strip(), _CountersAccum()
                 tot_m.add_dict(m_u, source=provider)
                 if tot_m.is_nonzero():
-                    cp = c_m_bucks.pop(m_name.strip(), _CountersAccum())
-                    by_model[m_name.strip()] = (tot_m.subtract_accum(cp), cp)
-        for mc, cp in c_m_bucks.items():
-            if cp.is_nonzero():
-                by_model[mc] = (_CountersAccum(), cp)
+                    cp = c_m_bucks.pop(mk, _CountersAccum())
+                    is_m = (
+                        cp.gross_total > tot_m.gross_total
+                        and mk == default_model
+                        and len(by_m_raw) > 1
+                        and tot_m.gross_total <= main_accum.gross_total
+                    )
+                    act_cp = _min_accum(tot_m.subtract_accum(main_accum) if is_m else tot_m, cp)
+                    rem_c_ov.add_accum(cp.subtract_accum(act_cp))
+                    by_model[mk] = (tot_m.subtract_accum(act_cp), act_cp)
+        for cp in c_m_bucks.values():
+            rem_c_ov.add_accum(cp)
+        for mk in list(by_model.keys()) if rem_c_ov.is_nonzero() else []:
+            mp, cp = by_model[mk]
+            hd = (
+                mp.subtract_accum(main_accum) if (mk == default_model and len(by_model) > 1) else mp
+            )
+            if hd.is_nonzero() and rem_c_ov.is_nonzero():
+                sh = _min_accum(hd, rem_c_ov)
+                by_model[mk], rem_c_ov = (
+                    mp.subtract_accum(sh),
+                    _sum_acc(cp, sh),
+                ), rem_c_ov.subtract_accum(sh)
+        for mc, cp in c_m_bucks.items() if rem_c_ov.is_nonzero() else []:
+            if mc not in by_model and cp.is_nonzero() and rem_c_ov.is_nonzero():
+                ad = _min_accum(cp, rem_c_ov)
+                by_model[mc], rem_c_ov = (_CountersAccum(), ad), rem_c_ov.subtract_accum(ad)
     else:
         if main_accum.is_nonzero() and default_model:
             by_model[default_model] = (_sum_acc(main_accum), _CountersAccum())
@@ -353,10 +396,32 @@ def _parse_turn_completed_event(raw_ev: Dict[str, Any]) -> Optional[_TurnUsageRe
             cp.add_accum(child_accum)
             by_model[em] = (mp, cp)
 
+    if by_model:
+        bm_main = _sum_acc(*(v[0] for v in by_model.values()))
+        bm_child = _sum_acc(*(v[1] for v in by_model.values()))
+        if main_accum.gross_total > bm_main.gross_total:
+            m_diff = main_accum.subtract_accum(bm_main)
+            mk = default_model or next(iter(by_model)) or f"{provider} (unspecified)"
+            mp, cp = by_model.get(mk, (_CountersAccum(), _CountersAccum()))
+            by_model[mk] = (_sum_acc(mp, m_diff), cp)
+        if child_accum.gross_total > bm_child.gross_total:
+            c_diff = child_accum.subtract_accum(bm_child)
+            ck = (
+                children_mod or default_model or next(iter(by_model)) or f"{provider} (unspecified)"
+            )
+            mp, cp = by_model.get(ck, (_CountersAccum(), _CountersAccum()))
+            by_model[ck] = (mp, _sum_acc(cp, c_diff))
+
     metered = main_accum.is_nonzero() or child_accum.is_nonzero()
     args = (turn_id_str, seq, created_at_str, status, provider, default_model, metered)
     return _TurnUsageRecord(
-        *args, main_accum, child_accum, children_by_thread, by_model, child_message_ids
+        *args,
+        main_accum,
+        child_accum,
+        children_by_thread,
+        by_model,
+        child_message_ids,
+        tab_id=tab_id_str,
     )
 
 
@@ -397,6 +462,7 @@ def _parse_iso_dt_cached(raw: str) -> Optional[datetime]:
     )
 
 
+@lru_cache(maxsize=32768)
 def _parse_iso_dt(value: Optional[str]) -> Optional[datetime]:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -616,7 +682,13 @@ def _distribute_to_turns(
         t_mod = old_tr.model or fallback_model
         if add_to_existing:
             new_main = _sum_acc(old_tr.main_usage, part)
-            new_by_m = dict(old_tr.by_model)
+            if old_tr.by_model:
+                new_by_m = {k: (_sum_acc(v[0]), _sum_acc(v[1])) for k, v in old_tr.by_model.items()}
+            elif old_tr.main_usage.is_nonzero() or old_tr.child_usage.is_nonzero():
+                base_mk = old_tr.model or t_mod
+                new_by_m = {base_mk: (_sum_acc(old_tr.main_usage), _sum_acc(old_tr.child_usage))}
+            else:
+                new_by_m = {}
             mp, cp = new_by_m.get(t_mod, (_CountersAccum(), _CountersAccum()))
             new_by_m[t_mod] = (_sum_acc(mp, part), cp)
             c_u, c_th, c_mids = (
@@ -641,6 +713,7 @@ def _distribute_to_turns(
             children_by_thread=c_th,
             by_model=new_by_m,
             child_message_ids=c_mids,
+            tab_id=old_tr.tab_id,
         )
     return new_turns
 
@@ -667,6 +740,7 @@ def _clone_claude_turn(
         children_by_thread=dict(ct.children_by_thread),
         by_model={k: (_sum_acc(v[0]), _sum_acc(v[1])) for k, v in ct.by_model.items()},
         child_message_ids={k: set(v) for k, v in ct.child_message_ids.items()},
+        tab_id=ct.tab_id,
     )
 
 
@@ -677,7 +751,7 @@ def recover_retired_workspace_sessions(
     tabs_ws_names: Dict[str, str],
 ) -> None:
     """Register retired workspace worker/reviewer sessions still present in streams or tasks."""
-    task_session_roles: Dict[str, Tuple[str, str, Optional[str]]] = {}
+    task_session_roles: Dict[str, Tuple[str, str, Optional[str], Optional[str]]] = {}
     for w_key, ws_doc in ws_states.items():
         raw_tasks = ws_doc.get("tasks")
         t_list: List[Any] = raw_tasks if isinstance(raw_tasks, list) else []
@@ -685,51 +759,84 @@ def recover_retired_workspace_sessions(
             if not isinstance(t, dict):
                 continue
             ca = str(t.get("started_at") or t.get("created_at") or "") or None
+            t_at = str(t.get("agent_type") or "") or None
             w_sid = t.get("session_id")
             if isinstance(w_sid, str) and w_sid and w_sid not in session_meta:
-                task_session_roles.setdefault(w_sid, (w_key, "worker", ca))
+                task_session_roles.setdefault(w_sid, (w_key, "worker", ca, t_at))
             r_sid = t.get("review_session_id")
-            if isinstance(r_sid, str) and r_sid and r_sid not in session_meta:
-                task_session_roles[r_sid] = (w_key, "reviewer", ca)
+            if (
+                isinstance(r_sid, str)
+                and r_sid
+                and not r_sid.startswith("subagent-reviewer:")
+                and r_sid not in session_meta
+            ):
+                task_session_roles[r_sid] = (w_key, "reviewer", ca, t_at)
 
+    _k13 = "chat_id session_id title provider model surface role workspace_id workspace_name archived parent_chat_id agent_session_id created_at".split()
+    _mk_sm = lambda *vals: dict(zip(_k13, vals))
     for sid, sd in streams_by_session.items():
         if sid in session_meta or not sd.turns:
             continue
-        resolved_ws_id: Optional[str] = None
         parts = sd.stream_name.split("/")
-        if len(parts) >= 4 and parts[0] == "workspaces" and parts[2] == "agent_streams":
-            resolved_ws_id = parts[1]
-        role = "worker"
-        ca = sd.turns[0].created_at
+        r_ws = (
+            parts[1]
+            if (len(parts) >= 4 and parts[0] == "workspaces" and parts[2] == "agent_streams")
+            else None
+        )
+        role, ca = "worker", sd.turns[0].created_at
         if sid in task_session_roles:
-            t_ws, role, t_ca = task_session_roles[sid]
-            resolved_ws_id = resolved_ws_id or t_ws
-            ca = ca or t_ca
+            t_ws, role, t_ca, _ = task_session_roles[sid]
+            r_ws, ca = (r_ws or t_ws), (ca or t_ca)
         elif any((tr.turn_id or "").startswith("review:") for tr in sd.turns):
             role = "reviewer"
-        if not resolved_ws_id:
-            continue
-        ws_doc = ws_states.get(resolved_ws_id, {})
-        ws_name = _resolve_workspace_display_name(resolved_ws_id, ws_doc, tabs_ws_names)
         prov = next((tr.provider for tr in sd.turns if tr.provider != "unknown"), "unknown")
         if prov == "terminal":
             continue
         mod = next((tr.model for tr in sd.turns if tr.model), None)
-        session_meta[sid] = {
-            "chat_id": sid,
-            "session_id": sid,
-            "title": sid,
-            "provider": prov,
-            "model": mod,
-            "surface": "workspace_session",
-            "role": role,
-            "workspace_id": resolved_ws_id,
-            "workspace_name": ws_name,
-            "archived": True,
-            "parent_chat_id": None,
-            "agent_session_id": None,
-            "created_at": ca,
-        }
+        orig_tab_id = next((tr.tab_id for tr in sd.turns if tr.tab_id), None)
+        if not r_ws:
+            if sid.startswith("terminal-tab-"):
+                tid = orig_tab_id or sid.removeprefix("terminal-tab-")
+                session_meta[sid] = _mk_sm(
+                    tid,
+                    sid,
+                    tid[:8],
+                    prov,
+                    mod,
+                    "direct_chat",
+                    "chat",
+                    None,
+                    None,
+                    True,
+                    None,
+                    None,
+                    ca,
+                )
+            continue
+        ws_n = _resolve_workspace_display_name(r_ws, ws_states.get(r_ws, {}), tabs_ws_names)
+        session_meta[sid] = _mk_sm(
+            orig_tab_id or sid,
+            sid,
+            sid,
+            prov,
+            mod,
+            "workspace_session",
+            role,
+            r_ws,
+            ws_n,
+            True,
+            None,
+            None,
+            ca,
+        )
+
+    for sid, (t_ws, role, t_ca, t_at) in task_session_roles.items():
+        if sid in session_meta or not t_at or t_at == "terminal":
+            continue
+        ws_n = _resolve_workspace_display_name(t_ws, ws_states.get(t_ws, {}), tabs_ws_names)
+        session_meta[sid] = _mk_sm(
+            sid, sid, sid, t_at, None, "workspace_session", role, t_ws, ws_n, True, None, None, t_ca
+        )
 
 
 def _read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
@@ -745,25 +852,29 @@ def _read_varint(buf: bytes, pos: int) -> Tuple[int, int]:
     return res, pos
 
 
-def _parse_cursor_root_blob(buf: bytes) -> Tuple[int, List[str]]:
+def _parse_cursor_root_blob_details(
+    buf: bytes,
+) -> Tuple[int, Optional[float], Dict[str, Tuple[Optional[float], Optional[str]]]]:
     pos, n = 0, len(buf)
     used_tok = 0
-    turn_ids: List[str] = []
+    started_ts: Optional[float] = None
+    subagent_states: Dict[str, Tuple[Optional[float], Optional[str]]] = {}
     while pos < n:
         tag, pos = _read_varint(buf, pos)
         if tag == 0:
             break
         fn, wt = tag >> 3, tag & 0x7
         if wt == 0:
-            _, pos = _read_varint(buf, pos)
+            val, pos = _read_varint(buf, pos)
+            if fn == 26 and val > 1_000_000_000_000:
+                started_ts = val / 1000.0
         elif wt == 1:
             pos += 8
         elif wt == 2:
             length, pos = _read_varint(buf, pos)
-            if fn == 8 and length == 32:
-                turn_ids.append(buf[pos : pos + length].hex())
-            elif fn == 5 and length > 0:
-                spos, send = pos, min(n, pos + length)
+            send = min(n, pos + length)
+            if fn == 5 and length > 0:
+                spos = pos
                 while spos < send:
                     stag, spos = _read_varint(buf, spos)
                     sfn, swt = stag >> 3, stag & 0x7
@@ -777,36 +888,120 @@ def _parse_cursor_root_blob(buf: bytes) -> Tuple[int, List[str]]:
                         spos += slen
                     else:
                         break
-            pos += length
+            elif fn == 16 and length > 0:
+                mpos = pos
+                sub_id: Optional[str] = None
+                sub_ts: Optional[float] = None
+                sub_mod: Optional[str] = None
+                while mpos < send:
+                    mtag, mpos = _read_varint(buf, mpos)
+                    mfn, mwt = mtag >> 3, mtag & 0x7
+                    if mwt == 2:
+                        mlen, mpos = _read_varint(buf, mpos)
+                        mend = min(send, mpos + mlen)
+                        if mfn == 1:
+                            sub_id = buf[mpos:mend].decode("utf-8", errors="replace").strip()
+                        elif mfn == 2:
+                            vpos = mpos
+                            c_ms = u_ms = 0
+                            while vpos < mend:
+                                vtag, vpos = _read_varint(buf, vpos)
+                                vfn, vwt = vtag >> 3, vtag & 0x7
+                                if vwt == 0:
+                                    vval, vpos = _read_varint(buf, vpos)
+                                    if vfn == 2:
+                                        c_ms = vval
+                                    elif vfn == 3:
+                                        u_ms = vval
+                                elif vwt == 2:
+                                    vlen, vpos = _read_varint(buf, vpos)
+                                    vend = min(mend, vpos + vlen)
+                                    if vfn == 5:
+                                        ms = (
+                                            buf[vpos:vend].decode("utf-8", errors="replace").strip()
+                                        )
+                                        if ms and ms != "default":
+                                            sub_mod = ms
+                                    vpos = vend
+                                elif vwt == 1:
+                                    vpos += 8
+                                elif vwt == 5:
+                                    vpos += 4
+                                else:
+                                    break
+                            best_ms = u_ms or c_ms
+                            if best_ms > 1_000_000_000_000:
+                                sub_ts = best_ms / 1000.0
+                        mpos = mend
+                    elif mwt == 0:
+                        _, mpos = _read_varint(buf, mpos)
+                    else:
+                        break
+                if sub_id:
+                    subagent_states[sub_id] = (sub_ts, sub_mod)
+            pos = send
         elif wt == 5:
             pos += 4
         else:
             break
-    return used_tok, turn_ids
+    return used_tok, started_ts, subagent_states
 
 
-def _extract_cursor_root_used_tokens(db_p: Path) -> int:
+def _extract_cursor_store_details(
+    db_p: Path,
+) -> Tuple[
+    int,
+    Optional[float],
+    Optional[str],
+    Optional[str],
+    Dict[str, Tuple[Optional[float], Optional[str]]],
+]:
     used_tok = 0
+    created_ts: Optional[float] = None
+    model: Optional[str] = None
+    parent_id: Optional[str] = None
+    sub_states: Dict[str, Tuple[Optional[float], Optional[str]]] = {}
     try:
         conn = sqlite3.connect(f"file:{db_p}?mode=ro", uri=True, timeout=0.5)
         try:
             row = conn.execute("SELECT value FROM meta WHERE key='0'").fetchone()
             if row and row[0]:
-                meta_obj = json.loads(bytes.fromhex(str(row[0])).decode("utf-8"))
+                meta_obj = json.loads(bytes.fromhex(str(row[0])).decode("utf-8", errors="replace"))
+                ca_ms = meta_obj.get("createdAt")
+                if isinstance(ca_ms, (int, float)) and ca_ms > 1_000_000_000_000:
+                    created_ts = float(ca_ms) / 1000.0
+                lm = meta_obj.get("lastUsedModel")
+                if isinstance(lm, str) and lm.strip() and lm.strip() != "default":
+                    model = lm.strip()
+                si = meta_obj.get("subagentInfo")
+                if isinstance(si, dict):
+                    pid = si.get("rootParentAgentId") or si.get("parentAgentId")
+                    if isinstance(pid, str) and pid.strip():
+                        parent_id = pid.strip()
                 rid = meta_obj.get("latestRootBlobId")
                 if isinstance(rid, str) and rid:
                     brow = conn.execute("SELECT data FROM blobs WHERE id=?", (rid,)).fetchone()
                     if brow and brow[0]:
-                        used_tok, _ = _parse_cursor_root_blob(bytes(brow[0]))
+                        used_tok, blob_ts, sub_states = _parse_cursor_root_blob_details(
+                            bytes(brow[0])
+                        )
+                        if created_ts is None and blob_ts is not None:
+                            created_ts = blob_ts
         finally:
             conn.close()
     except Exception:
-        return 0
-    return used_tok
+        pass
+    return used_tok, created_ts, model, parent_id, sub_states
+
+
+def _extract_cursor_root_used_tokens(db_p: Path) -> int:
+    return _extract_cursor_store_details(db_p)[0]
 
 
 _TAB_ID_RE = re.compile(r"CLAUDE_HUB_TAB_ID=([0-9a-fA-F-]{36})")
-_REPORT_SID_RE = re.compile(r"claude-hub session report ([A-Za-z0-9_-]+)")
+_REPORT_SID_RE = re.compile(
+    r"(?:claude-hub session report |/api/workspaces/sessions/)([A-Za-z0-9_-]+)"
+)
 _UPDATED_AT_RE = re.compile(r'"updated_at"\s*:\s*([0-9.]+)')
 _CREATED_AT_RE = re.compile(r'"created_at"\s*:\s*([0-9.]+)')
 _MODEL_STR_RE = re.compile(r'"model"\s*:\s*"([^"]+)"')
@@ -818,7 +1013,8 @@ _MASO_INDEX_HEADER_CACHE: Dict[
 def _read_maso_index_header(
     agent_sid: str,
 ) -> Tuple[Optional[str], Optional[str], Optional[float], Optional[str]]:
-    idx_p = Path.home() / ".maso" / "sessions" / agent_sid / "index.json"
+    s_dir = Path.home() / ".maso" / "sessions" / agent_sid
+    idx_p = s_dir / "index.json"
     if not idx_p.is_file():
         return None, None, None, None
     try:
@@ -834,58 +1030,50 @@ def _read_maso_index_header(
     sid: Optional[str] = None
     ts_val: Optional[float] = st.st_mtime
     mod: Optional[str] = None
-    try:
-        with idx_p.open("rb") as f:
-            head = f.read(16384).decode("utf-8", errors="replace")
-            m_tab = _TAB_ID_RE.search(head)
-            if m_tab:
-                tid = m_tab.group(1)
-            m_sess = _REPORT_SID_RE.search(head)
-            if m_sess:
-                sid = m_sess.group(1)
-            m_up = _UPDATED_AT_RE.search(head[:256]) or _CREATED_AT_RE.search(head[:256])
+    meta_p = s_dir / "index.meta.json"
+    if meta_p.is_file():
+        try:
+            with meta_p.open("rb") as mf:
+                m_head = mf.read(1024).decode("utf-8", errors="replace")
+            m_up = _UPDATED_AT_RE.search(m_head) or _CREATED_AT_RE.search(m_head)
             if m_up:
                 ts_val = float(m_up.group(1))
-            if sz > 196608:
-                f.seek(sz - 196608)
-                tail = f.read(196608).decode("utf-8", errors="replace")
-            else:
-                tail = head
-            matches = _MODEL_STR_RE.findall(tail)
-            if matches:
-                mod = matches[-1]
+            m_mod = _MODEL_STR_RE.search(m_head)
+            if m_mod and m_mod.group(1).strip():
+                mod = m_mod.group(1).strip()
+        except Exception:
+            pass
+    try:
+        for hp in (s_dir / "archive.0.json", idx_p):
+            if not hp.is_file():
+                continue
+            with hp.open("rb") as f:
+                head = f.read(65536).decode("utf-8", errors="replace")
+                if tid is None:
+                    m_tab = _TAB_ID_RE.search(head)
+                    if m_tab:
+                        tid = m_tab.group(1)
+                if sid is None:
+                    m_sess = _REPORT_SID_RE.search(head)
+                    if m_sess:
+                        sid = m_sess.group(1)
+                if hp == idx_p:
+                    m_up = _UPDATED_AT_RE.search(head[:256]) or _CREATED_AT_RE.search(head[:256])
+                    if m_up:
+                        ts_val = float(m_up.group(1))
+                    if mod is None:
+                        if sz > 196608:
+                            f.seek(sz - 196608)
+                            tail = f.read(196608).decode("utf-8", errors="replace")
+                        else:
+                            tail = head
+                        matches = _MODEL_STR_RE.findall(tail)
+                        if matches:
+                            mod = matches[-1]
     except Exception:
         pass
     _MASO_INDEX_HEADER_CACHE[cache_key] = (mtime_ns, sz, tid, sid, ts_val, mod)
     return tid, sid, ts_val, mod
-
-
-def _parse_codex_jsonl_tail(jf: Path, sz: int) -> Optional[Dict[str, Any]]:
-    last_u: Optional[Dict[str, Any]] = None
-    last_model: Optional[str] = None
-    try:
-        with jf.open("rb") as f:
-            if sz > 262144:
-                f.seek(sz - 262144)
-            tail = f.read().decode("utf-8", errors="replace")
-        for ln in reversed(tail.splitlines()):
-            if '"token_count"' in ln and last_u is None:
-                obj = json.loads(ln)
-                p = obj.get("payload") or {}
-                if isinstance(p, dict) and p.get("type") == "token_count":
-                    last_u = normalize_provider_usage(p, "codex", prefer_cumulative=True)
-            elif '"turn_context"' in ln and last_model is None:
-                obj = json.loads(ln)
-                p = obj.get("payload") or {}
-                if isinstance(p, dict) and isinstance(p.get("model"), str) and p["model"].strip():
-                    last_model = p["model"].strip()
-            if last_u is not None and last_model is not None:
-                break
-    except Exception:
-        return None
-    if last_u is not None and last_model and "model" not in last_u:
-        last_u = {**last_u, "model": last_model}
-    return last_u
 
 
 def _match_unreferenced_maso_sessions(
@@ -975,3 +1163,321 @@ def _match_unreferenced_maso_sessions(
             used_unref_asids.add(asid)
             rotated_by_sid.setdefault(target_sid, []).append((asid, u, ts_val, mod))
     return rotated_by_sid
+
+
+def _build_session_meta_and_subagents(
+    tabs: List[Dict[str, Any]],
+    subagents: List[Dict[str, Any]],
+    ws_states: Dict[str, Dict[str, Any]],
+    streams_by_session: Dict[str, _StreamUsageData],
+    maso_session_models: Dict[str, str],
+) -> Tuple[Dict[str, str], Dict[str, List[Dict[str, Any]]], Dict[str, Dict[str, Any]]]:
+    tab_by_id: Dict[str, Dict[str, Any]] = {}
+    tabs_ws_names: Dict[str, str] = {}
+    for tab in tabs:
+        tid = tab.get("id")
+        if isinstance(tid, str) and tid:
+            tab_by_id[tid] = tab
+        w_id, w_name = tab.get("workspace_id"), tab.get("workspace_name")
+        if isinstance(w_id, str) and w_id and isinstance(w_name, str) and w_name.strip():
+            tabs_ws_names[w_id] = w_name.strip()
+
+    subagent_by_tab_id: Dict[str, Dict[str, Any]] = {}
+    subagent_id_to_tab_id: Dict[str, str] = {}
+    task_review_sub_tids_by_task: Dict[str, List[str]] = {}
+    subagents_by_parent_tab: Dict[str, List[Dict[str, Any]]] = {}
+    seen_parent_sub_pairs: Set[Tuple[str, str]] = set()
+    for sub in subagents:
+        sub_tid = sub.get("tab_id")
+        sub_id = sub.get("id")
+        if isinstance(sub_tid, str) and sub_tid:
+            subagent_by_tab_id[sub_tid] = sub
+            if isinstance(sub_id, str) and sub_id:
+                subagent_id_to_tab_id[sub_id] = sub_tid
+            raw_cid = sub.get("call_id")
+            if not isinstance(raw_cid, str) or not raw_cid:
+                t_list = sub.get("turns")
+                if isinstance(t_list, list) and t_list and isinstance(t_list[0], dict):
+                    raw_cid = t_list[0].get("call_id")
+            if isinstance(raw_cid, str) and raw_cid.startswith("task-review:"):
+                parts = raw_cid.split(":")
+                if len(parts) >= 2 and parts[1]:
+                    task_review_sub_tids_by_task.setdefault(parts[1], []).append(sub_tid)
+        parent_tid = sub.get("parent_tab_id")
+        if isinstance(parent_tid, str) and parent_tid and isinstance(sub_tid, str) and sub_tid:
+            seen_parent_sub_pairs.add((parent_tid, sub_tid))
+            subagents_by_parent_tab.setdefault(parent_tid, []).append(sub)
+    for tab in tabs:
+        t_tid, t_sub_id = tab.get("id"), tab.get("subagent_id")
+        if isinstance(t_tid, str) and t_tid and isinstance(t_sub_id, str) and t_sub_id:
+            subagent_id_to_tab_id.setdefault(t_sub_id, t_tid)
+    for tab in tabs:
+        tid, p_tid = tab.get("id"), tab.get("parent_tab_id")
+        if (
+            isinstance(tid, str)
+            and tid
+            and isinstance(p_tid, str)
+            and p_tid
+            and (p_tid, tid) not in seen_parent_sub_pairs
+        ):
+            seen_parent_sub_pairs.add((p_tid, tid))
+            syn = dict(subagent_by_tab_id.get(tid) or {}, tab_id=tid, parent_tab_id=p_tid)
+            syn.setdefault("created_at", tab.get("created_at"))
+            syn.setdefault("parent_task_id", tab.get("parent_task_id"))
+            subagents_by_parent_tab.setdefault(p_tid, []).append(syn)
+
+    managed_tab_ids = {
+        s["tab_id"]
+        for wd in ws_states.values()
+        for s in (wd.get("sessions") or [])
+        if isinstance(s, dict) and isinstance(s.get("tab_id"), str)
+    }
+    managed_tab_ids |= {
+        t["id"]
+        for t in tabs
+        if isinstance(t.get("managed_session_id"), str)
+        and t["managed_session_id"]
+        and isinstance(t.get("id"), str)
+    }
+
+    _skeys = "chat_id session_id title provider model surface role workspace_id workspace_name archived parent_chat_id agent_session_id created_at".split()
+    _smeta = lambda a, b: dict(zip(_skeys, [*a, *b]))
+    _opt_s = lambda v: str(v) if v else None
+    session_meta: Dict[str, Dict[str, Any]] = {}
+    for tab in tabs:
+        tid = tab.get("id")
+        if not isinstance(tid, str) or not tid or tid in managed_tab_ids:
+            continue
+        at = str(tab.get("agent_type") or "terminal")
+        if at == "terminal" and str(tab.get("session_kind") or "terminal") == "terminal":
+            continue
+        sid, sr = f"terminal-tab-{tid}", subagent_by_tab_id.get(tid) or {}
+        p_cid = _opt_s(sr.get("parent_tab_id") or tab.get("parent_tab_id"))
+        asid, t_ws = _opt_s(tab.get("agent_session_id")), _opt_s(tab.get("workspace_id"))
+        is_sub = bool(tid in subagent_by_tab_id or p_cid or tab.get("subagent_id"))
+        w_nm = _opt_s(tab.get("workspace_name") or (tabs_ws_names.get(t_ws) if t_ws else None))
+        mod = (
+            _parse_env_model(tab.get("env"))
+            or _opt_s(sr.get("model"))
+            or (maso_session_models.get(asid) if asid else None)
+        )
+        surf = "subagent_chat" if is_sub else "direct_chat"
+        role = str(tab.get("workspace_role") or ("subagent" if is_sub else "chat"))
+        tn, arch, ca = (
+            str(tab.get("name") or sr.get("name") or tid[:8]),
+            bool(tab.get("archived", False)),
+            _opt_s(tab.get("created_at")),
+        )
+        a1, a2 = (tid, sid, tn, at, mod, surf, role), (t_ws, w_nm, arch, p_cid, asid, ca)
+        session_meta[sid] = _smeta(a1, a2)
+
+    for sub in subagents:
+        sub_tid = sub.get("tab_id")
+        if isinstance(sub_tid, str) and sub_tid and f"terminal-tab-{sub_tid}" not in session_meta:
+            sp, s_ws = str(sub.get("agent_type") or sub.get("provider") or "unknown"), _opt_s(
+                sub.get("workspace_id")
+            )
+            s_wn = _opt_s(
+                sub.get("workspace_name")
+                or (
+                    _resolve_workspace_display_name(s_ws, ws_states.get(s_ws, {}), tabs_ws_names)
+                    if s_ws
+                    else None
+                )
+            )
+            sid, title = (
+                f"terminal-tab-{sub_tid}",
+                str(sub.get("name") or f"Subagent {sp} ({sub_tid[:8]})").strip(),
+            )
+            a1 = (sub_tid, sid, title, sp, _opt_s(sub.get("model")), "subagent_chat", "subagent")
+            a2 = (
+                s_ws,
+                s_wn,
+                True,
+                _opt_s(sub.get("parent_tab_id")),
+                None,
+                _opt_s(sub.get("created_at")),
+            )
+            session_meta[sid] = _smeta(a1, a2)
+
+    for ws_id, ws_doc in ws_states.items():
+        ws_name = _resolve_workspace_display_name(ws_id, ws_doc, tabs_ws_names)
+        raw_sessions = ws_doc.get("sessions")
+        for sess in raw_sessions if isinstance(raw_sessions, list) else []:
+            if not isinstance(sess, dict) or not isinstance(sess.get("id"), str) or not sess["id"]:
+                continue
+            sid, tab_id = sess["id"], str(sess.get("tab_id") or sess["id"])
+            lt = tab_by_id.get(tab_id, {})
+            at = str(sess.get("agent_type") or lt.get("agent_type") or "unknown")
+            if at == "terminal":
+                continue
+            asid = _opt_s(sess.get("agent_session_id") or lt.get("agent_session_id"))
+            mod = (
+                _parse_env_model(sess.get("env"))
+                or _parse_env_model(lt.get("env"))
+                or (maso_session_models.get(asid) if asid else None)
+            )
+            arch = bool(
+                sess.get("archived")
+                or lt.get("archived")
+                or str(sess.get("status") or "") in ("stopped", "archived")
+            )
+            role = str(sess.get("role") or lt.get("workspace_role") or "worker")
+            sn = str(sess.get("title") or lt.get("name") or sid)
+            pc, ca = _opt_s(lt.get("parent_tab_id")), _opt_s(
+                sess.get("created_at") or lt.get("created_at")
+            )
+            a1 = (tab_id, sid, sn, at, mod, "workspace_session", role)
+            a2 = (ws_id, ws_name, arch, pc, asid, ca)
+            session_meta[sid] = _smeta(a1, a2)
+
+    recover_retired_workspace_sessions(session_meta, ws_states, streams_by_session, tabs_ws_names)
+
+    for ws_id, ws_doc in ws_states.items():
+        ws_name = _resolve_workspace_display_name(ws_id, ws_doc, tabs_ws_names)
+        raw_tasks = ws_doc.get("tasks")
+        for t in raw_tasks if isinstance(raw_tasks, list) else []:
+            if not isinstance(t, dict) or not isinstance(t.get("id"), str):
+                continue
+            tid, w_sid, rs_i = (
+                t["id"],
+                _opt_s(t.get("session_id")),
+                _opt_s(t.get("review_session_id")),
+            )
+            w_cid = session_meta[w_sid]["chat_id"] if (w_sid and w_sid in session_meta) else None
+            cands = list(task_review_sub_tids_by_task.get(tid, []))
+            if rs_i and rs_i.startswith("subagent-reviewer:"):
+                sa_tid = subagent_id_to_tab_id.get(rs_i.split(":", 1)[1].strip())
+                if sa_tid and sa_tid not in cands:
+                    cands.insert(0, sa_tid)
+            for sa_tid in cands:
+                s_meta = session_meta.get(f"terminal-tab-{sa_tid}")
+                if s_meta is None:
+                    continue
+                s_meta["workspace_id"] = s_meta.get("workspace_id") or ws_id
+                s_meta["workspace_name"] = s_meta.get("workspace_name") or ws_name
+                s_meta["role"], s_meta["review_task_id"] = "reviewer", tid
+                if w_cid and not s_meta.get("parent_chat_id"):
+                    s_meta["parent_chat_id"] = w_cid
+                    if (w_cid, sa_tid) not in seen_parent_sub_pairs:
+                        seen_parent_sub_pairs.add((w_cid, sa_tid))
+                        subagents_by_parent_tab.setdefault(w_cid, []).append(
+                            dict(
+                                tab_id=sa_tid,
+                                parent_tab_id=w_cid,
+                                parent_task_id=tid,
+                                is_task_reviewer=True,
+                                created_at=s_meta.get("created_at"),
+                            )
+                        )
+
+    cid_ws: Dict[str, Tuple[str, Optional[str]]] = {}
+    for sm in session_meta.values():
+        if sm.get("workspace_id"):
+            cid_ws[sm["chat_id"]] = cid_ws[sm["session_id"]] = (
+                sm["workspace_id"],
+                sm.get("workspace_name"),
+            )
+    for s_id, sd in streams_by_session.items():
+        sm_r = session_meta.get(s_id)
+        if sm_r and sm_r.get("workspace_id"):
+            for tr in sd.turns:
+                if tr.tab_id:
+                    cid_ws.setdefault(tr.tab_id, (sm_r["workspace_id"], sm_r.get("workspace_name")))
+    for _ in range(6):
+        for sm in session_meta.values():
+            if not sm.get("workspace_id") and sm.get("parent_chat_id") in cid_ws:
+                sm["workspace_id"], sm["workspace_name"] = cid_ws[sm["chat_id"]] = cid_ws[
+                    sm["parent_chat_id"]
+                ]
+
+    return tabs_ws_names, subagents_by_parent_tab, session_meta
+
+
+def _attach_child_to_turns_by_date(
+    turns: List[_TurnUsageRecord],
+    child_id: str,
+    child_acc: _CountersAccum,
+    child_ts: Optional[float],
+    child_mod: Optional[str],
+    provider: str,
+    default_model: Optional[str],
+    target_tz: tzinfo,
+) -> None:
+    if not child_acc.is_nonzero():
+        return
+    c_dt = datetime.fromtimestamp(child_ts, tz=timezone.utc) if child_ts else None
+    c_date = c_dt.astimezone(target_tz).date() if c_dt is not None else None
+    c_iso = c_dt.isoformat() if c_dt is not None else None
+    eff_cm = child_mod or default_model or f"{provider} (default)"
+    target_idx = next(
+        (
+            i
+            for i, tr in enumerate(turns)
+            if child_id in tr.children_by_thread
+            and (c_date is None or _turn_local_date(tr, target_tz) == c_date)
+        ),
+        None,
+    )
+    if target_idx is None and turns and c_date is not None:
+        cands: List[Tuple[float, int]] = []
+        for i, tr in enumerate(turns):
+            if _turn_local_date(tr, target_tz) == c_date:
+                t_dt = _parse_iso_dt(tr.created_at)
+                cands.append((abs((t_dt - c_dt).total_seconds()) if (t_dt and c_dt) else 0.0, i))
+        if cands:
+            target_idx = min(cands, key=lambda x: x[0])[1]
+    elif target_idx is None and turns and c_date is None:
+        target_idx = len(turns) - 1
+
+    if target_idx is not None:
+        t_rec = turns[target_idx]
+        new_c, new_c_map = _sum_acc(t_rec.child_usage, child_acc), dict(t_rec.children_by_thread)
+        prev_c, prev_cm = new_c_map.get(child_id, (_CountersAccum(), eff_cm))
+        new_c_map[child_id] = (_sum_acc(prev_c, child_acc), prev_cm or eff_cm)
+        if t_rec.by_model:
+            new_bm = {k: (_sum_acc(v[0]), _sum_acc(v[1])) for k, v in t_rec.by_model.items()}
+        elif t_rec.main_usage.is_nonzero() or t_rec.child_usage.is_nonzero():
+            new_bm = {
+                t_rec.model
+                or default_model
+                or eff_cm: (_sum_acc(t_rec.main_usage), _sum_acc(t_rec.child_usage))
+            }
+        else:
+            new_bm = {}
+        mp, cp = new_bm.get(eff_cm, (_CountersAccum(), _CountersAccum()))
+        new_bm[eff_cm] = (mp, _sum_acc(cp, child_acc))
+        a1 = (
+            t_rec.turn_id,
+            t_rec.sequence,
+            t_rec.created_at or c_iso,
+            t_rec.status,
+            provider,
+            t_rec.model or eff_cm,
+            True,
+        )
+        turns[target_idx] = _TurnUsageRecord(
+            *a1, t_rec.main_usage, new_c, new_c_map, new_bm, t_rec.child_message_ids, t_rec.tab_id
+        )
+    else:
+        seq, ca_v = ((turns[-1].sequence + 1) if turns else 0), (
+            c_iso or (turns[-1].created_at if turns else None)
+        )
+        a2 = (
+            f"{provider}-sub:{child_id}:{c_date or seq}",
+            seq,
+            ca_v,
+            "completed",
+            provider,
+            eff_cm,
+            True,
+        )
+        turns.append(
+            _TurnUsageRecord(
+                *a2,
+                _CountersAccum(),
+                _sum_acc(child_acc),
+                {child_id: (_sum_acc(child_acc), eff_cm)},
+                {eff_cm: (_CountersAccum(), _sum_acc(child_acc))},
+            )
+        )

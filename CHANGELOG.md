@@ -7,6 +7,19 @@
 
 ## Released
 
+### fix(token-usage): reconcile Hub and provider-native subagent token accounting
+
+- Flush in-flight main and child sub-thread usage onto `TURN_COMPLETED` events via
+  `AgentStreamAdapter.consume_turn_usage` in `retirement.py` and `watchdog.py`,
+  preserve pre-turn `(run_epoch, None)` Codex child usage when `turn_id` binds,
+  and retain pruned subagent lineage in `subagents.json["archived_lineage"]`.
+- Roll up 1st/2nd-level Hub subagents, retired workspace parent `tab_id` links,
+  and `subagent-reviewer:sa-<id>` task reviewers into parent Chats and Tasks,
+  and reconcile local MASO `Task`/`Fork` children, Claude `toolUseResult.usage`
+  and `subagents/agent-*.jsonl`, Codex `parent_thread_id` rollouts, and Cursor
+  `store.db` native subagents with incremental file-signature caching and exact
+  `Main + Child == Totals == sum(by_model)` conservation.
+
 ### feat(voice): enable Voice Companion mode on Dot Chat tabs
 
 - Remove the `is_dot` direct-only restriction across `backend/claude_hub/api/voice.py`

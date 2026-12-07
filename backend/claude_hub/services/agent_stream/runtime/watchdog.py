@@ -205,6 +205,9 @@ class WatchdogMixin(SessionState):
         payload: Dict[str, Any] = {"status": "completed"}
         if self._visible_assistant_text:
             payload["assistant_text"] = self._visible_assistant_text
+        fallback_usage = self.adapter.consume_turn_usage(ctx)
+        if isinstance(fallback_usage, dict):
+            payload["usage"] = fallback_usage
         event = ctx.event(AgentStreamEventType.TURN_COMPLETED, payload)
         observer_event = event.model_copy(
             deep=True,
@@ -308,6 +311,9 @@ class WatchdogMixin(SessionState):
         whole = payload["assistant_text"]
         if is_substantive_answer(final) and isinstance(whole, str) and final != whole.strip():
             payload["final_text"] = final
+        fallback_usage = self.adapter.consume_turn_usage(ctx)
+        if isinstance(fallback_usage, dict):
+            payload["usage"] = fallback_usage
         event = ctx.event(AgentStreamEventType.TURN_COMPLETED, payload)
         await self._publish(redact_event(event))
         # No provider ``result`` will arrive to clear the adapter's per-turn

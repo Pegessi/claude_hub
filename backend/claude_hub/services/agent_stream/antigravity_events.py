@@ -298,6 +298,9 @@ class AntigravityEventAdapter(AgentStreamAdapter):
             state.saw_error_after_response = False
         return state
 
+    def consume_turn_usage(self, ctx: NormalizeContext) -> Optional[Dict[str, Any]]:
+        return self._turn_usage({}, ctx)
+
     def _turn_usage(
         self, result: Dict[str, Any], ctx: NormalizeContext
     ) -> Optional[Dict[str, Any]]:
