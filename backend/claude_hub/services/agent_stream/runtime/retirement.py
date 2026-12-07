@@ -421,6 +421,8 @@ class RetirementMixin(SessionState):
             )
         draft = (self._visible_assistant_text or self._assistant_text or "").strip()
         images = list(self._active_turn_images)
+        raw_uuid = getattr(self._native_transport, "_input_message_uuid", None)
+        provider_uuid = raw_uuid if isinstance(raw_uuid, str) and raw_uuid else None
         ctx = InterruptedTurnContext(
             turn_id=turn_id,
             user_text=usr_text,
@@ -429,6 +431,7 @@ class RetirementMixin(SessionState):
             image_count=len(images),
             tool_summaries=tool_summaries[:_MAX_TOOL_SUMMARIES_PER_TURN],
             assistant_draft=draft,
+            provider_message_uuid=provider_uuid,
         )
         return ctx if ctx.has_content() else None
 
@@ -456,6 +459,16 @@ class RetirementMixin(SessionState):
             return
         if self._did_transport_retain_cancelled_turn(transport):
             return
+        persisted_uuids = getattr(transport, "_last_cancelled_persisted_uuids", None)
+        if isinstance(persisted_uuids, set) and persisted_uuids:
+            carried_turns = [
+                item
+                for item in carried_turns
+                if not (
+                    isinstance(item.provider_message_uuid, str)
+                    and item.provider_message_uuid in persisted_uuids
+                )
+            ]
         combined: List[InterruptedTurnContext] = [
             *self._pending_interrupted_turns,
             *carried_turns,

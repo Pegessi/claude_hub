@@ -68,6 +68,7 @@ class InterruptedTurnContext:
     image_count: int = 0
     tool_summaries: List[InterruptedToolSummary] = field(default_factory=list)
     assistant_draft: str = ""
+    provider_message_uuid: Optional[str] = None
 
     @property
     def effective_image_count(self) -> int:
@@ -278,20 +279,22 @@ def strip_interrupted_turn_context(text: str) -> str:
 
 def is_background_turn_metadata(turn_id: Optional[str], metadata: Optional[Dict[str, Any]]) -> bool:
     """Return True if the turn belongs to a background/scheduled/patrol task."""
-    meta = metadata or {}
-    origin = meta.get("origin")
-    tid = turn_id or ""
-    if tid.startswith(("scheduled-", "patrol-", "liveness:")):
-        return True
+    meta = metadata if isinstance(metadata, dict) else {}
     if bool(meta.get("yields_to_user")):
         return True
-    if origin not in {"web", "feishu", "hub_message"} and origin in {
-        "scheduled_task",
-        "event_wake",
-        "wake",
-        "tidy",
-        "patrol",
-    }:
+    origin = meta.get("origin")
+    if origin in {"web", "feishu", "hub_message"}:
+        return False
+    system_kind = str(meta.get("system_turn_kind") or "")
+    if (
+        origin in {"scheduled_task", "event_wake", "wake", "tidy", "patrol"}
+        or system_kind in {"event_wake", "wake", "tidy", "patrol"}
+        or bool(meta.get("event_wake"))
+        or bool(meta.get("scheduled_task_id"))
+    ):
+        return True
+    tid = turn_id or ""
+    if origin is None and tid.startswith(("scheduled-", "patrol-", "liveness:")):
         return True
     return False
 
@@ -321,13 +324,22 @@ def extract_unpersisted_cancelled_turns_from_events(
                 turn_order.append(tid)
             summary = ev.payload.get("summary")
             attachments = ev.payload.get("attachments")
+            nested_meta = ev.payload.get("metadata")
+            merged_meta: Dict[str, Any] = dict(nested_meta) if isinstance(nested_meta, dict) else {}
+            for k in (
+                "origin",
+                "yields_to_user",
+                "event_wake",
+                "system_turn_kind",
+                "scheduled_task_id",
+            ):
+                if k in ev.payload and k not in merged_meta:
+                    merged_meta[k] = ev.payload[k]
             turns_by_id[tid] = {
                 "turn_id": tid,
                 "user_text": clean_user_prompt_text(summary if isinstance(summary, str) else ""),
                 "attachments": attachments if isinstance(attachments, list) else [],
-                "metadata": {
-                    k: ev.payload.get(k) for k in ("origin", "yields_to_user") if k in ev.payload
-                },
+                "metadata": merged_meta,
                 "tools": {},
                 "tool_order": [],
                 "assistant_chunks": [],

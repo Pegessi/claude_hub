@@ -764,3 +764,389 @@ async def test_codex_and_maso_retention_matrix_and_multi_steer_chain(
 
     transport._hold.set()
     await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_in_place_steer_then_stop_only_compensates_uninjected_steer_not_persisted_turn1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When Turn 1 is already persisted on MASO/Codex and Turn 2 steers in-place
+    (``steer_active_turn`` returns ``True``), if Turn 2 is then stopped before
+    being injected (``last_cancelled_turn_retained=False``), Turn 3 must carry
+    ONLY Turn 2 (and Turn 2's images), never duplicating Turn 1 or Turn 1's images."""
+    state_root = tmp_path / "state"
+    state_root.mkdir(parents=True, exist_ok=True)
+    wm = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm, "STATE_ROOT", state_root)
+
+    session = _make_session(
+        tmp_path,
+        agent_type=AgentType.MASO,
+        agent_session_id="66666666-7777-4888-8999-000000000001",
+        verified=True,
+    )
+
+    class _FakeMasoSteerTransport(ProviderSession):
+        adapter_id = "maso_http"
+        supports_active_steering = True
+
+        def __init__(self, sess: ManagedSession) -> None:
+            super().__init__(sess)
+            self.sent: List[tuple[str, List[bytes]]] = []
+            self.steered: List[tuple[str, List[bytes]]] = []
+            self._staged_images: List[bytes] = []
+            self._hold = asyncio.Event()
+            self.pending_steer_uninjected = False
+
+        def _build_command(self) -> List[str]:
+            return []
+
+        async def read_line(self) -> Optional[Dict[str, Any]]:
+            await self._hold.wait()
+            return None
+
+        async def _send_text(self, text: str) -> None:
+            pass
+
+        async def send_message(self, text: str, images: List[bytes]) -> None:
+            self.sent.append((text, list(images)))
+            await super().send_message(text, images)
+
+        async def _steer_text(self, text: str) -> bool:
+            staged = list(self._staged_images)
+            self._staged_images = []
+            self.steered.append((text, staged))
+            self.pending_steer_uninjected = True
+            return True
+
+        def _stage_images(self, images: List[bytes]) -> None:
+            self._staged_images = list(images)
+
+        def _clear_staged_images(self) -> None:
+            self._staged_images = []
+
+        async def cancel_active_turn(self) -> None:
+            if not self._turn_in_flight:
+                return
+            retained = not self.pending_steer_uninjected
+            self.pending_steer_uninjected = False
+            self._end_turn()
+            self._finalize_cancelled_turn_retention(retained)
+
+    store = AgentStreamStore(session.workspace_id, session.id)
+    transport = _FakeMasoSteerTransport(session)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=ClaudeJsonlAdapter(),
+        session_getter=lambda: session,
+        store=store,
+        native_transport=transport,
+    )
+
+    t1_text = "请检查 GatewayRouter.dispatch 的超时配置"
+    await tailer.send_message(
+        t1_text,
+        [_TINY_PNG],
+        client_turn_id="maso-t1",
+        previews=[_TINY_PNG],
+        visible_text=t1_text,
+    )
+    t2_text = "补充一下：同时看下 rate_limiter.py 的限流阈值"
+    await tailer.send_message(
+        t2_text,
+        [_TINY_PNG_2],
+        client_turn_id="maso-t2",
+        delivery="steer",
+        previews=[_TINY_PNG_2],
+        visible_text=t2_text,
+    )
+    assert len(transport.steered) == 1
+
+    # Stop while Turn 2 is still queued (uninjected -> last_cancelled_turn_retained=False).
+    assert await tailer.cancel_turn("maso-t2") is True
+    await tailer._await_turn_teardown()
+    assert transport.last_cancelled_turn_retained is False
+
+    # Send Turn 3: must include Turn 2 and Turn 2's image, but NOT Turn 1 or Turn 1's image!
+    t3_text = "重点关注 burst_capacity 参数"
+    await tailer.send_message(
+        t3_text,
+        [],
+        client_turn_id="maso-t3",
+        visible_text=t3_text,
+    )
+    assert len(transport.sent) == 2
+    sent3_text, sent3_images = transport.sent[1]
+    assert "<<<INTERRUPTED_TURN_CONTEXT_V1>>>" in sent3_text
+    assert t2_text in sent3_text
+    assert t1_text not in sent3_text
+    assert sent3_text.endswith(t3_text)
+    assert sent3_images == [_TINY_PNG_2]
+
+    transport._hold.set()
+    await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_in_place_steer_ignores_tool_result_rows_and_compensates_only_unpersisted_tail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ClaudeSession has persisted Turn 1 (plus tool_result and isSidechain
+    rows) in ``<sid>.jsonl`` and Turn 2 steers in-place via ``_steer_text``,
+    if Stop kills the process before Turn 2's UUID is written to ``<sid>.jsonl``,
+    ``last_cancelled_turn_retained`` is ``False`` and Turn 3 carries ONLY Turn 2
+    (never duplicating Turn 1)."""
+    state_root = tmp_path / "state"
+    state_root.mkdir(parents=True, exist_ok=True)
+    wm = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm, "STATE_ROOT", state_root)
+
+    sid = "77777777-8888-4999-8000-111111111111"
+    claude_cfg = tmp_path / "claude_cfg"
+    session = _make_session(
+        tmp_path,
+        agent_type=AgentType.CLAUDE,
+        agent_session_id=sid,
+        verified=True,
+        env={"CLAUDE_CONFIG_DIR": str(claude_cfg)},
+    )
+
+    class _SteerClaudeSession(ClaudeNativeSession):
+        def __init__(self, sess: ManagedSession) -> None:
+            super().__init__(sess)
+            self._persistent_stream_initialized = True
+            self.sent_envelopes: List[Dict[str, Any]] = []
+            self.steered_envelopes: List[Dict[str, Any]] = []
+            self._hold = asyncio.Event()
+
+        async def read_line(self) -> Optional[Dict[str, Any]]:
+            await self._hold.wait()
+            return None
+
+        async def _send_text(self, text: str) -> None:
+            info = self._inspect_claude_transcript()
+            self._claude_user_msgs_before_turn = info[0] if info is not None else None
+            if info is not None:
+                self._persisted_input_uuids.update(info[1])
+            self._active_turn_steered_in_place = False
+            envelope = json.loads(self._build_stdin(text))
+            self._staged_images = []
+            self.sent_envelopes.append(envelope)
+
+        async def _steer_text(self, text: str) -> bool:
+            info = self._inspect_claude_transcript()
+            self._claude_user_msgs_before_turn = info[0] if info is not None else None
+            if info is not None:
+                self._persisted_input_uuids.update(info[1])
+            envelope = json.loads(self._build_stdin(text, preserve_prior_uuid=True))
+            self._staged_images = []
+            self._active_turn_steered_in_place = True
+            self._active_turn_has_side_effect_or_output = False
+            self.steered_envelopes.append(envelope)
+            return True
+
+    transport = _SteerClaudeSession(session)
+    store = AgentStreamStore(session.workspace_id, session.id)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=ClaudeJsonlAdapter(),
+        session_getter=lambda: session,
+        store=store,
+        native_transport=transport,
+    )
+
+    t1_text = "请检查 WorkerPool.submit 的队列满分支"
+    await tailer.send_message(
+        t1_text,
+        [_TINY_PNG],
+        client_turn_id="claude-steer-1",
+        previews=[_TINY_PNG],
+        visible_text=t1_text,
+    )
+    t1_uuid = transport.sent_envelopes[0]["uuid"]
+
+    # Simulate Claude CLI writing Turn 1's user record, a tool_result user record,
+    # and a sidechain user record into <sid>.jsonl.
+    transcript_path = transport._claude_transcript_path()
+    assert transcript_path is not None
+    transcript_path.parent.mkdir(parents=True, exist_ok=True)
+    transcript_lines = [
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": t1_uuid,
+                "isSidechain": False,
+                "message": {"role": "user", "content": [{"type": "text", "text": t1_text}]},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "tool-res-uuid-1",
+                "isSidechain": False,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}],
+                },
+            }
+        ),
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "sidechain-uuid-1",
+                "isSidechain": True,
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": "subagent prompt"}],
+                },
+            }
+        ),
+    ]
+    transcript_path.write_text("\n".join(transcript_lines) + "\n", encoding="utf-8")
+
+    # Steer in-place with Turn 2 (carrying _TINY_PNG_2), then Stop BEFORE Turn 2 is written to <sid>.jsonl.
+    t2_text = "补充说明：需要同时检查 max_pending_tasks 参数"
+    await tailer.send_message(
+        t2_text,
+        [_TINY_PNG_2],
+        client_turn_id="claude-steer-2",
+        delivery="steer",
+        previews=[_TINY_PNG_2],
+        visible_text=t2_text,
+    )
+    assert len(transport.steered_envelopes) == 1
+
+    assert await tailer.cancel_turn("claude-steer-2") is True
+    await tailer._await_turn_teardown()
+    assert transport.last_cancelled_turn_retained is False
+
+    # Send Turn 3: must carry ONLY Turn 2 (and _TINY_PNG_2), NOT Turn 1 (or _TINY_PNG)!
+    t3_text = "把默认阈值调整为 256"
+    await tailer.send_message(
+        t3_text,
+        [],
+        client_turn_id="claude-steer-3",
+        visible_text=t3_text,
+    )
+    assert len(transport.sent_envelopes) == 2
+    env3_content = transport.sent_envelopes[1]["message"]["content"]
+    img_blocks = [b for b in env3_content if b.get("type") == "image"]
+    txt_blocks = [b for b in env3_content if b.get("type") == "text"]
+    assert len(img_blocks) == 1
+    assert base64.b64decode(img_blocks[0]["source"]["data"]) == _TINY_PNG_2
+    env3_text = txt_blocks[0]["text"]
+    assert "<<<INTERRUPTED_TURN_CONTEXT_V1>>>" in env3_text
+    assert t2_text in env3_text
+    assert t1_text not in env3_text
+    assert env3_text.endswith(t3_text)
+
+    transport._hold.set()
+    await tailer.stop()
+
+
+def test_cold_recovery_filters_nested_metadata_background_turns(tmp_path: Path) -> None:
+    """``extract_unpersisted_cancelled_turns_from_events`` must inspect nested
+    ``ev.payload["metadata"]`` and filter out background ``event_wake``,
+    ``system_turn_kind="tidy"``, and ``yields_to_user=True`` turns even when
+    their ``turn_id`` has no ``scheduled-`` prefix."""
+    from claude_hub.services.agent_stream.base import NormalizeContext
+
+    ctx_bg1 = NormalizeContext(
+        session_id="sess-bg",
+        tab_id="tab-bg",
+        agent_type=AgentType.CLAUDE,
+        run_epoch=1,
+        turn_id="uuid-wake-turn-001",
+    )
+    ctx_bg2 = NormalizeContext(
+        session_id="sess-bg",
+        tab_id="tab-bg",
+        agent_type=AgentType.CLAUDE,
+        run_epoch=2,
+        turn_id="uuid-tidy-turn-002",
+    )
+    ctx_user = NormalizeContext(
+        session_id="sess-bg",
+        tab_id="tab-bg",
+        agent_type=AgentType.CLAUDE,
+        run_epoch=3,
+        turn_id="uuid-user-turn-003",
+    )
+    events = [
+        ctx_bg1.event(
+            AgentStreamEventType.TURN_STARTED,
+            {
+                "summary": "[Dot wake] background wake check",
+                "attachments": [],
+                "metadata": {"event_wake": True, "system_turn_kind": "event_wake"},
+            },
+        ),
+        ctx_bg1.event(AgentStreamEventType.TURN_COMPLETED, {"status": "cancelled"}),
+        ctx_bg2.event(
+            AgentStreamEventType.TURN_STARTED,
+            {
+                "summary": "[Dot tidy] background tidy check",
+                "attachments": [],
+                "metadata": {"system_turn_kind": "tidy", "yields_to_user": True},
+            },
+        ),
+        ctx_bg2.event(AgentStreamEventType.TURN_COMPLETED, {"status": "cancelled"}),
+        ctx_user.event(
+            AgentStreamEventType.TURN_STARTED,
+            {
+                "summary": "请帮我检查 parser.py 的语法树遍历逻辑",
+                "attachments": [],
+                "metadata": {"origin": "web"},
+            },
+        ),
+        ctx_user.event(AgentStreamEventType.TURN_COMPLETED, {"status": "cancelled"}),
+    ]
+    recovered = extract_unpersisted_cancelled_turns_from_events(events)
+    assert len(recovered) == 1
+    assert recovered[0].turn_id == "uuid-user-turn-003"
+    assert recovered[0].user_text == "请帮我检查 parser.py 的语法树遍历逻辑"
+
+
+@pytest.mark.asyncio
+async def test_traex_cancel_active_turn_captures_initial_turn_id_before_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ``TraexSession.cancel_active_turn`` falls back to ``restart_for_recovery``
+    (which clears ``_discard_turn_id``), ``last_cancelled_turn_retained`` must
+    still reflect whether ``_provider_turn_id`` and ``_thread_id`` were set
+    before recovery."""
+    from unittest.mock import AsyncMock
+
+    from claude_hub.services.agent_stream.native import TraexNativeSession
+
+    session = _make_session(
+        tmp_path,
+        agent_type=AgentType.TRAEX,
+        agent_session_id="th-traex-verified",
+        verified=True,
+    )
+    transport = TraexNativeSession(session)
+    transport._thread_id = "th-traex-verified"
+    transport._provider_turn_id = "provider-turn-99"
+    transport._begin_turn()
+
+    monkeypatch.setattr(
+        transport, "_send_request", AsyncMock(side_effect=RuntimeError("interrupt timed out"))
+    )
+
+    async def _fake_restart() -> None:
+        transport._discard_turn_id = None
+        transport._interrupted.clear()
+
+    monkeypatch.setattr(transport, "restart_for_recovery", _fake_restart)
+    await transport.cancel_active_turn()
+    assert transport.last_cancelled_turn_retained is True
+
+    # Conversely, if cancelled before turn/start assigned _provider_turn_id, retained is False.
+    transport._thread_id = "th-traex-verified"
+    transport._provider_turn_id = None
+    transport._begin_turn()
+    await transport.cancel_active_turn()
+    assert transport.last_cancelled_turn_retained is False

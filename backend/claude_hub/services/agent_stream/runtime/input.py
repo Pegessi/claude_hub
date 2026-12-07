@@ -620,15 +620,23 @@ class InputMixin(SessionState):
                             steer_admission()
                             steered = await transport.steer_active_turn(text, images)
                         if steered:
-                            carried_in_place = [*superseded_carried]
-                            if (
-                                superseded_snapshot is not None
-                                and superseded_snapshot.has_content()
-                            ):
-                                carried_in_place.append(superseded_snapshot)
-                            self._active_turn_carried_interrupted_turns = carried_in_place[
-                                -_MAX_INTERRUPTED_TURNS:
-                            ]
+                            if getattr(transport, "adapter_id", None) == "claude-native":
+                                carried_in_place = [*superseded_carried]
+                                if (
+                                    superseded_snapshot is not None
+                                    and superseded_snapshot.has_content()
+                                ):
+                                    carried_in_place.append(superseded_snapshot)
+                                self._active_turn_carried_interrupted_turns = carried_in_place[
+                                    -_MAX_INTERRUPTED_TURNS:
+                                ]
+                            else:
+                                # Providers that accept native in-place steering
+                                # (MASO next_turn, Codex turn/steer) have already
+                                # persisted the superseded turn; only the new
+                                # steered turn itself should be compensated if a
+                                # later Stop cancels it before injection.
+                                self._active_turn_carried_interrupted_turns = []
                             return
                         self._steer_in_progress = True
                         if hasattr(transport, "_last_cancelled_turn_retained"):

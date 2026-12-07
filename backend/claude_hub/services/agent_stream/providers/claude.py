@@ -89,6 +89,9 @@ class ClaudeSession(ProcessSession):
         self._eof_recovery_generation: Optional[int] = None
         self._eof_recovery_replayed_uuid: Optional[str] = None
         self._claude_user_msgs_before_turn: Optional[int] = None
+        self._active_turn_steered_in_place: bool = False
+        self._persisted_input_uuids: set[str] = set()
+        self._last_cancelled_persisted_uuids: set[str] = set()
 
     def accepts_notification(self, record: Dict[str, Any]) -> bool:
         """Only the latest submitted input's result may release its turn guard.
@@ -309,7 +312,26 @@ class ClaudeSession(ProcessSession):
         key = re.sub(r"[/_.]", "-", cwd.lstrip("/"))
         return claude_root / "projects" / f"-{key}" / f"{sid}.jsonl"
 
-    def _count_claude_transcript_user_messages(self) -> Optional[int]:
+    @staticmethod
+    def _is_genuine_claude_user_record(rec: Dict[str, Any]) -> bool:
+        """True for a non-sidechain human user message (excluding pure tool_result rows)."""
+        if rec.get("type") != "user" or rec.get("isSidechain") is True:
+            return False
+        message = rec.get("message")
+        if not isinstance(message, dict):
+            return False
+        content = message.get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if not isinstance(content, list):
+            return False
+        return any(
+            isinstance(block, dict) and block.get("type") in {"text", "image"} for block in content
+        )
+
+    def _inspect_claude_transcript(self) -> Optional[Tuple[int, set[str], bool]]:
+        """Return ``(genuine_user_count, persisted_uuids, has_non_stub_record)``
+        for the on-disk ``<sid>.jsonl`` transcript, or ``None`` if absent."""
         path = self._claude_transcript_path()
         if path is None:
             return None
@@ -317,6 +339,8 @@ class ClaudeSession(ProcessSession):
             if not path.is_file() or path.is_symlink():
                 return None
             user_count = 0
+            persisted_uuids: set[str] = set()
+            has_non_stub = False
             with open(path, "r", encoding="utf-8", errors="ignore") as f:
                 for line in f:
                     stripped = line.strip()
@@ -326,15 +350,31 @@ class ClaudeSession(ProcessSession):
                         rec = json.loads(stripped)
                     except json.JSONDecodeError:
                         continue
-                    if isinstance(rec, dict) and rec.get("type") == "user":
+                    if not isinstance(rec, dict):
+                        continue
+                    if rec.get("type") != "queue-operation":
+                        has_non_stub = True
+                    if self._is_genuine_claude_user_record(rec):
                         user_count += 1
-            return user_count
+                        rec_uuid = rec.get("uuid")
+                        if isinstance(rec_uuid, str) and rec_uuid:
+                            persisted_uuids.add(rec_uuid)
+            return user_count, persisted_uuids, has_non_stub
         except OSError:
             return None
 
+    def _count_claude_transcript_user_messages(self) -> Optional[int]:
+        info = self._inspect_claude_transcript()
+        return info[0] if info is not None else None
+
     async def cancel_active_turn(self) -> None:
+        active_uuid = self._input_message_uuid
+        was_steered = self._active_turn_steered_in_place
+        had_post_send_output = self._active_turn_has_side_effect_or_output
         was_initialized = bool(
-            self._persistent_stream_initialized and self._conversation_id_verified
+            self._persistent_stream_initialized
+            and self._conversation_id_verified
+            and (not was_steered or had_post_send_output)
         )
         before_count = self._claude_user_msgs_before_turn
         self._cancel_idle_reap_timer()
@@ -347,10 +387,14 @@ class ClaudeSession(ProcessSession):
         self._eof_recovery_replayed_uuid = None
         self._launch_fingerprint = None
         self._persistent_stream_initialized = False
+        self._active_turn_steered_in_place = False
         await super().cancel_active_turn()
-        after_count = self._count_claude_transcript_user_messages()
-        if after_count is not None:
-            if after_count == 0:
+        info = self._inspect_claude_transcript()
+        persisted_uuids = set(self._persisted_input_uuids)
+        if info is not None:
+            after_count, disk_uuids, has_non_stub = info
+            persisted_uuids.update(disk_uuids)
+            if after_count == 0 and not has_non_stub:
                 # Claude created a queue-operation stub before writing the user
                 # record or emitting system/init; remove the stub so the next
                 # turn's ``--session-id <sid>`` does not fail with "already in use".
@@ -361,12 +405,23 @@ class ClaudeSession(ProcessSession):
                     except OSError:
                         pass
                 retained = False
+            elif after_count == 0:
+                retained = False
             else:
                 if not self._conversation_id_verified and self._conversation_id:
                     self._persist_conversation_id(self._conversation_id)
-                retained = after_count > (before_count or 0)
+                if active_uuid and disk_uuids:
+                    retained = active_uuid in disk_uuids
+                else:
+                    retained = after_count > (before_count or 0)
+                    if retained and active_uuid:
+                        persisted_uuids.add(active_uuid)
         else:
             retained = was_initialized
+            if retained and active_uuid:
+                persisted_uuids.add(active_uuid)
+        self._persisted_input_uuids = persisted_uuids
+        self._last_cancelled_persisted_uuids = set(persisted_uuids)
         if not self._conversation_id_verified:
             self._hub_runtime_guidance_injected = False
             self._dot_hidden_system_pack_delivered = False
@@ -646,7 +701,11 @@ class ClaudeSession(ProcessSession):
         # Clear staged images after they've been incorporated into the
         # envelope for this turn.
         self._staged_images = []
-        self._claude_user_msgs_before_turn = self._count_claude_transcript_user_messages()
+        info = self._inspect_claude_transcript()
+        self._claude_user_msgs_before_turn = info[0] if info is not None else None
+        if info is not None:
+            self._persisted_input_uuids.update(info[1])
+        self._active_turn_steered_in_place = False
         self._active_stdin_payload = stdin_text
         self._active_turn_has_side_effect_or_output = False
         self._active_turn_result_seen = False
@@ -692,6 +751,19 @@ class ClaudeSession(ProcessSession):
         prior_uuid = self._input_message_uuid
         prior_superseded = set(self._superseded_input_uuids)
         prior_payload = self._active_stdin_payload
+        prior_before_count = self._claude_user_msgs_before_turn
+        prior_persisted_uuids = set(self._persisted_input_uuids)
+        info = self._inspect_claude_transcript()
+        self._claude_user_msgs_before_turn = info[0] if info is not None else None
+        if info is not None:
+            self._persisted_input_uuids.update(info[1])
+        elif (
+            prior_uuid
+            and not self._active_turn_steered_in_place
+            and self._persistent_stream_initialized
+            and self._conversation_id_verified
+        ):
+            self._persisted_input_uuids.add(prior_uuid)
         stdin_text = self._build_stdin(text, preserve_prior_uuid=True)
         steered_uuid = self._input_message_uuid
         self._staged_images = []
@@ -713,21 +785,29 @@ class ClaudeSession(ProcessSession):
                     and self._input_message_uuid == steered_uuid
                 ):
                     if self._eof_recovery_replayed_uuid == steered_uuid:
+                        self._active_turn_steered_in_place = True
+                        self._active_turn_has_side_effect_or_output = False
                         return True
                     try:
                         self.check_delivery_admission()
                         await self._write_stdin_line(stdin_text)
+                        self._active_turn_steered_in_place = True
+                        self._active_turn_has_side_effect_or_output = False
                         return True
                     except Exception:
                         pass
             self._input_message_uuid = prior_uuid
             self._superseded_input_uuids = prior_superseded
             self._active_stdin_payload = prior_payload
+            self._claude_user_msgs_before_turn = prior_before_count
+            self._persisted_input_uuids = prior_persisted_uuids
             return False
         target_proc = self._process
         try:
             self.check_delivery_admission()
             await self._write_stdin_line(stdin_text)
+            self._active_turn_steered_in_place = True
+            self._active_turn_has_side_effect_or_output = False
             return True
         except Exception:
             recovery_task = self._eof_recovery_task
@@ -747,10 +827,14 @@ class ClaudeSession(ProcessSession):
                     # --resume and replayed this steered envelope on the
                     # replacement process while the old stdin.drain() failed on
                     # the dying pipe.
+                    self._active_turn_steered_in_place = True
+                    self._active_turn_has_side_effect_or_output = False
                     return True
                 try:
                     self.check_delivery_admission()
                     await self._write_stdin_line(stdin_text)
+                    self._active_turn_steered_in_place = True
+                    self._active_turn_has_side_effect_or_output = False
                     return True
                 except Exception:
                     pass
@@ -758,6 +842,8 @@ class ClaudeSession(ProcessSession):
             self._input_message_uuid = prior_uuid
             self._superseded_input_uuids = prior_superseded
             self._active_stdin_payload = prior_payload
+            self._claude_user_msgs_before_turn = prior_before_count
+            self._persisted_input_uuids = prior_persisted_uuids
             return False
 
     async def recover_active_turn_after_eof(
@@ -1037,6 +1123,8 @@ class ClaudeSession(ProcessSession):
         rtype = record.get("type")
         if rtype == "system" and record.get("subtype") == "init":
             self._persistent_stream_initialized = True
+            if self._input_message_uuid and not self._active_turn_steered_in_place:
+                self._persisted_input_uuids.add(self._input_message_uuid)
             sid = record.get("session_id")
             if isinstance(sid, str) and sid:
                 self._persist_conversation_id(sid)
@@ -1045,6 +1133,8 @@ class ClaudeSession(ProcessSession):
         if rtype == "assistant":
             self._persistent_stream_initialized = True
             self._active_turn_has_side_effect_or_output = True
+            if self._input_message_uuid:
+                self._persisted_input_uuids.add(self._input_message_uuid)
             return
         if rtype == "stream_event":
             self._persistent_stream_initialized = True
@@ -1056,6 +1146,8 @@ class ClaudeSession(ProcessSession):
                 "message_stop",
             }:
                 self._active_turn_has_side_effect_or_output = True
+                if self._input_message_uuid:
+                    self._persisted_input_uuids.add(self._input_message_uuid)
             return
         if rtype == "result":
             if self._input_message_uuid is None:
