@@ -2,7 +2,7 @@
 
 Task: `ba7ec22a-ee08-4640-a87a-21dfd95305ae`
 Worktree: `claude-hub-codex-gpt-6-2-ba7ec22a`
-Base: `3a623d79647a576ce756b963110dfce4ed3d7589`
+Base: `3a623d79fa4cf8724b5f9bf3b1dddb81be4a08a3`
 
 ## Root cause
 
@@ -39,9 +39,20 @@ Base: `3a623d79647a576ce756b963110dfce4ed3d7589`
   `CodexConfiguredSession._discovered_catalog_cache_key()` so on-disk catalog
   updates immediately invalidate `_DISCOVERED_CATALOG_CACHE`.
 - Reset discovered model and mode state when `CodexConfiguredSession.start()`
-  replaces a previous subprocess, and restart an idle live `app-server` in
-  `prepare_capabilities()` / `_prepare_for_send()` when `models_cache.json`
-  advertises new cache-backed models unknown to the running process's
-  discovered catalog.
-- Add regression coverage in
-  `backend/tests/test_agent_stream_native.py::test_codex_disk_catalog_upgrade_invalidates_discovered_cache_and_restarts_on_send`.
+  replaces a previous subprocess, and trigger a `_send_lock`-serialized recovery
+  restart in `prepare_capabilities()` / `_prepare_for_send()` when an idle
+  session's `models_cache.json` advertises new cache-backed models unknown to
+  both `_discovered_disk_model_ids` and the running process's discovered
+  catalog.
+- When a session is busy (`_turn_in_flight`, `_send_lock` held, pending RPCs,
+  or pending rotation), preserve `_provider_model_options` and
+  `_discovered_disk_model_ids` during `prepare_capabilities()` so the un-restarted
+  process is not queried to pollute `_DISCOVERED_CATALOG_CACHE` under the new
+  key, and defer the recovery restart until the session becomes idle.
+- Exclude models already present in `_discovered_disk_model_ids` from
+  `stale_catalog_for_selected_model` in `_prepare_for_send()` so cache-only
+  models do not trigger repeated `app-server` restarts on subsequent turns.
+- Add regression coverage in `backend/tests/test_agent_stream_native.py`:
+  - `test_codex_disk_catalog_upgrade_invalidates_discovered_cache_and_restarts_on_send`
+  - `test_codex_disk_catalog_busy_session_defers_restart_without_polluting_cache`
+  - `test_codex_disk_catalog_send_lock_race_and_cache_only_model_no_repeat_restart`
