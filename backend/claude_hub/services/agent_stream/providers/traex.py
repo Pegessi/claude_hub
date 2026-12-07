@@ -90,7 +90,9 @@ class TraexSession(CodexProtocolSession):
     async def cancel_active_turn(self) -> None:
         if not self._turn_in_flight:
             return
-        self._discard_turn_id = self._provider_turn_id
+        initial_thread_id = self._thread_id
+        initial_turn_id = self._provider_turn_id
+        self._discard_turn_id = initial_turn_id
         self._interrupted.clear()
         # Discard already queued output too: the tailer has published the
         # cancelled state and must never stamp old deltas with the next turn.
@@ -132,7 +134,7 @@ class TraexSession(CodexProtocolSession):
                     self._thread_id,
                 )
         finally:
-            had_provider_turn = bool(self._thread_id and self._discard_turn_id)
+            had_provider_turn = bool(initial_thread_id and initial_turn_id)
             self._pending_questions.clear()
             self._pending_permissions.clear()
             self._clear_staged_images()
