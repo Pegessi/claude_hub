@@ -38,6 +38,12 @@
 - Keep `turn_started.summary` (`visible_text`), `turn_started.attachments`, and
   transcript normalization/fork paths free of internal continuation blocks.
 
+### fix(codex): invalidate discovered model cache and restart stale app-server on CLI catalog upgrades
+
+- Key `_DISCOVERED_CATALOG_CACHE` in `CodexConfiguredSession` (`services/agent_stream/providers/codex.py`) by the on-disk `models_cache.json` model-ID tuple alongside `(agent_type, codex_home, network_fingerprint)` so CLI upgrades that add new models to `models_cache.json` immediately invalidate the 30-minute discovered `model/list` cache instead of demoting newly added models behind stale `model/list` snapshots.
+- Reset discovered model/mode metadata when `CodexConfiguredSession.start()` replaces a terminated `codex app-server --stdio` process, and trigger a clean recovery restart in `prepare_capabilities()` and `_prepare_for_send()` when an idle session's running `app-server` predates newly cached models in `models_cache.json`.
+- See [investigation and validation](docs/working-logs/2026-12-02-codex-catalog-refresh.md).
+
 ### fix(voice): bound Companion cold-start stream catch-up and compaction timeouts
 
 - Add `AgentStreamStore.tail_pivot()` and `HubChatBridge._fast_forward()` so

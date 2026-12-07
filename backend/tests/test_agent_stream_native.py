@@ -8720,3 +8720,162 @@ async def test_cursor_acp_session_load_services_init_backoff_and_session_new_fal
         assert persisted3 == []
     finally:
         await native3.stop()
+
+
+@pytest.mark.asyncio
+async def test_codex_disk_catalog_upgrade_invalidates_discovered_cache_and_restarts_on_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When models_cache.json gains new models after an earlier CLI discovery,
+    both the shared discovered-catalog cache and an already-started session
+    refresh so new models surface at top priority and trigger a clean app-server
+    restart before turn dispatch."""
+    import claude_hub.services.agent_stream.providers.codex as codex_provider
+
+    monkeypatch.setattr(codex_provider, "_DISCOVERED_CATALOG_CACHE", {})
+    cache_file = tmp_path / "models_cache.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-example-model-legacy",
+                        "display_name": "Legacy Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _RealSubprocessMarker(asyncio.subprocess.Process):
+        def __init__(self) -> None:
+            pass
+
+    rpc_generation = 1
+    rpc_calls = 0
+
+    async def fake_send_request(
+        self: CodexNativeSession, method: str, params: Dict[str, Any]
+    ) -> Any:
+        nonlocal rpc_calls
+        if method == "model/list":
+            rpc_calls += 1
+            if rpc_generation == 1:
+                return {
+                    "data": [
+                        {
+                            "model": "gpt-example-model-legacy",
+                            "displayName": "Legacy Model",
+                            "defaultReasoningEffort": "low",
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": "low"},
+                                {"reasoningEffort": "high"},
+                            ],
+                        }
+                    ]
+                }
+            return {
+                "data": [
+                    {
+                        "model": "gpt-example-model-nextgen",
+                        "displayName": "NextGen Model",
+                        "defaultReasoningEffort": "low",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "high"},
+                            {"reasoningEffort": "ultra"},
+                        ],
+                    },
+                    {
+                        "model": "gpt-example-model-legacy",
+                        "displayName": "Legacy Model",
+                        "defaultReasoningEffort": "low",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "high"},
+                        ],
+                    },
+                ]
+            }
+        return {"data": []}
+
+    monkeypatch.setattr(CodexNativeSession, "_send_request", fake_send_request)
+
+    first = _codex_session()
+    first.session.env = {"CODEX_HOME": str(tmp_path)}
+    first.start = AsyncMock()  # type: ignore[method-assign]
+    first._started = True
+    first._process = _RealSubprocessMarker()
+    first._mode_discovery_attempted = True
+
+    await first.prepare_capabilities()
+    if first._model_discovery_task is not None:
+        await first._model_discovery_task
+    assert [m.id for m in first.capabilities().available_models][0] == "gpt-example-model-legacy"
+    assert rpc_calls == 1
+
+    # Upgrade on-disk models_cache.json with a newly released top-priority model.
+    rpc_generation = 2
+    cache_file.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-example-model-nextgen",
+                        "display_name": "NextGen Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [
+                            {"effort": "low"},
+                            {"effort": "high"},
+                            {"effort": "ultra"},
+                        ],
+                    },
+                    {
+                        "slug": "gpt-example-model-legacy",
+                        "display_name": "Legacy Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # A new session must not reuse the stale pre-upgrade _DISCOVERED_CATALOG_CACHE.
+    second = _codex_session()
+    second.session.env = {"CODEX_HOME": str(tmp_path)}
+    second.start = AsyncMock()  # type: ignore[method-assign]
+    second._started = True
+    second._process = _RealSubprocessMarker()
+    second._mode_discovery_attempted = True
+    await second.prepare_capabilities()
+    if second._model_discovery_task is not None:
+        await second._model_discovery_task
+    assert [m.id for m in second.capabilities().available_models][:2] == [
+        "gpt-example-model-nextgen",
+        "gpt-example-model-legacy",
+    ]
+    assert rpc_calls == 2
+
+    # Selecting the newly cached model on the older running session triggers a
+    # recovery restart in _prepare_for_send before turn dispatch, and polling
+    # capabilities refreshes its catalog ordering.
+    first.update_env({"CODEX_HOME": str(tmp_path), "CODEX_MODEL": "gpt-example-model-nextgen"})
+    first._build_provider_env = AsyncMock(return_value={"PATH": "/bin"})  # type: ignore[method-assign]
+    first.restart_for_recovery = AsyncMock()  # type: ignore[method-assign]
+    await first._prepare_for_send()
+    first.restart_for_recovery.assert_awaited_once_with()  # type: ignore[attr-defined]
+    assert first._provider_model_options is None
+
+    await first.prepare_capabilities()
+    assert [m.id for m in first.capabilities().available_models][:2] == [
+        "gpt-example-model-nextgen",
+        "gpt-example-model-legacy",
+    ]
