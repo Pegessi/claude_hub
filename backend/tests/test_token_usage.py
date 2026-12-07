@@ -4550,6 +4550,59 @@ async def test_fetch_maso_session_usage_timeout_and_stale_while_error_snapshot_f
     assert live_url not in tu_mod._MASO_DEAD_URL_CACHE
 
 
+def test_recover_retired_workspace_sessions_skips_terminal_tabs_shell_bound_to_existing_chat() -> (
+    None
+):
+    """When ``workspaces/terminal-tabs/agent_streams/<sid>`` has an empty/residual
+    stream whose ``orig_tab_id`` is already present in ``session_meta``'s
+    ``chat_id`` set (for example, bound to a workspace session),
+    ``recover_retired_workspace_sessions`` must skip creating a duplicate
+    ``workspace_id='terminal-tabs'`` shell entry."""
+    from claude_hub.services.token_usage_helpers import (
+        _StreamUsageData,
+        _TurnUsageRecord,
+        recover_retired_workspace_sessions,
+    )
+
+    session_meta = {
+        "claude-hub-agent-99": {
+            "chat_id": "tab-shared-123",
+            "session_id": "claude-hub-agent-99",
+            "title": "Agent 99",
+            "provider": "maso",
+            "model": "maso:model-a",
+            "surface": "workspace_session",
+            "role": "worker",
+            "workspace_id": "ws-real",
+            "workspace_name": "Real Workspace",
+            "archived": False,
+            "parent_chat_id": None,
+            "agent_session_id": "asid-99",
+            "created_at": "2026-12-01T00:00:00Z",
+        }
+    }
+    streams_by_session = {
+        "terminal-tab-tab-shared-123": _StreamUsageData(
+            session_id="terminal-tab-tab-shared-123",
+            stream_name="workspaces/terminal-tabs/agent_streams/terminal-tab-tab-shared-123",
+            turns=[
+                _TurnUsageRecord(
+                    turn_id="t-shell-1",
+                    sequence=1,
+                    created_at="2026-12-01T00:01:00Z",
+                    status="completed",
+                    provider="maso",
+                    model="maso:model-a",
+                    metered=False,
+                    tab_id="tab-shared-123",
+                )
+            ],
+        )
+    }
+    recover_retired_workspace_sessions(session_meta, {}, streams_by_session, {})
+    assert "terminal-tab-tab-shared-123" not in session_meta
+
+
 def test_adapters_consume_turn_usage_and_codex_pre_turn_child_scope_preservation() -> None:
     """Verify runtime persistence helpers across Claude, MASO, Antigravity, and Codex adapters:
     1. consume_turn_usage(ctx) returns accumulated in-flight main + child usage when a turn is

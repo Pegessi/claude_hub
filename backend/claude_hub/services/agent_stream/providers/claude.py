@@ -393,7 +393,8 @@ class ClaudeSession(ProcessSession):
         persisted_uuids = set(self._persisted_input_uuids)
         if info is not None:
             after_count, disk_uuids, has_non_stub = info
-            persisted_uuids.update(disk_uuids)
+            if disk_uuids:
+                persisted_uuids = set(disk_uuids)
             if after_count == 0 and not has_non_stub:
                 # Claude created a queue-operation stub before writing the user
                 # record or emitting system/init; remove the stub so the next
@@ -703,8 +704,8 @@ class ClaudeSession(ProcessSession):
         self._staged_images = []
         info = self._inspect_claude_transcript()
         self._claude_user_msgs_before_turn = info[0] if info is not None else None
-        if info is not None:
-            self._persisted_input_uuids.update(info[1])
+        if info is not None and info[1]:
+            self._persisted_input_uuids = set(info[1])
         self._active_turn_steered_in_place = False
         self._active_stdin_payload = stdin_text
         self._active_turn_has_side_effect_or_output = False
@@ -756,7 +757,8 @@ class ClaudeSession(ProcessSession):
         info = self._inspect_claude_transcript()
         self._claude_user_msgs_before_turn = info[0] if info is not None else None
         if info is not None:
-            self._persisted_input_uuids.update(info[1])
+            if info[1]:
+                self._persisted_input_uuids = set(info[1])
         elif (
             prior_uuid
             and not self._active_turn_steered_in_place
@@ -1133,7 +1135,7 @@ class ClaudeSession(ProcessSession):
         if rtype == "assistant":
             self._persistent_stream_initialized = True
             self._active_turn_has_side_effect_or_output = True
-            if self._input_message_uuid:
+            if self._input_message_uuid and not self._active_turn_steered_in_place:
                 self._persisted_input_uuids.add(self._input_message_uuid)
             return
         if rtype == "stream_event":
@@ -1146,7 +1148,7 @@ class ClaudeSession(ProcessSession):
                 "message_stop",
             }:
                 self._active_turn_has_side_effect_or_output = True
-                if self._input_message_uuid:
+                if self._input_message_uuid and not self._active_turn_steered_in_place:
                     self._persisted_input_uuids.add(self._input_message_uuid)
             return
         if rtype == "result":

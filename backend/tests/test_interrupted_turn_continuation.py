@@ -199,21 +199,30 @@ def test_format_and_strip_interrupted_turn_context_round_trip() -> None:
     # Transcript fork user-text extraction strips the sentinel block cleanly.
     assert (
         _extract_user_text(
-            {"type": "user", "message": {"content": [{"type": "text", "text": formatted}]}},
+            {
+                "type": "user",
+                "message": {"content": [{"type": "text", "text": formatted}]},
+            },
             AgentType.CLAUDE,
         )
         == new_text
     )
     assert (
         _extract_user_text(
-            {"type": "event_msg", "payload": {"type": "user_message", "message": formatted}},
+            {
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": formatted},
+            },
             AgentType.CODEX,
         )
         == new_text
     )
     assert (
         _extract_user_text(
-            {"role": "user", "message": {"content": [{"type": "text", "text": formatted}]}},
+            {
+                "role": "user",
+                "message": {"content": [{"type": "text", "text": formatted}]},
+            },
             AgentType.CURSOR,
         )
         == new_text
@@ -978,7 +987,10 @@ async def test_claude_in_place_steer_ignores_tool_result_rows_and_compensates_on
                 "type": "user",
                 "uuid": t1_uuid,
                 "isSidechain": False,
-                "message": {"role": "user", "content": [{"type": "text", "text": t1_text}]},
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "text", "text": t1_text}],
+                },
             }
         ),
         json.dumps(
@@ -1133,7 +1145,9 @@ async def test_traex_cancel_active_turn_captures_initial_turn_id_before_recovery
     transport._begin_turn()
 
     monkeypatch.setattr(
-        transport, "_send_request", AsyncMock(side_effect=RuntimeError("interrupt timed out"))
+        transport,
+        "_send_request",
+        AsyncMock(side_effect=RuntimeError("interrupt timed out")),
     )
 
     async def _fake_restart() -> None:
@@ -1150,3 +1164,159 @@ async def test_traex_cancel_active_turn_captures_initial_turn_id_before_recovery
     transport._begin_turn()
     await transport.cancel_active_turn()
     assert transport.last_cancelled_turn_retained is False
+
+
+@pytest.mark.asyncio
+async def test_claude_two_consecutive_in_place_steers_with_residual_stream_events_preserve_both_on_stop(
+    tmp_path: Path,
+) -> None:
+    """When two consecutive in-place steers occur during the same active Claude
+    step and residual ``assistant``/``stream_event`` records arrive before
+    ``<sid>.jsonl`` persists either steered message, ``_persisted_input_uuids``
+    and ``_last_cancelled_persisted_uuids`` must follow ``disk_uuids`` on disk
+    so neither unpersisted steered turn is dropped on Stop."""
+    sid = "55555555-6666-7777-8888-999999999999"
+    claude_dir = tmp_path / ".claude"
+    workdir = tmp_path / "workspace"
+    workdir.mkdir(parents=True, exist_ok=True)
+    session = _make_session(
+        workdir,
+        agent_type=AgentType.CLAUDE,
+        session_id="test-claude-double-steer",
+        tab_id="tab-claude-double-steer",
+        agent_session_id=sid,
+        verified=True,
+        env={"CLAUDE_CONFIG_DIR": str(claude_dir)},
+    )
+    cs = ClaudeNativeSession(session)
+    tpath = cs._claude_transcript_path()
+    assert tpath is not None
+    tpath.parent.mkdir(parents=True, exist_ok=True)
+
+    # Turn 1 is already persisted in <sid>.jsonl on disk.
+    tpath.write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "uuid": "uuid-turn-1",
+                "isSidechain": False,
+                "message": {"role": "user", "content": "Original turn 1 prompt"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cs._turn_in_flight = True
+    cs._persistent_stream_initialized = True
+    cs._input_message_uuid = "uuid-steer-1"
+    cs._active_turn_steered_in_place = True
+
+    # Residual stream_event and assistant records from Turn 1 arrive while
+    # uuid-steer-1 is queued in stdin and not yet written to <sid>.jsonl.
+    cs._note_drained_record({"type": "stream_event", "event": {"type": "content_block_delta"}})
+    cs._note_drained_record(
+        {"type": "assistant", "message": {"role": "assistant", "content": "partial"}}
+    )
+    assert "uuid-steer-1" not in cs._persisted_input_uuids
+
+    # Even if an old in-memory UUID was present before cancel_active_turn,
+    # disk_uuids from <sid>.jsonl is authoritative.
+    cs._persisted_input_uuids.add("uuid-steer-1")
+    cs._input_message_uuid = "uuid-steer-2"
+    cs._claude_user_msgs_before_turn = 1
+    await cs.cancel_active_turn()
+    assert cs.last_cancelled_turn_retained is False
+    assert cs._last_cancelled_persisted_uuids == {"uuid-turn-1"}
+
+
+@pytest.mark.asyncio
+async def test_background_turn_completion_does_not_clear_pending_interrupted_turns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completing a background turn (e.g. ``event_wake`` or ``scheduled-*``)
+    between a user Stop and the next user message must NOT clear
+    ``_pending_interrupted_turns``."""
+    state_root = tmp_path / "state_bg"
+    state_root.mkdir(parents=True, exist_ok=True)
+    wm = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm, "STATE_ROOT", state_root)
+
+    sid = "77777777-8888-4999-8000-111111111111"
+    cursor_cfg = tmp_path / "cursor_bg_cfg"
+    _write_cursor_store_db(cursor_cfg, sid, turn_count=0)
+
+    session = _make_session(
+        tmp_path,
+        agent_type=AgentType.CURSOR,
+        agent_session_id=sid,
+        verified=True,
+        env={"CURSOR_CONFIG_DIR": str(cursor_cfg)},
+    )
+
+    class _FakeCursorBgTransport(CursorNativeSession):
+        def __init__(self, sess: ManagedSession) -> None:
+            super().__init__(sess)
+            self._started = True
+            self._acp_session_id = sid
+            self.sent_prompts: List[str] = []
+
+        def _build_command(self) -> List[str]:
+            return ["agent", "acp"]
+
+        async def _send_text(self, text: str) -> None:
+            self._acp_turns_before_prompt = self._read_committed_turn_count()
+            self.sent_prompts.append(text)
+
+        async def cancel_active_turn(self) -> None:
+            if not self._turn_in_flight:
+                return
+            self._end_turn()
+            self._finalize_cancelled_turn_retention(False)
+
+    transport = _FakeCursorBgTransport(session)
+    store = AgentStreamStore(session.workspace_id, session.id)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=ClaudeJsonlAdapter(),
+        session_getter=lambda: session,
+        store=store,
+        native_transport=transport,
+    )
+    await tailer.send_message("帮我排查 worker 内存泄漏", [], client_turn_id="user-stop-1")
+    assert tailer._active_turn_id == "user-stop-1"
+    assert await tailer.cancel_turn("user-stop-1") is True
+    await tailer._await_turn_teardown()
+    assert len(tailer._pending_interrupted_turns) == 1
+
+    # Simulate a background wake turn running and completing before the next user message.
+    transport.sent_prompts.clear()
+    await tailer.send_message(
+        "[Dot wake] background check",
+        [],
+        client_turn_id="bg-wake-1",
+        turn_metadata={"event_wake": True, "system_turn_kind": "event_wake"},
+    )
+    assert tailer._active_turn_id == "bg-wake-1"
+    from claude_hub.services.agent_stream.base import NormalizeContext
+
+    ctx_bg = NormalizeContext(
+        session_id=session.id,
+        tab_id=session.tab_id,
+        agent_type=session.agent_type,
+        run_epoch=tailer._run_epoch,
+        turn_id="bg-wake-1",
+    )
+    completed_ev = ctx_bg.event(AgentStreamEventType.TURN_COMPLETED, {"status": "completed"})
+    await tailer._consume_turn_completion_record(completed_ev, completed_ev, transport)
+
+    # Pending user interrupted turn must still be intact for the next user turn!
+    assert len(tailer._pending_interrupted_turns) == 1
+    assert tailer._pending_interrupted_turns[0].turn_id == "user-stop-1"
+
+    await tailer.send_message("补充一下：重点看连接池", [], client_turn_id="user-next-2")
+    assert len(transport.sent_prompts) == 2
+    assert "<<<INTERRUPTED_TURN_CONTEXT_V1>>>" in transport.sent_prompts[-1]
+    assert "帮我排查 worker 内存泄漏" in transport.sent_prompts[-1]
+    assert "补充一下：重点看连接池" in transport.sent_prompts[-1]
