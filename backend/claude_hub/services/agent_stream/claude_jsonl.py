@@ -39,6 +39,7 @@ from .base import (
     resolve_process_hint,
 )
 from .fork_seed import strip_fork_seed_history
+from .interrupted_turn import strip_interrupted_turn_context
 from .native import strip_hub_runtime_guidance
 
 
@@ -852,6 +853,7 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
             # Strip the one-shot fork-seed history block the transport
             # prepends to a forked tab's first turn for the same reason.
             content = strip_fork_seed_history(content)
+            content = strip_interrupted_turn_context(content)
             if content.strip() and not ctx.sub_thread_id:
                 events.append(ctx.event(AgentStreamEventType.TURN_STARTED, {"summary": content}))
             return events

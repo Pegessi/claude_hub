@@ -68,6 +68,7 @@ class CodexProtocolSession(CodexConfiguredSession):
         self._inflight_images = []
         self._provider_turn_id = None
         self._cleanup_images(inflight)
+        had_provider_turn = bool(initial_turn_id and state.thread_id)
         if restart_required:
             try:
                 await self.restart_for_recovery()
@@ -76,6 +77,9 @@ class CodexProtocolSession(CodexConfiguredSession):
                 # recovery behavior: the next send may relaunch the thread.
                 self._runtime.logger().exception("codex app-server recovery restart failed")
         self._end_turn()
+        self._finalize_cancelled_turn_retention(
+            bool(had_provider_turn and self._conversation_id_verified)
+        )
 
     async def _cancel_observed_turns(self, state: _CodexTurnCancellation) -> None:
         loop = asyncio.get_running_loop()

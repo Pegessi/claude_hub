@@ -690,3 +690,90 @@ def _is_recovered_acp_update(update: Dict[str, Any]) -> bool:
         content = update.get("content")
         return isinstance(content, dict) and bool(content.get("text"))
     return False
+
+
+def _count_conversation_state_turns(buf: bytes) -> int:
+    """Count field-8 (``turns``) 32-byte entries in a Cursor ConversationStateStructure proto."""
+    pos = 0
+    turns = 0
+    length = len(buf)
+    while pos < length:
+        tag = 0
+        shift = 0
+        while True:
+            if pos >= length:
+                return turns
+            b = buf[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        field_num = tag >> 3
+        wire_type = tag & 7
+        if wire_type == 0:
+            while pos < length and (buf[pos] & 0x80):
+                pos += 1
+            pos += 1
+        elif wire_type == 1:
+            pos += 8
+        elif wire_type == 2:
+            ln = 0
+            shift = 0
+            while True:
+                if pos >= length:
+                    return turns
+                b = buf[pos]
+                pos += 1
+                ln |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if pos + ln > length:
+                return turns
+            if field_num == 8 and ln == 32:
+                turns += 1
+            pos += ln
+        elif wire_type == 5:
+            pos += 4
+        else:
+            break
+    return turns
+
+
+def _read_acp_committed_turn_count(sid: Optional[str], cwd: str, env: Dict[str, str]) -> int:
+    """Return the number of committed turns in ``<config_root>/acp-sessions/<sid>/store.db``.
+
+    Cursor's ``AgentStore.handleCheckpoint`` writes the serialized
+    ``ConversationStateStructure`` into ``blobs`` and updates
+    ``meta.latestRootBlobId`` before updating ``this.conversationStateStructure``
+    in memory. Field 8 (``turns``) of ``ConversationStateStructure`` holds one
+    32-byte SHA-256 entry per turn that has reached at least one post-step
+    checkpoint. When a turn is cancelled via ``session/cancel`` before its
+    first post-step checkpoint arrives, ``turns`` count remains unchanged and
+    the cancelled turn's user message and tool calls are absent from
+    ``this.agentStore.getConversationStateStructure()``.
+    """
+    if not sid or "/" in sid or "\\" in sid or sid in {".", ".."}:
+        return 0
+    try:
+        config_root = _cursor_config_root(env, cwd)
+        db_path = config_root / "acp-sessions" / sid / "store.db"
+        if not db_path.is_file() or db_path.is_symlink():
+            return 0
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0) as conn:
+            row = conn.execute("SELECT value FROM meta WHERE key = '0'").fetchone()
+            if not row or not row[0]:
+                return 0
+            raw_val = row[0]
+            text_val = bytes.fromhex(raw_val).decode("utf-8") if isinstance(raw_val, str) else ""
+            meta = json.loads(text_val) if text_val else {}
+            root_id = meta.get("latestRootBlobId")
+            if not isinstance(root_id, str) or not root_id:
+                return 0
+            blob_row = conn.execute("SELECT data FROM blobs WHERE id = ?", (root_id,)).fetchone()
+            if not blob_row or not isinstance(blob_row[0], (bytes, bytearray)):
+                return 0
+            return _count_conversation_state_turns(bytes(blob_row[0]))
+    except Exception:
+        return 0

@@ -8,6 +8,14 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from ....models import AgentStreamEventType
 from ..base import NativeInputNotSubmittedError, NormalizeContext
+from ..interrupted_turn import (
+    _MAX_INTERRUPTED_TURNS,
+    InterruptedTurnContext,
+    clean_user_prompt_text,
+    extract_unpersisted_cancelled_turns_from_events,
+    format_interrupted_turn_context,
+    is_background_turn_metadata,
+)
 from ..native import ProviderSession
 from ..providers.spec import ApprovalChannel, Surface, get_spec
 from ..redaction import redact_event
@@ -455,8 +463,12 @@ class InputMixin(SessionState):
                 #    the provider does anything.
                 superseded_turn_id: Optional[str] = None
                 superseded_epoch = self._run_epoch
+                superseded_snapshot: Optional[InterruptedTurnContext] = None
+                superseded_carried: List[InterruptedTurnContext] = []
                 if use_active_steering and self._active_turn_id is not None:
                     superseded_turn_id = self._active_turn_id
+                    superseded_snapshot = self._snapshot_active_turn()
+                    superseded_carried = list(self._active_turn_carried_interrupted_turns)
                     try:
                         superseded_completed = await self._publish_turn_completion(
                             turn_id=superseded_turn_id,
@@ -475,6 +487,9 @@ class InputMixin(SessionState):
                 if hasattr(transport, "_active_turn_metadata"):
                     transport._active_turn_metadata = dict(turn_metadata) if turn_metadata else None
                 self._active_turn_summary = text if visible_text is None else visible_text
+                self._active_turn_provider_text = clean_user_prompt_text(text)
+                self._active_turn_images = list(images)
+                self._active_turn_carried_interrupted_turns = []
                 if use_active_steering:
                     self._last_event_at = asyncio.get_running_loop().time()
                     self._assistant_text = ""
@@ -554,6 +569,9 @@ class InputMixin(SessionState):
                     self._active_turn_id = None
                     self._active_turn_metadata = None
                     self._active_turn_summary = ""
+                    self._active_turn_provider_text = ""
+                    self._active_turn_images = []
+                    self._active_turn_carried_interrupted_turns = []
                     raise
                 self._native_terminal_status = None
 
@@ -602,9 +620,26 @@ class InputMixin(SessionState):
                             steer_admission()
                             steered = await transport.steer_active_turn(text, images)
                         if steered:
+                            carried_in_place = [*superseded_carried]
+                            if (
+                                superseded_snapshot is not None
+                                and superseded_snapshot.has_content()
+                            ):
+                                carried_in_place.append(superseded_snapshot)
+                            self._active_turn_carried_interrupted_turns = carried_in_place[
+                                -_MAX_INTERRUPTED_TURNS:
+                            ]
                             return
                         self._steer_in_progress = True
+                        if hasattr(transport, "_last_cancelled_turn_retained"):
+                            setattr(transport, "_last_cancelled_turn_retained", None)
                         await transport.cancel_active_turn()
+                        self._record_cancelled_turn_outcome(
+                            transport,
+                            superseded_snapshot,
+                            superseded_carried,
+                            user_initiated=True,
+                        )
                         if self._pending_approvals:
                             await self._emit_approval_resolved([])
                         self._pending_approvals.clear()
@@ -618,10 +653,20 @@ class InputMixin(SessionState):
                                 turn_id=client_turn_id,
                             )
                         )
+                    await self._maybe_recover_cold_interrupted_turns(transport)
+                    provider_text, provider_images, carried_for_turn = (
+                        self._prepare_provider_input_with_interrupted_context(
+                            transport,
+                            text,
+                            images,
+                            turn_id=client_turn_id,
+                            turn_metadata=turn_metadata,
+                        )
+                    )
                     if not uses_provider_prepare:
                         mark_before_delivery()
                     if delivery_guard is None and not uses_provider_prepare:
-                        await transport.send_message(text, images)
+                        await transport.send_message(provider_text, provider_images)
                     else:
 
                         def combined_admission() -> None:
@@ -636,10 +681,15 @@ class InputMixin(SessionState):
                             if getattr(transport, "adapter_id", None) == "cursor-native":
                                 setattr(transport, "_cursor_unsubmitted_turn_id", client_turn_id)
                             try:
-                                await transport.send_message(text, images)
+                                await transport.send_message(provider_text, provider_images)
                             finally:
                                 if getattr(transport, "adapter_id", None) == "cursor-native":
                                     setattr(transport, "_cursor_unsubmitted_turn_id", None)
+                    self._active_turn_carried_interrupted_turns = carried_for_turn
+                    if carried_for_turn or not is_background_turn_metadata(
+                        client_turn_id, turn_metadata
+                    ):
+                        self._pending_interrupted_turns.clear()
 
                 async def _run_submit_to_provider() -> None:
                     try:
@@ -754,10 +804,77 @@ class InputMixin(SessionState):
                 self._active_turn_id = None
                 self._active_turn_metadata = None
                 self._active_turn_summary = ""
+                self._active_turn_provider_text = ""
+                self._active_turn_images = []
+                self._active_turn_carried_interrupted_turns = []
                 raise submit_exception
             # Provider submission reached its known accepted boundary. A
             # provider-owned uncertain response raises above while retaining
             # this durable turn for completion or explicit Stop.
+
+    async def _maybe_recover_cold_interrupted_turns(self, transport: ProviderSession) -> None:
+        """One-shot cold recovery of user-cancelled first turns from the store
+        when the tailer was recreated and the provider has no committed turns."""
+        if self._cold_interrupted_check_done:
+            return
+        self._cold_interrupted_check_done = True
+        if self._pending_interrupted_turns:
+            return
+        is_cursor = getattr(transport, "adapter_id", None) == "cursor-native"
+        verified = bool(getattr(transport, "_conversation_id_verified", True))
+        if verified:
+            if not is_cursor:
+                return
+            read_count = getattr(transport, "_read_committed_turn_count", None)
+            if not callable(read_count) or read_count() > 0:
+                return
+        try:
+            events = await asyncio.to_thread(lambda: list(self._store.iter_events()))
+            # Exclude the current just-published turn_started event.
+            active_id = self._active_turn_id
+            prior_events = [ev for ev in events if ev.turn_id != active_id]
+            recovered = extract_unpersisted_cancelled_turns_from_events(prior_events)
+            if recovered:
+                for item in recovered:
+                    if not item.images and item.attachment_ids:
+                        for att_id in item.attachment_ids:
+                            try:
+                                raw_bytes, _mime = await self.attachment_store.read(att_id)
+                                item.images.append(raw_bytes)
+                            except Exception:
+                                pass
+                self._pending_interrupted_turns = recovered
+        except Exception:
+            logger.debug("cold interrupted turn recovery skipped", exc_info=True)
+
+    def _prepare_provider_input_with_interrupted_context(
+        self,
+        transport: ProviderSession,
+        text: str,
+        images: List[bytes],
+        *,
+        turn_id: Optional[str] = None,
+        turn_metadata: Optional[Dict[str, Any]] = None,
+    ) -> tuple[str, List[bytes], List[InterruptedTurnContext]]:
+        if not self._pending_interrupted_turns:
+            return text, images, []
+        if is_background_turn_metadata(turn_id, turn_metadata):
+            return text, images, []
+        effective_turns = [
+            item
+            for item in self._pending_interrupted_turns
+            if item.has_content() and not item.is_subsumed_by(text)
+        ][-_MAX_INTERRUPTED_TURNS:]
+        if not effective_turns:
+            return text, images, []
+        provider_text = format_interrupted_turn_context(effective_turns, text)
+        carried_images: List[bytes] = []
+        if getattr(transport, "supports_images", True):
+            for item in effective_turns:
+                if item.images:
+                    carried_images.extend(item.images)
+        provider_images = [*carried_images, *images] if carried_images else images
+        return provider_text, provider_images, effective_turns
 
     @staticmethod
     def _answer_covers_card(

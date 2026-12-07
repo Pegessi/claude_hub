@@ -20,6 +20,24 @@
   `store.db` native subagents with incremental file-signature caching and exact
   `Main + Child == Totals == sum(by_model)` conservation.
 
+### fix(chat): preserve unpersisted interrupted turn context across Steer and Stop
+
+- Track per-provider turn persistence on cancellation across Cursor ACP
+  (`store.db` `ConversationStateStructure.turns` checkpoint count), Claude
+  (`system/init` and `.claude/projects/<slug>/<sid>.jsonl` user record count,
+  cleaning up `queue-operation`-only stubs before `--session-id` relaunch),
+  Codex (`turn/start` acceptance and thread verification), and MASO
+  (`POST /messages` acknowledgment, `message_injected` confirmation for queued
+  steers, and `_rotated_conversation_seed` inclusion of in-place steered turns).
+- Automatically prepend unpersisted interrupted user prompts, image attachments,
+  completed tool call summaries, and partial assistant drafts inside a
+  sentinel-wrapped `<<<INTERRUPTED_TURN_CONTEXT_V1>>>` block on the next turn
+  while restoring first-turn `<claude_hub_instructions>` when the first turn was
+  rolled back, without duplicating history when in-place steering or provider
+  persistence already retained the turn.
+- Keep `turn_started.summary` (`visible_text`), `turn_started.attachments`, and
+  transcript normalization/fork paths free of internal continuation blocks.
+
 ### feat(voice): enable Voice Companion mode on Dot Chat tabs
 
 - Remove the `is_dot` direct-only restriction across `backend/claude_hub/api/voice.py`

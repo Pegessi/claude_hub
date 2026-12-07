@@ -7,6 +7,7 @@ import base64
 import copy
 import json
 import os
+import re
 import tempfile
 import time
 from pathlib import Path
@@ -87,6 +88,7 @@ class ClaudeSession(ProcessSession):
         self._eof_recovery_task: Optional[asyncio.Task[bool]] = None
         self._eof_recovery_generation: Optional[int] = None
         self._eof_recovery_replayed_uuid: Optional[str] = None
+        self._claude_user_msgs_before_turn: Optional[int] = None
 
     def accepts_notification(self, record: Dict[str, Any]) -> bool:
         """Only the latest submitted input's result may release its turn guard.
@@ -291,7 +293,50 @@ class ClaudeSession(ProcessSession):
         except (asyncio.CancelledError, Exception):
             pass
 
+    def _claude_transcript_path(self) -> Optional[Path]:
+        sid = self._conversation_id
+        if not sid or "/" in sid or "\\" in sid or sid in {".", ".."}:
+            return None
+        env = self._build_env()
+        config_dir_raw = env.get("CLAUDE_CONFIG_DIR", "").strip()
+        if config_dir_raw:
+            claude_root = Path(config_dir_raw).expanduser()
+        else:
+            raw_home = env.get("HOME", "").strip()
+            home = Path(raw_home).expanduser() if raw_home else Path.home()
+            claude_root = home / ".claude"
+        cwd = os.path.realpath(self._cwd) if self._cwd else os.getcwd()
+        key = re.sub(r"[/_.]", "-", cwd.lstrip("/"))
+        return claude_root / "projects" / f"-{key}" / f"{sid}.jsonl"
+
+    def _count_claude_transcript_user_messages(self) -> Optional[int]:
+        path = self._claude_transcript_path()
+        if path is None:
+            return None
+        try:
+            if not path.is_file() or path.is_symlink():
+                return None
+            user_count = 0
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        rec = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(rec, dict) and rec.get("type") == "user":
+                        user_count += 1
+            return user_count
+        except OSError:
+            return None
+
     async def cancel_active_turn(self) -> None:
+        was_initialized = bool(
+            self._persistent_stream_initialized and self._conversation_id_verified
+        )
+        before_count = self._claude_user_msgs_before_turn
         self._cancel_idle_reap_timer()
         await self._cancel_eof_recovery()
         self._superseded_input_uuids.clear()
@@ -303,6 +348,29 @@ class ClaudeSession(ProcessSession):
         self._launch_fingerprint = None
         self._persistent_stream_initialized = False
         await super().cancel_active_turn()
+        after_count = self._count_claude_transcript_user_messages()
+        if after_count is not None:
+            if after_count == 0:
+                # Claude created a queue-operation stub before writing the user
+                # record or emitting system/init; remove the stub so the next
+                # turn's ``--session-id <sid>`` does not fail with "already in use".
+                path = self._claude_transcript_path()
+                if path is not None:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                retained = False
+            else:
+                if not self._conversation_id_verified and self._conversation_id:
+                    self._persist_conversation_id(self._conversation_id)
+                retained = after_count > (before_count or 0)
+        else:
+            retained = was_initialized
+        if not self._conversation_id_verified:
+            self._hub_runtime_guidance_injected = False
+            self._dot_hidden_system_pack_delivered = False
+        self._finalize_cancelled_turn_retention(retained)
 
     def adopt_rotated_conversation(self, conversation_id: str) -> None:
         super().adopt_rotated_conversation(conversation_id)
@@ -578,6 +646,7 @@ class ClaudeSession(ProcessSession):
         # Clear staged images after they've been incorporated into the
         # envelope for this turn.
         self._staged_images = []
+        self._claude_user_msgs_before_turn = self._count_claude_transcript_user_messages()
         self._active_stdin_payload = stdin_text
         self._active_turn_has_side_effect_or_output = False
         self._active_turn_result_seen = False
