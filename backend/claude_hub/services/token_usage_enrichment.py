@@ -9,19 +9,25 @@ import re
 import time
 import zlib
 from dataclasses import dataclass
-from datetime import datetime, timezone, tzinfo
+from datetime import date, datetime, timezone, tzinfo
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from ..models.agent_stream import normalize_provider_usage
+from .runtime_isolation import resolve_runtime_home
 from .token_usage_helpers import (
+    _CREATED_AT_RE,
     _MASO_INDEX_HEADER_CACHE,
+    _MODEL_STR_RE,
+    _REPORT_SID_RE,
+    _TAB_ID_RE,
+    _UPDATED_AT_RE,
     _clone_claude_turn,
     _CountersAccum,
     _distribute_to_turns,
     _extract_cursor_root_used_tokens,
+    _extract_cursor_store_details,
     _match_unreferenced_maso_sessions,
-    _parse_codex_jsonl_tail,
     _parse_iso_dt,
     _read_maso_index_header,
     _scale_accum,
@@ -34,10 +40,25 @@ from .token_usage_helpers import (
 
 _CURSOR_STORE_INDEX_CACHE: Tuple[float, Dict[str, Path]] = (0.0, {})
 _CURSOR_SESSION_USAGE_CACHE: Dict[str, Tuple[int, int, int, int, int]] = {}
+_CURSOR_STORE_DETAILS_CACHE: Dict[
+    str,
+    Tuple[
+        int,
+        int,
+        int,
+        int,
+        int,
+        Optional[float],
+        Optional[str],
+        Optional[str],
+        Dict[str, Tuple[Optional[float], Optional[str]]],
+    ],
+] = {}
 _CLAUDE_JSONL_INDEX_CACHE: Tuple[float, Dict[str, Path], Dict[str, List[Path]]] = (0.0, {}, {})
 _CLAUDE_FILE_MESSAGES_CACHE: Dict[
     str, Tuple[int, int, int, List["_ClaudeMessageUsage"], Dict[str, str]]
 ] = {}
+_CLAUDE_FILE_HEADER_CACHE: Dict[str, Tuple[int, int, Optional[str], Optional[str]]] = {}
 _CLAUDE_SESSION_TURNS_CACHE: Dict[
     str,
     Tuple[
@@ -49,6 +70,40 @@ _CLAUDE_SESSION_TURNS_CACHE: Dict[
 ] = {}
 _CODEX_JSONL_INDEX_CACHE: Tuple[float, Dict[str, Path]] = (0.0, {})
 _CODEX_SESSION_USAGE_CACHE: Dict[str, Tuple[int, int, int, Optional[Dict[str, Any]]]] = {}
+_CODEX_FILE_DETAILS_CACHE: Dict[
+    str,
+    Tuple[
+        int,
+        int,
+        int,
+        Optional[str],
+        Optional[str],
+        Optional[str],
+        Optional[str],
+        Optional[str],
+        Optional[Dict[str, Any]],
+        List[Tuple[str, _CountersAccum, Optional[str]]],
+    ],
+] = {}
+_MASO_LOCAL_TU_CACHE: Tuple[int, int, Dict[str, Dict[str, Any]], Dict[str, str]] = (0, 0, {}, {})
+_MASO_META_INDEX_CACHE: Tuple[
+    int,
+    int,
+    Dict[str, Tuple[int, int, Optional[str], Optional[str], float, float, Optional[str], int]],
+] = (0, 0, {})
+_MASO_FILE_MESSAGES_CACHE: Dict[
+    str, Tuple[int, int, List[Tuple[str, float, Optional[str], _CountersAccum]]]
+] = {}
+
+
+def _is_matching_home_scope() -> bool:
+    """Return True when Path.home() belongs to the active runtime_home scope (production or fake_home test)."""
+    try:
+        home = Path.home().resolve(strict=False)
+        r_home = resolve_runtime_home().resolve(strict=False)
+        return r_home.parent == home or r_home.parent == home.parent or home in r_home.parents
+    except Exception:
+        return True
 
 
 def _file_sig(p: Path) -> Tuple[int, int, int]:
@@ -66,7 +121,7 @@ def _file_sig(p: Path) -> Tuple[int, int, int]:
 
 
 def compute_local_enrichment_fingerprint() -> str:
-    """Compute a fast fingerprint over local Claude, Codex, and Cursor ledger files and refresh index caches."""
+    """Compute a fast fingerprint over local Claude, Codex, Cursor, and MASO ledger files and refresh index caches."""
     global _CLAUDE_JSONL_INDEX_CACHE, _CODEX_JSONL_INDEX_CACHE, _CURSOR_STORE_INDEX_CACHE
     home = Path.home()
     now_mono = time.monotonic()
@@ -78,8 +133,14 @@ def compute_local_enrichment_fingerprint() -> str:
     codex_by_sid: Dict[str, Path] = {}
     cursor_by_sid: Dict[str, Path] = {}
 
+    if not _is_matching_home_scope():
+        _CLAUDE_JSONL_INDEX_CACHE = (now_mono, claude_by_sid, claude_subs)
+        _CODEX_JSONL_INDEX_CACHE = (now_mono, codex_by_sid)
+        _CURSOR_STORE_INDEX_CACHE = (now_mono, cursor_by_sid)
+        return h.hexdigest()
+
     def _tail_crc_if_needed(path_str: str, st: os.stat_result) -> int:
-        if abs(now_ns - st.st_mtime_ns) < 5_000_000_000:
+        if st.st_size <= 65536:
             try:
                 with open(path_str, "rb") as f:
                     if st.st_size > 4096:
@@ -113,6 +174,8 @@ def compute_local_enrichment_fingerprint() -> str:
                             claude_by_sid[p_obj.stem] = p_obj
                     elif len(p_obj.stem) >= 36:
                         codex_by_sid[p_obj.stem[-36:]] = p_obj
+                    else:
+                        codex_by_sid[p_obj.stem] = p_obj
                 elif kind == "u" and e.name in ("store.db", "store.db-wal"):
                     st = e.stat(follow_symlinks=False)
                     crc = _tail_crc_if_needed(e.path, st)
@@ -136,6 +199,41 @@ def compute_local_enrichment_fingerprint() -> str:
         if u_root.is_dir():
             _walk("u", str(u_root), u_root.name)
     _CURSOR_STORE_INDEX_CACHE = (now_mono, cursor_by_sid)
+
+    m_tu = home / ".maso" / "token_usage.json"
+    if m_tu.is_file():
+        try:
+            st = m_tu.stat()
+            crc = _tail_crc_if_needed(str(m_tu), st)
+            h.update(f"m:{m_tu}:{st.st_mtime_ns}:{st.st_size}:{crc};".encode("utf-8"))
+        except OSError:
+            pass
+    m_sdir = home / ".maso" / "sessions"
+    if m_sdir.is_dir():
+        try:
+            with os.scandir(m_sdir) as it:
+                s_dirs = sorted(
+                    (e for e in it if e.is_dir(follow_symlinks=False)), key=lambda e: e.name
+                )
+            h.update(f"ms:{len(s_dirs)};".encode("utf-8"))
+            scan_all = len(s_dirs) <= 250
+            for d_ent in s_dirs:
+                if not scan_all:
+                    try:
+                        if (
+                            now_ns - d_ent.stat(follow_symlinks=False).st_mtime_ns
+                            > 3_600_000_000_000
+                        ):
+                            continue
+                    except OSError:
+                        continue
+                for fn in ("index.meta.json", "index.json", "archive.0.json"):
+                    fp = Path(d_ent.path) / fn
+                    if fp.is_file():
+                        fst = fp.stat()
+                        h.update(f"mf:{fp}:{fst.st_mtime_ns}:{fst.st_size};".encode("utf-8"))
+        except OSError:
+            pass
 
     return h.hexdigest()
 
@@ -166,23 +264,34 @@ class _ClaudeMessageUsage:
 
 
 def _index_cursor_stores() -> Dict[str, Path]:
+    if not _is_matching_home_scope():
+        return {}
     if time.monotonic() - _CURSOR_STORE_INDEX_CACHE[0] >= 15.0 or not _CURSOR_STORE_INDEX_CACHE[1]:
         compute_local_enrichment_fingerprint()
     return _CURSOR_STORE_INDEX_CACHE[1]
 
 
-def _read_cursor_store_summary(agent_sid: str) -> int:
+def _read_cursor_store_details_cached(
+    agent_sid: str,
+) -> Tuple[
+    int,
+    Optional[float],
+    Optional[str],
+    Optional[str],
+    Dict[str, Tuple[Optional[float], Optional[str]]],
+]:
     stores = _index_cursor_stores()
     db_p = stores.get(agent_sid)
     if db_p is None or not db_p.is_file():
-        return 0
+        return 0, None, None, None, {}
     try:
         mtime_ns, sz, crc = _file_sig(db_p)
         wal_p = db_p.with_name("store.db-wal")
         wal_ns = wal_p.stat().st_mtime_ns if wal_p.exists() else 0
     except OSError:
-        return 0
-    cached = _CURSOR_SESSION_USAGE_CACHE.get(agent_sid)
+        return 0, None, None, None, {}
+    cache_key = f"{db_p}:{agent_sid}"
+    cached = _CURSOR_STORE_DETAILS_CACHE.get(cache_key)
     if (
         cached is not None
         and cached[0] == mtime_ns
@@ -190,19 +299,73 @@ def _read_cursor_store_summary(agent_sid: str) -> int:
         and cached[2] == sz
         and cached[3] == crc
     ):
-        return cached[4]
+        return cached[4], cached[5], cached[6], cached[7], cached[8]
 
-    used_tok = _extract_cursor_root_used_tokens(db_p)
+    used_tok, created_ts, model, parent_id, sub_states = _extract_cursor_store_details(db_p)
+    _CURSOR_STORE_DETAILS_CACHE[cache_key] = (
+        mtime_ns,
+        wal_ns,
+        sz,
+        crc,
+        used_tok,
+        created_ts,
+        model,
+        parent_id,
+        sub_states,
+    )
     _CURSOR_SESSION_USAGE_CACHE[agent_sid] = (mtime_ns, wal_ns, sz, crc, used_tok)
-    return used_tok
+    return used_tok, created_ts, model, parent_id, sub_states
+
+
+def _read_cursor_store_summary(agent_sid: str) -> int:
+    return _read_cursor_store_details_cached(agent_sid)[0]
+
+
+def _build_cursor_children_by_parent() -> Dict[str, List[str]]:
+    stores = _index_cursor_stores()
+    children_by_parent: Dict[str, List[str]] = {}
+    for sid in stores:
+        _, _, _, parent_id, _ = _read_cursor_store_details_cached(sid)
+        if parent_id and parent_id != sid:
+            children_by_parent.setdefault(parent_id, []).append(sid)
+    return children_by_parent
 
 
 def _index_claude_jsonls() -> Tuple[Dict[str, Path], Dict[str, List[Path]]]:
+    if not _is_matching_home_scope():
+        return {}, {}
     if time.monotonic() - _CLAUDE_JSONL_INDEX_CACHE[0] >= 15.0 or (
         not _CLAUDE_JSONL_INDEX_CACHE[1] and not _CLAUDE_JSONL_INDEX_CACHE[2]
     ):
         compute_local_enrichment_fingerprint()
     return _CLAUDE_JSONL_INDEX_CACHE[1], _CLAUDE_JSONL_INDEX_CACHE[2]
+
+
+def _read_claude_file_header(jf: Path) -> Tuple[Optional[str], Optional[str]]:
+    try:
+        st = jf.stat()
+        mtime_ns, sz = st.st_mtime_ns, st.st_size
+    except OSError:
+        return None, None
+    key = str(jf)
+    cached = _CLAUDE_FILE_HEADER_CACHE.get(key)
+    if cached is not None and cached[0] == mtime_ns and cached[1] == sz:
+        return cached[2], cached[3]
+    tid: Optional[str] = None
+    sid: Optional[str] = None
+    try:
+        with jf.open("rb") as f:
+            head = f.read(65536).decode("utf-8", errors="replace")
+        m_tab = _TAB_ID_RE.search(head)
+        if m_tab:
+            tid = m_tab.group(1)
+        m_sess = _REPORT_SID_RE.search(head)
+        if m_sess:
+            sid = m_sess.group(1)
+    except OSError:
+        pass
+    _CLAUDE_FILE_HEADER_CACHE[key] = (mtime_ns, sz, tid, sid)
+    return tid, sid
 
 
 def _parse_claude_jsonl_messages(
@@ -270,10 +433,13 @@ def _parse_claude_jsonl_messages(
                 content = msg.get("content")
                 tur = obj.get("toolUseResult")
                 tur_aid: Optional[str] = None
+                tur_u_raw: Optional[Dict[str, Any]] = None
                 if isinstance(tur, dict):
                     raw_ta = tur.get("agentId") or tur.get("agent_id")
                     if isinstance(raw_ta, str) and raw_ta.strip():
                         tur_aid = raw_ta.strip()
+                    if isinstance(tur.get("usage"), dict):
+                        tur_u_raw = tur["usage"]
                 if isinstance(content, list):
                     for blk in content:
                         if not isinstance(blk, dict):
@@ -295,6 +461,39 @@ def _parse_claude_jsonl_messages(
                             _bind_agent_alias(alias_map, m_af.group(1), t_uid)
                         for m_ai in _AGENT_ID_STR_RE.finditer(b_text):
                             _bind_agent_alias(alias_map, m_ai.group(1), t_uid)
+                        if tur_u_raw is not None:
+                            u_in = dict(tur_u_raw)
+                            if eff_model and "model" not in u_in:
+                                u_in["model"] = eff_model
+                            tur_norm = normalize_provider_usage(u_in, "claude")
+                            if tur_norm is not None:
+                                tur_acc = _CountersAccum()
+                                tur_acc.add_dict(tur_norm, source="claude")
+                                if tur_acc.is_nonzero():
+                                    clean_aid = (tur_aid or t_uid).removeprefix("agent-")
+                                    tur_mkey = f"tur:{clean_aid}"
+                                    tur_mod = (
+                                        (
+                                            tur_norm.get("model")
+                                            if isinstance(tur_norm.get("model"), str)
+                                            else None
+                                        )
+                                        or eff_model
+                                        or "claude (unspecified)"
+                                    )
+                                    tur_rec = _ClaudeMessageUsage(
+                                        thread_id=t_uid,
+                                        message_id=tur_mkey,
+                                        turn_index=turn_idx,
+                                        timestamp=ts_str or cur_ts or fallback_ts,
+                                        model=tur_mod,
+                                        usage=tur_norm,
+                                        accum=tur_acc,
+                                        file_thread_id=f"agent-{clean_aid}",
+                                    )
+                                    if tur_mkey not in by_key:
+                                        key_order.append(tur_mkey)
+                                    by_key[tur_mkey] = tur_rec
                 is_tool_res = (
                     isinstance(content, list)
                     and bool(content)
@@ -386,8 +585,60 @@ def _read_claude_jsonl_turns(
     eff_model = next((m.model for m in main_msgs if m.model), default_model)
     alias_to_tid: Dict[str, str] = dict(main_aliases)
 
-    turns_by_idx: Dict[int, List[_ClaudeMessageUsage]] = {}
+    # Keep per-message timestamps on standalone subagents/*.jsonl so local-date grouping
+    # is evaluated in `target_tz` (not UTC `timestamp[:10]`).
+    sub_msgs_all: List[_ClaudeMessageUsage] = []
+    sub_file_stems_with_msgs: Set[str] = set()
+    sub_canon_tids_with_msgs: Set[str] = set()
+    for sub_jf in sub_jfs:
+        f_msgs, f_aliases = _parse_claude_jsonl_messages(
+            sub_jf,
+            default_thread_id=sub_jf.stem,
+            default_model=eff_model,
+            skip_sidechain=False,
+        )
+        alias_to_tid.update(f_aliases)
+        canon_tid = alias_to_tid.get(sub_jf.stem) or next(
+            (
+                (alias_to_tid.get(sm.message_id or "") or sm.thread_id)
+                for sm in f_msgs
+                if (sm.message_id and sm.message_id in alias_to_tid)
+                or (sm.thread_id and sm.thread_id != sub_jf.stem)
+            ),
+            None,
+        )
+        if canon_tid:
+            alias_to_tid[sub_jf.stem] = canon_tid
+            for sm in f_msgs:
+                sm.thread_id = canon_tid
+                if sm.message_id:
+                    alias_to_tid[sm.message_id] = canon_tid
+        if any(sm.accum.is_nonzero() for sm in f_msgs):
+            sub_file_stems_with_msgs.add(sub_jf.stem)
+            if canon_tid:
+                sub_canon_tids_with_msgs.add(canon_tid)
+        sub_msgs_all.extend(f_msgs)
+
+    # Drop synthetic `tur:` toolUseResult fallback records if the subagent already has
+    # real assistant messages in either `main_msgs` or `subagents/agent-*.jsonl`.
+    inline_sub_tids = {
+        m.thread_id
+        for m in main_msgs
+        if m.thread_id and not (m.message_id or "").startswith("tur:")
+    }
+    filtered_main_msgs: List[_ClaudeMessageUsage] = []
     for m in main_msgs:
+        if (m.message_id or "").startswith("tur:"):
+            if (
+                (m.thread_id and m.thread_id in inline_sub_tids)
+                or (m.thread_id and m.thread_id in sub_canon_tids_with_msgs)
+                or (m.file_thread_id and m.file_thread_id in sub_file_stems_with_msgs)
+            ):
+                continue
+        filtered_main_msgs.append(m)
+
+    turns_by_idx: Dict[int, List[_ClaudeMessageUsage]] = {}
+    for m in filtered_main_msgs:
         turns_by_idx.setdefault(m.turn_index, []).append(m)
 
     parsed_turns: List[_TurnUsageRecord] = []
@@ -434,34 +685,6 @@ def _read_claude_jsonl_turns(
                 child_message_ids=c_mids,
             )
         )
-
-    # Keep per-message timestamps on standalone subagents/*.jsonl so local-date grouping
-    # is evaluated in `target_tz` (not UTC `timestamp[:10]`).
-    sub_msgs_all: List[_ClaudeMessageUsage] = []
-    for sub_jf in sub_jfs:
-        f_msgs, f_aliases = _parse_claude_jsonl_messages(
-            sub_jf,
-            default_thread_id=sub_jf.stem,
-            default_model=eff_model,
-            skip_sidechain=False,
-        )
-        alias_to_tid.update(f_aliases)
-        canon_tid = alias_to_tid.get(sub_jf.stem) or next(
-            (
-                (alias_to_tid.get(sm.message_id or "") or sm.thread_id)
-                for sm in f_msgs
-                if (sm.message_id and sm.message_id in alias_to_tid)
-                or (sm.thread_id and sm.thread_id != sub_jf.stem)
-            ),
-            None,
-        )
-        if canon_tid:
-            alias_to_tid[sub_jf.stem] = canon_tid
-            for sm in f_msgs:
-                sm.thread_id = canon_tid
-                if sm.message_id:
-                    alias_to_tid[sm.message_id] = canon_tid
-        sub_msgs_all.extend(f_msgs)
 
     _CLAUDE_SESSION_TURNS_CACHE[agent_sid] = (sig_tuple, parsed_turns, sub_msgs_all, alias_to_tid)
     return parsed_turns, sub_msgs_all, alias_to_tid
@@ -616,6 +839,7 @@ def _attach_claude_subagent_threads(
                     children_by_thread=new_c_map,
                     by_model=new_bm,
                     child_message_ids=new_c_mids,
+                    tab_id=t_rec.tab_id,
                 )
                 changed = True
 
@@ -677,8 +901,14 @@ def _attach_claude_subagent_threads(
             new_c_map = dict(t_rec.children_by_thread)
             prev_c, prev_cm = new_c_map.get(st_id, (_CountersAccum(), st_mod))
             new_c_map[st_id] = (_sum_acc(prev_c, st_acc), prev_cm or st_mod)
-            new_bm = {k: (_sum_acc(v[0]), _sum_acc(v[1])) for k, v in t_rec.by_model.items()}
             mk = st_mod or t_rec.model or default_model or "claude (unspecified)"
+            if t_rec.by_model:
+                new_bm = {k: (_sum_acc(v[0]), _sum_acc(v[1])) for k, v in t_rec.by_model.items()}
+            elif t_rec.main_usage.is_nonzero() or t_rec.child_usage.is_nonzero():
+                base_mk = t_rec.model or default_model or mk
+                new_bm = {base_mk: (_sum_acc(t_rec.main_usage), _sum_acc(t_rec.child_usage))}
+            else:
+                new_bm = {}
             mp, cp = new_bm.get(mk, (_CountersAccum(), _CountersAccum()))
             new_bm[mk] = (mp, _sum_acc(cp, st_acc))
             new_c_mids = {k: set(v) for k, v in t_rec.child_message_ids.items()}
@@ -697,6 +927,7 @@ def _attach_claude_subagent_threads(
                 children_by_thread=new_c_map,
                 by_model=new_bm,
                 child_message_ids=new_c_mids,
+                tab_id=t_rec.tab_id,
             )
             changed = True
         else:
@@ -728,31 +959,71 @@ def _reconcile_claude_turns_with_jsonl(
     target_tz: tzinfo,
     default_model: Optional[str],
 ) -> Tuple[List[_TurnUsageRecord], bool]:
-    """Reconcile Hub stream turns with parsed Claude JSONL turns by local date and timestamp.
-
-    1. Match each already-metered Hub turn to its corresponding JSONL turn on the same
-       local date (or within 600s if undated) and upgrade the Hub turn if the JSONL turn
-       has higher final usage (e.g. progressive `output_tokens` update or inline child usage).
-    2. Match remaining unmatched JSONL turns ONLY to unmetered completed Hub turns whose
-       local date in `target_tz` matches (or undated Hub turns). Never pair a 2026-11-28
-       JSONL turn onto a 2026-11-29 Hub turn, and never smear dated JSONL turns across
-       different days' Hub turns.
-    3. Any remaining dated JSONL turns whose local date has no matching unmetered Hub turn
-       are appended with their own JSONL timestamp so their local date is preserved.
-    """
+    """Reconcile Hub stream turns with parsed Claude JSONL turns by causal timestamp and local date."""
     new_turns = list(raw_turns)
     if not c_turns:
         return new_turns, False
 
     changed = False
+    jsonl_total_main = _CountersAccum()
+    for ct in c_turns:
+        jsonl_total_main.add_accum(ct.main_usage)
+
+    rec_total_main = _CountersAccum()
+    for tr in new_turns:
+        if tr.metered:
+            rec_total_main.add_accum(tr.main_usage)
+
+    # Deduplicate consecutive identical main_usage emissions when Hub emitted two
+    # TURN_COMPLETED events for a single JSONL turn (e.g. `rec_total_main - dup == jsonl_total_main`).
+    if len(new_turns) > len(c_turns) and rec_total_main.gross_total > jsonl_total_main.gross_total:
+        for idx in range(1, len(new_turns)):
+            cur_tr, prev_tr = new_turns[idx], new_turns[idx - 1]
+            if (
+                cur_tr.metered
+                and prev_tr.metered
+                and cur_tr.main_usage.gross_total > 0
+                and cur_tr.main_usage.gross_total == prev_tr.main_usage.gross_total
+                and cur_tr.main_usage.input == prev_tr.main_usage.input
+                and cur_tr.main_usage.output == prev_tr.main_usage.output
+                and rec_total_main.subtract_accum(cur_tr.main_usage).gross_total
+                == jsonl_total_main.gross_total
+            ):
+                new_bm = {
+                    mk: (_CountersAccum(), _sum_acc(mv[1]))
+                    for mk, mv in cur_tr.by_model.items()
+                    if mv[1].is_nonzero()
+                }
+                new_turns[idx] = _TurnUsageRecord(
+                    turn_id=cur_tr.turn_id,
+                    sequence=cur_tr.sequence,
+                    created_at=cur_tr.created_at,
+                    status=cur_tr.status,
+                    provider="claude",
+                    model=cur_tr.model,
+                    metered=cur_tr.child_usage.is_nonzero(),
+                    main_usage=_CountersAccum(),
+                    child_usage=cur_tr.child_usage,
+                    children_by_thread=cur_tr.children_by_thread,
+                    by_model=new_bm,
+                    child_message_ids=cur_tr.child_message_ids,
+                    tab_id=cur_tr.tab_id,
+                )
+                rec_total_main = rec_total_main.subtract_accum(cur_tr.main_usage)
+                changed = True
+                break
+
     used_c_idxs: Set[int] = set()
     metered_hub_idxs = [i for i, tr in enumerate(new_turns) if tr.metered]
 
-    # Step 1: Match already-metered Hub turns to corresponding JSONL turns.
-    # Enforce causality and strictly monotonic interval bounds:
-    # - A Hub turn's completion (`h_dt`) occurs at or after its JSONL message (`c_dt <= h_dt + 2.0s`)
-    #   and after the previous Hub turn's completion (`c_dt > prev_h_dt - 2.0s`).
-    # - Matched JSONL turn indices (`c_idx`) must increase strictly with `h_idx`.
+    # If all JSONL main tokens are already accounted for across multiple metered Hub turns
+    # (e.g. 16 metered Hub turns vs 1 collapsed multi-message JSONL turn), mark collapsed
+    # JSONL turns whose main_usage is already covered so Step 1/Step 3 never duplicate them.
+    main_already_covered = (
+        len(metered_hub_idxs) > len(c_turns)
+        and rec_total_main.gross_total >= jsonl_total_main.gross_total
+    )
+
     last_matched_c_idx = -1
     for h_idx in metered_hub_idxs:
         h_tr = new_turns[h_idx]
@@ -770,10 +1041,8 @@ def _reconcile_claude_turns_with_jsonl(
             gross_diff = abs(h_gross - c_gross)
             if h_dt is not None and c_dt is not None:
                 delta_s = (h_dt - c_dt).total_seconds()
-                # Causal upper bound: JSONL message must not be in the future after Hub turn completion
                 if delta_s < -2.0:
                     continue
-                # Causal lower bound: JSONL message must be after previous Hub turn completion
                 if prev_h_dt is not None and (c_dt - prev_h_dt).total_seconds() <= -2.0:
                     continue
                 same_date = h_date is not None and c_date == h_date
@@ -792,8 +1061,6 @@ def _reconcile_claude_turns_with_jsonl(
             merged_c_mids = {k: set(v) for k, v in h_tr.child_message_ids.items()}
             for c_tid, c_mset in ct.child_message_ids.items():
                 merged_c_mids.setdefault(c_tid, set()).update(c_mset)
-            # If the canonical JSONL turn has larger main or child usage than the stream snapshot,
-            # upgrade the Hub turn to the authoritative JSONL counters.
             new_c_map: Dict[str, Tuple[_CountersAccum, Optional[str]]] = {}
             for tid in set(h_tr.children_by_thread) | set(ct.children_by_thread):
                 h_cv = h_tr.children_by_thread.get(tid)
@@ -822,15 +1089,23 @@ def _reconcile_claude_turns_with_jsonl(
                 else _CountersAccum()
             )
             eff_c = _sum_acc(merged_c, residual_c) if new_c_map else max_summary_c
-            use_m = ct.main_usage.gross_total > h_tr.main_usage.gross_total
+            rem_headroom = jsonl_total_main.subtract_accum(rec_total_main)
+            cand_m_delta = ct.main_usage.subtract_accum(h_tr.main_usage)
+            use_m = (
+                not main_already_covered
+                and ct.main_usage.gross_total > h_tr.main_usage.gross_total
+                and cand_m_delta.gross_total <= rem_headroom.gross_total
+            )
             use_c = eff_c.gross_total > h_tr.child_usage.gross_total or len(new_c_map) > len(
                 h_tr.children_by_thread
             )
             if use_m or use_c:
+                if use_m:
+                    rec_total_main.add_accum(cand_m_delta)
                 new_m = _sum_acc(ct.main_usage) if use_m else _sum_acc(h_tr.main_usage)
                 new_c = eff_c if use_c else _sum_acc(h_tr.child_usage)
                 m_bm = ct.by_model if (use_m and ct.by_model) else h_tr.by_model
-                new_bm: Dict[str, Tuple[_CountersAccum, _CountersAccum]] = {
+                new_bm = {
                     mk: (_sum_acc(mv[0]), _CountersAccum())
                     for mk, mv in m_bm.items()
                     if mv[0].is_nonzero()
@@ -872,10 +1147,14 @@ def _reconcile_claude_turns_with_jsonl(
                     children_by_thread=new_c_map,
                     by_model=new_bm,
                     child_message_ids=merged_c_mids,
+                    tab_id=h_tr.tab_id,
                 )
                 changed = True
             elif merged_c_mids != h_tr.child_message_ids:
                 h_tr.child_message_ids = merged_c_mids
+
+    if main_already_covered:
+        return new_turns, changed
 
     rem_c_idxs = [c_idx for c_idx in range(len(c_turns)) if c_idx not in used_c_idxs]
     if not rem_c_idxs:
@@ -883,11 +1162,11 @@ def _reconcile_claude_turns_with_jsonl(
 
     unmetered_comp_idxs = [
         i for i, tr in enumerate(new_turns) if not tr.metered and tr.status == "completed"
-    ]
+    ] or [i for i, tr in enumerate(new_turns) if not tr.metered]
     used_h_idxs: Set[int] = set()
 
     # Step 2a: Pair any remaining JSONL turn that spans local midnight with its unmetered
-    # completed Hub turn when it falls causally within [prev_h_dt - 2s, h_dt + 2s] (up to 7200s)
+    # Hub turn when it falls causally within [prev_h_dt - 2s, h_dt + 2s] (up to 7200s)
     # and there is no same-day unmetered Hub turn on the JSONL turn's date.
     unmet_dates = {_turn_local_date(new_turns[i], target_tz) for i in unmetered_comp_idxs}
     still_rem_c_idxs: List[int] = []
@@ -941,7 +1220,8 @@ def _reconcile_claude_turns_with_jsonl(
 
     unmatched_dated_c_idxs: List[int] = []
 
-    # Step 2b: Pair remaining JSONL turns ONLY with unmetered completed Hub turns on the SAME local date
+    # Step 2b: Pair remaining JSONL turns with unmetered Hub turns on the SAME local date
+    # using causal timestamp windows (never count-equality guessing).
     for d_key, c_list in rem_c_by_date.items():
         h_list = [i for i in unmet_by_date.get(d_key, []) if i not in used_h_idxs]
         if not h_list and d_key is None:
@@ -950,20 +1230,22 @@ def _reconcile_claude_turns_with_jsonl(
             unmatched_dated_c_idxs.extend(c_list)
             continue
         used_h_idxs.update(h_list)
-        if len(c_list) == len(h_list):
-            for c_idx, h_idx in zip(c_list, h_list):
-                ct = c_turns[c_idx]
-                old_tr = new_turns[h_idx]
-                new_turns[h_idx] = _clone_claude_turn(
-                    ct,
-                    turn_id=old_tr.turn_id,
-                    sequence=old_tr.sequence,
-                    created_at=old_tr.created_at or ct.created_at,
-                    status=old_tr.status,
-                    model=old_tr.model or ct.model or default_model,
-                )
-                changed = True
-        else:
+        assigned_c_by_h: Dict[int, List[int]] = {h_i: [] for h_i in h_list}
+        for c_idx in c_list:
+            ct = c_turns[c_idx]
+            c_dt = _parse_iso_dt(ct.created_at)
+            chosen_h = h_list[-1]
+            if c_dt is not None:
+                for h_i in h_list:
+                    h_dt = _parse_iso_dt(new_turns[h_i].created_at)
+                    if h_dt is not None and (h_dt - c_dt).total_seconds() >= -2.0:
+                        chosen_h = h_i
+                        break
+            assigned_c_by_h[chosen_h].append(c_idx)
+
+        nonempty_h = [h_i for h_i in h_list if assigned_c_by_h[h_i]]
+        if len(nonempty_h) == 1 and len(h_list) > 1:
+            # Distribute same-day aggregated usage across the same-day unmetered Hub turns
             day_m, day_c = _CountersAccum(), _CountersAccum()
             day_mod = default_model
             day_threads: Dict[str, Tuple[_CountersAccum, Optional[str]]] = {}
@@ -1024,11 +1306,66 @@ def _reconcile_claude_turns_with_jsonl(
                     child_usage=pc,
                     children_by_thread=dict(day_threads) if is_last else {},
                     by_model=turn_bm,
+                    tab_id=old_tr.tab_id,
                 )
                 changed = True
+        else:
+            for h_idx, c_group in assigned_c_by_h.items():
+                if not c_group:
+                    continue
+                old_tr = new_turns[h_idx]
+                if len(c_group) == 1:
+                    ct = c_turns[c_group[0]]
+                    new_turns[h_idx] = _clone_claude_turn(
+                        ct,
+                        turn_id=old_tr.turn_id,
+                        sequence=old_tr.sequence,
+                        created_at=old_tr.created_at or ct.created_at,
+                        status=old_tr.status,
+                        model=old_tr.model or ct.model or default_model,
+                    )
+                    new_turns[h_idx].tab_id = old_tr.tab_id
+                else:
+                    gm, gc = _CountersAccum(), _CountersAccum()
+                    g_mod = old_tr.model or default_model
+                    g_threads: Dict[str, Tuple[_CountersAccum, Optional[str]]] = {}
+                    g_bm: Dict[str, Tuple[_CountersAccum, _CountersAccum]] = {}
+                    g_mids: Dict[str, Set[str]] = {}
+                    for c_i in c_group:
+                        ct_i = c_turns[c_i]
+                        gm.add_accum(ct_i.main_usage)
+                        gc.add_accum(ct_i.child_usage)
+                        g_mod = g_mod or ct_i.model
+                        for th_id, th_v in ct_i.children_by_thread.items():
+                            p_th = g_threads.get(th_id)
+                            g_threads[th_id] = (
+                                (_sum_acc(p_th[0], th_v[0]), th_v[1] or p_th[1])
+                                if p_th
+                                else (_sum_acc(th_v[0]), th_v[1])
+                            )
+                        for th_id, mset in ct_i.child_message_ids.items():
+                            g_mids.setdefault(th_id, set()).update(mset)
+                        for mk, (m_p, c_p) in ct_i.by_model.items():
+                            p_m, p_c = g_bm.get(mk, (_CountersAccum(), _CountersAccum()))
+                            g_bm[mk] = (_sum_acc(p_m, m_p), _sum_acc(p_c, c_p))
+                    new_turns[h_idx] = _TurnUsageRecord(
+                        turn_id=old_tr.turn_id,
+                        sequence=old_tr.sequence,
+                        created_at=old_tr.created_at,
+                        status=old_tr.status,
+                        provider="claude",
+                        model=g_mod,
+                        metered=True,
+                        main_usage=gm,
+                        child_usage=gc,
+                        children_by_thread=g_threads,
+                        by_model=g_bm,
+                        child_message_ids=g_mids,
+                        tab_id=old_tr.tab_id,
+                    )
+                changed = True
 
-    # Step 3: For any remaining JSONL turns whose local date had NO matching unmetered Hub turn,
-    # append them with their own JSONL timestamp so their local date is never moved to another day.
+    # Step 3: Append any remaining JSONL turns whose local date had NO matching unmetered Hub turn
     if unmatched_dated_c_idxs:
         next_seq = (new_turns[-1].sequence + 1) if new_turns else 0
         for c_idx in unmatched_dated_c_idxs:
@@ -1042,27 +1379,29 @@ def _reconcile_claude_turns_with_jsonl(
     return new_turns, changed
 
 
-def _index_codex_jsonls() -> Dict[str, Path]:
-    if time.monotonic() - _CODEX_JSONL_INDEX_CACHE[0] >= 15.0 or not _CODEX_JSONL_INDEX_CACHE[1]:
-        compute_local_enrichment_fingerprint()
-    return _CODEX_JSONL_INDEX_CACHE[1]
+def _read_maso_session_messages(
+    asid: str,
+    *,
+    min_ts: float = 0.0,
+    exclude_mids: Optional[Set[str]] = None,
+) -> List[Tuple[str, float, Optional[str], _CountersAccum]]:
+    from .token_usage_local_stores import _read_maso_session_messages as _impl
+
+    return _impl(asid, min_ts=min_ts, exclude_mids=exclude_mids)
 
 
-def _read_codex_jsonl_cumulative(agent_sid: str) -> Optional[Dict[str, Any]]:
-    by_sid = _index_codex_jsonls()
-    jf = by_sid.get(agent_sid)
-    if jf is None or not jf.is_file():
-        return None
-    try:
-        mtime_ns, sz, crc = _file_sig(jf)
-    except OSError:
-        return None
-    cached = _CODEX_SESSION_USAGE_CACHE.get(agent_sid)
-    if cached is not None and cached[0] == mtime_ns and cached[1] == sz and cached[2] == crc:
-        return cached[3]
-    last_u = _parse_codex_jsonl_tail(jf, sz)
-    _CODEX_SESSION_USAGE_CACHE[agent_sid] = (mtime_ns, sz, crc, last_u)
-    return last_u
+def _index_maso_sessions_meta() -> (
+    Dict[str, Tuple[int, int, Optional[str], Optional[str], float, float, Optional[str], int]]
+):
+    from .token_usage_local_stores import _index_maso_sessions_meta as _impl
+
+    return _impl()
+
+
+def _read_codex_file_details(codex_sid: str) -> Any:
+    from .token_usage_local_stores import _read_codex_file_details as _impl
+
+    return _impl(codex_sid)
 
 
 def enrich_session_streams_and_backfill(
@@ -1073,370 +1412,78 @@ def enrich_session_streams_and_backfill(
     maso_session_dates: Dict[str, str],
     target_tz: tzinfo,
 ) -> Tuple[Dict[str, _StreamUsageData], Dict[str, Tuple[_CountersAccum, str, Optional[Any], bool]]]:
-    """Enrich per-session turns with MASO, Cursor, Claude, and Codex usage without mutating cached streams."""
-    enriched_streams: Dict[str, _StreamUsageData] = dict(streams_by_session)
-    maso_backfill_by_sid: Dict[str, Tuple[_CountersAccum, str, Optional[Any], bool]] = {}
-    rotated_by_sid = _match_unreferenced_maso_sessions(
-        session_meta, enriched_streams, maso_session_usage, maso_session_models
+    from .token_usage_local_stores import enrich_session_streams_and_backfill as _impl
+
+    return _impl(
+        session_meta,
+        streams_by_session,
+        maso_session_usage,
+        maso_session_models,
+        maso_session_dates,
+        target_tz,
     )
 
-    for sid, meta in session_meta.items():
-        prov = meta["provider"]
-        agent_sid = meta.get("agent_session_id")
-        sd = enriched_streams.get(sid) or enriched_streams.get(f"terminal-tab-{meta['chat_id']}")
-        raw_turns = list(sd.turns) if sd else []
 
-        if prov == "maso" and (
-            (isinstance(agent_sid, str) and agent_sid in maso_session_usage)
-            or sid in rotated_by_sid
-        ):
-            eff_model = meta["model"]
-            for tr in raw_turns:
-                if tr.model and eff_model is None:
-                    eff_model = tr.model
-            rot_list = rotated_by_sid.get(sid, [])
-            if not rot_list and isinstance(agent_sid, str) and agent_sid in maso_session_usage:
-                rec_main, rec_child = _CountersAccum(), _CountersAccum()
-                for tr in raw_turns:
-                    if tr.metered:
-                        rec_main.add_accum(tr.main_usage)
-                        rec_child.add_accum(tr.child_usage)
-                maso_tot_dict = maso_session_usage[agent_sid]
-                maso_tot_acc = _CountersAccum()
-                maso_tot_acc.add_dict(maso_tot_dict, source="maso")
-                recorded_tot = _sum_acc(rec_main, rec_child)
-                delta_acc = maso_tot_acc.subtract_accum(recorded_tot)
-                if delta_acc.is_nonzero():
-                    resolved_mod = (
-                        eff_model
-                        or maso_session_models.get(agent_sid)
-                        or str(maso_tot_dict.get("model") or "maso (session total)")
-                    )
-                    meta["model"] = meta["model"] or resolved_mod
-                    unmetered_idxs = [
-                        i
-                        for i, tr in enumerate(raw_turns)
-                        if not tr.metered
-                        and tr.status == "completed"
-                        and _turn_local_date(tr, target_tz) is not None
-                    ] or [
-                        i
-                        for i, tr in enumerate(raw_turns)
-                        if not tr.metered and _turn_local_date(tr, target_tz) is not None
-                    ]
-                    dated_comp_idxs = [
-                        i
-                        for i, tr in enumerate(raw_turns)
-                        if tr.status == "completed" and _turn_local_date(tr, target_tz) is not None
-                    ] or [
-                        i
-                        for i, tr in enumerate(raw_turns)
-                        if _turn_local_date(tr, target_tz) is not None
-                    ]
-                    if unmetered_idxs:
-                        new_turns = _distribute_to_turns(
-                            raw_turns, unmetered_idxs, delta_acc, "maso", resolved_mod
-                        )
-                        enriched_streams[sid] = _StreamUsageData(
-                            sd.stream_name if sd else sid,
-                            sid,
-                            new_turns,
-                            sd.last_created_at if sd else None,
-                        )
-                        meta["supplemented_maso"] = True
-                    elif dated_comp_idxs:
-                        weights = [
-                            max(
-                                1,
-                                raw_turns[i].main_usage.gross_total
-                                + raw_turns[i].child_usage.gross_total,
-                            )
-                            for i in dated_comp_idxs
-                        ]
-                        new_turns = _distribute_to_turns(
-                            raw_turns,
-                            dated_comp_idxs,
-                            delta_acc,
-                            "maso",
-                            resolved_mod,
-                            add_to_existing=True,
-                            weights=weights,
-                        )
-                        enriched_streams[sid] = _StreamUsageData(
-                            sd.stream_name if sd else sid,
-                            sid,
-                            new_turns,
-                            sd.last_created_at if sd else None,
-                        )
-                        meta["supplemented_maso"] = True
-                    else:
-                        bf_date = None
-                        for raw_ts in (
-                            maso_tot_dict.get("date"),
-                            maso_tot_dict.get("day"),
-                            maso_tot_dict.get("timestamp"),
-                            maso_tot_dict.get("updated_at"),
-                            maso_session_dates.get(agent_sid),
-                            meta.get("created_at"),
-                        ):
-                            if isinstance(raw_ts, str) and raw_ts.strip():
-                                dt = _parse_iso_dt(raw_ts)
-                                if dt is not None:
-                                    bf_date = dt.astimezone(target_tz).date()
-                                    break
-                        maso_backfill_by_sid[sid] = (
-                            delta_acc,
-                            resolved_mod,
-                            bf_date,
-                            recorded_tot.total == 0,
-                        )
-            elif rot_list:
-                segments: List[Tuple[str, Dict[str, Any], Optional[float], Optional[str]]] = list(
-                    rot_list
-                )
-                if isinstance(agent_sid, str) and agent_sid in maso_session_usage:
-                    act_u = maso_session_usage[agent_sid]
-                    _, _, act_ts, act_idx_mod = _read_maso_index_header(agent_sid)
-                    if act_ts is None:
-                        for r_ts in (
-                            act_u.get("updated_at"),
-                            act_u.get("timestamp"),
-                            maso_session_dates.get(agent_sid),
-                        ):
-                            if isinstance(r_ts, str) and r_ts.strip():
-                                dt = _parse_iso_dt(r_ts)
-                                if dt is not None:
-                                    act_ts = dt.timestamp()
-                                    break
-                    act_mod = (
-                        eff_model
-                        or maso_session_models.get(agent_sid)
-                        or (act_u.get("model") if isinstance(act_u.get("model"), str) else None)
-                        or act_idx_mod
-                    )
-                    segments.append((agent_sid, act_u, act_ts, act_mod))
+def _load_local_maso_token_usage() -> Tuple[Dict[str, Dict[str, Any]], Dict[str, str]]:
+    global _MASO_LOCAL_TU_CACHE
+    if not _is_matching_home_scope():
+        return {}, {}
+    tu_p = Path.home() / ".maso" / "token_usage.json"
+    if not tu_p.is_file():
+        return {}, {}
+    try:
+        st = tu_p.stat()
+        mtime_ns, sz = st.st_mtime_ns, st.st_size
+    except OSError:
+        return {}, {}
+    if _MASO_LOCAL_TU_CACHE[0] == mtime_ns and _MASO_LOCAL_TU_CACHE[1] == sz:
+        return _MASO_LOCAL_TU_CACHE[2], _MASO_LOCAL_TU_CACHE[3]
+    usage_by_sid: Dict[str, Dict[str, Any]] = {}
+    models_by_sid: Dict[str, str] = {}
+    try:
+        doc = json.loads(tu_p.read_text(encoding="utf-8", errors="replace"))
+        by_sess = doc.get("by_session") if isinstance(doc, dict) else None
+        if isinstance(by_sess, dict):
+            for s_id, ent in by_sess.items():
+                if not isinstance(s_id, str) or not s_id or not isinstance(ent, dict):
+                    continue
+                norm = normalize_provider_usage(ent, "maso")
+                if norm is not None:
+                    for ts_k in ("updated_at", "timestamp", "date", "day"):
+                        if isinstance(ent.get(ts_k), str) and ent[ts_k].strip():
+                            norm[ts_k] = ent[ts_k].strip()
+                    usage_by_sid[s_id] = norm
+                    if isinstance(norm.get("model"), str) and norm["model"].strip():
+                        models_by_sid[s_id] = norm["model"].strip()
+    except Exception:
+        return {}, {}
+    _MASO_LOCAL_TU_CACHE = (mtime_ns, sz, usage_by_sid, models_by_sid)
+    return usage_by_sid, models_by_sid
 
-                segments.sort(key=lambda x: x[2] if x[2] is not None else float("inf"))
-                cur_turns = list(raw_turns)
-                assigned_turn_idxs: Set[int] = set()
-                seg_assignments: List[
-                    Tuple[str, _CountersAccum, Optional[float], str, List[int]]
-                ] = []
-                for seg_idx, (seg_asid, seg_u, seg_ts, seg_mod) in enumerate(segments):
-                    s_acc = _CountersAccum()
-                    s_acc.add_dict(seg_u, source="maso")
-                    if not s_acc.is_nonzero():
-                        continue
-                    s_m = seg_mod or eff_model or "maso (session total)"
-                    meta["model"] = meta.get("model") or s_m
-                    is_last_seg = seg_idx == len(segments) - 1
-                    seg_dt = (
-                        datetime.fromtimestamp(seg_ts, tz=timezone.utc).astimezone(target_tz).date()
-                        if seg_ts is not None
-                        else None
-                    )
-                    matched_idxs: List[int] = []
-                    for i, tr in enumerate(cur_turns):
-                        if i in assigned_turn_idxs:
-                            continue
-                        tr_dt = _parse_iso_dt(tr.created_at)
-                        tr_ts = tr_dt.timestamp() if tr_dt is not None else None
-                        if is_last_seg:
-                            matched_idxs.append(i)
-                        elif seg_ts is not None and tr_ts is not None and tr_ts <= seg_ts + 5.0:
-                            matched_idxs.append(i)
-                        elif seg_dt is not None and _turn_local_date(tr, target_tz) == seg_dt:
-                            next_has_same_day = any(
-                                nx_ts is not None
-                                and datetime.fromtimestamp(nx_ts, tz=timezone.utc)
-                                .astimezone(target_tz)
-                                .date()
-                                == seg_dt
-                                for _, _, nx_ts, _ in segments[seg_idx + 1 :]
-                            )
-                            if not next_has_same_day:
-                                matched_idxs.append(i)
-                    assigned_turn_idxs.update(matched_idxs)
-                    seg_assignments.append((seg_asid, s_acc, seg_ts, s_m, matched_idxs))
 
-                next_seq = (cur_turns[-1].sequence + 1) if cur_turns else 0
-                for seg_asid, s_acc, seg_ts, s_m, matched_idxs in seg_assignments:
-                    seg_rec = _CountersAccum()
-                    for i in matched_idxs:
-                        if cur_turns[i].metered:
-                            seg_rec.add_accum(cur_turns[i].main_usage)
-                            seg_rec.add_accum(cur_turns[i].child_usage)
-                    seg_delta = s_acc.subtract_accum(seg_rec)
-                    if not seg_delta.is_nonzero():
-                        continue
-                    unmet_in_seg = [
-                        i
-                        for i in matched_idxs
-                        if not cur_turns[i].metered
-                        and cur_turns[i].status == "completed"
-                        and _turn_local_date(cur_turns[i], target_tz) is not None
-                    ] or [
-                        i
-                        for i in matched_idxs
-                        if not cur_turns[i].metered
-                        and _turn_local_date(cur_turns[i], target_tz) is not None
-                    ]
-                    target_idxs = unmet_in_seg or [
-                        i
-                        for i in matched_idxs
-                        if cur_turns[i].status == "completed"
-                        and _turn_local_date(cur_turns[i], target_tz) is not None
-                    ]
-                    if target_idxs:
-                        cur_turns = _distribute_to_turns(
-                            cur_turns, target_idxs, seg_delta, "maso", s_m, add_to_existing=True
-                        )
-                    else:
-                        c_iso = (
-                            datetime.fromtimestamp(seg_ts, tz=timezone.utc).isoformat()
-                            if seg_ts is not None
-                            else meta.get("created_at")
-                        )
-                        cur_turns.append(
-                            _TurnUsageRecord(
-                                turn_id=f"maso-rot:{seg_asid}",
-                                sequence=next_seq,
-                                created_at=c_iso,
-                                status="completed",
-                                provider="maso",
-                                model=s_m,
-                                metered=True,
-                                main_usage=seg_delta,
-                                child_usage=_CountersAccum(),
-                                children_by_thread={},
-                                by_model={s_m: (_sum_acc(seg_delta), _CountersAccum())},
-                            )
-                        )
-                        next_seq += 1
-                enriched_streams[sid] = _StreamUsageData(
-                    sd.stream_name if sd else sid,
-                    sid,
-                    cur_turns,
-                    (
-                        cur_turns[-1].created_at
-                        if cur_turns
-                        else (sd.last_created_at if sd else None)
-                    ),
-                )
-                meta["supplemented_maso"] = True
-
-        elif prov == "cursor" and isinstance(agent_sid, str) and agent_sid:
-            unmetered_comp_idxs = [
-                i for i, tr in enumerate(raw_turns) if not tr.metered and tr.status == "completed"
-            ]
-            if unmetered_comp_idxs:
-                used_tok = _read_cursor_store_summary(agent_sid)
-                if used_tok > 0:
-                    rec_acc = _CountersAccum()
-                    for tr in raw_turns:
-                        if tr.metered:
-                            rec_acc.add_accum(tr.main_usage)
-                            rec_acc.add_accum(tr.child_usage)
-                    rem_tot = max(0, used_tok - rec_acc.gross_total)
-                    if rem_tot > 0:
-                        delta_acc = _CountersAccum(
-                            input=rem_tot,
-                            uncached_input=rem_tot,
-                            cached=0,
-                            cache_write=0,
-                            output=0,
-                            reasoning=0,
-                            total=rem_tot,
-                            gross_total=rem_tot,
-                        )
-                        c_mod = meta["model"] or "cursor (default)"
-                        meta["model"] = meta["model"] or c_mod
-                        new_turns = _distribute_to_turns(
-                            raw_turns, unmetered_comp_idxs, delta_acc, "cursor", c_mod
-                        )
-                        enriched_streams[sid] = _StreamUsageData(
-                            sd.stream_name if sd else sid,
-                            sid,
-                            new_turns,
-                            sd.last_created_at if sd else None,
-                        )
-
-        elif prov == "claude" and isinstance(agent_sid, str) and agent_sid:
-            c_turns, sub_msgs, alias_to_tid = _read_claude_jsonl_turns(agent_sid, meta.get("model"))
-            if c_turns or sub_msgs:
-                first_mod = next(
-                    (ct.model for ct in c_turns if ct.model),
-                    next((sm.model for sm in sub_msgs if sm.model), meta.get("model")),
-                )
-                if first_mod and not meta.get("model"):
-                    meta["model"] = first_mod
-                if not raw_turns:
-                    out_turns = [
-                        _clone_claude_turn(
-                            ct, sequence=idx, created_at=ct.created_at or meta.get("created_at")
-                        )
-                        for idx, ct in enumerate(c_turns)
-                    ]
-                    _attach_claude_subagent_threads(
-                        out_turns, sub_msgs, target_tz, meta.get("model"), alias_to_tid
-                    )
-                    if out_turns:
-                        enriched_streams[sid] = _StreamUsageData(
-                            sid, sid, out_turns, out_turns[-1].created_at
-                        )
-                else:
-                    new_turns, turns_changed = _reconcile_claude_turns_with_jsonl(
-                        raw_turns, c_turns, target_tz, meta.get("model")
-                    )
-                    subs_changed = _attach_claude_subagent_threads(
-                        new_turns, sub_msgs, target_tz, meta.get("model"), alias_to_tid
-                    )
-                    if turns_changed or subs_changed:
-                        enriched_streams[sid] = _StreamUsageData(
-                            sd.stream_name if sd else sid,
-                            sid,
-                            new_turns,
-                            (
-                                new_turns[-1].created_at
-                                if new_turns
-                                else (sd.last_created_at if sd else None)
-                            ),
-                        )
-
-        elif prov == "codex" and isinstance(agent_sid, str) and agent_sid:
-            unmetered_idxs = [
-                i
-                for i, tr in enumerate(raw_turns)
-                if not tr.metered
-                and tr.status == "completed"
-                and _turn_local_date(tr, target_tz) is not None
-            ]
-            if unmetered_idxs:
-                cum_u = _read_codex_jsonl_cumulative(agent_sid)
-                if cum_u is not None:
-                    cum_acc = _CountersAccum()
-                    cum_acc.add_dict(cum_u, source="codex")
-                    rec_acc = _CountersAccum()
-                    for tr in raw_turns:
-                        if tr.metered:
-                            rec_acc.add_accum(tr.main_usage)
-                            rec_acc.add_accum(tr.child_usage)
-                    delta_acc = cum_acc.subtract_accum(rec_acc)
-                    if delta_acc.is_nonzero():
-                        c_mod = (
-                            meta.get("model")
-                            or (cum_u.get("model") if isinstance(cum_u.get("model"), str) else None)
-                            or "codex (default)"
-                        )
-                        meta["model"] = meta.get("model") or c_mod
-                        new_turns = _distribute_to_turns(
-                            raw_turns, unmetered_idxs, delta_acc, "codex", c_mod
-                        )
-                        enriched_streams[sid] = _StreamUsageData(
-                            sd.stream_name if sd else sid,
-                            sid,
-                            new_turns,
-                            sd.last_created_at if sd else None,
-                        )
-
-    return enriched_streams, maso_backfill_by_sid
+def _parse_codex_jsonl_tail(jf: Path, sz: int) -> Optional[Dict[str, Any]]:
+    last_u: Optional[Dict[str, Any]] = None
+    last_model: Optional[str] = None
+    try:
+        with jf.open("rb") as f:
+            if sz > 262144:
+                f.seek(sz - 262144)
+            tail = f.read().decode("utf-8", errors="replace")
+        for ln in reversed(tail.splitlines()):
+            if '"token_count"' in ln and last_u is None:
+                obj = json.loads(ln)
+                p = obj.get("payload") or {}
+                if isinstance(p, dict) and p.get("type") == "token_count":
+                    last_u = normalize_provider_usage(p, "codex", prefer_cumulative=True)
+            elif '"turn_context"' in ln and last_model is None:
+                obj = json.loads(ln)
+                p = obj.get("payload") or {}
+                if isinstance(p, dict) and isinstance(p.get("model"), str) and p["model"].strip():
+                    last_model = p["model"].strip()
+            if last_u is not None and last_model is not None:
+                break
+    except Exception:
+        return None
+    if last_u is not None and last_model and "model" not in last_u:
+        last_u = {**last_u, "model": last_model}
+    return last_u

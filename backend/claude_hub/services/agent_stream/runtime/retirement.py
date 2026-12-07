@@ -224,6 +224,10 @@ class RetirementMixin(SessionState):
         completed_payload: Dict[str, Any] = {"status": status}
         if extra_payload:
             completed_payload.update(extra_payload)
+        if not isinstance(completed_payload.get("usage"), dict):
+            fallback_usage = self.adapter.consume_turn_usage(ctx)
+            if isinstance(fallback_usage, dict):
+                completed_payload["usage"] = fallback_usage
         completed = ctx.event(
             AgentStreamEventType.TURN_COMPLETED,
             completed_payload,
@@ -530,6 +534,9 @@ class RetirementMixin(SessionState):
             # resend rather than show a partial answer.
             failed_payload["retryable"] = True
             failed_payload["error_message"] = message
+        usage = self.adapter.consume_turn_usage(ctx)
+        if isinstance(usage, dict) and usage:
+            failed_payload["usage"] = usage
         completed = ctx.event(
             AgentStreamEventType.TURN_COMPLETED,
             failed_payload,

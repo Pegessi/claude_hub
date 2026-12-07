@@ -29,6 +29,7 @@ from .token_usage_enrichment import (
 from .token_usage_helpers import (
     _LOCAL_TZ,
     _PROVIDER_SEMANTICS,
+    _build_session_meta_and_subagents,
     _CountersAccum,
     _coverage_for_counts,
     _coverage_note,
@@ -86,7 +87,7 @@ def _compute_runtime_fingerprint_sync() -> Tuple[str, str]:
         try:
             with connection(anchor) as db:
                 for r in db.execute(_SQL_STREAM_SEQ + " ORDER BY s.id").fetchall():
-                    h.update(f"s:{r[0]}:{r[1]}:{r[4]};".encode("utf-8"))
+                    h.update(f"s:{r[0]}:{r[1]}:{r[2]}:{r[4]};".encode("utf-8"))
                 for dn, dk, dd in db.execute(_SQL_DOC_DIG).fetchall():
                     h.update(f"d:{dn}:{dk}:{dd};".encode("utf-8"))
         except OSError:
@@ -178,15 +179,27 @@ def _load_all_streams_usage_sync(anchor_path: Path) -> Dict[str, _StreamUsageDat
             if jf.name.endswith(".cursor.json") or sid in by_session:
                 continue
             try:
+                st = jf.stat()
+                mtime_ns, sz = st.st_mtime_ns, st.st_size
+            except OSError:
+                continue
+            cache_key = (str(jf), jf.name)
+            cached_jf = _STREAM_USAGE_CACHE.get(cache_key)
+            if cached_jf is not None and cached_jf[0] == mtime_ns and cached_jf[1] == sz:
+                by_session[sid] = cached_jf[2]
+                continue
+            try:
                 lns = jf.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 continue
             deduped = _dedupe_turn_records(
                 r for r in (_safe_parse_jsonl_turn(l) for l in lns if '"turn_completed"' in l) if r
             )
-            by_session[sid] = _StreamUsageData(
+            sd_jf = _StreamUsageData(
                 str(jf), sid, deduped, deduped[-1].created_at if deduped else None
             )
+            _STREAM_USAGE_CACHE[cache_key] = (mtime_ns, sz, sd_jf)
+            by_session[sid] = sd_jf
     return by_session
 
 
@@ -443,6 +456,15 @@ def _collect_state_documents_sync() -> Tuple[Any, ...]:
     sraw = sdoc.get("subagents") if isinstance(sdoc, dict) else sdoc
     siter = sraw.values() if isinstance(sraw, dict) else (sraw if isinstance(sraw, list) else [])
     subagents = [s for s in siter if isinstance(s, dict)]
+    if isinstance(sdoc, dict):
+        seen_sub_ids = {s.get("id") for s in subagents if isinstance(s.get("id"), str)}
+        for arch_key in ("lineage_archive", "archived_lineage"):
+            arch_map = sdoc.get(arch_key)
+            if isinstance(arch_map, dict):
+                for arch_id, arch_sub in arch_map.items():
+                    if isinstance(arch_sub, dict) and arch_id not in seen_sub_ids:
+                        seen_sub_ids.add(arch_id)
+                        subagents.append(arch_sub)
     wdoc = (
         _safe_read_document(s_root / "index.json", None)
         or _safe_read_document(r_home / "workspaces" / "index.json", None)
@@ -695,13 +717,37 @@ def _compute_window_snapshot_sync(
             mb.child_calls += max(1, sb.turns)
         return sc.turns_count, sc.metered_turns, sc.unmetered_turns
 
+    direct_parent_by_cid: Dict[str, str] = {}
+    for parent_cid, subs_list in subagents_by_parent_tab.items():
+        for sub in subs_list:
+            sub_tid = sub.get("tab_id")
+            if isinstance(sub_tid, str) and sub_tid and sub_tid != parent_cid:
+                direct_parent_by_cid.setdefault(sub_tid, parent_cid)
+    for c in computed_by_session.values():
+        p_cid = c.meta.get("parent_chat_id")
+        if isinstance(p_cid, str) and p_cid and p_cid != c.meta["chat_id"]:
+            direct_parent_by_cid.setdefault(c.meta["chat_id"], p_cid)
+
+    root_parent_by_cid: Dict[str, str] = {}
+    for cid, p_cid in direct_parent_by_cid.items():
+        curr = p_cid
+        seen_c: Set[str] = {cid}
+        while curr in direct_parent_by_cid and curr not in seen_c:
+            seen_c.add(curr)
+            curr = direct_parent_by_cid[curr]
+        root_parent_by_cid[cid] = curr
+
     def _match_flt(m: Dict[str, Any], *, allow_p: bool = True) -> bool:
         if (not include_archived and m.get("archived")) or (
             workspace_id and m.get("workspace_id") != workspace_id
         ):
             return False
         fc = filter_chat_id
-        return not (fc and m["chat_id"] != fc and (not allow_p or m.get("parent_chat_id") != fc))
+        if not fc or m["chat_id"] == fc:
+            return True
+        if not allow_p:
+            return False
+        return m.get("parent_chat_id") == fc or root_parent_by_cid.get(m["chat_id"]) == fc
 
     def _has_u(c: _SessionComputed) -> bool:
         return bool(
@@ -710,20 +756,27 @@ def _compute_window_snapshot_sync(
 
     active_sids = {s for s, c in computed_by_session.items() if _match_flt(c.meta) and _has_u(c)}
     attached_children_by_parent_cid: Dict[str, List[_SessionComputed]] = {}
-    for parent_cid, subs_list in subagents_by_parent_tab.items():
+    for root_cid in set(subagents_by_parent_tab.keys()):
+        if root_cid in direct_parent_by_cid:
+            continue
         seen_sub_sids: Set[str] = set()
-        for sub in subs_list:
-            sub_tid = sub.get("tab_id")
-            sub_sid = (
-                chat_id_to_session_id.get(sub_tid, f"terminal-tab-{sub_tid}")
-                if isinstance(sub_tid, str) and sub_tid
-                else ""
-            )
-            if sub_sid and sub_sid not in seen_sub_sids and sub_sid in active_sids:
-                seen_sub_sids.add(sub_sid)
-                attached_children_by_parent_cid.setdefault(parent_cid, []).append(
-                    computed_by_session[sub_sid]
-                )
+        queue_cids: List[str] = [root_cid]
+        visited_cids: Set[str] = {root_cid}
+        while queue_cids:
+            curr_p_cid = queue_cids.pop(0)
+            for sub in subagents_by_parent_tab.get(curr_p_cid, []):
+                sub_tid = sub.get("tab_id")
+                if not isinstance(sub_tid, str) or not sub_tid:
+                    continue
+                if sub_tid not in visited_cids:
+                    visited_cids.add(sub_tid)
+                    queue_cids.append(sub_tid)
+                sub_sid = chat_id_to_session_id.get(sub_tid, f"terminal-tab-{sub_tid}")
+                if sub_sid and sub_sid not in seen_sub_sids and sub_sid in active_sids:
+                    seen_sub_sids.add(sub_sid)
+                    attached_children_by_parent_cid.setdefault(root_cid, []).append(
+                        computed_by_session[sub_sid]
+                    )
 
     emitted_parent_cids: Set[str] = set()
     for s, c in computed_by_session.items():
@@ -853,8 +906,12 @@ def _compute_window_snapshot_sync(
         ct_n, cm_n, cu_n = comp.turns_count, comp.metered_turns, comp.unmetered_turns
         if is_sub_surface:
             p_cid = meta.get("parent_chat_id")
-            _merge_sub(comp, _CountersAccum(), all_child_items, {}, meta["chat_id"], p_cid)
-            if isinstance(p_cid, str) and p_cid in emitted_parent_cids:
+            root_p_cid = root_parent_by_cid.get(meta["chat_id"]) or p_cid
+            if meta.get("role") != "reviewer":
+                _merge_sub(comp, _CountersAccum(), all_child_items, {}, meta["chat_id"], root_p_cid)
+            if (isinstance(p_cid, str) and p_cid in emitted_parent_cids) or (
+                isinstance(root_p_cid, str) and root_p_cid in emitted_parent_cids
+            ):
                 continue
             chat_main, chat_child = _CountersAccum(), _sum_acc(
                 comp.main_usage, comp.native_child_usage
@@ -919,6 +976,10 @@ def _compute_window_snapshot_sync(
                 for tk in ("task_id", "current_task_id", "last_review_task_id"):
                     if isinstance(s.get(tk), str) and s[tk]:
                         reviewer_sids_by_task.setdefault(s[tk], set()).add(s["id"])
+        for s_sid, s_comp in computed_by_session.items():
+            t_rev_id = s_comp.meta.get("review_task_id")
+            if isinstance(t_rev_id, str) and t_rev_id and s_comp.meta.get("workspace_id") == ws_id:
+                reviewer_sids_by_task.setdefault(t_rev_id, set()).add(s_sid)
 
         session_task_counts: Dict[str, int] = {}
         session_task_starts: Dict[str, List[Tuple[datetime, str]]] = {}
@@ -952,7 +1013,7 @@ def _compute_window_snapshot_sync(
             worker_sid, rs_i = _opt_s(t.get("session_id")), _opt_s(t.get("review_session_id"))
             rev_extra = sorted(reviewer_sids_by_task.get(tid, set()))
             reviewer_sids = list(dict.fromkeys(([rs_i] if rs_i else []) + rev_extra))
-            reviewer_sid = reviewer_sids[0] if reviewer_sids else None
+            reviewer_sid = rs_i or (reviewer_sids[0] if reviewer_sids else None)
             raw_er, raw_sr = t.get("execution_ref"), t.get("source")
             exec_ref: Dict[str, Any] = raw_er if isinstance(raw_er, dict) else {}
             source_ref: Dict[str, Any] = raw_sr if isinstance(raw_sr, dict) else {}
@@ -1117,16 +1178,26 @@ def _compute_window_snapshot_sync(
                 if worker_sid and worker_sid in computed_by_session
                 else None
             )
-            for p_tab_id in seen_parent_tabs:
-                src_only = bool(
-                    p_tab_id == source_tab_id and task_ctrl != "initiator" and w_cid != p_tab_id
+            reviewer_sid_set = set(reviewer_sids)
+            tab_queue: List[Tuple[str, bool]] = [
+                (
+                    p_tid,
+                    bool(p_tid == source_tab_id and task_ctrl != "initiator" and w_cid != p_tid),
                 )
+                for p_tid in seen_parent_tabs
+            ]
+            visited_task_sub_tids: Set[str] = set(seen_parent_tabs)
+            while tab_queue:
+                p_tab_id, src_only = tab_queue.pop(0)
                 for sub in subagents_by_parent_tab.get(p_tab_id, []):
                     sub_tid, sub_ptask = sub.get("tab_id"), sub.get("parent_task_id")
                     bad_pt = (isinstance(sub_ptask, str) and sub_ptask and sub_ptask != tid) or (
                         src_only and sub_ptask != tid
                     )
                     if not isinstance(sub_tid, str) or not sub_tid or bad_pt:
+                        continue
+                    sub_sid = chat_id_to_session_id.get(sub_tid, f"terminal-tab-{sub_tid}")
+                    if sub_sid in reviewer_sid_set or sub.get("is_task_reviewer"):
                         continue
                     sub_ca = _parse_iso_dt(_opt_s(sub.get("created_at")))
                     if (
@@ -1135,10 +1206,15 @@ def _compute_window_snapshot_sync(
                         and (sub_ca < t_start_dt or (end_dt and sub_ca > end_dt))
                     ):
                         continue
-                    sub_comp = computed_by_session.get(
-                        chat_id_to_session_id.get(sub_tid, f"terminal-tab-{sub_tid}")
-                    )
-                    if sub_comp and (sub_comp.turns_count > 0 or sub_comp.main_usage.is_nonzero()):
+                    if sub_tid not in visited_task_sub_tids:
+                        visited_task_sub_tids.add(sub_tid)
+                        tab_queue.append((sub_tid, False))
+                    sub_comp = computed_by_session.get(sub_sid)
+                    if sub_comp and (
+                        sub_comp.turns_count > 0
+                        or sub_comp.main_usage.is_nonzero()
+                        or sub_comp.native_child_usage.is_nonzero()
+                    ):
                         si = f"{tid}:subagent:{sub_tid}"
                         dt_t, dt_m, dt_u = _merge_sub(
                             sub_comp, child_accum, task_children, task_models, si, p_tab_id, tid
@@ -1249,137 +1325,10 @@ def _build_token_usage_response_sync(
     maso_session_usage, maso_session_models = bundle[4], bundle[5]
     resolved_today = today_date or resolve_reference_today(target_tz)
 
-    tab_by_id: Dict[str, Dict[str, Any]] = {}
-    tabs_ws_names: Dict[str, str] = {}
-    for tab in tabs:
-        tid = tab.get("id")
-        if isinstance(tid, str) and tid:
-            tab_by_id[tid] = tab
-        w_id, w_name = tab.get("workspace_id"), tab.get("workspace_name")
-        if isinstance(w_id, str) and w_id and isinstance(w_name, str) and w_name.strip():
-            tabs_ws_names[w_id] = w_name.strip()
+    tabs_ws_names, subagents_by_parent_tab, session_meta = _build_session_meta_and_subagents(
+        tabs, subagents, ws_states, streams_by_session, maso_session_models
+    )
 
-    subagent_by_tab_id: Dict[str, Dict[str, Any]] = {}
-    subagents_by_parent_tab: Dict[str, List[Dict[str, Any]]] = {}
-    seen_parent_sub_pairs: Set[Tuple[str, str]] = set()
-    for sub in subagents:
-        sub_tid = sub.get("tab_id")
-        if isinstance(sub_tid, str) and sub_tid:
-            subagent_by_tab_id[sub_tid] = sub
-        parent_tid = sub.get("parent_tab_id")
-        if isinstance(parent_tid, str) and parent_tid and isinstance(sub_tid, str) and sub_tid:
-            seen_parent_sub_pairs.add((parent_tid, sub_tid))
-            subagents_by_parent_tab.setdefault(parent_tid, []).append(sub)
-    for tab in tabs:
-        tid, p_tid = tab.get("id"), tab.get("parent_tab_id")
-        if (
-            isinstance(tid, str)
-            and tid
-            and isinstance(p_tid, str)
-            and p_tid
-            and (p_tid, tid) not in seen_parent_sub_pairs
-        ):
-            seen_parent_sub_pairs.add((p_tid, tid))
-            syn = dict(subagent_by_tab_id.get(tid) or {}, tab_id=tid, parent_tab_id=p_tid)
-            syn.setdefault("created_at", tab.get("created_at"))
-            syn.setdefault("parent_task_id", tab.get("parent_task_id"))
-            subagents_by_parent_tab.setdefault(p_tid, []).append(syn)
-
-    managed_tab_ids = {
-        s["tab_id"]
-        for wd in ws_states.values()
-        for s in (wd.get("sessions") or [])
-        if isinstance(s, dict) and isinstance(s.get("tab_id"), str)
-    }
-    managed_tab_ids |= {
-        t["id"]
-        for t in tabs
-        if isinstance(t.get("managed_session_id"), str)
-        and t["managed_session_id"]
-        and isinstance(t.get("id"), str)
-    }
-
-    _skeys = "chat_id session_id title provider model surface role workspace_id workspace_name archived parent_chat_id agent_session_id created_at".split()
-    _smeta = lambda a, b: dict(zip(_skeys, [*a, *b]))
-    _opt_s = lambda v: str(v) if v else None
-    session_meta: Dict[str, Dict[str, Any]] = {}
-    for tab in tabs:
-        tid = tab.get("id")
-        if not isinstance(tid, str) or not tid or tid in managed_tab_ids:
-            continue
-        at = str(tab.get("agent_type") or "terminal")
-        if at == "terminal" and str(tab.get("session_kind") or "terminal") == "terminal":
-            continue
-        sid, sr = f"terminal-tab-{tid}", subagent_by_tab_id.get(tid) or {}
-        p_cid = _opt_s(sr.get("parent_tab_id") or tab.get("parent_tab_id"))
-        asid, t_ws = _opt_s(tab.get("agent_session_id")), _opt_s(tab.get("workspace_id"))
-        is_sub = bool(tid in subagent_by_tab_id or p_cid or tab.get("subagent_id"))
-        w_nm = _opt_s(tab.get("workspace_name") or (tabs_ws_names.get(t_ws) if t_ws else None))
-        mod = (
-            _parse_env_model(tab.get("env"))
-            or _opt_s(sr.get("model"))
-            or (maso_session_models.get(asid) if asid else None)
-        )
-        surf = "subagent_chat" if is_sub else "direct_chat"
-        role = str(tab.get("workspace_role") or ("subagent" if is_sub else "chat"))
-        tn, arch, ca = (
-            str(tab.get("name") or sr.get("name") or tid[:8]),
-            bool(tab.get("archived", False)),
-            _opt_s(tab.get("created_at")),
-        )
-        a1, a2 = (tid, sid, tn, at, mod, surf, role), (t_ws, w_nm, arch, p_cid, asid, ca)
-        session_meta[sid] = _smeta(a1, a2)
-
-    for sub in subagents:
-        sub_tid = sub.get("tab_id")
-        if isinstance(sub_tid, str) and sub_tid and f"terminal-tab-{sub_tid}" not in session_meta:
-            sp = str(sub.get("agent_type") or sub.get("provider") or "unknown")
-            sid, title = (
-                f"terminal-tab-{sub_tid}",
-                str(sub.get("name") or f"Subagent {sp} ({sub_tid[:8]})").strip(),
-            )
-            a1 = (sub_tid, sid, title, sp, _opt_s(sub.get("model")), "subagent_chat", "subagent")
-            a2 = (
-                None,
-                None,
-                True,
-                _opt_s(sub.get("parent_tab_id")),
-                None,
-                _opt_s(sub.get("created_at")),
-            )
-            session_meta[sid] = _smeta(a1, a2)
-
-    for ws_id, ws_doc in ws_states.items():
-        ws_name = _resolve_workspace_display_name(ws_id, ws_doc, tabs_ws_names)
-        for sess in ws_doc.get("sessions") if isinstance(ws_doc.get("sessions"), list) else []:
-            if not isinstance(sess, dict) or not isinstance(sess.get("id"), str) or not sess["id"]:
-                continue
-            sid, tab_id = sess["id"], str(sess.get("tab_id") or sess["id"])
-            lt = tab_by_id.get(tab_id, {})
-            at = str(sess.get("agent_type") or lt.get("agent_type") or "unknown")
-            if at == "terminal":
-                continue
-            asid = _opt_s(sess.get("agent_session_id") or lt.get("agent_session_id"))
-            mod = (
-                _parse_env_model(sess.get("env"))
-                or _parse_env_model(lt.get("env"))
-                or (maso_session_models.get(asid) if asid else None)
-            )
-            arch = bool(
-                sess.get("archived")
-                or lt.get("archived")
-                or str(sess.get("status") or "") in ("stopped", "archived")
-            )
-            role = str(sess.get("role") or lt.get("workspace_role") or "worker")
-            sn = str(sess.get("title") or lt.get("name") or sid)
-            pc, ca = _opt_s(lt.get("parent_tab_id")), _opt_s(
-                sess.get("created_at") or lt.get("created_at")
-            )
-            a1 = (tab_id, sid, sn, at, mod, "workspace_session", role)
-            a2 = (ws_id, ws_name, arch, pc, asid, ca)
-            session_meta[sid] = _smeta(a1, a2)
-
-    recover_retired_workspace_sessions(session_meta, ws_states, streams_by_session, tabs_ws_names)
     streams_by_session, maso_backfill_by_sid = enrich_session_streams_and_backfill(
         session_meta,
         streams_by_session,

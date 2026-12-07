@@ -6,9 +6,7 @@ import pytest
 
 from claude_hub.models import AgentStreamEvent, AgentStreamEventType, AgentType
 from claude_hub.models.agent_stream import (
-    accumulate_provider_usage,
     combine_turn_usage_breakdown,
-    diff_provider_usage,
     normalize_provider_usage,
 )
 from claude_hub.services.agent_stream.base import NormalizeContext
@@ -174,8 +172,16 @@ def test_codex_adapter_accumulates_multistep_cumulative_deltas_and_rollout_token
             "params": {
                 "threadId": "main-thread",
                 "tokenUsage": {
-                    "last": {"inputTokens": 1000, "cachedInputTokens": 400, "outputTokens": 50},
-                    "total": {"inputTokens": 1000, "cachedInputTokens": 400, "outputTokens": 50},
+                    "last": {
+                        "inputTokens": 1000,
+                        "cachedInputTokens": 400,
+                        "outputTokens": 50,
+                    },
+                    "total": {
+                        "inputTokens": 1000,
+                        "cachedInputTokens": 400,
+                        "outputTokens": 50,
+                    },
                 },
             },
         },
@@ -187,8 +193,16 @@ def test_codex_adapter_accumulates_multistep_cumulative_deltas_and_rollout_token
             "params": {
                 "threadId": "main-thread",
                 "tokenUsage": {
-                    "last": {"inputTokens": 1200, "cachedInputTokens": 900, "outputTokens": 70},
-                    "total": {"inputTokens": 2200, "cachedInputTokens": 1300, "outputTokens": 120},
+                    "last": {
+                        "inputTokens": 1200,
+                        "cachedInputTokens": 900,
+                        "outputTokens": 70,
+                    },
+                    "total": {
+                        "inputTokens": 2200,
+                        "cachedInputTokens": 1300,
+                        "outputTokens": 120,
+                    },
                 },
             },
         },
@@ -197,7 +211,10 @@ def test_codex_adapter_accumulates_multistep_cumulative_deltas_and_rollout_token
     done1 = adapter.normalize_line(
         {
             "method": "turn/completed",
-            "params": {"threadId": "main-thread", "turn": {"id": "t1", "status": "completed"}},
+            "params": {
+                "threadId": "main-thread",
+                "turn": {"id": "t1", "status": "completed"},
+            },
         },
         ctx1,
     )
@@ -215,8 +232,16 @@ def test_codex_adapter_accumulates_multistep_cumulative_deltas_and_rollout_token
             "params": {
                 "threadId": "main-thread",
                 "tokenUsage": {
-                    "last": {"inputTokens": 500, "cachedInputTokens": 200, "outputTokens": 30},
-                    "total": {"inputTokens": 2700, "cachedInputTokens": 1500, "outputTokens": 150},
+                    "last": {
+                        "inputTokens": 500,
+                        "cachedInputTokens": 200,
+                        "outputTokens": 30,
+                    },
+                    "total": {
+                        "inputTokens": 2700,
+                        "cachedInputTokens": 1500,
+                        "outputTokens": 150,
+                    },
                 },
             },
         },
@@ -225,7 +250,10 @@ def test_codex_adapter_accumulates_multistep_cumulative_deltas_and_rollout_token
     done2 = adapter.normalize_line(
         {
             "method": "turn/completed",
-            "params": {"threadId": "main-thread", "turn": {"id": "t2", "status": "completed"}},
+            "params": {
+                "threadId": "main-thread",
+                "turn": {"id": "t2", "status": "completed"},
+            },
         },
         ctx2,
     )
@@ -687,8 +715,14 @@ async def test_cycle2_regressions_historical_claude_maso_dict_subagents_workspac
                     200,
                     json={
                         "sessions": [
-                            {"session_id": "maso-sess-direct", "model": "maso:gemini-4-argon"},
-                            {"session_id": "maso-sess-worker", "model": "maso:gpt-6-astra"},
+                            {
+                                "session_id": "maso-sess-direct",
+                                "model": "maso:model-alpha",
+                            },
+                            {
+                                "session_id": "maso-sess-worker",
+                                "model": "maso:model-beta",
+                            },
                         ]
                     },
                 )
@@ -981,7 +1015,7 @@ async def test_cycle2_regressions_historical_claude_maso_dict_subagents_workspac
     assert maso_prov.metered_turns == 2
     assert maso_prov.usage.total == 6200 + 5800
     maso_models = {m.model for m in res.by_model if m.provider == "maso"}
-    assert maso_models == {"maso:gemini-4-argon", "maso:gpt-6-astra"}
+    assert maso_models == {"maso:model-alpha", "maso:model-beta"}
 
     # 3. Verify Finding 3: Dict subagents.json & timezone-aware reviewer task matching
     child_kinds = {c.kind for c in res.child_agents}
@@ -1102,9 +1136,18 @@ async def test_cycle3_regressions_by_task_shared_initiator_review_bounds_and_by_
                     200,
                     json={
                         "sessions": [
-                            {"session_id": "maso-shared-worker", "model": "maso:seed-stable"},
-                            {"session_id": "maso-dedicated-worker", "model": "maso:seed-stable"},
-                            {"session_id": "maso-initiator-chat", "model": "maso:gpt-6-astra"},
+                            {
+                                "session_id": "maso-shared-worker",
+                                "model": "maso:model-gamma",
+                            },
+                            {
+                                "session_id": "maso-dedicated-worker",
+                                "model": "maso:model-gamma",
+                            },
+                            {
+                                "session_id": "maso-initiator-chat",
+                                "model": "maso:model-beta",
+                            },
                         ]
                     },
                 )
@@ -1749,7 +1792,12 @@ async def test_maso_cumulative_backfill_does_not_migrate_to_today_or_daily_bucke
                 return httpx.Response(
                     200,
                     json={
-                        "sessions": [{"session_id": "maso-crossday-sid", "model": "maso:kimi-k2.5"}]
+                        "sessions": [
+                            {
+                                "session_id": "maso-crossday-sid",
+                                "model": "maso:kimi-k2.5",
+                            }
+                        ]
                     },
                 )
             return httpx.Response(404)
@@ -1937,7 +1985,7 @@ async def test_per_turn_enrichment_for_maso_cursor_claude_codex_and_retired_revi
                         "sessions": [
                             {
                                 "session_id": "maso-unmetered-turns-sid",
-                                "model": "gemini-4-argon",
+                                "model": "maso:model-alpha",
                                 "updated_at": 1795948800.0,
                             }
                         ]
@@ -2178,7 +2226,13 @@ async def test_claude_jsonl_deduplicates_message_ids_and_preserves_cross_day_tur
                 },
             }
         ),
-        json.dumps({"type": "result", "timestamp": "2026-11-28T05:00:07Z", "subtype": "success"}),
+        json.dumps(
+            {
+                "type": "result",
+                "timestamp": "2026-11-28T05:00:07Z",
+                "subtype": "success",
+            }
+        ),
         # Turn 2 on 2026-11-29: main has 8,000 input (7,000 cached) + 500 output = 8,500 gross (duplicated id "msg-2"),
         # plus subagent thread "sub-tool-1" has 500 input + 100 output = 600 gross (duplicated id "sub-msg-1") -> 9,100 gross total!
         json.dumps(
@@ -2242,7 +2296,13 @@ async def test_claude_jsonl_deduplicates_message_ids_and_preserves_cross_day_tur
                 },
             }
         ),
-        json.dumps({"type": "result", "timestamp": "2026-11-29T06:00:10Z", "subtype": "success"}),
+        json.dumps(
+            {
+                "type": "result",
+                "timestamp": "2026-11-29T06:00:10Z",
+                "subtype": "success",
+            }
+        ),
     ]
     (proj_dir / f"{claude_asid}.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
 
@@ -2403,7 +2463,7 @@ async def test_maso_rotation_segment_reconciliation_cursor_mixed_metering_and_cl
             {
                 "updated_at": 1795842000.0,
                 "prompt": f"export CLAUDE_HUB_TAB_ID={tab_uuid}",
-                "model": "gemini-4-argon",
+                "model": "maso:model-alpha",
             }
         ),
         encoding="utf-8",
@@ -2413,7 +2473,7 @@ async def test_maso_rotation_segment_reconciliation_cursor_mixed_metering_and_cl
             {
                 "updated_at": 1795932000.0,
                 "prompt": f"export CLAUDE_HUB_TAB_ID={tab_uuid}",
-                "model": "gemini-4-argon",
+                "model": "maso:model-alpha",
             }
         ),
         encoding="utf-8",
@@ -2457,12 +2517,12 @@ async def test_maso_rotation_segment_reconciliation_cursor_mixed_metering_and_cl
                         "sessions": [
                             {
                                 "session_id": "maso-old-seg",
-                                "model": "gemini-4-argon",
+                                "model": "maso:model-alpha",
                                 "updated_at": 1795842000.0,
                             },
                             {
                                 "session_id": "maso-new-seg",
-                                "model": "gemini-4-argon",
+                                "model": "maso:model-alpha",
                                 "updated_at": 1795932000.0,
                             },
                         ]
@@ -2514,7 +2574,13 @@ async def test_maso_rotation_segment_reconciliation_cursor_mixed_metering_and_cl
                 },
             }
         ),
-        json.dumps({"type": "result", "timestamp": "2026-11-28T05:00:10Z", "subtype": "success"}),
+        json.dumps(
+            {
+                "type": "result",
+                "timestamp": "2026-11-28T05:00:10Z",
+                "subtype": "success",
+            }
+        ),
         json.dumps(
             {
                 "type": "user",
@@ -2533,7 +2599,13 @@ async def test_maso_rotation_segment_reconciliation_cursor_mixed_metering_and_cl
                 },
             }
         ),
-        json.dumps({"type": "result", "timestamp": "2026-11-29T06:00:10Z", "subtype": "success"}),
+        json.dumps(
+            {
+                "type": "result",
+                "timestamp": "2026-11-29T06:00:10Z",
+                "subtype": "success",
+            }
+        ),
     ]
     (proj_dir / f"{claude_asid}.jsonl").write_text("\n".join(main_lines) + "\n", encoding="utf-8")
     (sub_dir / "agent-sub1.jsonl").write_text(
@@ -2604,7 +2676,7 @@ async def test_maso_rotation_segment_reconciliation_cursor_mixed_metering_and_cl
                     "output": 100,
                     "total": 1000,
                     "source": "maso",
-                    "model": "gemini-4-argon",
+                    "model": "maso:model-alpha",
                 },
             },
             created_at=datetime(2026, 11, 28, 4, 59, 0, tzinfo=timezone.utc),
@@ -2775,7 +2847,13 @@ async def test_claude_progressive_message_updates_and_identity_anchored_reconcil
                 },
             }
         ),
-        json.dumps({"type": "result", "timestamp": "2026-11-28T05:00:04Z", "subtype": "success"}),
+        json.dumps(
+            {
+                "type": "result",
+                "timestamp": "2026-11-28T05:00:04Z",
+                "subtype": "success",
+            }
+        ),
     ]
     (proj_dir / f"{claude_asid}.jsonl").write_text("\n".join(main_lines) + "\n", encoding="utf-8")
 
@@ -2995,7 +3073,11 @@ async def test_claude_local_tz_subagent_bucketing_metered_parent_and_unmatched_j
                     }
                 ),
                 json.dumps(
-                    {"type": "result", "timestamp": "2026-11-28T05:00:06Z", "subtype": "success"}
+                    {
+                        "type": "result",
+                        "timestamp": "2026-11-28T05:00:06Z",
+                        "subtype": "success",
+                    }
                 ),
             ]
         )
@@ -3172,7 +3254,11 @@ async def test_claude_cross_midnight_turn_deduplication_and_live_cache_invalidat
                     }
                 ),
                 json.dumps(
-                    {"type": "result", "timestamp": "2026-11-28T15:59:30Z", "subtype": "success"}
+                    {
+                        "type": "result",
+                        "timestamp": "2026-11-28T15:59:30Z",
+                        "subtype": "success",
+                    }
                 ),
             ]
         )
@@ -3252,7 +3338,11 @@ async def test_claude_cross_midnight_turn_deduplication_and_live_cache_invalidat
                     }
                 ),
                 json.dumps(
-                    {"type": "result", "timestamp": "2026-11-28T15:59:30Z", "subtype": "success"}
+                    {
+                        "type": "result",
+                        "timestamp": "2026-11-28T15:59:30Z",
+                        "subtype": "success",
+                    }
                 ),
             ]
         )
@@ -3292,7 +3382,11 @@ async def test_claude_cross_midnight_turn_deduplication_and_live_cache_invalidat
                     }
                 ),
                 json.dumps(
-                    {"type": "result", "timestamp": "2026-11-28T15:59:30Z", "subtype": "success"}
+                    {
+                        "type": "result",
+                        "timestamp": "2026-11-28T15:59:30Z",
+                        "subtype": "success",
+                    }
                 ),
                 json.dumps(
                     {
@@ -3313,7 +3407,11 @@ async def test_claude_cross_midnight_turn_deduplication_and_live_cache_invalidat
                     }
                 ),
                 json.dumps(
-                    {"type": "result", "timestamp": "2026-11-28T16:01:45Z", "subtype": "success"}
+                    {
+                        "type": "result",
+                        "timestamp": "2026-11-28T16:01:45Z",
+                        "subtype": "success",
+                    }
                 ),
             ]
         )
@@ -3671,7 +3769,12 @@ async def test_legacy_turn_completed_without_message_ids_and_cross_day_subagent_
                             "model": "claude-opus-5-5",
                             "usage": {"input_tokens": 900, "output_tokens": 100},
                             "content": [
-                                {"type": "tool_use", "id": "toolu_123", "name": "Task", "input": {}}
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_123",
+                                    "name": "Task",
+                                    "input": {},
+                                }
                             ],
                         },
                     }
@@ -3873,7 +3976,12 @@ async def test_legacy_turn_completed_without_message_ids_and_cross_day_subagent_
                             "model": "claude-opus-5-5",
                             "usage": {"input_tokens": 900, "output_tokens": 100},
                             "content": [
-                                {"type": "tool_use", "id": "toolu_mid", "name": "Task", "input": {}}
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_mid",
+                                    "name": "Task",
+                                    "input": {},
+                                }
                             ],
                         },
                     }
@@ -3948,7 +4056,12 @@ async def test_legacy_turn_completed_without_message_ids_and_cross_day_subagent_
                             "model": "claude-opus-5-5",
                             "usage": {"input_tokens": 900, "output_tokens": 150},
                             "content": [
-                                {"type": "tool_use", "id": "toolu_mid", "name": "Task", "input": {}}
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_mid",
+                                    "name": "Task",
+                                    "input": {},
+                                }
                             ],
                         },
                     }
@@ -4206,7 +4319,11 @@ async def test_legacy_turn_completed_without_message_ids_and_cross_day_subagent_
                 type=AgentStreamEventType.TURN_COMPLETED,
                 turn_id=t_id,
                 created_at=datetime(2026, 11, 29, 6, 0, seq_i * 10, tzinfo=timezone.utc),
-                payload={"status": "completed", "provider": "claude", "model": "claude-opus-5-5"},
+                payload={
+                    "status": "completed",
+                    "provider": "claude",
+                    "model": "claude-opus-5-5",
+                },
             )
         )
     (proj_dir / f"{res_asid}.jsonl").write_text(
@@ -4431,3 +4548,1124 @@ async def test_fetch_maso_session_usage_timeout_and_stale_while_error_snapshot_f
     assert u4["maso-stale-sid"].get("updated_at") == u1["maso-stale-sid"]["updated_at"]
     assert m4["maso-stale-sid"] == "maso:model-beta"
     assert live_url not in tu_mod._MASO_DEAD_URL_CACHE
+
+
+def test_adapters_consume_turn_usage_and_codex_pre_turn_child_scope_preservation() -> None:
+    """Verify runtime persistence helpers across Claude, MASO, Antigravity, and Codex adapters:
+    1. consume_turn_usage(ctx) returns accumulated in-flight main + child usage when a turn is
+       cancelled, fails, or completes on EOF before a provider completion event.
+    2. CodexOwnershipMixin._ensure_turn_usage_scope preserves child thread usage accumulated under
+       (run_epoch, None) when ctx.turn_id is subsequently bound.
+    3. ClaudeJsonlAdapter extracts toolUseResult.usage as fallback child thread usage when a
+       subagent has no sidechain rows, and drops the fallback when real sidechain rows exist.
+    """
+    from claude_hub.services.agent_stream.antigravity_events import (
+        AntigravityEventAdapter,
+    )
+    from claude_hub.services.agent_stream.codex_jsonl import CodexJsonlAdapter
+    from claude_hub.services.agent_stream.maso_events import MasoEventAdapter
+
+    # 1. ClaudeJsonlAdapter: toolUseResult.usage fallback + consume_turn_usage
+    c_adapter = ClaudeJsonlAdapter()
+    c_ctx = NormalizeContext(
+        session_id="s-claude",
+        tab_id="t-claude",
+        agent_type=AgentType.CLAUDE,
+        run_epoch=1,
+        turn_id="turn-c1",
+    )
+    c_adapter.normalize_line(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "m-main-1",
+                "model": "claude-opus-4-6",
+                "usage": {"input_tokens": 1000, "output_tokens": 200},
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_sub1",
+                        "name": "Task",
+                        "input": {},
+                    }
+                ],
+            },
+        },
+        c_ctx,
+    )
+    c_adapter.normalize_line(
+        {
+            "type": "user",
+            "toolUseResult": {
+                "agentId": "sub1",
+                "usage": {"input_tokens": 3000, "output_tokens": 500},
+            },
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_sub1",
+                        "content": "ok",
+                    }
+                ],
+            },
+        },
+        c_ctx,
+    )
+    flushed_c = c_adapter.consume_turn_usage(c_ctx)
+    assert flushed_c is not None
+    assert flushed_c["main"]["total"] == 1200
+    assert flushed_c["children"]["total"] == 3500
+    assert flushed_c["total"] == 1200
+    assert c_adapter.consume_turn_usage(c_ctx) is None
+
+    # 1b. Claude normal result with modelUsage already including toolUseResult child usage + multi-block user
+    c_ctx2 = NormalizeContext(
+        session_id="s-claude-2",
+        tab_id="t-claude-2",
+        agent_type=AgentType.CLAUDE,
+        run_epoch=1,
+        turn_id="turn-c2",
+    )
+    c_adapter.normalize_line(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg-main-2",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 1000, "output_tokens": 200},
+                "content": [
+                    {"type": "tool_use", "id": "toolu_a", "name": "Task", "input": {}},
+                    {"type": "tool_use", "id": "toolu_b", "name": "Task", "input": {}},
+                ],
+            },
+        },
+        c_ctx2,
+    )
+    c_adapter.normalize_line(
+        {
+            "type": "user",
+            "toolUseResult": {
+                "agentId": "ab02",
+                "usage": {"input_tokens": 3000, "output_tokens": 500},
+            },
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_a", "content": "ok1"},
+                    {"type": "tool_result", "tool_use_id": "toolu_b", "content": "ok2"},
+                ],
+            },
+        },
+        c_ctx2,
+    )
+    res_ev = c_adapter.normalize_line(
+        {
+            "type": "result",
+            "subtype": "success",
+            "usage": {"input_tokens": 1000, "output_tokens": 200},
+            "modelUsage": {
+                "claude-sonnet-4-5": {"inputTokens": 4000, "outputTokens": 700},
+            },
+        },
+        c_ctx2,
+    )
+    assert len(res_ev) == 1
+    u_c2 = res_ev[0].payload["usage"]
+    assert u_c2["main"]["total"] == 1200
+    assert u_c2["children"]["total"] == 3500
+    assert u_c2["by_model"]["claude-sonnet-4-5"]["total"] == 4700
+
+    # 1c. Heterogeneous-model Claude toolUseResult.usage without "model" field (Sonnet 1,200 + Haiku 3,500)
+    from claude_hub.services.token_usage_helpers import (
+        _parse_turn_completed_event,
+        _sum_acc,
+    )
+
+    c_ctx3 = NormalizeContext(
+        session_id="s-claude-3",
+        tab_id="t-claude-3",
+        agent_type=AgentType.CLAUDE,
+        run_epoch=1,
+        turn_id="turn-c3",
+    )
+    c_adapter.normalize_line(
+        {
+            "type": "assistant",
+            "message": {
+                "id": "msg-main-3",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 1000, "output_tokens": 200},
+                "content": [{"type": "tool_use", "id": "toolu_h1", "name": "Task", "input": {}}],
+            },
+        },
+        c_ctx3,
+    )
+    c_adapter.normalize_line(
+        {
+            "type": "user",
+            "toolUseResult": {
+                "agentId": "ab03",
+                "usage": {"input_tokens": 3000, "output_tokens": 500},
+            },
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_h1", "content": "ok"}],
+            },
+        },
+        c_ctx3,
+    )
+    res_ev3 = c_adapter.normalize_line(
+        {
+            "type": "result",
+            "subtype": "success",
+            "usage": {"input_tokens": 1000, "output_tokens": 200},
+            "modelUsage": {
+                "claude-sonnet-4-5": {"inputTokens": 1000, "outputTokens": 200},
+                "claude-haiku-4-5": {"inputTokens": 3000, "outputTokens": 500},
+            },
+        },
+        c_ctx3,
+    )
+    assert len(res_ev3) == 1
+    parsed_t3 = _parse_turn_completed_event(res_ev3[0].model_dump(mode="json"))
+    assert parsed_t3 is not None
+    assert parsed_t3.main_usage.gross_total == 1200
+    assert parsed_t3.child_usage.gross_total == 3500
+    assert parsed_t3.by_model["claude-sonnet-4-5"][0].gross_total == 1200
+    assert parsed_t3.by_model["claude-sonnet-4-5"][1].gross_total == 0
+    assert parsed_t3.by_model["claude-haiku-4-5"][0].gross_total == 0
+    assert parsed_t3.by_model["claude-haiku-4-5"][1].gross_total == 3500
+    assert (
+        _sum_acc(*(_sum_acc(v[0], v[1]) for v in parsed_t3.by_model.values())).gross_total == 4700
+    )
+
+    # 2. MasoEventAdapter & AntigravityEventAdapter: consume_turn_usage on interrupted turn
+    m_adapter = MasoEventAdapter()
+    m_ctx = NormalizeContext(
+        session_id="s-maso",
+        tab_id="t-maso",
+        agent_type=AgentType.MASO,
+        run_epoch=1,
+        turn_id="turn-m1",
+    )
+    m_adapter.normalize_line(
+        {
+            "type": "post_llm_response",
+            "root_agent_id": "maso-root",
+            "data": {
+                "model": "maso:model-alpha",
+                "usage": {
+                    "prompt_tokens": 2000,
+                    "completion_tokens": 300,
+                    "total_tokens": 2300,
+                },
+            },
+        },
+        m_ctx,
+    )
+    flushed_m = m_adapter.consume_turn_usage(m_ctx)
+    assert flushed_m is not None
+    assert flushed_m["total"] == 2300
+
+    ag_adapter = AntigravityEventAdapter()
+    ag_ctx = NormalizeContext(
+        session_id="s-ag",
+        tab_id="t-ag",
+        agent_type=AgentType.ANTIGRAVITY,
+        run_epoch=1,
+        turn_id="turn-ag1",
+    )
+    ag_adapter.normalize_line(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 0,
+                "step_type": "agent_response",
+                "state": "DONE",
+                "usage": {
+                    "input_tokens": 1500,
+                    "output_tokens": 250,
+                    "total_tokens": 1750,
+                },
+            },
+        },
+        ag_ctx,
+    )
+    flushed_ag = ag_adapter.consume_turn_usage(ag_ctx)
+    assert flushed_ag is not None
+    assert flushed_ag["total"] == 1750
+
+    # 3. Codex: child usage arriving under (run_epoch=1, turn_id=None) is preserved when turn_id binds
+    x_adapter = CodexJsonlAdapter()
+    x_ctx_pre = NormalizeContext(
+        session_id="s-codex",
+        tab_id="t-codex",
+        agent_type=AgentType.CODEX,
+        run_epoch=1,
+        turn_id=None,
+        sub_thread_id="child-thread-1",
+    )
+    x_adapter._record_codex_usage_update(
+        {
+            "input_tokens": 4000,
+            "cached_input_tokens": 1000,
+            "output_tokens": 500,
+            "total_tokens": 4500,
+        },
+        x_ctx_pre,
+        sub_thread="child-thread-1",
+    )
+    x_ctx_bound = NormalizeContext(
+        session_id="s-codex",
+        tab_id="t-codex",
+        agent_type=AgentType.CODEX,
+        run_epoch=1,
+        turn_id="turn-x1",
+        sub_thread_id=None,
+    )
+    x_adapter._record_codex_usage_update(
+        {
+            "input_tokens": 2000,
+            "cached_input_tokens": 500,
+            "output_tokens": 300,
+            "total_tokens": 2300,
+        },
+        x_ctx_bound,
+        sub_thread=None,
+    )
+    flushed_x = x_adapter.consume_turn_usage(x_ctx_bound)
+    assert flushed_x is not None
+    assert flushed_x["main"]["total"] == 1800
+    assert flushed_x["children"]["total"] == 3500
+    assert flushed_x["total"] == 1800
+
+
+@pytest.mark.asyncio
+async def test_hub_multilevel_subagents_lineage_archive_and_heterogeneous_task_reviewer_rollup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Hub 1/2-level subagent rollup, lineage_archive recovery after pruning, retired parent
+    session tab_id linkage, and subagent-reviewer:sa-<id> heterogeneous task reviewer attribution.
+    """
+    import importlib
+
+    runtime_home = tmp_path / "runtime_multilevel"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_multilevel"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    ws_id = "ws-ml-1"
+    write_document(
+        runtime_home / "workspaces" / "index.json",
+        {"workspaces": [{"id": ws_id, "name": "Multilevel WS", "path": "/tmp/ws"}]},
+    )
+    write_document(
+        state_root / ws_id / "state.json",
+        {
+            "workspace": {"id": ws_id, "name": "Multilevel WS"},
+            "sessions": [],  # ws-worker-retired was already cleaned up from state.json["sessions"]
+            "tasks": [
+                {
+                    "id": "task-ml-1",
+                    "title": "Multilevel & Reviewer Task",
+                    "status": "done",
+                    "agent_type": "claude",
+                    "session_id": "ws-worker-retired",
+                    "review_session_id": "subagent-reviewer:sa-rev-1",
+                    "created_at": "2026-11-29T05:00:00Z",
+                    "started_at": "2026-11-29T05:00:00Z",
+                    "completed_at": "2026-11-29T06:00:00Z",
+                }
+            ],
+        },
+    )
+    write_document(runtime_home / "tabs.json", {"tabs": []})
+    write_document(
+        runtime_home / "subagents.json",
+        {
+            "subagents": {
+                "sa-l1": {
+                    "id": "sa-l1",
+                    "name": "L1 Subagent",
+                    "tab_id": "tab-sa-l1",
+                    "agent_type": "claude",
+                    "model": "claude-sonnet-4-5",
+                    "parent_tab_id": "tab-orig-worker",
+                    "parent_task_id": "task-ml-1",
+                    "created_at": "2026-11-29T05:10:00Z",
+                    "closed": True,
+                },
+                "sa-rev-1": {
+                    "id": "sa-rev-1",
+                    "name": "Heterogeneous Reviewer Subagent",
+                    "tab_id": "tab-sa-rev-1",
+                    "agent_type": "codex",
+                    "model": "gpt-5.4",
+                    "parent_tab_id": None,
+                    "created_at": "2026-11-29T05:30:00Z",
+                    "closed": True,
+                },
+            },
+            "lineage_archive": {
+                "sa-l2": {
+                    "id": "sa-l2",
+                    "name": "Pruned L2 Subagent",
+                    "tab_id": "tab-sa-l2",
+                    "agent_type": "claude",
+                    "model": "claude-haiku-4-5",
+                    "parent_tab_id": "tab-sa-l1",
+                    "parent_subagent_id": "sa-l1",
+                    "parent_task_id": "task-ml-1",
+                    "created_at": "2026-11-29T05:15:00Z",
+                    "closed_at": "2026-11-29T05:20:00Z",
+                }
+            },
+        },
+    )
+
+    # 1. Retired worker stream (2,000 gross, carrying original tab_id="tab-orig-worker")
+    w_store = AgentStreamStore(f"workspaces/{ws_id}", "ws-worker-retired")
+    await w_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="ws-worker-retired",
+            tab_id="tab-orig-worker",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="t-w1",
+            created_at=datetime(2026, 11, 29, 5, 5, 0, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "claude",
+                "model": "claude-opus-4-6",
+                "usage": {
+                    "input": 1800,
+                    "cached": 0,
+                    "output": 200,
+                    "total": 2000,
+                    "source": "claude",
+                },
+            },
+        )
+    )
+    # 2. L1 Hub subagent stream (3,000 gross)
+    l1_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-sa-l1")
+    await l1_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-sa-l1",
+            tab_id="tab-sa-l1",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="t-l1",
+            created_at=datetime(2026, 11, 29, 5, 12, 0, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "claude",
+                "model": "claude-sonnet-4-5",
+                "usage": {
+                    "input": 2500,
+                    "cached": 0,
+                    "output": 500,
+                    "total": 3000,
+                    "source": "claude",
+                },
+            },
+        )
+    )
+    # 3. Pruned L2 Hub subagent stream (5,000 gross)
+    l2_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-sa-l2")
+    await l2_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-sa-l2",
+            tab_id="tab-sa-l2",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="t-l2",
+            created_at=datetime(2026, 11, 29, 5, 18, 0, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "claude",
+                "model": "claude-haiku-4-5",
+                "usage": {
+                    "input": 4500,
+                    "cached": 0,
+                    "output": 500,
+                    "total": 5000,
+                    "source": "claude",
+                },
+            },
+        )
+    )
+    # 4. Heterogeneous reviewer subagent stream (subagent-reviewer:sa-rev-1, 4,000 gross)
+    rev_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-sa-rev-1")
+    await rev_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-sa-rev-1",
+            tab_id="tab-sa-rev-1",
+            agent_type=AgentType.CODEX,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="t-rev",
+            created_at=datetime(2026, 11, 29, 5, 35, 0, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "codex",
+                "model": "gpt-5.4",
+                "usage": {
+                    "input": 3500,
+                    "cached": 0,
+                    "output": 500,
+                    "total": 4000,
+                    "source": "codex",
+                },
+            },
+        )
+    )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    assert res.totals.gross_total == 14000
+    assert res.main_totals.gross_total == 2000
+    assert res.child_totals.gross_total == 12000
+    assert sum(m.usage.gross_total for m in res.by_model) == 14000
+
+    assert len(res.by_task) == 1
+    t_sum = res.by_task[0]
+    assert t_sum.worker_usage.gross_total == 2000
+    assert t_sum.reviewer_usage.gross_total == 4000  # subagent-reviewer:sa-rev-1
+    assert (
+        t_sum.child_usage.gross_total == 12000
+    )  # reviewer (4,000) + L1 (3,000) + pruned L2 (5,000)
+    assert t_sum.usage.gross_total == 14000
+
+    assert len(res.by_chat) == 1
+    c_sum = res.by_chat[0]
+    assert c_sum.session_id == "ws-worker-retired"
+    assert c_sum.main_usage.gross_total == 2000
+    assert c_sum.child_usage.gross_total == 12000
+    assert c_sum.usage.gross_total == 14000
+    assert c_sum.child_count == 3
+    assert len(res.child_agents) == 3
+    assert sum(ca.usage.gross_total for ca in res.child_agents) == 12000
+    assert [ca.kind for ca in res.child_agents].count("task_reviewer") == 1
+    assert [ca.kind for ca in res.child_agents].count("hub_subagent") == 2
+
+    # Verify workspace_id filter retains closed/pruned L1 and L2 subagents in totals, by_model, by_chat, and by_task
+    res_ws = await read_token_usage(workspace_id=ws_id, tz="Asia/Shanghai", as_of_date="2026-11-29")
+    assert res_ws.totals.gross_total == 14000
+    assert res_ws.main_totals.gross_total == 2000
+    assert res_ws.child_totals.gross_total == 12000
+    assert sum(m.usage.gross_total for m in res_ws.by_model) == 14000
+    assert res_ws.by_chat[0].usage.gross_total == 14000
+    assert res_ws.by_task[0].usage.gross_total == 14000
+
+
+@pytest.mark.asyncio
+async def test_provider_native_subagents_maso_codex_cursor_and_claude_reconciliation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Provider-native subagent reconciliation across MASO, Codex, Cursor, and Claude."""
+    import importlib
+    import sqlite3
+    from typing import Any, Dict, Optional
+
+    runtime_home = tmp_path / "runtime_native_all"
+    state_root = runtime_home / "workspaces"
+    fake_home = tmp_path / "fake_home_native_all"
+    runtime_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(runtime_home))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(state_root))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    wm_mod = importlib.import_module("claude_hub.services.workspace_manager")
+    monkeypatch.setattr(wm_mod, "STATE_ROOT", state_root)
+    monkeypatch.setattr("claude_hub.services.token_usage.local_maso_candidates", lambda: [])
+
+    # --- 1. MASO parent (maso-p1) + Task child (maso-tc1) + Fork child (maso-fc1) + Fork-of-Fork (maso-fc2) ---
+    from claude_hub.services.token_usage_enrichment import _index_maso_sessions_meta
+
+    maso_dir = fake_home / ".maso"
+    maso_s_dir = maso_dir / "sessions"
+    for s_name in ("maso-p1", "maso-tc1", "maso-fc1", "maso-fc2"):
+        (maso_s_dir / s_name).mkdir(parents=True)
+    # Warm _index_maso_sessions_meta before index.meta.json files are written inside existing session dirs
+    _index_maso_sessions_meta()
+
+    # token_usage.json["by_session"]["maso-p1"] includes parent (2,000) + Task child (3,000) = 5,000
+    (maso_dir / "token_usage.json").write_text(
+        json.dumps(
+            {
+                "by_session": {
+                    "maso-p1": {
+                        "prompt_tokens": 4500,
+                        "cached_tokens": 0,
+                        "completion_tokens": 500,
+                        "total_tokens": 5000,
+                    },
+                    "maso-fc1": {
+                        "prompt_tokens": 1300,
+                        "cached_tokens": 0,
+                        "completion_tokens": 200,
+                        "total_tokens": 1500,
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (maso_s_dir / "maso-p1" / "index.meta.json").write_text(
+        json.dumps(
+            {
+                "id": "maso-p1",
+                "created_at": 1795930000.0,
+                "updated_at": 1795932000.0,
+                "model": "maso:model-alpha",
+            }
+        ),
+        encoding="utf-8",
+    )
+    parent_msg_raw = (
+        '{"messages": [{"id": "m-parent-1", "role": "assistant", "content": "ok", '
+        '"response_id": "r1", "created_at": 1795930100.0, '
+        '"extra": {"model": "maso:model-alpha", "provider_specific_fields": {"extra": "{\\"k\\":1}", "_token_usage_invalid": true}, '
+        '"usage": {"prompt_tokens": 1800, "completion_tokens": 200, "cached_tokens": 0, "total_tokens": 2000}}}]}'
+    )
+    (maso_s_dir / "maso-p1" / "index.json").write_text(parent_msg_raw, encoding="utf-8")
+
+    # Task child copies m-parent-1 at spawn (1795930500.0) and adds its own m-child-1 (3,000 gross)
+    (maso_s_dir / "maso-tc1" / "index.meta.json").write_text(
+        json.dumps(
+            {
+                "id": "maso-tc1",
+                "parent_agent_id": "maso-p1",
+                "created_at": 1795930500.0,
+                "updated_at": 1795931000.0,
+                "model": "maso:model-alpha",
+            }
+        ),
+        encoding="utf-8",
+    )
+    child_msg_raw = (
+        '{"messages": ['
+        '{"id": "m-parent-1", "role": "assistant", "created_at": 1795930100.0, '
+        '"extra": {"model": "maso:model-alpha", "usage": {"prompt_tokens": 1800, "completion_tokens": 200, "total_tokens": 2000}}}, '
+        '{"id": "m-child-1", "role": "assistant", "created_at": 1795930600.0, '
+        '"extra": {"model": "maso:model-alpha", "provider_specific_fields": {"_token_usage_invalid": true}, '
+        '"usage": {"prompt_tokens": 2700, "completion_tokens": 300, "total_tokens": 3000}}}'
+        "]}"
+    )
+    (maso_s_dir / "maso-tc1" / "index.json").write_text(child_msg_raw, encoding="utf-8")
+
+    # Fork child (forked_from="maso-p1", 1,500 gross)
+    (maso_s_dir / "maso-fc1" / "index.meta.json").write_text(
+        json.dumps(
+            {
+                "id": "maso-fc1",
+                "forked_from": "maso-p1",
+                "created_at": 1795931200.0,
+                "updated_at": 1795931500.0,
+                "model": "maso:model-alpha",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Fork-of-Fork child (forked_from="maso-fc1", inherits m-parent-1 (2,000) and adds m-fc2-1 (1,000))
+    (maso_s_dir / "maso-fc2" / "index.meta.json").write_text(
+        json.dumps(
+            {
+                "id": "maso-fc2",
+                "forked_from": "maso-fc1",
+                "created_at": 1795931600.0,
+                "updated_at": 1795931800.0,
+                "model": "maso:model-alpha",
+            }
+        ),
+        encoding="utf-8",
+    )
+    fc2_msg_raw = (
+        '{"messages": ['
+        '{"id": "m-parent-1", "role": "assistant", "created_at": 1795930100.0, '
+        '"extra": {"model": "maso:model-alpha", "usage": {"prompt_tokens": 1800, "completion_tokens": 200, "total_tokens": 2000}}}, '
+        '{"id": "m-fc2-1", "role": "assistant", "created_at": 1795931700.0, '
+        '"extra": {"model": "maso:model-alpha", "usage": {"prompt_tokens": 900, "completion_tokens": 100, "total_tokens": 1000}}}'
+        "]}"
+    )
+    (maso_s_dir / "maso-fc2" / "index.json").write_text(fc2_msg_raw, encoding="utf-8")
+
+    # --- 2. Codex parent (019d0000-0000-7000-8000-000000000001) + native subagent rollout ---
+    codex_p1_id = "019d0000-0000-7000-8000-000000000001"
+    codex_sub1_id = "019d0000-0000-7000-8000-000000000002"
+    codex_dir = fake_home / ".codex" / "sessions" / "2026" / "11" / "29"
+    codex_dir.mkdir(parents=True)
+    (codex_dir / f"rollout-2026-11-29T05-00-00-{codex_p1_id}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-29T05:00:00Z",
+                        "type": "session_meta",
+                        "payload": {
+                            "id": codex_p1_id,
+                            "timestamp": "2026-11-29T05:00:00Z",
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-29T05:00:01Z",
+                        "type": "turn_context",
+                        "payload": {"model": "gpt-5.4"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-29T05:00:05Z",
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {
+                                    "input_tokens": 1000,
+                                    "cached_input_tokens": 0,
+                                    "output_tokens": 200,
+                                    "total_tokens": 1200,
+                                }
+                            },
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (codex_dir / f"rollout-2026-11-29T05-01-00-{codex_sub1_id}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-28T05:01:00Z",
+                        "type": "session_meta",
+                        "payload": {
+                            "id": codex_sub1_id,
+                            "source": {
+                                "subagent": {"thread_spawn": {"parent_thread_id": codex_p1_id}}
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-28T05:01:02Z",
+                        "type": "turn_context",
+                        "payload": {"model": "gpt-5.4-mini"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-28T05:01:10Z",
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {
+                                    "input_tokens": 800,
+                                    "cached_input_tokens": 0,
+                                    "output_tokens": 200,
+                                    "total_tokens": 1000,
+                                }
+                            },
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-11-29T05:01:10Z",
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {
+                                    "input_tokens": 2000,
+                                    "cached_input_tokens": 0,
+                                    "output_tokens": 500,
+                                    "total_tokens": 2500,
+                                }
+                            },
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # --- 3. Cursor parent (cur-p1, 1,000) + native child (cur-sub1, 1,800) + cancelled subagent (cur-canc, 1,200) ---
+    def _write_cursor_store(
+        sid_name: str, used_tokens: int, parent_id: Optional[str] = None
+    ) -> None:
+        s_dir = fake_home / ".cursor" / "chats" / "wshash" / sid_name
+        s_dir.mkdir(parents=True)
+        db_p = s_dir / "store.db"
+        with sqlite3.connect(db_p) as db:
+            db.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+            db.execute("CREATE TABLE blobs (id TEXT PRIMARY KEY, data BLOB)")
+            meta_obj: Dict[str, Any] = {
+                "agentId": sid_name,
+                "latestRootBlobId": "root1",
+                "createdAt": 1795930000000,
+                "lastUsedModel": "cursor-fast",
+            }
+            if parent_id:
+                meta_obj["subagentInfo"] = {
+                    "parentAgentId": parent_id,
+                    "rootParentAgentId": parent_id,
+                }
+            db.execute(
+                "INSERT INTO meta VALUES ('0', ?)",
+                (json.dumps(meta_obj).encode("utf-8").hex(),),
+            )
+
+            def _varint(v: int) -> bytes:
+                out = bytearray()
+                while v >= 0x80:
+                    out.append((v & 0x7F) | 0x80)
+                    v >>= 7
+                out.append(v)
+                return bytes(out)
+
+            inner = b"\x08" + _varint(used_tokens) + b"\x10" + _varint(200000)
+            root_blob = b"\x2a" + _varint(len(inner)) + inner
+            db.execute("INSERT INTO blobs VALUES ('root1', ?)", (root_blob,))
+
+    _write_cursor_store("cur-p1", 1000)
+    _write_cursor_store("cur-sub1", 1800, parent_id="cur-p1")
+    _write_cursor_store("cur-canc", 1200)
+
+    # --- 4. Claude session (claude-dup1): duplicate TURN_COMPLETED (1,100 x 2) + toolUseResult.usage (900) ---
+    c_proj = fake_home / ".claude" / "projects" / "proj-dup"
+    c_proj.mkdir(parents=True)
+    (c_proj / "claude-dup1.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-29T05:00:00Z",
+                        "message": {"role": "user", "content": "Go"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "timestamp": "2026-11-29T05:00:02Z",
+                        "message": {
+                            "id": "cd-m1",
+                            "model": "claude-opus-4-6",
+                            "usage": {"input_tokens": 1000, "output_tokens": 100},
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_fb",
+                                    "name": "Task",
+                                    "input": {},
+                                }
+                            ],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "timestamp": "2026-11-29T05:00:04Z",
+                        "toolUseResult": {
+                            "agentId": "fb1",
+                            "usage": {"input_tokens": 800, "output_tokens": 100},
+                        },
+                        "message": {
+                            "role": "user",
+                            "content": [
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "toolu_fb",
+                                    "content": "done",
+                                }
+                            ],
+                        },
+                    }
+                ),
+                json.dumps({"type": "result", "timestamp": "2026-11-29T05:00:05Z"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    write_document(runtime_home / "workspaces" / "index.json", {"workspaces": []})
+    write_document(runtime_home / "subagents.json", {"subagents": {}})
+    write_document(
+        runtime_home / "tabs.json",
+        {
+            "tabs": [
+                {
+                    "id": "tab-maso-p1",
+                    "name": "MASO Native Subagents",
+                    "agent_type": "maso",
+                    "session_kind": "chat",
+                    "agent_session_id": "maso-p1",
+                    "created_at": "2026-11-29T05:00:00Z",
+                },
+                {
+                    "id": "tab-codex-p1",
+                    "name": "Codex Native Subagent",
+                    "agent_type": "codex",
+                    "session_kind": "chat",
+                    "agent_session_id": codex_p1_id,
+                    "created_at": "2026-11-29T05:00:00Z",
+                },
+                {
+                    "id": "tab-cur-p1",
+                    "name": "Cursor Native Subagent",
+                    "agent_type": "cursor",
+                    "session_kind": "chat",
+                    "agent_session_id": "cur-p1",
+                    "created_at": "2026-11-29T05:00:00Z",
+                },
+                {
+                    "id": "tab-cur-canc",
+                    "name": "Cursor Cancelled Turn",
+                    "agent_type": "cursor",
+                    "session_kind": "chat",
+                    "agent_session_id": "cur-canc",
+                    "created_at": "2026-11-29T05:00:00Z",
+                },
+                {
+                    "id": "tab-claude-dup1",
+                    "name": "Claude Dup & Fallback",
+                    "agent_type": "claude",
+                    "session_kind": "chat",
+                    "agent_session_id": "claude-dup1",
+                    "created_at": "2026-11-29T05:00:00Z",
+                },
+            ]
+        },
+    )
+
+    # MASO stream where TURN_COMPLETED already absorbed Task child tokens into main_usage (5,000 main, 0 child)
+    mp_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-maso-p1")
+    await mp_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-maso-p1",
+            tab_id="tab-maso-p1",
+            agent_type=AgentType.MASO,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="mp-t1",
+            created_at=datetime(2026, 11, 29, 5, 1, 0, tzinfo=timezone.utc),
+            payload={
+                "status": "completed",
+                "provider": "maso",
+                "model": "maso:model-alpha",
+                "usage": {
+                    "input": 4500,
+                    "cached": 0,
+                    "output": 500,
+                    "total": 5000,
+                    "source": "maso",
+                    "model": "maso:model-alpha",
+                },
+            },
+        )
+    )
+
+    # Codex stream with Day-1 child usage (1,000) and a post-restart duplicate emission on Day 1 (1,000 without child model in by_thread, attributed to parent model gpt-5.4 in by_model), plus Day-2 child delta (1,500) in rollout
+    xp_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-codex-p1")
+    for seq_x, t_x in ((1, "xp-t1"), (2, "xp-t2")):
+        await xp_store.append(
+            AgentStreamEvent(
+                stream_sequence=seq_x,
+                session_id="terminal-tab-tab-codex-p1",
+                tab_id="tab-codex-p1",
+                agent_type=AgentType.CODEX,
+                type=AgentStreamEventType.TURN_COMPLETED,
+                turn_id=t_x,
+                created_at=datetime(2026, 11, 28, 5, 1, 10 + seq_x, tzinfo=timezone.utc),
+                payload={
+                    "status": "completed",
+                    "provider": "codex",
+                    "model": "gpt-5.4",
+                    "usage": {
+                        "input": 0,
+                        "cached": 0,
+                        "output": 0,
+                        "total": 0,
+                        "source": "codex",
+                        "model": "gpt-5.4",
+                        "children": {
+                            "input": 1600,
+                            "cached": 0,
+                            "output": 400,
+                            "total": 2000,
+                            "source": "codex",
+                            "by_thread": {
+                                codex_sub1_id: {
+                                    "input": 1600,
+                                    "cached": 0,
+                                    "output": 400,
+                                    "total": 2000,
+                                    "source": "codex",
+                                }
+                            },
+                        },
+                        "by_model": {
+                            "gpt-5.4": {
+                                "input": 1600,
+                                "cached": 0,
+                                "output": 400,
+                                "total": 2000,
+                                "source": "codex",
+                            }
+                        },
+                    },
+                },
+            )
+        )
+
+    # Cursor cancelled turn stream
+    cc_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-cur-canc")
+    await cc_store.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-cur-canc",
+            tab_id="tab-cur-canc",
+            agent_type=AgentType.CURSOR,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id="tc-canc-1",
+            created_at=datetime(2026, 11, 29, 5, 2, 0, tzinfo=timezone.utc),
+            payload={"status": "cancelled", "provider": "cursor"},
+        )
+    )
+
+    # Claude stream with two consecutive duplicate TURN_COMPLETED events (1,100 each)
+    cd_store = AgentStreamStore("terminal-tabs", "terminal-tab-tab-claude-dup1")
+    for seq_i, t_id in ((1, "cd-t1"), (2, "cd-t2")):
+        await cd_store.append(
+            AgentStreamEvent(
+                stream_sequence=seq_i,
+                session_id="terminal-tab-tab-claude-dup1",
+                tab_id="tab-claude-dup1",
+                agent_type=AgentType.CLAUDE,
+                type=AgentStreamEventType.TURN_COMPLETED,
+                turn_id=t_id,
+                created_at=datetime(2026, 11, 29, 5, 0, 5 + seq_i, tzinfo=timezone.utc),
+                payload={
+                    "status": "completed",
+                    "provider": "claude",
+                    "model": "claude-opus-4-6",
+                    "usage": {
+                        "input": 1000,
+                        "cached": 0,
+                        "output": 100,
+                        "total": 1100,
+                        "source": "claude",
+                        "model": "claude-opus-4-6",
+                    },
+                },
+            )
+        )
+
+    res = await read_token_usage(tz="Asia/Shanghai", as_of_date="2026-11-29")
+    chat_map = {c.chat_id: c for c in res.by_chat}
+
+    # 1. MASO: 2,000 main (reclassified from 5,000 absorbed) + 5,500 child (3,000 Task + 1,500 Fork + 1,000 Fork-of-Fork) = 7,500
+    m_chat = chat_map["tab-maso-p1"]
+    assert m_chat.main_usage.gross_total == 2000
+    assert m_chat.child_usage.gross_total == 5500
+    assert m_chat.usage.gross_total == 7500
+    assert m_chat.child_count == 3
+
+    # 2. Codex: 1,200 main + 2,500 native child rollout (4,000 duplicate stream capped to 2,500; 2,000 on 2026-11-28 + 500 remaining attached or capped to 2,500) = 3,700
+    x_chat = chat_map["tab-codex-p1"]
+    assert x_chat.main_usage.gross_total == 1200
+    assert x_chat.child_usage.gross_total == 2500
+    assert x_chat.usage.gross_total == 3700
+    assert x_chat.child_count == 1
+    assert sum(m.usage.gross_total for m in x_chat.by_model) == 3700
+
+    # 3. Cursor: tab-cur-p1 has 1,000 main + 1,800 native child = 2,800; tab-cur-canc has 1,200
+    cur_p_chat = chat_map["tab-cur-p1"]
+    assert cur_p_chat.main_usage.gross_total == 1000
+    assert cur_p_chat.child_usage.gross_total == 1800
+    assert cur_p_chat.usage.gross_total == 2800
+    assert chat_map["tab-cur-canc"].usage.gross_total == 1200
+
+    # 4. Claude: duplicate 1,100 is deduplicated to 1,100 main + 900 toolUseResult fallback = 2,000
+    c_chat = chat_map["tab-claude-dup1"]
+    assert c_chat.main_usage.gross_total == 1100
+    assert c_chat.child_usage.gross_total == 900
+    assert c_chat.usage.gross_total == 2000
+
+    # Global conservation check: sum(by_model) == totals == main_totals + child_totals == 17,200
+    assert res.totals.gross_total == 17200
+    assert res.main_totals.gross_total + res.child_totals.gross_total == 17200
+    assert sum(m.usage.gross_total for m in res.by_model) == 17200
+
+    # 5. Symmetric _min_accum & compact MASO JSON created_at & rotated metered segment Fork reconciliation
+    from claude_hub.services.token_usage_enrichment import _read_maso_session_messages
+    from claude_hub.services.token_usage_helpers import _CountersAccum, _min_accum
+
+    acc_a = _CountersAccum(1000, 300, 700, 0, 0, 0, 300, 1000)
+    acc_b = _CountersAccum(500, 300, 200, 0, 0, 0, 300, 500)
+    min_ab = _min_accum(acc_a, acc_b)
+    min_ba = _min_accum(acc_b, acc_a)
+    assert min_ab == min_ba
+    assert min_ab.uncached_input == 300
+    assert min_ab.cached == 200
+    assert min_ab.input == 500
+    assert min_ab.total == 300
+
+    compact_sid = "maso-compact-ca"
+    compact_dir = maso_dir / "sessions" / compact_sid
+    compact_dir.mkdir(parents=True)
+    (compact_dir / "index.json").write_text(
+        json.dumps(
+            {
+                "id": compact_sid,
+                "created_at": 1764392420.0,
+                "updated_at": 1764392425.0,
+                "messages": [
+                    {
+                        "id": "parentmsg001",
+                        "role": "assistant",
+                        "created_at": 1764392405.0,
+                        "extra": {"usage": {"prompt_tokens": 500, "completion_tokens": 50}},
+                    },
+                    {
+                        "id": "childmsg002",
+                        "role": "assistant",
+                        "created_at": 1764392422.0,
+                        "extra": {"usage": {"prompt_tokens": 800, "completion_tokens": 100}},
+                    },
+                ],
+            },
+            separators=(",", ":"),
+        ),
+        encoding="utf-8",
+    )
+    c_msgs = _read_maso_session_messages(compact_sid, min_ts=1764392410.0)
+    assert [m[0] for m in c_msgs] == ["childmsg002"]

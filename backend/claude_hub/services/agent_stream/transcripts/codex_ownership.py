@@ -273,9 +273,23 @@ class CodexOwnership(AgentStreamAdapter):
             sub_thread_id=sub_thread,
         )
 
+    def consume_turn_usage(self, ctx: NormalizeContext) -> Optional[Dict[str, Any]]:
+        return self._consume_codex_turn_usage(ctx)
+
     def _ensure_turn_usage_scope(self, ctx: NormalizeContext) -> None:
         scope = (ctx.run_epoch, ctx.turn_id)
-        if self._turn_usage_scope.get(ctx.session_id) != scope:
+        prev_scope = self._turn_usage_scope.get(ctx.session_id)
+        if prev_scope != scope:
+            if (
+                prev_scope is not None
+                and prev_scope[0] == ctx.run_epoch
+                and prev_scope[1] is None
+                and ctx.turn_id is not None
+            ):
+                # Carry pre-turn child/thread updates in the same run_epoch into
+                # the newly opened turn rather than swallowing them into baseline.
+                self._turn_usage_scope[ctx.session_id] = scope
+                return
             # A new turn began (or the previous turn was cancelled without a
             # completion record). Advance cumulative baselines by any usage
             # recorded in the abandoned turn so the next turn only charges its

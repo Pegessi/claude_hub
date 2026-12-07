@@ -202,6 +202,9 @@ class MasoEventAdapter(AgentStreamAdapter):
         else:
             usage_state.main = accumulate_provider_usage(usage_state.main, usage, source="maso")
 
+    def consume_turn_usage(self, ctx: NormalizeContext) -> Optional[Dict[str, Any]]:
+        return self._consume_turn_usage(ctx)
+
     def _consume_turn_usage(self, ctx: NormalizeContext) -> Optional[Dict[str, Any]]:
         usage_state = self._turn_usage.pop(ctx.session_id, None)
         if usage_state is None:
