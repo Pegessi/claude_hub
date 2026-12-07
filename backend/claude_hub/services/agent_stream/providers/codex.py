@@ -168,6 +168,8 @@ class CodexConfiguredSession(ProcessSession):
             selected_model
             and self._uses_live_catalog_cache()
             and self._provider_model_options is not None
+            and self._discovered_disk_model_ids is not None
+            and selected_model not in set(self._discovered_disk_model_ids)
             and selected_model not in self._known_provider_model_ids()
             and selected_model in set(self._disk_catalog_model_ids())
         )
@@ -178,12 +180,12 @@ class CodexConfiguredSession(ProcessSession):
                 return
             if current == self._network_config_fingerprint:
                 return
-        else:
-            self._reset_discovered_catalog_state()
         # Validate the replacement route before stopping a healthy app-server.
         # This runs before _begin_turn, so no prompt has been accepted and no
         # retry or duplicate submission is possible.
         await self._build_provider_env()
+        if stale_catalog_for_selected_model:
+            self._reset_discovered_catalog_state()
         await self.restart_for_recovery()
 
     async def stop(self) -> None:
@@ -604,6 +606,27 @@ class CodexConfiguredSession(ProcessSession):
         self._provider_hidden_model_ids.clear()
         self._discovered_disk_model_ids = None
 
+    def _has_undiscovered_disk_models(self, disk_ids: Tuple[str, ...]) -> bool:
+        return bool(
+            self._provider_model_options is not None
+            and self._uses_live_catalog_cache()
+            and self._discovered_disk_model_ids is not None
+            and (
+                set(disk_ids)
+                - set(self._discovered_disk_model_ids)
+                - self._known_provider_model_ids()
+            )
+        )
+
+    def _can_restart_idle_catalog_process(self) -> bool:
+        return bool(
+            self._started
+            and self._process is not None
+            and not self._turn_in_flight
+            and not self._pending_requests
+            and self._pending_rotation is None
+        )
+
     def _discovered_catalog_cache_key(
         self, disk_model_ids: Optional[Tuple[str, ...]] = None
     ) -> Tuple[str, str, str, Tuple[str, ...]]:
@@ -632,24 +655,14 @@ class CodexConfiguredSession(ProcessSession):
         if self.session.agent_type == AgentType.CODEX:
             self._available_models = self._runtime.codex_model_options(self.session.env)
             disk_ids = self._disk_catalog_model_ids(self._available_models)
-            if (
-                self._provider_model_options is not None
-                and self._uses_live_catalog_cache()
-                and self._discovered_disk_model_ids is not None
-                and (
-                    set(disk_ids)
-                    - set(self._discovered_disk_model_ids)
-                    - self._known_provider_model_ids()
-                )
-            ):
-                self._reset_discovered_catalog_state()
-                if (
-                    self._started
-                    and self._process is not None
-                    and not self._turn_in_flight
-                    and "start" not in self.__dict__
-                ):
-                    await self.restart_for_recovery()
+            if self._has_undiscovered_disk_models(disk_ids) and not self._send_lock.locked():
+                async with self._send_lock:
+                    if (
+                        self._has_undiscovered_disk_models(disk_ids)
+                        and self._can_restart_idle_catalog_process()
+                    ):
+                        self._reset_discovered_catalog_state()
+                        await self.restart_for_recovery()
         else:
             await super().prepare_capabilities()
         await self.start()

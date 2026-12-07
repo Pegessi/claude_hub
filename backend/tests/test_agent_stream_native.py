@@ -8879,3 +8879,287 @@ async def test_codex_disk_catalog_upgrade_invalidates_discovered_cache_and_resta
         "gpt-example-model-nextgen",
         "gpt-example-model-legacy",
     ]
+
+
+@pytest.mark.asyncio
+async def test_codex_disk_catalog_busy_session_defers_restart_without_polluting_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When a turn is in flight (or send_lock is held), prepare_capabilities()
+    merges newly cached disk models without resetting _discovered_disk_model_ids,
+    calling model/list on the old process, or polluting _DISCOVERED_CATALOG_CACHE
+    under the new disk_ids key; once idle, it restarts and refreshes cleanly."""
+    import claude_hub.services.agent_stream.providers.codex as codex_provider
+
+    monkeypatch.setattr(codex_provider, "_DISCOVERED_CATALOG_CACHE", {})
+    cache_file = tmp_path / "models_cache.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-example-model-legacy",
+                        "display_name": "Legacy Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _RealSubprocessMarker(asyncio.subprocess.Process):
+        def __init__(self) -> None:
+            pass
+
+    rpc_generation = 1
+    rpc_calls = 0
+
+    async def fake_send_request(
+        self: CodexNativeSession, method: str, params: Dict[str, Any]
+    ) -> Any:
+        nonlocal rpc_calls
+        if method == "model/list":
+            rpc_calls += 1
+            if rpc_generation == 1:
+                return {
+                    "data": [
+                        {
+                            "model": "gpt-example-model-legacy",
+                            "displayName": "Legacy Model",
+                            "defaultReasoningEffort": "low",
+                            "supportedReasoningEfforts": [
+                                {"reasoningEffort": "low"},
+                                {"reasoningEffort": "high"},
+                            ],
+                        }
+                    ]
+                }
+            return {
+                "data": [
+                    {
+                        "model": "gpt-example-model-nextgen",
+                        "displayName": "NextGen Model",
+                        "defaultReasoningEffort": "low",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "high"},
+                        ],
+                    },
+                    {
+                        "model": "gpt-example-model-legacy",
+                        "displayName": "Legacy Model",
+                        "defaultReasoningEffort": "low",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "high"},
+                        ],
+                    },
+                ]
+            }
+        return {"data": []}
+
+    monkeypatch.setattr(CodexNativeSession, "_send_request", fake_send_request)
+
+    sess = _codex_session()
+    sess.session.env = {"CODEX_HOME": str(tmp_path)}
+    sess.start = AsyncMock()  # type: ignore[method-assign]
+    sess.restart_for_recovery = AsyncMock()  # type: ignore[method-assign]
+    sess._started = True
+    sess._process = _RealSubprocessMarker()
+    sess._mode_discovery_attempted = True
+
+    await sess.prepare_capabilities()
+    if sess._model_discovery_task is not None:
+        await sess._model_discovery_task
+    assert sess._discovered_disk_model_ids == ("gpt-example-model-legacy",)
+    assert rpc_calls == 1
+
+    # Upgrade models_cache.json while the session has a turn in flight ( process still at gen 1 ).
+    cache_file.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-example-model-nextgen",
+                        "display_name": "NextGen Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    },
+                    {
+                        "slug": "gpt-example-model-legacy",
+                        "display_name": "Legacy Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    sess._turn_in_flight = True
+    await sess.prepare_capabilities()
+    # Must NOT restart, must NOT call model/list on the old process, and must NOT
+    # overwrite _discovered_disk_model_ids or populate _DISCOVERED_CATALOG_CACHE
+    # under the new disk_ids key.
+    sess.restart_for_recovery.assert_not_awaited()  # type: ignore[attr-defined]
+    assert rpc_calls == 1
+    assert sess._discovered_disk_model_ids == ("gpt-example-model-legacy",)
+    new_key = sess._discovered_catalog_cache_key(
+        ("gpt-example-model-nextgen", "gpt-example-model-legacy")
+    )
+    assert new_key not in codex_provider._DISCOVERED_CATALOG_CACHE
+    # Yet the merged catalog still includes the new disk model behind the active provider list.
+    assert {m.id for m in sess.capabilities().available_models} >= {
+        "gpt-example-model-legacy",
+        "gpt-example-model-nextgen",
+    }
+
+    # Now finish the turn and allow the recovery restart to advance rpc_generation to 2.
+    sess._turn_in_flight = False
+
+    async def _advance_gen() -> None:
+        nonlocal rpc_generation
+        rpc_generation = 2
+
+    sess.restart_for_recovery = AsyncMock(side_effect=_advance_gen)  # type: ignore[method-assign]
+    await sess.prepare_capabilities()
+    if sess._model_discovery_task is not None:
+        await sess._model_discovery_task
+    sess.restart_for_recovery.assert_awaited_once_with()  # type: ignore[attr-defined]
+    assert rpc_calls == 2
+    assert sess._discovered_disk_model_ids == (
+        "gpt-example-model-nextgen",
+        "gpt-example-model-legacy",
+    )
+    assert [m.id for m in sess.capabilities().available_models][:2] == [
+        "gpt-example-model-nextgen",
+        "gpt-example-model-legacy",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_codex_disk_catalog_send_lock_race_and_cache_only_model_no_repeat_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """1) prepare_capabilities() serializes with _send_lock and aborts restart if
+    a concurrent send_message() already started a turn while waiting for the lock.
+    2) Selecting a cache-only model that was already present in
+    _discovered_disk_model_ids at discovery time does not repeatedly restart a
+    healthy app-server on every turn."""
+    import claude_hub.services.agent_stream.providers.codex as codex_provider
+
+    monkeypatch.setattr(codex_provider, "_DISCOVERED_CATALOG_CACHE", {})
+    cache_file = tmp_path / "models_cache.json"
+    cache_file.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-example-model-legacy",
+                        "display_name": "Legacy Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    },
+                    {
+                        "slug": "gpt-example-cache-only",
+                        "display_name": "Cache Only Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    class _RealSubprocessMarker(asyncio.subprocess.Process):
+        def __init__(self) -> None:
+            pass
+
+    async def fake_send_request(
+        self: CodexNativeSession, method: str, params: Dict[str, Any]
+    ) -> Any:
+        if method == "model/list":
+            # Live model/list omits gpt-example-cache-only even though it is in models_cache.json.
+            return {
+                "data": [
+                    {
+                        "model": "gpt-example-model-legacy",
+                        "displayName": "Legacy Model",
+                        "defaultReasoningEffort": "low",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low"},
+                            {"reasoningEffort": "high"},
+                        ],
+                    }
+                ]
+            }
+        return {"data": []}
+
+    monkeypatch.setattr(CodexNativeSession, "_send_request", fake_send_request)
+
+    sess = _codex_session()
+    sess.session.env = {
+        "CODEX_HOME": str(tmp_path),
+        "CODEX_MODEL": "gpt-example-cache-only",
+    }
+    sess.start = AsyncMock()  # type: ignore[method-assign]
+    sess.restart_for_recovery = AsyncMock()  # type: ignore[method-assign]
+    sess._build_provider_env = AsyncMock(return_value={"PATH": "/bin"})  # type: ignore[method-assign]
+    sess._started = True
+    sess._process = _RealSubprocessMarker()
+    sess._mode_discovery_attempted = True
+
+    await sess.prepare_capabilities()
+    if sess._model_discovery_task is not None:
+        await sess._model_discovery_task
+    assert sess._discovered_disk_model_ids == (
+        "gpt-example-model-legacy",
+        "gpt-example-cache-only",
+    )
+
+    # Multiple sends with the cache-only model must NOT restart the healthy app-server.
+    await sess._prepare_for_send()
+    await sess._prepare_for_send()
+    sess.restart_for_recovery.assert_not_awaited()  # type: ignore[attr-defined]
+
+    # Now add a new model to models_cache.json while _send_lock is held by a concurrent send.
+    cache_file.write_text(
+        json.dumps(
+            {
+                "models": [
+                    {
+                        "slug": "gpt-example-model-nextgen",
+                        "display_name": "NextGen Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    },
+                    {
+                        "slug": "gpt-example-model-legacy",
+                        "display_name": "Legacy Model",
+                        "visibility": "list",
+                        "default_reasoning_level": "low",
+                        "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    async with sess._send_lock:
+        await sess.prepare_capabilities()
+    sess.restart_for_recovery.assert_not_awaited()  # type: ignore[attr-defined]
+    assert sess._discovered_disk_model_ids == (
+        "gpt-example-model-legacy",
+        "gpt-example-cache-only",
+    )
