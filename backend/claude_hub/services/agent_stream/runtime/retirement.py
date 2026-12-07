@@ -5,10 +5,19 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from ....models import AgentStreamEvent, AgentStreamEventType, AgentType
 from ..base import NormalizeContext
+from ..interrupted_turn import (
+    _MAX_INTERRUPTED_TURNS,
+    _MAX_TOOL_SUMMARIES_PER_TURN,
+    InterruptedToolSummary,
+    InterruptedTurnContext,
+    clean_user_prompt_text,
+    is_background_turn_metadata,
+    summarize_tool_call,
+)
 from ..native import ProviderSession
 from ..redaction import redact_event
 from ..store import TurnLifecycleState
@@ -308,6 +317,9 @@ class RetirementMixin(SessionState):
                     self.session_id,
                 )
                 publish_error = exc
+        user_initiated = error_message is None
+        cancelled_snapshot = self._snapshot_active_turn() if user_initiated else None
+        carried_turns = list(self._active_turn_carried_interrupted_turns) if user_initiated else []
         # Release the Hub-side guard now. Late records from the turn being
         # retired are filtered by the transport's discard-turn id; any that slip
         # through arrive with no owning turn after the terminal edge and are
@@ -315,6 +327,9 @@ class RetirementMixin(SessionState):
         self._active_turn_id = None
         self._active_turn_metadata = None
         self._active_turn_summary = ""
+        self._active_turn_provider_text = ""
+        self._active_turn_images = []
+        self._active_turn_carried_interrupted_turns = []
         # A cancelled turn can no longer answer a pending card or own an
         # outstanding tool wait; drop stale tracking so it cannot be resolved
         # against a later turn.
@@ -333,6 +348,8 @@ class RetirementMixin(SessionState):
             )
         if turn_id is not None and publish_error is None and completed is not None:
             self._notify_post_persist(completed)
+        if hasattr(transport, "_last_cancelled_turn_retained"):
+            setattr(transport, "_last_cancelled_turn_retained", None)
         # Provider teardown. It is bounded (a native interrupt waits on a short
         # grace and otherwise kill+relaunches) and never re-raises into a wedged
         # guard: the turn is already terminal Hub-side. Manual Stop backgrounds
@@ -355,17 +372,115 @@ class RetirementMixin(SessionState):
                 if require_teardown:
                     raise RuntimeError("native provider turn cancellation failed") from exc
             finally:
+                self._record_cancelled_turn_outcome(
+                    transport,
+                    cancelled_snapshot,
+                    carried_turns,
+                    user_initiated=user_initiated,
+                )
                 self._turn_teardown_pending = False
                 self._teardown_turn_id = None
         else:
-            self._spawn_turn_teardown(transport, turn_id)
+            self._spawn_turn_teardown(
+                transport,
+                turn_id,
+                cancelled_snapshot=cancelled_snapshot,
+                carried_turns=carried_turns,
+                user_initiated=user_initiated,
+            )
         if publish_error is not None:
             raise RuntimeError("turn stopped but its cancelled state could not be persisted") from (
                 publish_error
             )
 
+    def _snapshot_active_turn(self) -> Optional[InterruptedTurnContext]:
+        turn_id = self._active_turn_id
+        if turn_id is None:
+            return None
+        if is_background_turn_metadata(turn_id, self._active_turn_metadata):
+            return None
+        vis_text = clean_user_prompt_text(self._active_turn_summary)
+        usr_text = clean_user_prompt_text(
+            self._active_turn_provider_text or self._active_turn_summary
+        )
+        tool_summaries: List[InterruptedToolSummary] = []
+        for cid, tinfo in self._active_turn_tool_calls.items():
+            if not isinstance(tinfo, dict):
+                continue
+            status = tinfo.get("status")
+            if status not in {"completed", "failed"}:
+                continue
+            tool_summaries.append(
+                summarize_tool_call(
+                    cid,
+                    str(tinfo.get("name") or "Tool"),
+                    tinfo.get("args") if isinstance(tinfo.get("args"), dict) else {},
+                    str(status),
+                    tinfo.get("result"),
+                )
+            )
+        draft = (self._visible_assistant_text or self._assistant_text or "").strip()
+        images = list(self._active_turn_images)
+        ctx = InterruptedTurnContext(
+            turn_id=turn_id,
+            user_text=usr_text,
+            visible_text=vis_text,
+            images=images,
+            image_count=len(images),
+            tool_summaries=tool_summaries[:_MAX_TOOL_SUMMARIES_PER_TURN],
+            assistant_draft=draft,
+        )
+        return ctx if ctx.has_content() else None
+
+    @staticmethod
+    def _did_transport_retain_cancelled_turn(transport: ProviderSession) -> bool:
+        explicit = getattr(transport, "last_cancelled_turn_retained", None)
+        if isinstance(explicit, bool):
+            return explicit
+        raw = getattr(transport, "_last_cancelled_turn_retained", None)
+        if isinstance(raw, bool):
+            return raw
+        if getattr(transport, "adapter_id", None) == "cursor-native":
+            return False
+        return bool(getattr(transport, "_conversation_id_verified", True))
+
+    def _record_cancelled_turn_outcome(
+        self,
+        transport: ProviderSession,
+        cancelled_snapshot: Optional[InterruptedTurnContext],
+        carried_turns: List[InterruptedTurnContext],
+        *,
+        user_initiated: bool,
+    ) -> None:
+        if not user_initiated:
+            return
+        if self._did_transport_retain_cancelled_turn(transport):
+            return
+        combined: List[InterruptedTurnContext] = [
+            *self._pending_interrupted_turns,
+            *carried_turns,
+        ]
+        if cancelled_snapshot is not None and cancelled_snapshot.has_content():
+            combined.append(cancelled_snapshot)
+        deduped: List[InterruptedTurnContext] = []
+        seen_ids: set[str] = set()
+        for item in combined:
+            tid = item.turn_id
+            if isinstance(tid, str) and tid:
+                if tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+            deduped.append(item)
+        self._pending_interrupted_turns = deduped[-_MAX_INTERRUPTED_TURNS:]
+
     def _spawn_turn_teardown(
-        self, transport: ProviderSession, turn_id: Optional[str] = None
+        self,
+        transport: ProviderSession,
+        turn_id: Optional[str] = None,
+        *,
+        cancelled_snapshot: Optional[InterruptedTurnContext] = None,
+        carried_turns: Optional[List[InterruptedTurnContext]] = None,
+        user_initiated: bool = False,
     ) -> None:
         """Run ``transport.cancel_active_turn`` after the send lock is freed.
 
@@ -381,6 +496,9 @@ class RetirementMixin(SessionState):
             return
         self._turn_teardown_pending = True
         self._teardown_turn_id = turn_id
+        self._teardown_cancelled_snapshot = cancelled_snapshot
+        self._teardown_carried_turns = list(carried_turns or [])
+        self._teardown_user_initiated = user_initiated
         task = asyncio.create_task(
             self._run_turn_teardown(transport),
             name=f"agent-stream-cancel-teardown-{self.session_id[:8]}",
@@ -392,6 +510,12 @@ class RetirementMixin(SessionState):
         try:
             async with self._send_lock:
                 teardown_turn_id = self._teardown_turn_id
+                cancelled_snapshot = self._teardown_cancelled_snapshot
+                carried_turns = list(self._teardown_carried_turns)
+                user_initiated = self._teardown_user_initiated
+                self._teardown_cancelled_snapshot = None
+                self._teardown_carried_turns = []
+                self._teardown_user_initiated = False
                 try:
                     await transport.cancel_active_turn()
                     if (
@@ -405,9 +529,19 @@ class RetirementMixin(SessionState):
                         "native provider cancel teardown failed for session %s",
                         self.session_id,
                     )
+                finally:
+                    self._record_cancelled_turn_outcome(
+                        transport,
+                        cancelled_snapshot,
+                        carried_turns,
+                        user_initiated=user_initiated,
+                    )
                 self._turn_teardown_pending = False
                 self._teardown_turn_id = None
         except asyncio.CancelledError:
+            self._teardown_cancelled_snapshot = None
+            self._teardown_carried_turns = []
+            self._teardown_user_initiated = False
             self._turn_teardown_pending = False
             self._teardown_turn_id = None
             raise

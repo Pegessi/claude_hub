@@ -29,6 +29,7 @@ class WatchdogMixin(SessionState):
         """Clear per-turn tool/subagent/approval/queue/goal-grace trackers."""
         self._active_tool_call_ids.clear()
         self._active_tool_call_origins.clear()
+        self._active_turn_tool_calls.clear()
         self._active_subagent_threads.clear()
         self._blocking_approval_call_ids.clear()
         self._reset_queue_wait_state()
@@ -516,9 +517,19 @@ class WatchdogMixin(SessionState):
         )
         if not isinstance(call_id, str) or not call_id:
             return
+        is_subagent = bool(isinstance(event.payload, dict) and event.payload.get("subagent_thread"))
         if event.type == AgentStreamEventType.TOOL_CALL_STARTED:
             self._active_tool_call_ids.add(call_id)
             self._active_tool_call_origins[call_id] = (event.turn_id, event.run_epoch)
+            if not is_subagent and isinstance(event.payload, dict):
+                raw_args = event.payload.get("args")
+                self._active_turn_tool_calls[call_id] = {
+                    "call_id": call_id,
+                    "name": str(event.payload.get("name") or "Tool"),
+                    "args": dict(raw_args) if isinstance(raw_args, dict) else {},
+                    "status": None,
+                    "result": None,
+                }
             label = tool_activity_label(event.payload)
             if label is not None:
                 # Prune first: live ids are the authority, so a label whose
@@ -538,6 +549,25 @@ class WatchdogMixin(SessionState):
                     event.turn_id = orig_turn_id
                 if orig_epoch is not None and event.run_epoch != orig_epoch:
                     event.run_epoch = orig_epoch
+            if not is_subagent and isinstance(event.payload, dict):
+                entry = self._active_turn_tool_calls.get(call_id)
+                if entry is None:
+                    raw_args = event.payload.get("args")
+                    entry = {
+                        "call_id": call_id,
+                        "name": str(event.payload.get("name") or "Tool"),
+                        "args": dict(raw_args) if isinstance(raw_args, dict) else {},
+                        "status": None,
+                        "result": None,
+                    }
+                    self._active_turn_tool_calls[call_id] = entry
+                else:
+                    if isinstance(event.payload.get("name"), str) and event.payload.get("name"):
+                        entry["name"] = str(event.payload["name"])
+                    if isinstance(event.payload.get("args"), dict) and event.payload.get("args"):
+                        entry["args"] = dict(event.payload["args"])
+                entry["status"] = str(event.payload.get("status") or "completed")
+                entry["result"] = event.payload.get("result")
             self._active_tool_call_ids.discard(call_id)
             self._active_tool_labels.pop(call_id, None)
 

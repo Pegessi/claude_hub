@@ -409,7 +409,10 @@ class MasoHttpSession(ProviderSession):
             if event.type == AgentStreamEventType.TURN_COMPLETED
             and event.turn_id
             and event.payload.get("delivery_rejected") is not True
-            and event.payload.get("status") in {"completed", "success"}
+            and (
+                event.payload.get("status") in {"completed", "success"}
+                or event.payload.get("steered") is True
+            )
         }
         return build_seed_body([event for event in events if event.turn_id in completed_turns])
 
@@ -1030,6 +1033,7 @@ class MasoHttpSession(ProviderSession):
         prior_tree_end: Optional[Dict[str, Any]] = None,
         prior_serial: Optional[int] = None,
     ) -> None:
+        self._last_send_was_steering = steering
         images, self._staged_images = self._staged_images, []
         generation = self._stdout_generation
         try:
@@ -1357,6 +1361,13 @@ class MasoHttpSession(ProviderSession):
             return
         if not self.turn_in_flight and not self._delivery_uncertain and not self._needs_abort:
             return
+        was_steering = bool(getattr(self, "_last_send_was_steering", False))
+        was_retained = bool(
+            self._conversation_id_verified
+            and self._post_acknowledged
+            and not self._delivery_uncertain
+            and (not was_steering or self._awaiting_message_id is None)
+        )
         # Stop retires the Hub turn before service-side abort completes. Fence
         # late records immediately so they cannot reopen an unattributed turn.
         await self._close_stream()
@@ -1366,6 +1377,7 @@ class MasoHttpSession(ProviderSession):
             # Failed abort stays recorded in _needs_abort and the sidecar.
             # The next send retries only cleanup before submitting anything.
             self._end_turn()
+            self._finalize_cancelled_turn_retention(was_retained)
 
     async def stop(self) -> None:
         try:

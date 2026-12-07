@@ -41,6 +41,7 @@ from .cursor_helpers import (
     _is_recovered_acp_update,
     _migrate_legacy_cli_store_for_acp,
     _parse_cursor_model_spec,
+    _read_acp_committed_turn_count,
     _recover_seed_history_from_store,
     _resolve_config_option_updates,
 )
@@ -115,6 +116,7 @@ class CursorSession(ProcessSession):
         self._stdin_lock = asyncio.Lock()
         self._jsonrpc_id = 0
         self._acp_session_id: Optional[str] = None
+        self._acp_turns_before_prompt: int = 0
         self._launch_fingerprint: Optional[str] = None
         self._applied_mode: Optional[str] = None
         self._applied_model: Optional[str] = None
@@ -787,6 +789,11 @@ class CursorSession(ProcessSession):
     def _clear_staged_images(self) -> None:
         self._staged_images = []
 
+    def _read_committed_turn_count(self) -> int:
+        sid = self._acp_session_id or self._conversation_id
+        cwd = os.path.realpath(self._cwd) if self._cwd else os.getcwd()
+        return _read_acp_committed_turn_count(sid, cwd, self._build_env())
+
     async def _send_text(self, text: str) -> None:
         try:
             if not self._started or self._process is None or not self._acp_session_id:
@@ -798,6 +805,7 @@ class CursorSession(ProcessSession):
             sid = self._acp_session_id
             if not sid:
                 raise RuntimeError("cursor acp session is unavailable")
+            self._acp_turns_before_prompt = self._read_committed_turn_count()
 
             prompt_text = text
             prompt_items: List[Dict[str, Any]] = []
@@ -998,7 +1006,16 @@ class CursorSession(ProcessSession):
                         except Exception:
                             self._runtime.logger().exception("cursor acp recovery restart failed")
                 finally:
+                    turns_after = self._read_committed_turn_count()
+                    retained = bool(
+                        self._conversation_id_verified
+                        and turns_after > self._acp_turns_before_prompt
+                    )
+                    if turns_after == 0:
+                        self._hub_runtime_guidance_injected = False
+                        self._dot_hidden_system_pack_delivered = False
                     self._end_turn()
+                    self._finalize_cancelled_turn_retention(retained)
 
     async def _write_stdin_payload(self, payload: bytes) -> None:
         async with self._stdin_lock:

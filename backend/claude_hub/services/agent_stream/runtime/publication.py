@@ -91,6 +91,11 @@ class PublicationMixin(SessionState):
             self._active_turn_id = None
             self._active_turn_metadata = None
             self._active_turn_summary = ""
+            self._active_turn_provider_text = ""
+            self._active_turn_images = []
+            self._active_turn_carried_interrupted_turns = []
+            if event.payload.get("status") in {"completed", "success"}:
+                self._pending_interrupted_turns.clear()
             self._clear_turn_tracking_state()
             transport.acknowledge_turn_complete()
             if persisted:

@@ -186,6 +186,8 @@ class SessionCore(ABC):
         # to avoid re-paying its tokens on every turn. Only native Chat
         # transports reach this class; Terminal sessions never construct one.
         self._hub_runtime_guidance_injected: bool = False
+        self._guidance_injected_in_active_turn: bool = False
+        self._last_cancelled_turn_retained: Optional[bool] = None
         # Dot context is prepared at the shared transport boundary so every
         # native provider gets the same memory, rotation, and inbox semantics.
         self._dot_system_pack: str = ""
@@ -265,6 +267,7 @@ class SessionCore(ABC):
         # its later records/EOF cannot be attributed to the next turn.
         if not self.eof_is_fatal:
             self._invalidate_stdout_stream()
+        self._guidance_injected_in_active_turn = False
         self._end_turn()
 
     def acknowledge_provider_turn_started(self) -> None:
@@ -275,6 +278,18 @@ class SessionCore(ABC):
     @property
     def turn_in_flight(self) -> bool:
         return self._turn_in_flight
+
+    @property
+    def last_cancelled_turn_retained(self) -> Optional[bool]:
+        return self._last_cancelled_turn_retained
+
+    def _finalize_cancelled_turn_retention(self, retained: bool) -> None:
+        """Record whether the provider retained the just-cancelled turn."""
+        self._last_cancelled_turn_retained = bool(retained)
+        if not retained and self._guidance_injected_in_active_turn:
+            self._hub_runtime_guidance_injected = False
+            self._dot_hidden_system_pack_delivered = False
+        self._guidance_injected_in_active_turn = False
 
     async def cancel_active_turn(self) -> None:
         """Abort the in-flight turn and release the turn guard.
@@ -290,6 +305,8 @@ class SessionCore(ABC):
         await self._terminate_process()
         self._clear_staged_images()
         self._end_turn()
+        if self._last_cancelled_turn_retained is None:
+            self._finalize_cancelled_turn_retention(self._conversation_id_verified)
 
     def available_modes(self) -> List[StreamModeOption]:
         return [self._runtime.default_mode()]
@@ -440,15 +457,23 @@ class SessionCore(ABC):
             self.check_delivery_admission()
             self._delivery_uncertain = False
             self._begin_turn()
+            guidance_before = self._hub_runtime_guidance_injected
+            dot_pack_before = self._dot_hidden_system_pack_delivered
             try:
                 if images:
                     self._stage_images(images)
                 try:
                     prompt, seed_included = await self._with_first_turn_prefixes(text)
                 except asyncio.CancelledError:
+                    self._hub_runtime_guidance_injected = guidance_before
+                    self._dot_hidden_system_pack_delivered = dot_pack_before
+                    self._guidance_injected_in_active_turn = False
                     self._clear_staged_images()
                     self._end_turn()
                     raise
+                self._guidance_injected_in_active_turn = (
+                    not guidance_before and self._hub_runtime_guidance_injected
+                )
                 await self._send_text(prompt)
                 await self._on_turn_sent()
                 # The provider accepted the turn; commit the one-shot fork
@@ -460,6 +485,9 @@ class SessionCore(ABC):
                     await self._mark_seed_delivered()
             except Exception:
                 if not (self._delivery_uncertain or self._submission_outcome_uncertain):
+                    self._hub_runtime_guidance_injected = guidance_before
+                    self._dot_hidden_system_pack_delivered = dot_pack_before
+                    self._guidance_injected_in_active_turn = False
                     self._clear_staged_images()
                     self._end_turn()
                 raise
@@ -481,18 +509,26 @@ class SessionCore(ABC):
         self._submission_delivery_uncertain = False
         self._submission_outcome_uncertain = False
         self.check_delivery_admission()
+        guidance_before = self._hub_runtime_guidance_injected
+        dot_pack_before = self._dot_hidden_system_pack_delivered
         if images:
             self._stage_images(images)
         try:
             prompt, seed_included = await self._with_first_turn_prefixes(text)
         except BaseException:
+            self._hub_runtime_guidance_injected = guidance_before
+            self._dot_hidden_system_pack_delivered = dot_pack_before
             self._clear_staged_images()
             raise
         try:
             steered = await self._steer_text(prompt)
             if not steered:
+                self._hub_runtime_guidance_injected = guidance_before
+                self._dot_hidden_system_pack_delivered = dot_pack_before
                 self._clear_staged_images()
                 return False
+            if not guidance_before and self._hub_runtime_guidance_injected:
+                self._guidance_injected_in_active_turn = True
             await self._on_turn_sent()
             if seed_included:
                 await self._mark_seed_delivered()
@@ -503,6 +539,8 @@ class SessionCore(ABC):
                 or self._submission_delivery_uncertain
                 or self._submission_outcome_uncertain
             ):
+                self._hub_runtime_guidance_injected = guidance_before
+                self._dot_hidden_system_pack_delivered = dot_pack_before
                 self._clear_staged_images()
             raise
         except Exception:
@@ -512,6 +550,8 @@ class SessionCore(ABC):
                 or self._submission_outcome_uncertain
             ):
                 raise
+            self._hub_runtime_guidance_injected = guidance_before
+            self._dot_hidden_system_pack_delivered = dot_pack_before
             self._clear_staged_images()
             return False
 

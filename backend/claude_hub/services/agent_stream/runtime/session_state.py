@@ -13,6 +13,7 @@ from ....models import AgentStreamEvent, ManagedSession
 from ..attachments import AgentStreamAttachmentStore
 from ..base import AgentStreamAdapter
 from ..coalescer import AgentStreamCoalescer
+from ..interrupted_turn import InterruptedTurnContext
 from ..local_images import ImageReferenceBuffer
 from ..native import ProviderSession
 from ..store import AgentStreamStore
@@ -90,6 +91,12 @@ class SessionState(ABC):
         self._active_turn_id: Optional[str] = None
         self._active_turn_metadata: Optional[Dict[str, Any]] = None
         self._active_turn_summary: str = ""
+        self._active_turn_provider_text: str = ""
+        self._active_turn_images: List[bytes] = []
+        self._active_turn_tool_calls: Dict[str, Dict[str, Any]] = {}
+        self._active_turn_carried_interrupted_turns: List[InterruptedTurnContext] = []
+        self._pending_interrupted_turns: List[InterruptedTurnContext] = []
+        self._cold_interrupted_check_done: bool = False
         self._steer_in_progress: bool = False
         self._assistant_text: str = ""
         # Approval cards (``approval_required``) awaiting an answer, keyed by
@@ -199,6 +206,9 @@ class SessionState(ABC):
         self._turn_teardown_task: Optional["asyncio.Task[None]"] = None
         self._turn_teardown_pending = False
         self._teardown_turn_id: Optional[str] = None
+        self._teardown_cancelled_snapshot: Optional[InterruptedTurnContext] = None
+        self._teardown_carried_turns: List[InterruptedTurnContext] = []
+        self._teardown_user_initiated: bool = False
 
         # Semantic coalescer for text_delta / thinking_delta bursts. Merges
         # consecutive same-stream deltas within a ~60ms window so the fanout
@@ -430,7 +440,30 @@ class SessionState(ABC):
         raise NotImplementedError()
 
     @abstractmethod
-    def _spawn_turn_teardown(self, transport: ProviderSession) -> None:
+    def _snapshot_active_turn(self) -> Optional[InterruptedTurnContext]:
+        raise NotImplementedError()
+
+    @abstractmethod
+    def _record_cancelled_turn_outcome(
+        self,
+        transport: ProviderSession,
+        cancelled_snapshot: Optional[InterruptedTurnContext],
+        carried_turns: List[InterruptedTurnContext],
+        *,
+        user_initiated: bool,
+    ) -> None:
+        raise NotImplementedError()
+
+    @abstractmethod
+    def _spawn_turn_teardown(
+        self,
+        transport: ProviderSession,
+        turn_id: Optional[str] = None,
+        *,
+        cancelled_snapshot: Optional[InterruptedTurnContext] = None,
+        carried_turns: Optional[List[InterruptedTurnContext]] = None,
+        user_initiated: bool = False,
+    ) -> None:
         raise NotImplementedError()
 
     @abstractmethod

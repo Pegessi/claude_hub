@@ -51,6 +51,7 @@ from .base import (
     resolve_cwd,
 )
 from .fork_seed import strip_fork_seed_history
+from .interrupted_turn import strip_interrupted_turn_context
 from .native import (
     strip_hub_runtime_guidance,
     strip_image_attachment_guidance,
@@ -284,6 +285,7 @@ class CursorCliTranscriptAdapter(AgentStreamAdapter):
             # Strip the one-shot fork-seed history block the transport
             # prepends to a forked tab's first turn.
             text = strip_fork_seed_history(text)
+            text = strip_interrupted_turn_context(text)
             if text:
                 events.append(ctx.event(AgentStreamEventType.TURN_STARTED, {"summary": text}))
         elif role == "assistant":

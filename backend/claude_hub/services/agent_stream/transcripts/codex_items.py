@@ -8,6 +8,7 @@ from ....models import AgentStreamEvent, AgentStreamEventType
 from ....models.agent_stream import normalize_provider_usage
 from ..base import NormalizeContext
 from ..fork_seed import strip_fork_seed_history
+from ..interrupted_turn import strip_interrupted_turn_context
 from ..native import codex_normalize_questions, strip_hub_runtime_guidance
 from .codex_ownership import CodexOwnership
 from .codex_values import (
@@ -349,6 +350,7 @@ class CodexItems(CodexOwnership):
                 text = strip_hub_runtime_guidance(text)
                 # Strip the one-shot fork-seed history block likewise.
                 text = strip_fork_seed_history(text)
+                text = strip_interrupted_turn_context(text)
             if isinstance(text, str) and text.strip():
                 events.append(ctx.event(AgentStreamEventType.TURN_STARTED, {"summary": text}))
         elif payload_type == "agent_reasoning":

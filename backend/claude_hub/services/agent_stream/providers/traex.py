@@ -132,12 +132,16 @@ class TraexSession(CodexProtocolSession):
                     self._thread_id,
                 )
         finally:
+            had_provider_turn = bool(self._thread_id and self._discard_turn_id)
             self._pending_questions.clear()
             self._pending_permissions.clear()
             self._clear_staged_images()
             self._cleanup_images(self._inflight_images)
             self._inflight_images = []
             self._end_turn()
+            self._finalize_cancelled_turn_retention(
+                bool(had_provider_turn and self._conversation_id_verified)
+            )
 
     async def restart_for_recovery(self) -> None:
         """Restart the app-server and forget the interrupted turn's filters.
