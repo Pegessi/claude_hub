@@ -38,6 +38,19 @@
 - Keep `turn_started.summary` (`visible_text`), `turn_started.attachments`, and
   transcript normalization/fork paths free of internal continuation blocks.
 
+### fix(voice): bound Companion cold-start stream catch-up and compaction timeouts
+
+- Add `AgentStreamStore.tail_pivot()` and `HubChatBridge._fast_forward()` so
+  cold-start (`since < 0` or `history_reset`) and large catch-up gaps on
+  long-lived Chat tabs fast-forward cleanly to the trailing 64-event window
+  while preserving cursor anchor validation and `bridge.recall()` access to
+  older stream events.
+- Pass `interactive=False` with a `>= 30s` timeout from `voice_websocket`
+  `summarize()` into `stream_reply()`, disable aggressive `(2.0, 3.0, 5.0, 8.0)`
+  first-token read timeouts for large/non-interactive compaction requests, remove
+  per-page `schedule_compact()` calls from `VoiceSession._respond()` catch-up
+  loops, and add exponential failure backoff in `VoiceCompanion.compact()`.
+
 ### feat(voice): enable Voice Companion mode on Dot Chat tabs
 
 - Remove the `is_dot` direct-only restriction across `backend/claude_hub/api/voice.py`

@@ -935,7 +935,6 @@ class VoiceSession(_SessionWorkerWatcherMixin):
                 self.tab_id, self.companion.worker_cursor, self.companion.worker_anchor
             ):
                 self.companion.observe(snapshot)
-                self.companion.schedule_compact()
             snapshot = await self.bridge.snapshot(self.tab_id)
             if await self.bridge.matches(
                 self.tab_id, self.companion.worker_cursor, self.companion.worker_anchor

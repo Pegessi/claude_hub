@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from dataclasses import dataclass
 from typing import (
     Any,
@@ -235,6 +236,7 @@ class VoiceCompanion:
         history: Optional[VoiceHistory] = None,
         history_turns: int = 10,
         compact_after_chars: int = 24000,
+        compact_backoff_seconds: float = 15.0,
         summarize_stream: Optional[StreamFn] = None,
         recall: Optional[Callable[[str], Awaitable[str]]] = None,
     ) -> None:
@@ -244,6 +246,9 @@ class VoiceCompanion:
         self.history = history if history is not None else VoiceHistory()
         self._history_turns = history_turns
         self._compact_after_chars = compact_after_chars
+        self._compact_backoff_seconds = max(0.0, float(compact_backoff_seconds))
+        self._compact_failures = 0
+        self._compact_backoff_until = 0.0
         self._compact_lock = asyncio.Lock()
         self._compact_task: Optional[asyncio.Task[None]] = None
         self._closed = False
@@ -326,6 +331,7 @@ class VoiceCompanion:
         if (
             self._closed
             or (self._compact_task is not None and not self._compact_task.done())
+            or time.monotonic() < self._compact_backoff_until
             or sum(len(item["content"]) for item in self._history) < self._compact_after_chars
         ):
             return
@@ -348,9 +354,25 @@ class VoiceCompanion:
     async def compact(self) -> None:
         """Compact synchronously for direct callers, serializing checkpoint updates."""
         async with self._compact_lock:
-            while sum(len(item["content"]) for item in self._history) >= self._compact_after_chars:
-                if not await self._compact_batch():
-                    return
+            try:
+                while (
+                    sum(len(item["content"]) for item in self._history) >= self._compact_after_chars
+                ):
+                    if not await self._compact_batch():
+                        return
+                    self._compact_failures = 0
+                    self._compact_backoff_until = 0.0
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._compact_failures += 1
+                if self._compact_backoff_seconds > 0.0:
+                    delay = min(
+                        120.0,
+                        self._compact_backoff_seconds * (2 ** (self._compact_failures - 1)),
+                    )
+                    self._compact_backoff_until = time.monotonic() + delay
+                raise
 
     async def _compact_batch(self) -> bool:
         entries = self.history.entries
