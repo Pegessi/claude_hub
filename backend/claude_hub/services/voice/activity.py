@@ -194,7 +194,9 @@ def summarize_events(
     )
 
 
-def summarize_event_batch(events: Iterable[AgentStreamEvent]) -> ActivitySnapshot:
+def summarize_event_batch(
+    events: Iterable[AgentStreamEvent], *, max_chars: int = 12000
+) -> ActivitySnapshot:
     """Summarize every relevant event in a caller-bounded catch-up page.
 
     Unlike the current-state digest, this does not discard older turns. Callers
@@ -238,6 +240,22 @@ def summarize_event_batch(events: Iterable[AgentStreamEvent]) -> ActivitySnapsho
                 text = text[:1600] + " [excerpt; read original stream event for the full text]"
             lines.append(
                 f"[stream #{event.stream_sequence}; turn {event.turn_id or 'unknown'}] {text}"
+            )
+    if lines and max_chars > 0:
+        kept: List[str] = []
+        budget = max_chars
+        omitted = False
+        for line in reversed(lines):
+            if len(line) > budget and kept:
+                omitted = True
+                break
+            kept.append(line[:budget])
+            budget -= len(line) + 1
+        lines = list(reversed(kept))
+        if omitted:
+            lines.insert(
+                0,
+                "[Earlier worker steps in this batch omitted; use [[RECALL]] seq:N for full stream events.]",
             )
     return ActivitySnapshot(
         digest="\n".join(lines) or "No new visible worker activity in this page.",

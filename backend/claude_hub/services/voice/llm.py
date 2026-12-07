@@ -492,6 +492,7 @@ async def stream_reply(
     client: Optional[httpx.AsyncClient] = None,
     prompt_cache: bool = False,
     disable_thinking: bool = True,
+    interactive: bool = True,
 ) -> AsyncIterator[str]:
     """Yield reply text deltas."""
     base = endpoint.base_url.rstrip("/")
@@ -540,7 +541,14 @@ async def stream_reply(
     http = client or create_async_client(
         endpoint.base_url, timeout=httpx.Timeout(timeout, connect=10.0)
     )
-    fast_non_thinking = disable_thinking and timeout >= 5.0
+    prompt_chars = len(system) + sum(len(str(item.get("content") or "")) for item in messages)
+    fast_non_thinking = (
+        interactive
+        and disable_thinking
+        and timeout >= 5.0
+        and max_tokens < 1024
+        and prompt_chars < 12000
+    )
     read_schedule = (2.0, 3.0, 5.0, 8.0) if fast_non_thinking else (timeout, timeout)
     max_attempts = len(read_schedule)
     try:

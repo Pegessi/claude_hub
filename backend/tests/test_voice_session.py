@@ -535,3 +535,227 @@ async def test_catchup_does_not_wait_for_compaction_and_runner_joins_it():
     finally:
         await _stop(session, runner)
     assert ended.is_set()
+
+
+async def test_long_tab_cold_start_and_large_gap_catchup_fast_forwards_under_100ms(
+    tmp_path, monkeypatch
+):
+    import time
+
+    from claude_hub.api import voice as voice_api
+    from claude_hub.models import AgentStreamEventType, User
+    from claude_hub.services.agent_stream import store as store_module
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.voice.activity import event_anchor
+    from claude_hub.services.voice.companion import VoiceCompanion
+
+    monkeypatch.setattr(store_module, "_state_root", lambda: tmp_path / "streams")
+    stream_store = AgentStreamStore("ws-long", "sess-long")
+    total_events = 10_500
+    events = []
+    for i in range(total_events):
+        turn = f"t-{i // 50}"
+        if i == 0:
+            ev = _event(
+                i,
+                AgentStreamEventType.TURN_STARTED,
+                turn,
+                summary="Early decision codename Aurora",
+            )
+        elif i == 1:
+            ev = _event(
+                i,
+                AgentStreamEventType.TURN_COMPLETED,
+                turn,
+                status="completed",
+                final_text="Confirmed codename Aurora for phase one.",
+            )
+        elif i == total_events - 2:
+            ev = _event(
+                i,
+                AgentStreamEventType.TURN_STARTED,
+                turn,
+                summary="Check final deployment status",
+            )
+        elif i == total_events - 1:
+            ev = _event(
+                i,
+                AgentStreamEventType.TURN_COMPLETED,
+                turn,
+                status="completed",
+                final_text="Latest worker status: all checks green.",
+            )
+        elif i % 50 == 0:
+            ev = _event(
+                i,
+                AgentStreamEventType.TURN_STARTED,
+                turn,
+                summary=f"Routine step {i // 50}",
+            )
+        elif i % 50 == 49:
+            ev = _event(
+                i,
+                AgentStreamEventType.TURN_COMPLETED,
+                turn,
+                status="completed",
+                final_text=f"Completed step {i // 50}",
+            )
+        else:
+            ev = _event(i, AgentStreamEventType.TEXT_DELTA, turn, text=f"delta {i} ")
+        events.append(ev)
+
+    await stream_store.replace_all(events)
+    monkeypatch.setattr(voice_api, "_stream_store", lambda tab_id: stream_store)
+    bridge = voice_api.HubChatBridge(User(open_id="local", name="Local", email="local@example.com"))
+    await bridge.snapshot("dot")
+
+    history_store = VoiceHistoryStore(tmp_path / "voice")
+    catchup_finished_at = 0.0
+    compact_calls = 0
+
+    async def fail_if_compacted(system, messages):
+        nonlocal compact_calls
+        compact_calls += 1
+        yield "unexpected summary"
+
+    async def fast_reply(system, messages):
+        nonlocal catchup_finished_at
+        catchup_finished_at = time.perf_counter()
+        yield "晚上好，所有检查都已通过。"
+
+    companion = VoiceCompanion(
+        fast_reply,
+        history=history_store.load("dot"),
+        summarize_stream=fail_if_compacted,
+    )
+    sent = []
+
+    async def send_json(payload):
+        sent.append(payload)
+
+    async def send_bytes(data):
+        sent.append(data)
+
+    from claude_hub.services.voice.session import VoiceSession
+
+    session = VoiceSession(
+        "dot",
+        FakeEngine(),
+        companion,
+        bridge,
+        send_json,
+        send_bytes,
+        poll_seconds=60,
+        audio_output=False,
+    )
+    assert companion.worker_cursor == -1
+    session.companion.history.append("user", "晚上好")
+    t0 = time.perf_counter()
+    await session._respond("晚上好", None)
+    catchup_ms = (catchup_finished_at - t0) * 1000.0
+    assert catchup_ms < 100.0, f"Cold-start catch-up took {catchup_ms:.1f}ms (>= 100ms)"
+    assert _has(sent, "reply", text="晚上好，所有检查都已通过。")
+    assert companion.worker_cursor == total_events - 1
+    assert companion.worker_anchor == event_anchor(events[-1])
+    assert await bridge.matches("dot", companion.worker_cursor, companion.worker_anchor)
+
+    worker_updates = [e for e in companion.history.entries if e.kind == "worker update"]
+    assert len(worker_updates) <= 2
+    assert "[Earlier worker events through #" in worker_updates[0].text
+    assert "Latest worker status: all checks green." in "\n".join(e.text for e in worker_updates)
+    assert compact_calls == 0
+
+    # Older stream events skipped by fast-forward remain accessible via bridge.recall().
+    recalled_by_word = await bridge.recall("dot", "Aurora")
+    assert "Aurora" in recalled_by_word and "seq:0" in recalled_by_word
+    recalled_by_seq = await bridge.recall("dot", "seq:1")
+    assert "[Chat source seq:1]" in recalled_by_seq and "Aurora" in recalled_by_seq
+
+    # Large catch-up gap from an older valid cursor also fast-forwards in 1 page.
+    early_cursor = 1
+    early_anchor = event_anchor(events[1])
+    gap_pages = [snap async for snap in bridge.updates("dot", early_cursor, early_anchor)]
+    assert len(gap_pages) == 1
+    assert gap_pages[0].last_sequence == total_events - 1
+    assert gap_pages[0].cursor_anchor == event_anchor(events[-1])
+
+    # Stale anchor on a 10,000+ event branch emits history_reset first, then fast-forwards.
+    reset_pages = [snap async for snap in bridge.updates("dot", 500, "stale-anchor")]
+    assert len(reset_pages) == 2
+    assert reset_pages[0].history_reset is True
+    assert reset_pages[1].last_sequence == total_events - 1
+    assert reset_pages[1].cursor_anchor == event_anchor(events[-1])
+
+
+async def test_catchup_loop_defers_compaction_and_compaction_failure_backs_off(tmp_path):
+    import time
+
+    from claude_hub.services.voice.llm import VoiceLLMError
+
+    companion_ref = []
+    in_loop_tasks = []
+
+    class MultiPageBridge(FakeBridge):
+        async def updates(self, tab_id, since, anchor=""):
+            for seq in (1, 2, 3):
+                yield ActivitySnapshot(f"page {seq}: " + ("w" * 300), False, last_sequence=seq)
+                in_loop_tasks.append(companion_ref[0]._compact_task)
+
+        async def snapshot(self, tab_id):
+            return ActivitySnapshot("final tail", False, last_sequence=3)
+
+    summarize_attempts = 0
+
+    async def failing_summarize(system, messages):
+        nonlocal summarize_attempts
+        summarize_attempts += 1
+        raise VoiceLLMError("Voice LLM request failed: ReadTimeout")
+        if False:
+            yield ""
+
+    async def answer(system, messages):
+        yield "Reply ok."
+
+    session, sent = _session(answer, MultiPageBridge(), poll_seconds=60, audio_output=False)
+    companion = session.companion
+    companion_ref.append(companion)
+    companion.history = VoiceHistoryStore(tmp_path).load("tab")
+    companion._compact_after_chars = 600
+    companion._compact_backoff_seconds = 30.0
+    companion._summarize_stream = failing_summarize
+    for idx in range(8):
+        companion.history.append("user", f"prior turn {idx}: " + ("x" * 100))
+
+    runner = asyncio.create_task(session.run())
+    try:
+        await session.accept_text("First question", "q-1")
+        await _until(lambda: _has(sent, "reply", text="Reply ok."))
+        # Compaction was never triggered mid-catchup before bridge.updates() finished.
+        assert in_loop_tasks == [None, None, None]
+        await _until(lambda: companion._compact_task is not None and companion._compact_task.done())
+        assert summarize_attempts == 1
+        assert companion._compact_failures == 1
+        assert companion._compact_backoff_until > time.monotonic()
+
+        # Subsequent schedule_compact() calls and turns within the backoff window do not retry.
+        companion.schedule_compact()
+        await session.accept_text("Second question", "q-2")
+        await _until(
+            lambda: len([m for m in sent if isinstance(m, dict) and m.get("type") == "reply"]) >= 2
+        )
+        assert summarize_attempts == 1
+
+        # Once backoff expires and summarize succeeds, failure state resets cleanly.
+        async def succeeding_summarize(system, messages):
+            nonlocal summarize_attempts
+            summarize_attempts += 1
+            yield "Compacted durable summary."
+
+        companion._summarize_stream = succeeding_summarize
+        companion._compact_backoff_until = 0.0
+        companion.schedule_compact()
+        await _until(lambda: companion.history.through_id > 0)
+        assert companion._compact_failures == 0
+        assert companion._compact_backoff_until == 0.0
+    finally:
+        await _stop(session, runner)

@@ -64,6 +64,8 @@ RELAY_PREFIX = "[Relayed from the user's voice conversation in companion mode]\n
 TICKET_TTL_SECONDS = 60.0
 MAX_TICKETS = 256
 MAX_AUDIO_FRAME_BYTES = 64 * 1024
+CATCHUP_TAIL_EVENTS = 64
+CATCHUP_PAGE_LIMIT = 64
 VoiceMode = Literal["direct", "companion"]
 
 
@@ -239,11 +241,43 @@ class HubChatBridge:
             and event_anchor(page.events[0]) == anchor
         )
 
+    async def _fast_forward(
+        self, tab_id: str, since: int, anchor: str
+    ) -> tuple[int, str, bool, bool]:
+        store = self.store(tab_id)
+        if since >= 0 and not await self.matches(tab_id, since, anchor):
+            self._stores[tab_id] = _stream_store(tab_id)
+            return -1, "", False, True
+        tail_pivot = getattr(store, "tail_pivot", None)
+        if callable(tail_pivot):
+            pivot = await tail_pivot(since, CATCHUP_TAIL_EVENTS)
+            if pivot is not None and pivot.stream_sequence > since:
+                return pivot.stream_sequence, event_anchor(pivot), True, False
+        return since, anchor, False, False
+
     async def updates(
         self, tab_id: str, since: int, anchor: str = ""
     ) -> AsyncIterator[ActivitySnapshot]:
+        check_gap = True
+        fast_forwarded = False
         while True:
-            events, cursor, next_anchor, reset = await self.events(tab_id, since, anchor, limit=8)
+            if check_gap:
+                since, anchor, skipped, reset = await self._fast_forward(tab_id, since, anchor)
+                if reset:
+                    yield ActivitySnapshot(
+                        "The Chat history was edited. Rebuild worker context from the current branch.",
+                        False,
+                        history_reset=True,
+                    )
+                    since, anchor = -1, ""
+                    check_gap = True
+                    fast_forwarded = False
+                    continue
+                fast_forwarded = fast_forwarded or skipped
+                check_gap = False
+            events, cursor, next_anchor, reset = await self.events(
+                tab_id, since, anchor, limit=CATCHUP_PAGE_LIMIT
+            )
             if reset:
                 yield ActivitySnapshot(
                     "The Chat history was edited. Rebuild worker context from the current branch.",
@@ -251,14 +285,24 @@ class HubChatBridge:
                     history_reset=True,
                 )
                 since, anchor = -1, ""
+                check_gap = True
+                fast_forwarded = False
                 continue
             if cursor <= since:
                 return
             snapshot = summarize_event_batch(events)
+            if fast_forwarded:
+                snapshot.digest = (
+                    f"[Earlier worker events through #{since} omitted; "
+                    f"use [[RECALL]] for older Chat history.]\n{snapshot.digest}"
+                )
+                fast_forwarded = False
             snapshot.last_sequence = cursor
             snapshot.cursor_anchor = next_anchor
             yield snapshot
             since, anchor = cursor, next_anchor
+            if len(events) >= CATCHUP_PAGE_LIMIT:
+                check_gap = True
 
     async def events(
         self, tab_id: str, since: int, anchor: str = "", *, limit: int = 500
@@ -627,9 +671,10 @@ async def voice_websocket(
                         system,
                         messages,
                         max_tokens=max(2048, settings.llm_max_tokens),
-                        timeout=settings.llm_timeout_seconds,
+                        timeout=max(30.0, settings.llm_timeout_seconds),
                         client=client_for(current_endpoint),
                         prompt_cache=settings.llm_prompt_cache,
+                        interactive=False,
                     )
 
                 tab = ttyd_manager.get_tab(tab_id)

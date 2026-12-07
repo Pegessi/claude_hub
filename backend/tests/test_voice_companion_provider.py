@@ -751,6 +751,112 @@ async def test_stream_reply_fast_retries_pre_token_read_timeout_on_fresh_connect
     assert calls[1].get("connection") == "close"
 
 
+async def test_compaction_stream_reply_uses_non_aggressive_read_timeout_without_retry_storm(
+    companion_provider_app, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.services.voice.companion import COMPACTION_PROMPT
+
+    read_timeouts: list[float] = []
+    attempts = 0
+
+    def slow_prefill_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        read_timeouts.append(float(request.extensions["timeout"]["read"]))
+        body = json.loads(request.content)
+        assert body["thinking"] == {"type": "disabled"}
+        return httpx.Response(200, text=_anthropic_ok_sse("Compacted summary."))
+
+    ep = LLMEndpoint(
+        "anthropic",
+        "https://relay.example.invalid",
+        "secret",
+        SUPER_RELAY_FAST_MODEL,
+        "preset:day1",
+        bearer=True,
+    )
+    large_payload = [{"role": "user", "content": "journal entry " * 2000}]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(slow_prefill_handler)) as http:
+        chunks = [
+            c
+            async for c in stream_reply(
+                ep,
+                COMPACTION_PROMPT,
+                large_payload,
+                max_tokens=2048,
+                timeout=30.0,
+                client=http,
+                interactive=False,
+            )
+        ]
+    assert "".join(chunks) == "Compacted summary."
+    assert attempts == 1
+    assert read_timeouts == [30.0]
+
+    # When a non-interactive compaction call times out, it fails once instead of 4x retry storm.
+    timeout_attempts = 0
+
+    def timeout_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal timeout_attempts
+        timeout_attempts += 1
+        raise httpx.ReadTimeout("24KB prefill timed out")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as http:
+        with pytest.raises(VoiceLLMError, match="ReadTimeout"):
+            _ = [
+                c
+                async for c in stream_reply(
+                    ep,
+                    COMPACTION_PROMPT,
+                    large_payload,
+                    max_tokens=2048,
+                    timeout=30.0,
+                    client=http,
+                    interactive=False,
+                )
+            ]
+    assert timeout_attempts == 1
+
+    # Verify voice_websocket passes interactive=False and >=30s timeout to summarize.
+    client, _ = companion_provider_app
+    seen_summarize_kwargs: list[dict] = []
+    original_companion = voice_api.VoiceCompanion
+
+    def seeded_companion(*args, **kwargs):
+        comp = original_companion(*args, **kwargs, compact_after_chars=600)
+        for index in range(10):
+            comp.history.append("user", f"history {index}: " + ("x" * 80))
+        return comp
+
+    async def spy_stream_reply(endpoint: LLMEndpoint, system: str, messages: list[dict], **kwargs):
+        if system == COMPACTION_PROMPT:
+            seen_summarize_kwargs.append(kwargs)
+            yield "Compacted memory."
+        else:
+            yield "Live reply."
+
+    monkeypatch.setattr(voice_api, "VoiceCompanion", seeded_companion)
+    monkeypatch.setattr(voice_api, "stream_reply", spy_stream_reply)
+
+    with client.websocket_connect(
+        f"/api/voice/tabs/tab/ws?ticket={_ticket(client, mode='companion')}"
+    ) as ws:
+        ws.receive_json()
+        ws.receive_json()
+        ws.send_json({"type": "text", "text": "晚上好", "call_id": "comp-check"})
+        _receive_until(ws, lambda item: isinstance(item, dict) and item.get("type") == "reply")
+        _receive_until(
+            ws,
+            lambda item: isinstance(item, dict)
+            and item.get("type") == "state"
+            and item.get("state") == "listening",
+        )
+    assert len(seen_summarize_kwargs) >= 1
+    assert all(kw.get("interactive") is False for kw in seen_summarize_kwargs)
+    assert all(kw.get("timeout", 0) >= 30.0 for kw in seen_summarize_kwargs)
+    assert all(kw.get("max_tokens", 0) >= 2048 for kw in seen_summarize_kwargs)
+
+
 IPV6_NO_PROXY = "localhost,127.0.0.1,::1,fe80::/10,fd00::/8"
 TEST_PROXY_URL = "http://127.0.0.1:9"
 

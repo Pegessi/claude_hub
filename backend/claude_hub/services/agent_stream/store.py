@@ -904,6 +904,23 @@ class AgentStreamStore:
     ) -> List[AgentStreamEvent]:
         return list(self.iter_events(since, limit, turn_id, through, kind))
 
+    def _read_tail_pivot(self, since_sequence: int, tail_events: int) -> Optional[AgentStreamEvent]:
+        with self._read_database() as (db, name):
+            row = db.execute(
+                "SELECT body FROM stream_events WHERE name=? AND sequence>? "
+                "ORDER BY sequence DESC LIMIT 1 OFFSET ?",
+                (name, since_sequence, max(1, tail_events)),
+            ).fetchone()
+            if row is None:
+                return None
+            return AgentStreamEvent.model_validate(unpack(row[0], self._dictionary))
+
+    async def tail_pivot(
+        self, since_sequence: int = -1, tail_events: int = 64
+    ) -> Optional[AgentStreamEvent]:
+        """Return the event immediately preceding the trailing tail_events window."""
+        return await _complete_io(self._read_tail_pivot, since_sequence, tail_events)
+
     async def append(self, event: AgentStreamEvent) -> AgentStreamEvent:
         def write() -> AgentStreamEvent:
             with self._database() as db, db:
