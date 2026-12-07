@@ -30,7 +30,7 @@ _NATIVE_GOAL_STATUSES = frozenset(
 _DISCOVERED_CATALOG_TTL_S = 1800.0
 _FOREGROUND_MODEL_DISCOVERY_BUDGET_S = 0.25
 _DISCOVERED_CATALOG_CACHE: Dict[
-    Tuple[str, str, str], Tuple[float, List[StreamModelOption], set[str]]
+    Tuple[str, str, str, Tuple[str, ...]], Tuple[float, List[StreamModelOption], set[str]]
 ] = {}
 
 
@@ -148,6 +148,7 @@ class CodexConfiguredSession(ProcessSession):
         self._foreground_discovery_waited = False
         self._provider_model_options: Optional[List[StreamModelOption]] = None
         self._provider_hidden_model_ids: set[str] = set()
+        self._discovered_disk_model_ids: Optional[Tuple[str, ...]] = None
         self._network_config_fingerprint: Optional[str] = None
         self._defer_initial_thread_adoption = False
         self._pending_rotation: Optional[Tuple[str, Dict[str, Any]]] = None
@@ -160,12 +161,25 @@ class CodexConfiguredSession(ProcessSession):
             return
         if not self._started or self._process is None:
             return
+        selected_model = (
+            self._selected_model_override() if self.session.agent_type == AgentType.CODEX else None
+        )
+        stale_catalog_for_selected_model = bool(
+            selected_model
+            and self._uses_live_catalog_cache()
+            and self._provider_model_options is not None
+            and selected_model not in self._known_provider_model_ids()
+            and selected_model in set(self._disk_catalog_model_ids())
+        )
         current = self._provider_network_fingerprint()
-        if self._network_config_fingerprint is None:
-            self._network_config_fingerprint = current
-            return
-        if current == self._network_config_fingerprint:
-            return
+        if not stale_catalog_for_selected_model:
+            if self._network_config_fingerprint is None:
+                self._network_config_fingerprint = current
+                return
+            if current == self._network_config_fingerprint:
+                return
+        else:
+            self._reset_discovered_catalog_state()
         # Validate the replacement route before stopping a healthy app-server.
         # This runs before _begin_turn, so no prompt has been accepted and no
         # retry or duplicate submission is possible.
@@ -224,6 +238,8 @@ class CodexConfiguredSession(ProcessSession):
             # pipe instead of getting one clean retry.
             if self._process is not None or self._reader_task is not None:
                 await self._terminate_process()
+                self._reset_discovered_catalog_state()
+                self._mode_discovery_attempted = False
             self._started = False
 
             cmd = self._build_command()
@@ -566,20 +582,74 @@ class CodexConfiguredSession(ProcessSession):
             and "_send_request" not in self.__dict__
         )
 
-    def _discovered_catalog_cache_key(self) -> Tuple[str, str, str]:
+    def _disk_catalog_model_ids(
+        self, options: Optional[List[StreamModelOption]] = None
+    ) -> Tuple[str, ...]:
+        if self.session.agent_type != AgentType.CODEX:
+            return ()
+        source = (
+            options if options is not None else self._runtime.codex_model_options(self.session.env)
+        )
+        return tuple(item.id for item in source if item.provider_model_id is not None)
+
+    def _known_provider_model_ids(self) -> set[str]:
+        return {
+            item.id for item in (self._provider_model_options or [])
+        } | self._provider_hidden_model_ids
+
+    def _reset_discovered_catalog_state(self) -> None:
+        self._model_discovery_attempted = False
+        self._foreground_discovery_waited = False
+        self._provider_model_options = None
+        self._provider_hidden_model_ids.clear()
+        self._discovered_disk_model_ids = None
+
+    def _discovered_catalog_cache_key(
+        self, disk_model_ids: Optional[Tuple[str, ...]] = None
+    ) -> Tuple[str, str, str, Tuple[str, ...]]:
         effective = {**os.environ, **self.session.env}
         home = Path(effective.get("HOME") or "~").expanduser()
         codex_home = str(Path(effective.get("CODEX_HOME") or home / ".codex").expanduser())
+        resolved_disk_ids = (
+            disk_model_ids
+            if disk_model_ids is not None
+            else (
+                self._discovered_disk_model_ids
+                if self._discovered_disk_model_ids is not None
+                else self._disk_catalog_model_ids(self._available_models or None)
+            )
+        )
         return (
             self.session.agent_type.value,
             codex_home,
             self._provider_network_fingerprint(),
+            resolved_disk_ids,
         )
 
     async def prepare_capabilities(self) -> None:
         # Capture the on-disk catalog before startup can refresh the CLI cache.
+        disk_ids: Tuple[str, ...] = ()
         if self.session.agent_type == AgentType.CODEX:
             self._available_models = self._runtime.codex_model_options(self.session.env)
+            disk_ids = self._disk_catalog_model_ids(self._available_models)
+            if (
+                self._provider_model_options is not None
+                and self._uses_live_catalog_cache()
+                and self._discovered_disk_model_ids is not None
+                and (
+                    set(disk_ids)
+                    - set(self._discovered_disk_model_ids)
+                    - self._known_provider_model_ids()
+                )
+            ):
+                self._reset_discovered_catalog_state()
+                if (
+                    self._started
+                    and self._process is not None
+                    and not self._turn_in_flight
+                    and "start" not in self.__dict__
+                ):
+                    await self.restart_for_recovery()
         else:
             await super().prepare_capabilities()
         await self.start()
@@ -588,14 +658,16 @@ class CodexConfiguredSession(ProcessSession):
         if self._provider_model_options is not None:
             self._merge_provider_models()
         elif self._uses_live_catalog_cache():
-            cache_key = self._discovered_catalog_cache_key()
+            cache_key = self._discovered_catalog_cache_key(disk_ids)
             cached = _DISCOVERED_CATALOG_CACHE.get(cache_key)
             if cached is not None and cached[0] > time.monotonic():
                 self._model_discovery_attempted = True
                 self._provider_model_options = list(cached[1])
                 self._provider_hidden_model_ids = set(cached[2])
+                self._discovered_disk_model_ids = disk_ids
                 self._merge_provider_models()
             elif self.session.agent_type == AgentType.CODEX and self._available_models:
+                self._discovered_disk_model_ids = disk_ids
                 task = self._model_discovery_task
                 if task is None or task.done():
                     task = asyncio.create_task(self._discover_models())
@@ -616,8 +688,10 @@ class CodexConfiguredSession(ProcessSession):
                     except Exception:
                         pass
             else:
+                self._discovered_disk_model_ids = disk_ids
                 await self._discover_models()
         else:
+            self._discovered_disk_model_ids = disk_ids
             await self._discover_models()
         # Keep rereading the file on explicit/polling capability requests even
         # when this persistent app-server still advertises an older subset.
