@@ -228,6 +228,59 @@ async def test_goal_runtime_callbacks_use_direct_chat_transport(monkeypatch, tmp
 
 
 @pytest.mark.asyncio
+async def test_cancel_goal_turn_for_steer_skips_pre_cancel_when_active_steering_supported(
+    monkeypatch, tmp_path
+) -> None:
+    cancelled: list[object] = []
+    session = SimpleNamespace(id="terminal-tab-tab-1")
+    transport = SimpleNamespace(
+        turn_in_flight=True,
+        supports_active_steering=True,
+        steer_active_turn=lambda text, images: _return_true(),
+        _delivery_uncertain=False,
+        _needs_abort=False,
+        _pending_confirmations={},
+        _has_active_subagents=lambda: True,
+    )
+    tailer = SimpleNamespace(
+        _active_turn_id="step-1",
+        _active_turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
+        native_transport=transport,
+    )
+    manager = SimpleNamespace(
+        get_tailer=lambda sid: tailer if sid == session.id else None,
+        active_turn_id=lambda sess: asyncio.sleep(0, result=tailer._active_turn_id),
+        turn_in_flight=lambda sess: _return_true(),
+        cancel_turn=lambda value, expected_turn_id=None: _record_cancel(
+            cancelled, (value, expected_turn_id)
+        ),
+    )
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda tab_id: session)
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    controller = GoalRunController(GoalRunStore(tmp_path / "goals.json"))
+    goal = controller.create(
+        "tab-1", GoalRunCreate(objective="Finish it", client_request_id="create-1")
+    )
+    goal.pending_step_id = "step-1"
+    goal.current_turn_id = "step-1"
+
+    # Steer handoff keeps the active turn in flight for _dispatch_goal_turn(delivery="steer").
+    await goal_api._cancel_goal_turn(goal, for_steer=True)
+    assert cancelled == []
+
+    # Explicit pause/clear (for_steer=False) still cancels the turn.
+    await goal_api._cancel_goal_turn(goal, for_steer=False)
+    assert cancelled == [(session, "step-1")]
+
+    # Root-only blocking confirmation without active subagents falls back to pre-cancel.
+    cancelled.clear()
+    transport._pending_confirmations = {"call-root": "main"}
+    transport._has_active_subagents = lambda: False
+    await goal_api._cancel_goal_turn(goal, for_steer=True)
+    assert cancelled == [(session, "step-1")]
+
+
+@pytest.mark.asyncio
 async def test_unknown_goal_turn_identity_never_cancels_an_unrelated_turn(monkeypatch, tmp_path):
     calls = []
     session = SimpleNamespace(id="terminal-tab-tab-1")

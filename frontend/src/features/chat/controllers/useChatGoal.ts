@@ -225,7 +225,7 @@ export function useChatGoal(deps: Dependencies) {
         const previousLength = previous.length <= latest.length ? previous.length : 0
         let completed = null as (typeof latest)[number] | null
         for (let index = latest.length - 1; index >= previousLength; index -= 1) {
-          if (latest[index].type === 'turn_completed') {
+          if (latest[index].type === 'turn_completed' && latest[index].payload?.steered !== true) {
             completed = latest[index]
             break
           }

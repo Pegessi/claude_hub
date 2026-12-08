@@ -115,12 +115,14 @@ async def _notify_goal_turn_completed(event: AgentStreamEvent) -> None:
         await messages.observe_completion(event)
     except Exception:
         logger.exception("Chat inbox completion persistence failed")
-    if not direct:
-        await workspace_manager.on_scheduled_chat_turn_completed(
-            event.tab_id, event.turn_id, str(event.payload.get("status") or "failed")
-        )
-        return
     payload = event.payload
+    steered = payload.get("steered") is True
+    if not direct:
+        if not steered:
+            await workspace_manager.on_scheduled_chat_turn_completed(
+                event.tab_id, event.turn_id, str(payload.get("status") or "failed")
+            )
+        return
     try:
         await get_goal_manager().on_turn_completed(
             event.tab_id,
@@ -135,15 +137,17 @@ async def _notify_goal_turn_completed(event: AgentStreamEvent) -> None:
             payload.get("usage") if isinstance(payload.get("usage"), dict) else None,
             retryable=payload.get("retryable") is True,
             delivery_uncertain=payload.get("delivery_uncertain") is True,
+            steered=steered,
         )
     finally:
         # Goal and scheduled Chat turns share the transcript observer, but one
         # lifecycle must never prevent the other from releasing its queue.
-        await workspace_manager.on_scheduled_chat_turn_completed(
-            event.tab_id,
-            event.turn_id,
-            str(payload.get("status") or "failed"),
-        )
+        if not steered:
+            await workspace_manager.on_scheduled_chat_turn_completed(
+                event.tab_id,
+                event.turn_id,
+                str(payload.get("status") or "failed"),
+            )
 
 
 # Terminal-created AI tabs do not have an Agent Workspace record, but their

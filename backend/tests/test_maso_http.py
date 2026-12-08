@@ -3825,3 +3825,328 @@ async def test_question_answers_observe_and_orphan_stop_across_steered_maso_turn
         assert orphan_q.state == "resolved"
     finally:
         await cold_tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_active_strict_goal_steer_preserves_three_running_maso_subagents_when_main_running_and_idle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Verify that steering an Active/Strict Hub-managed Goal on MASO HTTP never calls
+    cancel_turn / abort / exit when 3 native subagents are running, both while the root
+    agent is actively running and while the root agent is IDLE waiting for subagent
+    SendMessage reports.
+    """
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream as stream_api
+    from claude_hub.api import goal_runs as goal_api
+    from claude_hub.models import GoalDispatchState, GoalRunCreate, GoalRunStatus
+    from claude_hub.services.goal_run import (
+        GoalRunController,
+        GoalRunStore,
+        StrictReviewOutcome,
+    )
+
+    server = MasoServer()
+    record = session(id="terminal-tab-goal-steer-tab", tab_id="goal-steer-tab")
+    provider = transport(server, record)
+    review_calls: list[tuple[str, int]] = []
+
+    async def fake_reviewer(goal, assistant_text: str, round_number: int) -> StrictReviewOutcome:
+        review_calls.append((assistant_text, round_number))
+        return StrictReviewOutcome(
+            verdict="PASS",
+            summary="All three subagent deliverables verified.",
+            findings=[],
+            reviewer_provider="codex",
+            reviewer_model="gpt-5",
+            reviewer_subagent_id="reviewer-1",
+        )
+
+    goal_controller = GoalRunController(
+        GoalRunStore(tmp_path / "goal_runs.json"),
+        dispatch=goal_api._dispatch_goal_turn,
+        cancel=goal_api._cancel_goal_turn,
+        strict_reviewer=fake_reviewer,
+    )
+    monkeypatch.setattr(goal_api, "get_goal_manager", lambda: goal_controller)
+    monkeypatch.setattr("claude_hub.services.goal_run.get_goal_manager", lambda: goal_controller)
+
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+        post_persist_observers=[stream_api._notify_goal_turn_completed],
+    )
+
+    class _TabManager:
+        def get_tailer(self, sid: str):
+            return tailer if sid == record.id else None
+
+        async def active_turn_id(self, sess):
+            if sess.id != record.id or not provider.turn_in_flight:
+                return None
+            return tailer._active_turn_id
+
+        async def turn_in_flight(self, sess) -> bool:
+            return sess.id == record.id and bool(
+                provider.turn_in_flight or getattr(tailer, "_steer_in_progress", False)
+            )
+
+        async def send_message(self, sess, text, images, client_turn_id, **kwargs):
+            await tailer.send_message(text, images, client_turn_id, **kwargs)
+
+        async def cancel_turn(self, sess, expected_turn_id=None) -> bool:
+            return await tailer.cancel_turn(expected_turn_id)
+
+        async def answer_pending_question(self, *args, **kwargs) -> bool:
+            return False
+
+        async def accepts_question_followup(self, *args, **kwargs) -> bool:
+            return False
+
+        async def resolve_answered_questions(self, *args, **kwargs) -> None:
+            return None
+
+    tab_manager = _TabManager()
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: tab_manager)
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda tab_id: record)
+    monkeypatch.setattr(
+        goal_api.ttyd_manager,
+        "get_tab",
+        lambda tab_id: SimpleNamespace(
+            id=tab_id,
+            session_kind=SessionKind.CHAT,
+            workspace_role=None,
+            archived=False,
+        ),
+    )
+
+    queue = await tailer.subscribe()
+    try:
+        goal = await goal_controller.create_and_start(
+            "goal-steer-tab",
+            GoalRunCreate(
+                objective="Coordinate 3 benchmark subagent teams and synthesize charts.",
+                client_request_id="create-strict-goal",
+                strict_review=True,
+            ),
+        )
+        initial_turn_id = goal.current_turn_id
+        assert initial_turn_id is not None
+        assert goal.status == GoalRunStatus.ACTIVE
+        assert goal.dispatch_state == GoalDispatchState.DISPATCHED
+
+        stream = server.streams[-1]
+        subagent_ids = [
+            "bench_alpha_team-1001",
+            "bench_beta_team-2002",
+            "bench_gamma_team-3003",
+        ]
+        for sub_id in subagent_ids:
+            stream.emit("agent_start", {"agent_id": sub_id})
+            stream.emit("turn_start", {"agent_id": sub_id, "turn": 0})
+            stream.emit(
+                "llm_token",
+                {
+                    "agent_id": sub_id,
+                    "content": f"{sub_id} step 1",
+                    "content_offset": 0,
+                },
+            )
+
+        while not set(subagent_ids).issubset(tailer._active_subagent_threads):
+            await asyncio.wait_for(queue.get(), 2)
+
+        # Window A: Root agent is still actively running ("main" in provider._active_agents)
+        # while all 3 subagents are running. User triggers Goal Steer.
+        assert "main" in provider._active_agents
+        await stream_api._dispatch_tab_stream_input(
+            "goal-steer-tab",
+            stream_api.AgentStreamSendRequest(
+                text="Prioritize latency breakdown while teams run",
+                client_turn_id="goal-steer-running",
+                delivery="steer",
+            ),
+            turn_metadata={"origin": "web"},
+        )
+
+        # Must NOT have sent /control (abort) or /exit to MASO.
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert len(server.streams) == 1
+        assert set(subagent_ids).issubset(provider._active_agents)
+        assert set(subagent_ids).issubset(tailer._active_subagent_threads)
+
+        goal_after_steer_1 = goal_controller.get(goal.id)
+        assert goal_after_steer_1.status == GoalRunStatus.ACTIVE
+        assert goal_after_steer_1.current_turn_id == "goal-steer-running"
+        assert goal_after_steer_1.dispatch_state == GoalDispatchState.DISPATCHED
+
+        # Root finishes its immediate response and enters IDLE waiting for the 3 subagents'
+        # SendMessage reports (_tree_end is set, _watch_settlement polls /status).
+        stream.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "call-main-1",
+                "model": "seed",
+                "content": "Dispatched all 3 teams and noted latency breakdown; waiting for reports.",
+                "usage": {"input_tokens": 100, "output_tokens": 25, "total_tokens": 125},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        saw_main_delta = False
+        while not saw_main_delta:
+            ev = await asyncio.wait_for(queue.get(), 2)
+            if (
+                ev.type == AgentStreamEventType.TEXT_DELTA
+                and not ev.payload.get("subagent_thread")
+                and "waiting for reports" in str(ev.payload.get("text", ""))
+            ):
+                saw_main_delta = True
+
+        assert "main" not in provider._active_agents
+        assert provider._tree_end is not None
+        assert provider.turn_in_flight is True
+        assert set(subagent_ids).issubset(provider._active_agents)
+
+        # Window B: Root agent is IDLE waiting on _watch_settlement while the 3 subagents
+        # continue running in the background. User triggers Goal Steer again.
+        await stream_api._dispatch_tab_stream_input(
+            "goal-steer-tab",
+            stream_api.AgentStreamSendRequest(
+                text="Has the beta team benchmark finished yet?",
+                client_turn_id="goal-steer-idle-waiting",
+                delivery="steer",
+            ),
+            turn_metadata={"origin": "web"},
+        )
+
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert len(server.streams) == 1
+        assert set(subagent_ids).issubset(provider._active_agents)
+        assert set(subagent_ids).issubset(tailer._active_subagent_threads)
+
+        goal_after_steer_2 = goal_controller.get(goal.id)
+        assert goal_after_steer_2.status == GoalRunStatus.ACTIVE
+        assert goal_after_steer_2.current_turn_id == "goal-steer-idle-waiting"
+        assert goal_after_steer_2.dispatch_state == GoalDispatchState.DISPATCHED
+
+        # Root answers the second steer and returns to IDLE while the 3 subagents are still active.
+        stream.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "call-main-2",
+                "model": "seed",
+                "content": "Beta team is still running step 2; waiting for all 3 teams.",
+                "usage": {"input_tokens": 140, "output_tokens": 30, "total_tokens": 170},
+            },
+        )
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        await asyncio.sleep(0.6)
+        assert provider.turn_in_flight is True
+
+        # All 3 subagents continue streaming from their prior offsets and complete cleanly.
+        for idx, sub_id in enumerate(subagent_ids):
+            prefix = f"{sub_id} step 1"
+            stream.emit(
+                "llm_token",
+                {
+                    "agent_id": sub_id,
+                    "content": " and step 2 done",
+                    "content_offset": len(prefix),
+                },
+            )
+            stream.emit(
+                "post_llm_response",
+                {
+                    "agent_id": sub_id,
+                    "id": f"call-child-{idx}",
+                    "model": "seed",
+                    "content": f"{prefix} and step 2 done",
+                    "usage": {"input_tokens": 60, "output_tokens": 20, "total_tokens": 80},
+                },
+            )
+            stream.emit("agent_end", {"agent_id": sub_id, "stop_reason": "completed"})
+
+        # Root wakes on subagent SendMessage reports and emits the Goal completion envelope.
+        stream.emit("agent_start", {"agent_id": "main"})
+        stream.emit("turn_start", {"agent_id": "main", "turn": 3})
+        final_goal_reply = (
+            "All 3 benchmark teams completed and charts are verified.\n"
+            "<goal-checkpoint>\n"
+            '{"verified_progress":[{"item":"3 teams","evidence":"all completed"}],'
+            '"decisions":[],"remaining":[],"blocker":null,"next_step":null}\n'
+            "</goal-checkpoint>\n"
+            '<goal-status state="complete">All 3 teams completed</goal-status>'
+        )
+        stream.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "call-main-3",
+                "model": "seed",
+                "content": final_goal_reply,
+                "usage": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250},
+            },
+        )
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+
+        final_completed = None
+        while final_completed is None:
+            ev = await asyncio.wait_for(queue.get(), 3)
+            if (
+                ev.type == AgentStreamEventType.TURN_COMPLETED
+                and ev.turn_id == "goal-steer-idle-waiting"
+            ):
+                final_completed = ev
+
+        assert final_completed.payload.get("status") == "completed"
+        usage = final_completed.payload.get("usage")
+        assert isinstance(usage, dict)
+        # Main usage (125 + 170 + 250 = 545) and 3 children (3 * 80 = 240) preserved across both steers!
+        assert usage.get("total") == 125 + 170 + 250
+        assert usage["children"]["total"] == 240
+
+        # Wait briefly for the post-persist Goal observer and strict reviewer to finish.
+        for _ in range(40):
+            if goal_controller.get(goal.id).status == GoalRunStatus.COMPLETE:
+                break
+            await asyncio.sleep(0.05)
+
+        completed_goal = goal_controller.get(goal.id)
+        assert completed_goal.status == GoalRunStatus.COMPLETE
+        assert completed_goal.turns_completed == 1
+        assert completed_goal.completed_turn_ids == ["goal-steer-idle-waiting"]
+        assert len(review_calls) == 1
+
+        stored_events = list(tailer._store.iter_events())
+        superseded_1 = next(
+            ev
+            for ev in stored_events
+            if ev.type == AgentStreamEventType.TURN_COMPLETED and ev.turn_id == initial_turn_id
+        )
+        superseded_2 = next(
+            ev
+            for ev in stored_events
+            if ev.type == AgentStreamEventType.TURN_COMPLETED and ev.turn_id == "goal-steer-running"
+        )
+        assert superseded_1.payload.get("status") == "cancelled"
+        assert superseded_1.payload.get("steered") is True
+        assert superseded_2.payload.get("status") == "cancelled"
+        assert superseded_2.payload.get("steered") is True
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()

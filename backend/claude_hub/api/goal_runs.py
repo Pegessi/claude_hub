@@ -523,18 +523,27 @@ async def _dispatch_goal_turn(goal: GoalRun, prompt: str) -> str:
         visible_text = f"Address strict cross-review round {goal.strict_review_rounds} findings"
     else:
         visible_text = "Continue active Goal"
-    await _send_to_native(
-        session,
-        AgentStreamSendRequest(
-            text=prompt,
-            attachments=pending_goal_images(goal),
-            client_turn_id=turn_id,
-            delivery="steer" if steered else "normal",
-        ),
-        _get_tab_tailer_manager(),
-        visible_text=visible_text,
-        turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
-    )
+    manager = _get_tab_tailer_manager()
+    active_turn_fn = getattr(manager, "active_turn_id", None)
+    active_before = await active_turn_fn(session) if callable(active_turn_fn) else None
+    try:
+        await _send_to_native(
+            session,
+            AgentStreamSendRequest(
+                text=prompt,
+                attachments=pending_goal_images(goal),
+                client_turn_id=turn_id,
+                delivery="steer" if steered else "normal",
+            ),
+            manager,
+            visible_text=visible_text,
+            turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
+        )
+    except BaseException as exc:
+        active_after = await active_turn_fn(session) if callable(active_turn_fn) else None
+        if active_before and active_after == active_before and active_after != turn_id:
+            setattr(exc, "_preserved_goal_turn_id", active_after)
+        raise
     return turn_id
 
 
@@ -556,7 +565,57 @@ async def validate_goal_images(tab_id: str, images: list[ChatImageAttachment]) -
         raise HTTPException(status_code=400, detail="This Chat does not support image attachments")
 
 
-async def _cancel_goal_turn(goal: GoalRun) -> None:
+async def _can_steer_goal_turn_in_place(
+    manager: object,
+    session: object,
+    expected_turn_id: str,
+) -> bool:
+    """Return True when the active Goal turn can be steered in-place by ``_dispatch_goal_turn``."""
+    from ..services.agent_stream.interrupted_turn import is_background_turn_metadata
+
+    active_turn_fn = getattr(manager, "active_turn_id", None)
+    if callable(active_turn_fn):
+        active_id = await active_turn_fn(session)
+        if active_id != expected_turn_id:
+            return False
+    get_tailer = getattr(manager, "get_tailer", None)
+    session_id = getattr(session, "id", None)
+    tailer = (
+        get_tailer(session_id) if callable(get_tailer) and isinstance(session_id, str) else None
+    )
+    if tailer is None or getattr(tailer, "_active_turn_id", None) != expected_turn_id:
+        return False
+    if is_background_turn_metadata(
+        expected_turn_id, getattr(tailer, "_active_turn_metadata", None)
+    ):
+        return False
+    transport = getattr(tailer, "native_transport", None)
+    if transport is None or not getattr(transport, "turn_in_flight", False):
+        return False
+    if not (
+        bool(getattr(transport, "supports_active_steering", False))
+        and callable(getattr(transport, "steer_active_turn", None))
+    ):
+        return False
+    if getattr(transport, "_delivery_uncertain", False) or getattr(
+        transport, "_needs_abort", False
+    ):
+        return False
+    if getattr(transport, "_stream_failed_generation", None) == getattr(
+        transport, "_stdout_generation", object()
+    ):
+        return False
+    has_subagents = getattr(transport, "_has_active_subagents", None)
+    if (
+        getattr(transport, "_pending_confirmations", None)
+        and callable(has_subagents)
+        and not has_subagents()
+    ):
+        return False
+    return True
+
+
+async def _cancel_goal_turn(goal: GoalRun, *, for_steer: bool = False) -> None:
     """Cancel only the Goal's current direct Chat turn."""
     from .agent_stream import (
         _get_tab_tailer_manager,
@@ -569,6 +628,8 @@ async def _cancel_goal_turn(goal: GoalRun) -> None:
     if turn_id is None:
         if await manager.turn_in_flight(session):
             raise RuntimeError("Goal turn identity is unknown; stop the current Chat turn first")
+        return
+    if for_steer and await _can_steer_goal_turn_in_place(manager, session, turn_id):
         return
     cancelled = await manager.cancel_turn(session, expected_turn_id=turn_id)
     if not cancelled and await manager.turn_in_flight(session):

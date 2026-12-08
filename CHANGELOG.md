@@ -7,6 +7,23 @@
 
 ## Released
 
+### fix(goal-steer): preserve running MASO native subagents during active Goal steering
+
+- Skip pre-cancellation (`manager.cancel_turn()` -> `POST /api/sessions/{id}/control`
+  `{"action": "abort"}` + `POST /api/sessions/{id}/exit`) in `GoalRunController.steer()`
+  / `_cancel_goal_turn(..., for_steer=True)` when the active turn can be steered
+  in-place (`_can_steer_goal_turn_in_place`), so `_dispatch_goal_turn` hands the
+  steered turn directly to `SessionTailer.send_message(..., delivery="steer")`
+  (`MasoHttpSession._steer_text` with `send_timing="next_turn"`) both while the
+  root agent is running and while it is IDLE waiting on `_watch_settlement` for
+  native subagent `SendMessage` reports.
+- Ignore superseded in-place steered turn completion edges (`steered=True`) in
+  `_notify_goal_turn_completed`, `GoalRunController.on_turn_completed`,
+  `RetirementMixin._publish_turn_completion` (`consume_turn_usage`), and
+  frontend `useChatGoal.ts` / `chatGoalObservation.ts` so active and deferred
+  Goals stay active, parent + child token usage migrates across steered epochs,
+  and running subagents are not marked `Stopped` or `Sub-agent cancelled`.
+
 ### fix(token-usage): reconcile Hub and provider-native subagent token accounting
 
 - Flush in-flight main and child sub-thread usage onto `TURN_COMPLETED` events via
