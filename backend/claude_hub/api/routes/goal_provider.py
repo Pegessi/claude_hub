@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+
 from ...models import GoalRun
 from ...services.agent_stream.providers.contracts import ProviderGoal, ProviderGoalSnapshot
 from ...services.goal_run.images import pending_goal_images
@@ -79,19 +81,45 @@ async def resolve_goal_provider(tab_id: str) -> NativeGoalConnection | None:
         if transport.turn_in_flight:
             raise NativeGoalError("Provider Goal paused, but the running turn has not stopped")
 
-    async def send_input(goal: GoalRun, text: str, turn_id: str) -> None:
+    async def can_steer_in_place(expected_turn_id: str | None = None) -> bool:
+        require_thread()
+        probe = getattr(manager, "can_steer_active_turn_in_place", None)
+        if callable(probe):
+            return bool(probe(session, expected_turn_id))
+        transport_probe = getattr(transport, "can_steer_in_place", None)
+        if callable(transport_probe):
+            return bool(transport_probe())
+        return bool(
+            getattr(transport, "supports_active_steering", False)
+            and callable(getattr(transport, "steer_active_turn", None))
+            and transport.turn_in_flight
+        )
+
+    async def send_input(
+        goal: GoalRun,
+        text: str,
+        turn_id: str,
+        delivery: str = "normal",
+        before_steer_fallback: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         from ..agent_stream import AgentStreamSendRequest, _send_to_native
 
         require_thread()
+        send_kwargs: dict[str, object] = {
+            "turn_metadata": {"origin": "web", "goal_execution_owner": "provider_native"},
+        }
+        if before_steer_fallback is not None:
+            send_kwargs["before_steer_fallback"] = before_steer_fallback
         await _send_to_native(
             session,
             AgentStreamSendRequest(
                 text=text,
                 attachments=pending_goal_images(goal),
                 client_turn_id=turn_id,
+                delivery="steer" if delivery == "steer" else "normal",
             ),
             manager,
-            turn_metadata={"origin": "web", "goal_execution_owner": "provider_native"},
+            **send_kwargs,  # type: ignore[arg-type]
         )
         require_thread()
 
@@ -104,4 +132,5 @@ async def resolve_goal_provider(tab_id: str) -> NativeGoalConnection | None:
         active_turn_id=active_turn_id,
         send_input=send_input,
         turn_in_flight=lambda: transport.turn_in_flight,
+        can_steer_in_place=can_steer_in_place,
     )

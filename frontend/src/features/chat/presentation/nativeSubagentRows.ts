@@ -261,7 +261,8 @@ export function nativeSubagentRows(
           current.agentType !== 'Native sub-agent' ? current.agentType : candidate.agentType
         const nextName =
           current.agentType !== 'Native sub-agent' &&
-          !(current.name.startsWith('Thread ') && !candidate.name.startsWith('Thread '))
+          !(current.name.startsWith('Thread ') && !candidate.name.startsWith('Thread ')) &&
+          !(current.name === current.threadId && candidate.name !== candidate.threadId)
             ? current.name
             : candidate.name
         const currentHasReport = hasReportByThreadId.get(candidate.threadId) === true

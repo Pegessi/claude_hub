@@ -996,18 +996,22 @@ class MasoHttpSession(ProviderSession):
             agent_id != self._root_agent_id for agent_id in self._pending_confirmations.values()
         )
 
+    def can_steer_in_place(self) -> bool:
+        return bool(
+            self.supports_active_steering
+            and self.turn_in_flight
+            and self._conversation_id
+            and self._conversation_id_verified
+            and self._reader_task is not None
+            and not self._reader_task.done()
+            and not self._delivery_uncertain
+            and not self._needs_abort
+            and self._stream_failed_generation != self._stdout_generation
+            and not (self._pending_confirmations and not self._has_active_subagents())
+        )
+
     async def _steer_text(self, text: str) -> bool:
-        if (
-            not self.turn_in_flight
-            or not self._conversation_id
-            or not self._conversation_id_verified
-            or self._reader_task is None
-            or self._reader_task.done()
-            or self._delivery_uncertain
-            or self._needs_abort
-            or self._stream_failed_generation == self._stdout_generation
-            or (self._pending_confirmations and not self._has_active_subagents())
-        ):
+        if not self.can_steer_in_place():
             return False
         prior_tree_end = self._tree_end
         prior_serial = self._submission_serial

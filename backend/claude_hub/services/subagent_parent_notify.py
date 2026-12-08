@@ -229,6 +229,7 @@ def peek_subagent_context_for_steer(
     *,
     active_turn_id: Optional[str] = None,
     active_turn_will_cancel: bool = False,
+    user_steered: bool = True,
 ) -> Tuple[str, List[SteerAbsorbedTarget]]:
     """Build a bounded subagent status/result context block for a user steer turn.
 
@@ -294,14 +295,24 @@ def peek_subagent_context_for_steer(
                     absorbed_entries.append(entry)
     except Exception:
         pass
+    if not user_steered and not absorbed_entries:
+        return "", []
     sibling_status = format_sibling_subagent_status(
         parent_tab_id, exclude_subagent_ids=absorbed_subagent_ids
     )
     if not absorbed_entries and not sibling_status:
         return "", []
-    steer_note = (
-        "The user steered this Chat. Prioritize the user's message above; use the "
-        "sub-agent results and status above as current context."
+    context_note = (
+        (
+            "The user steered this Chat. Prioritize the user's message above; use the "
+            "sub-agent results and status above as current context."
+        )
+        if user_steered
+        else (
+            "The Hub sub-agent result(s) above completed during the previous Goal "
+            "turn. Incorporate these results as current context while continuing "
+            "the active Goal."
+        )
     )
     if absorbed_entries:
         wakeup_body, _ = format_coalesced_subagent_wakeup(
@@ -310,8 +321,8 @@ def peek_subagent_context_for_steer(
         for footer in (_CLOSING_INSTRUCTION_SINGLE, _CLOSING_INSTRUCTION_BATCH):
             if wakeup_body.endswith(footer):
                 wakeup_body = wakeup_body[: -len(footer)].rstrip()
-        return f"{wakeup_body}\n\n{steer_note}", absorbed_targets
-    return f"{sibling_status}\n{steer_note}", []
+        return f"{wakeup_body}\n\n{context_note}", absorbed_targets
+    return f"{sibling_status}\n{context_note}", []
 
 
 async def complete_steered_subagent_notifications(

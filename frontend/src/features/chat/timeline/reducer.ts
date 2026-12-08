@@ -195,11 +195,6 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
         if (parsedUsage !== null) {
           turn.usage = parsedUsage
         }
-        if (!steered) {
-          for (const tool of turn.tools) {
-            if (tool.status === 'running') tool.status = 'completed'
-          }
-        }
         mutated = true
       }
       break
@@ -573,17 +568,47 @@ function applyEventToState(state: ReducerState, event: AgentStreamEvent): void {
         newStatus = 'cancelled'
       }
       if (tool.subagent?.provider === 'claude' && tool.callId) {
-        const child = state.threadsByTurn.get(toolMapKey)?.get(tool.callId)
-        if (child) {
-          detachToolFromMainParts(turn, tool)
-          child.thread.launchTool = tool
-          const terminalLifecycle =
-            newStatus === 'failed' ? 'failed' : newStatus === 'cancelled' ? 'cancelled' : 'completed'
-          if (child.thread.lifecycleStatus !== terminalLifecycle) {
-            child.thread.lifecycleStatus = terminalLifecycle
-            child.thread.renderRevision += 1
+        const terminalLifecycle =
+          newStatus === 'failed' ? 'failed' : newStatus === 'cancelled' ? 'cancelled' : 'completed'
+        const turnIdx = state.turns.indexOf(turn)
+        let startIdx = turnIdx >= 0 ? turnIdx : 0
+        while (startIdx > 0 && state.turns[startIdx - 1]?.steered) {
+          startIdx -= 1
+        }
+        let endIdx = turnIdx >= 0 ? turnIdx : state.turns.length - 1
+        while (endIdx < state.turns.length - 1 && state.turns[endIdx]?.steered) {
+          endIdx += 1
+        }
+        let foundChild = false
+        let launchBoundInChain = false
+        for (let i = startIdx; i <= endIdx; i += 1) {
+          const chainTurn = state.turns[i]
+          if (!chainTurn) continue
+          const chainChild = state.threadsByTurn.get(chainTurn.turnId ?? chainTurn.key)?.get(tool.callId)
+          if (chainChild?.thread.launchTool) {
+            launchBoundInChain = true
+            break
+          }
+        }
+        for (let i = startIdx; i <= endIdx; i += 1) {
+          const chainTurn = state.turns[i]
+          if (!chainTurn) continue
+          const chainChild = state.threadsByTurn.get(chainTurn.turnId ?? chainTurn.key)?.get(tool.callId)
+          if (!chainChild) continue
+          foundChild = true
+          if (!launchBoundInChain || chainChild.thread.launchTool?.key === tool.key) {
+            chainChild.thread.launchTool = tool
+            launchBoundInChain = true
+          }
+          if (chainChild.thread.lifecycleStatus !== terminalLifecycle) {
+            chainChild.thread.lifecycleStatus = terminalLifecycle
+            chainChild.thread.renderRevision += 1
+            if (chainTurn !== turn) chainTurn.renderRevision += 1
             mutated = true
           }
+        }
+        if (foundChild) {
+          detachToolFromMainParts(turn, tool)
         }
       }
       const newResult = subagentResultText(tool.subagent, event.payload.result)

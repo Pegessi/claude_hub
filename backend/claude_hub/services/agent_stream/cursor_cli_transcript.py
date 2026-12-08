@@ -119,6 +119,19 @@ class CursorCliTranscriptAdapter(AgentStreamAdapter):
     schema_version = 1
     spec_agent_type = AgentType.CURSOR
 
+    def __init__(self) -> None:
+        super().__init__()
+        self._retired_acp_subagents: Dict[str, set[str]] = {}
+
+    def _clear_turn_state(self, ctx: NormalizeContext) -> None:
+        epoch = ctx.run_epoch if ctx.run_epoch is not None else 0
+        if not (isinstance(ctx.sub_thread_id, str) and ctx.sub_thread_id):
+            retired = self._retired_acp_subagents.setdefault(ctx.session_id, set())
+            for key, state in self._turn_state.items():
+                if key[0] == ctx.session_id and key[1] <= epoch and state.acp_subagent_ids:
+                    retired.update(state.acp_subagent_ids)
+        super()._clear_turn_state(ctx)
+
     # ── provenance / binding validation ──────────────────────────────────────
 
     def _validated_binding(self, session: ManagedSession) -> Optional[Path]:
@@ -609,7 +622,9 @@ class CursorCliTranscriptAdapter(AgentStreamAdapter):
             and session_id != ctx.main_thread_id
             else None
         )
-        if sub_thread is not None and not ctx.turn_id:
+        if sub_thread is not None and (
+            not ctx.turn_id or sub_thread in self._retired_acp_subagents.get(ctx.session_id, set())
+        ):
             return events
         record_ctx = replace(ctx, sub_thread_id=sub_thread) if sub_thread else ctx
         kind = update.get("sessionUpdate")
@@ -711,10 +726,14 @@ class CursorCliTranscriptAdapter(AgentStreamAdapter):
                 merged_args["receiverThreadIds"] = [child_id]
                 tool_meta["args"] = merged_args
             if kind == "subagent_spawned":
+                self._get_turn_state(ctx).acp_subagent_ids.add(child_id)
+                self._retired_acp_subagents.get(ctx.session_id, set()).discard(child_id)
                 lifecycle = "active"
                 label_name = subagent_name or "sub-agent"
                 status_text = f"Sub-agent {label_name} started"
             else:
+                if child_id in self._retired_acp_subagents.get(ctx.session_id, set()):
+                    return events
                 raw_state = update.get("state")
                 if raw_state == "disconnected":
                     lifecycle = "cancelled"

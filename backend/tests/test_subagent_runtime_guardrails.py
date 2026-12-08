@@ -1052,3 +1052,291 @@ async def test_active_steering_preserves_subagent_threads_and_fallback_clears_th
     finally:
         tailer.unsubscribe(q)
         await tailer.stop()
+
+
+# ── 11. Unified ProviderSession.can_steer_in_place() Across All Providers ────
+
+
+def test_unified_provider_session_can_steer_in_place_contract() -> None:
+    """Verify ProviderSession.can_steer_in_place() across MASO, Codex, Claude,
+    Cursor, TraeX, and Antigravity without cross-layer private getattr leaks."""
+    from claude_hub.services.agent_stream.maso_http import MasoHttpSession
+    from claude_hub.services.agent_stream.native import (
+        AntigravityNativeSession,
+        TraexNativeSession,
+    )
+
+    # (a) Non-steerable providers always return False even when turn_in_flight is True.
+    for agent_type, cls in (
+        (AgentType.CURSOR, CursorNativeSession),
+        (AgentType.TRAEX, TraexNativeSession),
+        (AgentType.ANTIGRAVITY, AntigravityNativeSession),
+    ):
+        sess = _make_session(agent_type=agent_type)
+        provider = cls(sess)
+        provider._turn_in_flight = True
+        assert provider.supports_active_steering is False
+        assert provider.can_steer_in_place() is False
+
+    # (b) CodexNativeSession requires started, live process, thread_id, provider_turn_id,
+    #     turn_in_flight, and no _pending_questions.
+    codex_sess = _make_session(agent_type=AgentType.CODEX)
+    codex = CodexNativeSession(codex_sess)
+    assert codex.can_steer_in_place() is False
+    codex._started = True
+    codex._process = cast(Any, SimpleNamespace(returncode=None))
+    codex._turn_in_flight = True
+    codex._thread_id = "thread-codex-1"
+    assert codex.can_steer_in_place() is False  # missing _provider_turn_id
+    codex._provider_turn_id = "pturn-codex-1"
+    assert codex.can_steer_in_place() is True
+    codex._pending_questions["call-q1"] = {"request_id": "req-1"}
+    assert codex.can_steer_in_place() is False  # blocked by pending question
+    codex._pending_questions.clear()
+    assert codex.can_steer_in_place() is True
+
+    # (c) ClaudeNativeSession requires turn_in_flight and a reusable persistent process
+    #     (or active _eof_recovery_task).
+    claude_sess = _make_session(agent_type=AgentType.CLAUDE)
+    claude = ClaudeNativeSession(claude_sess)
+    claude._turn_in_flight = True
+    assert claude.can_steer_in_place() is False
+    claude._started = True
+    claude._persistent_stream_initialized = True
+    claude._reader_task = cast(Any, SimpleNamespace(done=lambda: False))
+    claude._process = cast(
+        Any,
+        SimpleNamespace(
+            returncode=None,
+            stdin=SimpleNamespace(is_closing=lambda: False),
+        ),
+    )
+    assert claude.can_steer_in_place() is True
+    claude._process = cast(Any, SimpleNamespace(returncode=1, stdin=None))
+    assert claude.can_steer_in_place() is False
+
+    # (d) MasoHttpSession checks verified conversation, live reader_task, no abort/uncertainty,
+    #     and allows in-place steer when a subagent has a confirmation or no root confirmation.
+    maso_sess = _make_session(agent_type=AgentType.MASO)
+    maso = MasoHttpSession(maso_sess)
+    maso._turn_in_flight = True
+    maso._conversation_id = "conv-maso-1"
+    maso._conversation_id_verified = True
+    maso._reader_task = cast(Any, SimpleNamespace(done=lambda: False))
+    maso._root_agent_id = "main"
+    assert maso.can_steer_in_place() is True
+    # Root confirmation with no active subagents -> False
+    maso._pending_confirmations = {"call-root": "main"}
+    maso._active_agents = {"main"}
+    assert maso.can_steer_in_place() is False
+    # Active child subagent -> True even with pending confirmation
+    maso._active_agents = {"main", "worker-1"}
+    assert maso.can_steer_in_place() is True
+
+
+# ── 12. Cursor ACP Cancelled Turn Retires Subagents Against Late Leaks ───────
+
+
+def test_cursor_acp_cancelled_turn_retires_subagents_and_drops_trailing_updates() -> None:
+    """When a Cursor ACP turn with a spawned native subagent is cancelled on steer,
+    clear_turn_state retires that subagent session ID so late trailing chunks or
+    state updates cannot leak into the next turn and resurrect a running subthread."""
+    adapter = CursorCliTranscriptAdapter()
+    ctx1 = tailer_module.NormalizeContext(
+        session_id="sess-cursor-acp",
+        tab_id="tab-cursor-acp",
+        agent_type=AgentType.CURSOR,
+        run_epoch=1,
+        turn_id="turn-1",
+        main_thread_id="acp-main",
+    )
+    spawned = adapter.normalize_line(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-main",
+                "update": {
+                    "sessionUpdate": "subagent_spawned",
+                    "subagentSessionId": "acp-child-stale",
+                    "name": "Explorer",
+                },
+            },
+        },
+        ctx1,
+    )
+    assert len(spawned) == 1
+    assert spawned[0].payload["subagent_status"] == "active"
+
+    # Turn 1 is cancelled on steer -> clear_turn_state retires acp-child-stale.
+    adapter.clear_turn_state(ctx1)
+
+    ctx2 = tailer_module.NormalizeContext(
+        session_id="sess-cursor-acp",
+        tab_id="tab-cursor-acp",
+        agent_type=AgentType.CURSOR,
+        run_epoch=2,
+        turn_id="turn-2",
+        main_thread_id="acp-main",
+    )
+    late_chunk = adapter.normalize_line(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-child-stale",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"text": "ghost output from cancelled turn"},
+                },
+            },
+        },
+        ctx2,
+    )
+    assert late_chunk == []
+
+    late_state = adapter.normalize_line(
+        {
+            "method": "session/update",
+            "params": {
+                "sessionId": "acp-main",
+                "update": {
+                    "sessionUpdate": "subagent_state_update",
+                    "subagentSessionId": "acp-child-stale",
+                    "state": "active",
+                },
+            },
+        },
+        ctx2,
+    )
+    assert late_state == []
+
+
+# ── 13. Pre-Steer Readiness Prevents False Steered Edge When Not Steerable ───
+
+
+@pytest.mark.asyncio
+async def test_steer_when_can_steer_in_place_false_cancels_cleanly_without_steered_flag() -> None:
+    """When a transport statically supports active steering (e.g. Codex/Claude/MASO)
+    but can_steer_in_place() is False at runtime (e.g. pending question on Codex),
+    send_message(delivery='steer') must take the cancel-and-resend path directly,
+    emit TURN_COMPLETED(status='cancelled') WITHOUT steered=True, and clear
+    _active_subagent_threads."""
+    session = _make_session(
+        session_id="sess-codex-blocked-steer",
+        tab_id="tab-codex-blocked-steer",
+        agent_type=AgentType.CODEX,
+    )
+
+    class _RuntimeBlockedSteerTransport(_FakeTransport):
+        supports_active_steering = True
+
+        def __init__(self, sess: ManagedSession) -> None:
+            super().__init__(sess, eof_is_fatal=True, active_thread_id="main-b")
+            self.steer_called = False
+
+        def can_steer_in_place(self) -> bool:
+            return False
+
+        async def steer_active_turn(self, text: str, images: Optional[List[bytes]] = None) -> bool:
+            self.steer_called = True
+            return False
+
+    transport = _RuntimeBlockedSteerTransport(session)
+    store = AgentStreamStore(session.workspace_id, session.id)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: session,
+        store=store,
+        native_transport=_as_provider_session(transport),
+    )
+    q = await tailer.subscribe()
+    try:
+        await tailer.send_message("turn 1 prompt", [], client_turn_id="turn-1")
+        await asyncio.wait_for(q.get(), timeout=0.5)
+        tailer._active_subagent_threads.add("child-from-turn-1")
+
+        await tailer.send_message(
+            "turn 2 steer",
+            [],
+            client_turn_id="turn-2",
+            delivery="steer",
+        )
+        assert transport.steer_called is False
+        assert transport.cancel_called is True
+        assert tailer._active_subagent_threads == set()
+
+        page = await store.read_since(-1, limit=20)
+        turn1_completed = next(
+            ev
+            for ev in page.events
+            if ev.type == AgentStreamEventType.TURN_COMPLETED and ev.turn_id == "turn-1"
+        )
+        assert turn1_completed.payload.get("status") == "cancelled"
+        assert turn1_completed.payload.get("steered") is not True
+    finally:
+        tailer.unsubscribe(q)
+        await tailer.stop()
+
+
+# ── 14. TraeX Cancel Active Turn Queue Filtering & Goal Notification Safety ──
+
+
+@pytest.mark.asyncio
+async def test_traex_cancel_active_turn_preserves_goal_notifications_and_filters_discarded() -> (
+    None
+):
+    """TraexSession.cancel_active_turn must use accepts_notification() when
+    draining _notification_queue so thread/goal/updated notifications carrying
+    the cancelled turnId are preserved while stale deltas from earlier discarded
+    turns are filtered out, and _discarded_provider_turn_ids has no duplicates."""
+    from claude_hub.services.agent_stream.native import TraexNativeSession
+
+    session = _make_session(
+        session_id="sess-traex-cancel-q",
+        tab_id="tab-traex-cancel-q",
+        agent_type=AgentType.TRAEX,
+    )
+    traex = TraexNativeSession(session)
+    traex._started = True
+    traex._thread_id = "traex-main"
+    traex._provider_turn_id = "traex-turn-2"
+    traex._turn_in_flight = True
+    traex._discarded_provider_turn_ids.extend(["traex-turn-1", "traex-turn-2"])
+
+    # Enqueue:
+    # 1) stale delta from earlier discarded turn traex-turn-1 -> must be dropped
+    # 2) thread/goal/updated carrying turnId=traex-turn-2 -> must be retained!
+    # 3) turn/completed for traex-turn-2 -> must be dropped AND set _interrupted
+    traex._notification_queue.put_nowait(
+        {
+            "method": "item/agentMessage/delta",
+            "params": {"threadId": "traex-main", "turnId": "traex-turn-1", "delta": "old"},
+        }
+    )
+    goal_notif = {
+        "method": "thread/goal/updated",
+        "params": {
+            "threadId": "traex-main",
+            "turnId": "traex-turn-2",
+            "goal": {"status": "active", "objective": "Stay visible"},
+        },
+    }
+    traex._notification_queue.put_nowait(goal_notif)
+    traex._notification_queue.put_nowait(
+        {
+            "method": "turn/completed",
+            "params": {
+                "threadId": "traex-main",
+                "turn": {"id": "traex-turn-2", "status": "interrupted"},
+            },
+        }
+    )
+
+    await traex.cancel_active_turn()
+    assert traex._discarded_provider_turn_ids.count("traex-turn-2") == 1
+    assert traex._interrupted.is_set()
+    remaining = []
+    while not traex._notification_queue.empty():
+        remaining.append(traex._notification_queue.get_nowait())
+    assert remaining == [goal_notif]

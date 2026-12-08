@@ -1075,3 +1075,311 @@ async def test_native_start_resets_old_protocol_and_notifies_after_persistence(
         assert observed.empty()
     finally:
         await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_native_goal_steer_uses_in_place_steer_when_ready_and_stops_when_not(
+    tmp_path: Path,
+) -> None:
+    """Codex provider_native Goal steer must steer in place via delivery='steer'
+    without calling set_goal(paused) or stop_turn() when can_steer_in_place is True,
+    preserving running Codex native subagents; when can_steer_in_place is False
+    (e.g. TraeX or Codex with pending questions), it pauses and stops first."""
+    from typing import cast
+
+    from claude_hub.models import GoalRunCreate, GoalRunStatus
+    from claude_hub.services.agent_stream.providers.contracts import (
+        ProviderGoalSnapshot,
+    )
+    from claude_hub.services.goal_run import GoalRunController, GoalRunStore
+    from claude_hub.services.goal_run.native import NativeGoalConnection
+
+    store = GoalRunStore(tmp_path / "native-steer-goals.json")
+    controller = GoalRunController(store)
+    calls: list[tuple[str, Any]] = []
+    steer_ready = True
+    goal_state: Optional[ProviderGoal] = None
+
+    def _snap() -> ProviderGoalSnapshot:
+        return {
+            "thread_id": "main-thread",
+            "goal": cast(ProviderGoal, dict(goal_state)) if goal_state is not None else None,
+        }
+
+    async def read() -> Optional[ProviderGoalSnapshot]:
+        return _snap()
+
+    async def set_goal(patch: ProviderGoal) -> ProviderGoal:
+        nonlocal goal_state
+        calls.append(("set_goal", dict(patch)))
+        if goal_state is None:
+            goal_state = _goal("active")
+        goal_state.update(patch)
+        return cast(ProviderGoal, dict(goal_state))
+
+    async def clear_goal() -> bool:
+        nonlocal goal_state
+        calls.append(("clear_goal", None))
+        goal_state = None
+        return True
+
+    async def stop_turn() -> None:
+        calls.append(("stop_turn", None))
+
+    current_active_turn = "turn-active-1"
+
+    async def active_turn_id() -> Optional[str]:
+        return current_active_turn
+
+    async def can_steer_in_place(expected_turn_id: Optional[str] = None) -> bool:
+        calls.append(("can_steer_in_place", expected_turn_id))
+        return steer_ready
+
+    async def send_input(goal: Any, text: str, turn_id: str, delivery: str = "normal") -> None:
+        nonlocal current_active_turn
+        calls.append(("send_input", (text, turn_id, delivery)))
+        current_active_turn = turn_id
+
+    async def resolver(tab_id: str) -> Optional[NativeGoalConnection]:
+        if tab_id != "native-goal-tab":
+            return None
+        return NativeGoalConnection(
+            snapshot=_snap(),
+            read=read,
+            set_goal=set_goal,
+            clear_goal=clear_goal,
+            stop_turn=stop_turn,
+            active_turn_id=active_turn_id,
+            turn_in_flight=lambda: True,
+            send_input=send_input,
+            can_steer_in_place=can_steer_in_place,
+        )
+
+    controller.native.resolver = resolver
+    created = await controller.create_and_start(
+        "native-goal-tab",
+        GoalRunCreate(objective="Keep subagents alive", client_request_id="c-native-1"),
+    )
+    assert created.execution_owner == "provider_native"
+    calls.clear()
+
+    # 1. In-place steer ready (Codex active turn, no pending questions):
+    #    MUST NOT call set_goal(paused) or stop_turn(), and MUST pass delivery="steer".
+    steered_1 = await controller.steer(
+        created.id,
+        "steer-req-1",
+        "Keep child workers running and check logs",
+        "turn-steer-1",
+    )
+    assert steered_1.status == GoalRunStatus.ACTIVE
+    assert steered_1.current_turn_id == "turn-steer-1"
+    assert calls == [
+        ("can_steer_in_place", "turn-active-1"),
+        ("send_input", ("Keep child workers running and check logs", "turn-steer-1", "steer")),
+    ]
+
+    # 2. In-place steer NOT ready (e.g. TraeX or Codex with pending question):
+    #    pauses, stops the active turn, sends with delivery="steer", and resumes active.
+    calls.clear()
+    steer_ready = False
+    steered_2 = await controller.steer(
+        created.id,
+        "steer-req-2",
+        "Fallback interrupt and continue",
+        "turn-steer-2",
+    )
+    assert steered_2.status == GoalRunStatus.ACTIVE
+    assert steered_2.current_turn_id == "turn-steer-2"
+    assert calls == [
+        ("can_steer_in_place", "turn-steer-1"),
+        ("set_goal", {"status": "paused"}),
+        ("stop_turn", None),
+        ("send_input", ("Fallback interrupt and continue", "turn-steer-2", "steer")),
+        ("set_goal", {"status": "active"}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_native_goal_in_place_steer_fallback_pauses_before_interrupt_on_codex_tailer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When can_steer_in_place() is True before _send_lock, but Codex turn/steer
+    is rejected inside SessionTailer.send_message (e.g. turn just ended or
+    rejected steer), before_steer_fallback MUST pause the native Goal BEFORE
+    cancel_active_turn() runs so Codex app-server does not auto-spawn successor
+    Goal turns in an infinite interrupt loop, and MUST restore status='active'
+    after the replacement turn starts."""
+    from typing import cast
+
+    from claude_hub.models import GoalRunCreate, GoalRunStatus
+    from claude_hub.services.agent_stream.providers.contracts import (
+        ProviderGoalSnapshot,
+    )
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.goal_run import GoalRunController, GoalRunStore
+    from claude_hub.services.goal_run.native import NativeGoalConnection
+
+    monkeypatch.setattr("shutil.which", lambda _: "/fixture/codex")
+    session = _session()
+    native = CodexNativeSession(session)
+    native._started = True
+    native._handshake_complete = True
+    native._thread_id = "main-thread"
+    native._provider_goal_api_available = True
+
+    rpc_methods: list[tuple[str, Any]] = []
+    goal_state: Optional[ProviderGoal] = None
+    turn_counter = 1
+
+    def write(data: bytes) -> None:
+        nonlocal goal_state, turn_counter
+        req = json.loads(data)
+        method = req.get("method", "")
+        params = req.get("params", {})
+        rpc_methods.append((method, params))
+        fut = native._pending_requests.pop(req["id"])
+        if method == "thread/goal/get":
+            fut.set_result(
+                {
+                    "id": req["id"],
+                    "result": {"goal": dict(goal_state) if goal_state is not None else None},
+                }
+            )
+        elif method == "thread/goal/set":
+            if goal_state is None:
+                goal_state = _goal("active")
+            patch = params.get("goal") if isinstance(params.get("goal"), dict) else params
+            for k in ("objective", "status"):
+                if k in patch and patch[k] is not None:
+                    goal_state[k] = patch[k]  # type: ignore[literal-required]
+            fut.set_result({"id": req["id"], "result": {"goal": dict(goal_state)}})
+        elif method == "turn/start":
+            turn_counter += 1
+            tid = f"pturn-{turn_counter}"
+            fut.set_result({"id": req["id"], "result": {"turn": {"id": tid}}})
+        elif method == "turn/steer":
+            # Reject turn/steer so SessionTailer falls back to cancel_active_turn + send_message!
+            fut.set_result(
+                {
+                    "id": req["id"],
+                    "error": {"code": -32000, "message": "turn no longer accepts steer"},
+                }
+            )
+        elif method == "turn/interrupt":
+            interrupted_tid = params.get("turnId")
+            fut.set_result({"id": req["id"], "result": {}})
+
+            # Complete the interrupted turn asynchronously. If goal_state["status"]
+            # were still "active" (the bug!), Codex app-server would auto-spawn a
+            # successor turn here and trap _cancel_observed_turns in a loop!
+            async def _on_interrupt() -> None:
+                await native._handle_notification(
+                    {
+                        "method": "turn/completed",
+                        "params": {
+                            "threadId": "main-thread",
+                            "turn": {"id": interrupted_tid, "status": "interrupted"},
+                        },
+                    }
+                )
+                if goal_state is not None and goal_state.get("status") == "active":
+                    nonlocal turn_counter
+                    turn_counter += 1
+                    auto_tid = f"pturn-auto-{turn_counter}"
+                    await native._handle_notification(
+                        {
+                            "method": "turn/started",
+                            "params": {
+                                "threadId": "main-thread",
+                                "turn": {"id": auto_tid, "status": "inProgress"},
+                            },
+                        }
+                    )
+
+            asyncio.get_running_loop().create_task(_on_interrupt())
+
+    process = MagicMock(spec=asyncio.subprocess.Process)
+    process.returncode = None
+    process.stdin = MagicMock()
+    process.stdin.write.side_effect = write
+    process.stdin.drain = AsyncMock()
+    native._process = process
+    native._turn_in_flight = True
+    native._provider_turn_id = "pturn-1"
+
+    store = AgentStreamStore(session.workspace_id, session.id)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        session_getter=lambda: session,
+        adapter=CodexJsonlAdapter(),
+        store=store,
+        native_transport=native,
+    )
+    tailer._active_turn_id = "client-turn-1"
+
+    goal_store = GoalRunStore(tmp_path / "codex-fallback-steer-goals.json")
+    controller = GoalRunController(goal_store)
+
+    def _snap() -> ProviderGoalSnapshot:
+        return {
+            "thread_id": "main-thread",
+            "goal": cast(ProviderGoal, dict(goal_state)) if goal_state is not None else None,
+        }
+
+    async def resolver(tab_id: str) -> Optional[NativeGoalConnection]:
+        if tab_id != session.tab_id:
+            return None
+        return NativeGoalConnection(
+            snapshot=_snap(),
+            read=native.goal_snapshot,
+            set_goal=lambda patch: native.goal_set(patch, origin="user"),
+            clear_goal=lambda: native.goal_clear(origin="user"),
+            stop_turn=native.cancel_active_turn,
+            active_turn_id=lambda: asyncio.sleep(0, result=tailer._active_turn_id),
+            turn_in_flight=lambda: native.turn_in_flight,
+            can_steer_in_place=lambda expected: asyncio.sleep(
+                0, result=tailer.can_steer_active_turn_in_place(expected)
+            ),
+            send_input=lambda goal, text, turn_id, delivery="normal", before_steer_fallback=None: tailer.send_message(
+                text,
+                [],
+                turn_id,
+                delivery=delivery,
+                before_steer_fallback=before_steer_fallback,
+            ),
+        )
+
+    controller.native.resolver = resolver
+    created = await controller.create_and_start(
+        session.tab_id,
+        GoalRunCreate(objective="Fallback steer safety", client_request_id="c-fb-1"),
+    )
+    assert created.execution_owner == "provider_native"
+    rpc_methods.clear()
+
+    steered = await controller.steer(
+        created.id,
+        "steer-fb-req-1",
+        "Fallback after rejected turn/steer",
+        "client-turn-2",
+    )
+    assert steered.status == GoalRunStatus.ACTIVE
+    assert steered.current_turn_id == "client-turn-2"
+    method_sequence = [m for m, _ in rpc_methods]
+    # Exact order:
+    # 1. turn/steer attempted first
+    # 2. before_steer_fallback pauses Goal via thread/goal/set(status=paused)
+    # 3. turn/interrupt stops pturn-1 cleanly without spawning an auto-successor
+    # 4. turn/start starts replacement turn
+    # 5. thread/goal/set(status=active) + thread/goal/get readback
+    assert method_sequence == [
+        "turn/steer",
+        "thread/goal/set",
+        "turn/interrupt",
+        "turn/start",
+        "thread/goal/set",
+        "thread/goal/get",
+    ]
+    assert rpc_methods[1][1]["status"] == "paused"
+    assert rpc_methods[4][1]["status"] == "active"

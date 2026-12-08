@@ -83,9 +83,7 @@ class TraexSession(CodexProtocolSession):
         await super()._handle_notification(record)
 
     def accepts_notification(self, record: Dict[str, Any]) -> bool:
-        return not (
-            self._discard_turn_id and self._notification_turn_id(record) == self._discard_turn_id
-        )
+        return super().accepts_notification(record)
 
     async def cancel_active_turn(self) -> None:
         if not self._turn_in_flight:
@@ -93,14 +91,19 @@ class TraexSession(CodexProtocolSession):
         initial_thread_id = self._thread_id
         initial_turn_id = self._provider_turn_id
         self._discard_turn_id = initial_turn_id
+        if initial_turn_id and initial_turn_id not in self._discarded_provider_turn_ids:
+            self._discarded_provider_turn_ids.append(initial_turn_id)
         self._interrupted.clear()
         # Discard already queued output too: the tailer has published the
         # cancelled state and must never stamp old deltas with the next turn.
         retained = []
         while not self._notification_queue.empty():
             record = self._notification_queue.get_nowait()
-            if record is not None and self._notification_turn_id(record) == self._discard_turn_id:
-                if record.get("method") == "turn/completed":
+            if record is not None and not self.accepts_notification(record):
+                if (
+                    record.get("method") == "turn/completed"
+                    and self._notification_turn_id(record) == self._discard_turn_id
+                ):
                     self._interrupted.set()
             else:
                 retained.append(record)

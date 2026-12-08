@@ -5,7 +5,7 @@ import json
 import logging
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -102,6 +102,7 @@ async def send_to_native(
     *,
     visible_text: Optional[str] = None,
     turn_metadata: Optional[Dict[str, Any]] = None,
+    before_steer_fallback: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> None:
     """Deliver composer input to the native provider transport atomically.
 
@@ -137,7 +138,27 @@ async def send_to_native(
     effective_text = payload.text
     effective_visible = visible_text
     absorbed_targets: List[tuple[str, Optional[str], Optional[str]]] = []
-    if payload.delivery == "steer" and session.id == f"terminal-tab-{session.tab_id}":
+    is_readonly_goal_turn = bool(
+        turn_metadata
+        and (
+            turn_metadata.get("skip_subagent_results")
+            or turn_metadata.get("goal_turn_kind") in {"signal_recovery", "plan_only"}
+        )
+    ) or (
+        payload.delivery != "steer"
+        and (
+            "Protocol recovery only: the previous successful provider turn" in payload.text
+            or payload.text.startswith("Plan the active Goal. Do not start it.")
+        )
+    )
+    is_goal_continuation = bool(
+        turn_metadata and turn_metadata.get("origin") == "goal" and not is_readonly_goal_turn
+    )
+    if (
+        payload.delivery == "steer" or is_goal_continuation
+    ) and session.id == f"terminal-tab-{session.tab_id}":
+        import inspect
+
         from ....services.subagent_parent_notify import (
             complete_steered_subagent_notifications,
             peek_subagent_context_for_steer,
@@ -145,31 +166,57 @@ async def send_to_native(
 
         tailer = manager.get_tailer(session.id) if hasattr(manager, "get_tailer") else None
         active_turn_id = getattr(tailer, "_active_turn_id", None) if tailer is not None else None
-        transport = getattr(tailer, "native_transport", None) if tailer is not None else None
-        active_turn_will_cancel = not bool(
-            getattr(transport, "supports_active_steering", False)
-            and callable(getattr(transport, "steer_active_turn", None))
-        )
+        tailer_probe = getattr(tailer, "can_steer_active_turn_in_place", None)
+        if callable(tailer_probe):
+            can_steer_in_place = bool(tailer_probe(active_turn_id))
+        else:
+            transport = getattr(tailer, "native_transport", None) if tailer is not None else None
+            probe = getattr(transport, "can_steer_in_place", None)
+            can_steer_in_place = (
+                bool(probe())
+                if callable(probe)
+                else bool(
+                    getattr(transport, "supports_active_steering", False)
+                    and callable(getattr(transport, "steer_active_turn", None))
+                )
+            )
+        active_turn_will_cancel = bool(payload.delivery == "steer" and not can_steer_in_place)
+        peek_kwargs: Dict[str, Any] = {
+            "active_turn_id": active_turn_id,
+            "active_turn_will_cancel": active_turn_will_cancel,
+        }
+        try:
+            peek_params = inspect.signature(peek_subagent_context_for_steer).parameters
+            if "user_steered" in peek_params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in peek_params.values()
+            ):
+                peek_kwargs["user_steered"] = payload.delivery == "steer"
+        except (TypeError, ValueError):
+            pass
         steer_context, absorbed_targets = peek_subagent_context_for_steer(
             session.tab_id,
-            active_turn_id=active_turn_id,
-            active_turn_will_cancel=active_turn_will_cancel,
+            **peek_kwargs,
         )
         if steer_context:
             effective_visible = payload.text if visible_text is None else visible_text
             effective_text = f"{payload.text}\n\n{steer_context}" if payload.text else steer_context
 
+    send_kwargs: Dict[str, Any] = {
+        "previews": previews,
+        "delivery": payload.delivery,
+        "visible_text": effective_visible,
+        "turn_metadata": turn_metadata,
+        "allow_question_answer": False,
+        "before_send": question_admission,
+    }
+    if before_steer_fallback is not None:
+        send_kwargs["before_steer_fallback"] = before_steer_fallback
     await manager.send_message(
         session,
         effective_text,
         images,
         payload.client_turn_id,
-        previews=previews,
-        delivery=payload.delivery,
-        visible_text=effective_visible,
-        turn_metadata=turn_metadata,
-        allow_question_answer=False,
-        before_send=question_admission,
+        **send_kwargs,
     )
     if absorbed_targets:
         from ....services.subagent_parent_notify import (

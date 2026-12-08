@@ -314,6 +314,25 @@ class CodexProtocolSession(CodexConfiguredSession):
             self._turn_start_claimed_while_pending = False
             self._turn_start_claimed_id_while_pending = None
 
+    def can_steer_in_place(self) -> bool:
+        if not (
+            self.supports_active_steering and self._turn_in_flight and not self._pending_questions
+        ):
+            return False
+        if (
+            getattr(type(self), "_steer_text", None) is not CodexProtocolSession._steer_text
+            or getattr(type(self), "steer_active_turn", None)
+            is not CodexProtocolSession.steer_active_turn
+        ):
+            return True
+        return bool(
+            self._started
+            and self._process is not None
+            and getattr(self._process, "returncode", None) is None
+            and self._thread_id
+            and self._provider_turn_id
+        )
+
     async def _steer_text(self, text: str) -> bool:
         """Attempt native ``turn/steer`` on the active Codex turn.
 
@@ -325,14 +344,7 @@ class CodexProtocolSession(CodexConfiguredSession):
         submission delivery uncertain and raises so the runtime never
         auto-interrupts and re-submits the same input a second time.
         """
-        if (
-            not self._started
-            or self._process is None
-            or not self._turn_in_flight
-            or not self._thread_id
-            or not self._provider_turn_id
-            or self._pending_questions
-        ):
+        if not self.can_steer_in_place():
             return False
         self.check_delivery_admission()
         input_items: List[Dict[str, Any]] = [{"type": "text", "text": text}]

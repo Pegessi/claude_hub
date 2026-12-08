@@ -41,7 +41,8 @@ class NativeGoalConnection:
     stop_turn: Callable[[], Awaitable[None]]
     active_turn_id: Callable[[], Awaitable[str | None]]
     turn_in_flight: Callable[[], bool]
-    send_input: Callable[[GoalRun, str, str], Awaitable[None]]
+    send_input: Callable[..., Awaitable[None]]
+    can_steer_in_place: Callable[[str | None], Awaitable[bool]] | None = None
 
 
 NativeGoalResolver = Callable[[str], Awaitable[NativeGoalConnection | None]]
@@ -459,19 +460,35 @@ class NativeGoalCoordinator:
                 or goal.current_turn_id is not None
                 or goal.provider_stop_pending
             )
+            steer_in_place = False
+            if (
+                operation == "steer"
+                and should_stop
+                and not goal.provider_stop_pending
+                and connection.can_steer_in_place is not None
+            ):
+                active_target = await connection.active_turn_id()
+                steer_in_place = bool(await connection.can_steer_in_place(active_target))
             goal.idempotency[request_id] = "pending:" + fingerprint
             goal.dispatch_state = GoalDispatchState.UNCERTAIN
-            goal.provider_stop_pending = should_stop and operation in {
-                "pause",
-                "complete",
-                "clear",
-                "steer",
-            }
+            goal.provider_stop_pending = (
+                should_stop
+                and not steer_in_place
+                and operation
+                in {
+                    "pause",
+                    "complete",
+                    "clear",
+                    "steer",
+                }
+            )
             goal.pending_image_count = image_count
             goal.pending_image_fingerprint = image_digest
             self._put(goal)
             try:
-                if operation in {"pause", "complete", "clear", "steer"}:
+                if operation in {"pause", "complete", "clear"} or (
+                    operation == "steer" and not steer_in_place
+                ):
                     if (
                         connection.snapshot["goal"] is not None
                         and goal.status != GoalRunStatus.COMPLETE
@@ -494,11 +511,50 @@ class NativeGoalCoordinator:
                     await connection.set_goal({"objective": objective})
                 elif operation == "steer":
                     assert text is not None and turn_id is not None
-                    await connection.send_input(self.store.get(goal_id), text, turn_id)
+                    import inspect
+
+                    paused_for_fallback = False
+
+                    async def on_steer_fallback() -> None:
+                        nonlocal paused_for_fallback
+                        if paused_for_fallback:
+                            return
+                        paused_for_fallback = True
+                        stopping = self.store.get(goal.id)
+                        stopping.provider_stop_pending = True
+                        target = await connection.active_turn_id()
+                        if target is not None:
+                            self._own_turn(stopping, target)
+                        self._put(stopping)
+                        if (
+                            connection.snapshot["goal"] is not None
+                            and goal.status != GoalRunStatus.COMPLETE
+                        ):
+                            await connection.set_goal({"status": "paused"})
+
+                    send_params = inspect.signature(connection.send_input).parameters
+                    has_var_kw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in send_params.values()
+                    )
+                    accepts_delivery = "delivery" in send_params or has_var_kw
+                    accepts_fallback_hook = "before_steer_fallback" in send_params or has_var_kw
+                    send_kwargs: dict[str, object] = {}
+                    if accepts_delivery:
+                        send_kwargs["delivery"] = "steer"
+                    if steer_in_place and accepts_fallback_hook:
+                        send_kwargs["before_steer_fallback"] = on_steer_fallback
+                    await connection.send_input(
+                        self.store.get(goal_id), text, turn_id, **send_kwargs
+                    )
                     accepted = self.store.get(goal_id)
                     self._own_turn(accepted, turn_id)
                     self._put(accepted)
-                    await connection.set_goal({"status": "active"})
+                    if (
+                        not steer_in_place
+                        or paused_for_fallback
+                        or goal.status != GoalRunStatus.ACTIVE
+                    ):
+                        await connection.set_goal({"status": "active"})
                 result = await self._read_back(original.tab_id, connection)
                 if operation == "clear" and result is not None:
                     raise NativeGoalError("Provider Goal clear was not confirmed")

@@ -339,3 +339,121 @@ test('multi-steer Goal chain preserves 3 running MASO sub-agents without Stopped
   assert.ok(finalRows.every(row => row.state === 'completed'))
 })
 
+test('Claude Agent native sub-agent across in-place steered turns converges lifecycle and launchTool on completion', () => {
+  const claudeEvent = (sequence, type, payload = {}, turnId = 'claude-turn-1') => ({
+    stream_sequence: sequence,
+    type,
+    payload,
+    turn_id: turnId,
+    agent_type: 'claude',
+    session_id: 'claude-sess',
+    tab_id: 'claude-tab',
+    created_at: '2026-12-08T00:00:00Z',
+    redacted: false,
+  })
+
+  const events = [
+    claudeEvent(1, 'turn_started', { summary: 'Audit providers' }, 'claude-turn-1'),
+    claudeEvent(2, 'tool_call_started', {
+      tool_call_id: 'toolu_agent_1',
+      name: 'Agent',
+      args: {
+        description: 'Inspect backend routes',
+        prompt: 'Check goal_runs.py and dispatch.py',
+        subagent_type: 'Explore',
+      },
+    }, 'claude-turn-1'),
+    claudeEvent(3, 'text_delta', {
+      subagent_thread: 'toolu_agent_1',
+      text: 'Scanning backend/claude_hub/api...',
+    }, 'claude-turn-1'),
+    // User steers Claude in-place while Agent sub-agent is still running.
+    claudeEvent(4, 'turn_completed', { status: 'cancelled', steered: true }, 'claude-turn-1'),
+    claudeEvent(5, 'turn_started', { summary: 'Also check native.py' }, 'claude-turn-2'),
+    // Child continues streaming in claude-turn-2.
+    claudeEvent(6, 'text_delta', {
+      subagent_thread: 'toolu_agent_1',
+      text: 'Found NativeGoalCoordinator.mutate.',
+    }, 'claude-turn-2'),
+  ]
+
+  const reducer = new IncrementalTimelineReducer()
+  const memo = new Map()
+  let turns = reducer.reduce(events)
+  assert.deepEqual(running(turns), ['toolu_agent_1'])
+
+  // Backend watchdog attributes tool_call_completed for toolu_agent_1 back to claude-turn-1
+  // while claude-turn-2 is still running. Both turns' subthread entries must converge to completed!
+  events.push(
+    claudeEvent(7, 'tool_call_completed', {
+      tool_call_id: 'toolu_agent_1',
+      name: 'Agent',
+      status: 'completed',
+      result: 'Audit complete.',
+    }, 'claude-turn-1'),
+  )
+  turns = reducer.reduce(events)
+  assert.deepEqual(running(turns), [], 'completed Claude Agent must not stay running in steered turn-2')
+  const rows = nativeSubagentRows(turns, memo)
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].state, 'completed')
+  assert.equal(rows[0].agentType, 'Claude sub-agent')
+  assert.equal(rows[0].name, 'Explore')
+})
+
+test('Cursor ACP and standalone sub-agent cards settle to cancelled when non-steered turn is cancelled', () => {
+  const cursorEvent = (sequence, type, payload = {}, turnId = 'cursor-turn-1') => ({
+    stream_sequence: sequence,
+    type,
+    payload,
+    turn_id: turnId,
+    agent_type: 'cursor',
+    session_id: 'cursor-sess',
+    tab_id: 'cursor-tab',
+    created_at: '2026-12-08T00:00:00Z',
+    redacted: false,
+  })
+
+  const events = [
+    cursorEvent(1, 'turn_started', { summary: 'Run two Cursor sub-agents' }, 'cursor-turn-1'),
+    // First sub-agent has both Task tool and ACP subagent_spawned.
+    cursorEvent(2, 'status', {
+      provider_status: 'subagent_lifecycle',
+      subagent_status: 'active',
+      subagent_thread: 'acp-child-1',
+      tool_call_id: 'call-task-1',
+      subagent_name: 'explore',
+      text: 'Sub-agent explore started',
+    }, 'cursor-turn-1'),
+    cursorEvent(3, 'tool_call_started', {
+      tool_call_id: 'call-task-1',
+      name: 'Task',
+      args: {
+        prompt: 'Explore frontend',
+        subagentType: 'explore',
+        receiverThreadIds: ['acp-child-1'],
+      },
+    }, 'cursor-turn-1'),
+    // Second sub-agent only emitted tool_call_started before session/cancel hit.
+    cursorEvent(4, 'tool_call_started', {
+      tool_call_id: 'call-task-2',
+      name: 'Task',
+      args: {
+        prompt: 'Explore backend',
+        subagentType: 'generalPurpose',
+      },
+    }, 'cursor-turn-1'),
+    // Steer on Cursor cancels cursor-turn-1 (steered is false) and starts cursor-turn-2.
+    cursorEvent(5, 'turn_completed', { status: 'cancelled' }, 'cursor-turn-1'),
+    cursorEvent(6, 'turn_started', { summary: 'Steered Cursor turn' }, 'cursor-turn-2'),
+  ]
+
+  const reducer = new IncrementalTimelineReducer()
+  const memo = new Map()
+  const turns = reducer.reduce(events)
+  assert.deepEqual(running(turns), [], 'cancelled Cursor turn must leave zero running sub-agents')
+  const rows = nativeSubagentRows(turns, memo)
+  assert.equal(rows.length, 2)
+  assert.ok(rows.every(row => row.state === 'cancelled'), 'both ACP and standalone Task cards must settle to cancelled')
+})
+

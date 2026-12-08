@@ -272,10 +272,11 @@ async def test_cancel_goal_turn_for_steer_skips_pre_cancel_when_active_steering_
     await goal_api._cancel_goal_turn(goal, for_steer=False)
     assert cancelled == [(session, "step-1")]
 
-    # Root-only blocking confirmation without active subagents falls back to pre-cancel.
+    # When the unified ProviderSession.can_steer_in_place() probe returns False
+    # (e.g., MASO root-only blocking confirmation, Codex pending question, or
+    # non-reusable Claude process), _cancel_goal_turn(for_steer=True) falls back to pre-cancel.
     cancelled.clear()
-    transport._pending_confirmations = {"call-root": "main"}
-    transport._has_active_subagents = lambda: False
+    transport.can_steer_in_place = lambda: False
     await goal_api._cancel_goal_turn(goal, for_steer=True)
     assert cancelled == [(session, "step-1")]
 
@@ -1438,3 +1439,214 @@ async def test_models_catalog_timeout_does_not_cancel_slow_cli_probe(monkeypatch
     finally:
         await goal_api.cancel_provider_catalog_tasks()
         goal_api.reset_provider_catalog_cache()
+
+
+@pytest.mark.asyncio
+async def test_goal_continuation_turn_absorbs_waiting_hub_subagent_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a Hub agent run --background subagent finishes while a Goal turn is
+    running (so its subagent_result is parked in ChatMessageInbox waiting on Goal
+    ownership), the next Goal continuation turn (delivery='normal', origin='goal')
+    must absorb the subagent_result into effective_text and settle the inbox item."""
+    from claude_hub.api.agent_stream import AgentStreamSendRequest
+    from claude_hub.api.routes.agent_stream.dispatch import send_to_native
+    from claude_hub.services import subagent_parent_notify
+
+    sent_calls: list[tuple[str, str | None, dict[str, object] | None]] = []
+    settled_calls: list[tuple[str, list[tuple[str, str | None, str | None]]]] = []
+
+    def fake_peek(
+        tab_id: str,
+        *,
+        active_turn_id: str | None = None,
+        active_turn_will_cancel: bool = True,
+        user_steered: bool = True,
+    ) -> tuple[str, list[tuple[str, str | None, str | None]]]:
+        assert tab_id == "tab-goal-sub"
+        assert active_turn_will_cancel is False
+        assert user_steered is False
+        return (
+            "[Hub Sub-agent Result]\nSub-agent sa-bg-1 completed: all checks green.\n\n"
+            "The Hub sub-agent result(s) above completed during the previous Goal "
+            "turn. Incorporate these results as current context while continuing "
+            "the active Goal.",
+            [("msg-sub-1", "sa-bg-1", "sub-turn-1")],
+        )
+
+    async def fake_complete(
+        tab_id: str,
+        absorbed_targets: list[tuple[str, str | None, str | None]],
+    ) -> None:
+        settled_calls.append((tab_id, list(absorbed_targets)))
+
+    monkeypatch.setattr(subagent_parent_notify, "peek_subagent_context_for_steer", fake_peek)
+    monkeypatch.setattr(
+        subagent_parent_notify, "complete_steered_subagent_notifications", fake_complete
+    )
+
+    session = SimpleNamespace(
+        id="terminal-tab-tab-goal-sub",
+        tab_id="tab-goal-sub",
+        workspace_id="ws-1",
+    )
+
+    async def fake_send_message(
+        sess: object,
+        text: str,
+        images: list[bytes],
+        client_turn_id: str,
+        *,
+        visible_text: str | None = None,
+        turn_metadata: dict[str, object] | None = None,
+        **kwargs: object,
+    ) -> None:
+        sent_calls.append((text, visible_text, turn_metadata))
+
+    manager = SimpleNamespace(
+        get_tailer=lambda sid: None,
+        send_message=fake_send_message,
+    )
+
+    bindings = SimpleNamespace(
+        is_chat_native=lambda sess: True,
+        decode_attachments=lambda atts: ([], []),
+    )
+    await send_to_native(
+        session,  # type: ignore[arg-type]
+        AgentStreamSendRequest(
+            text="Continue the active Goal.",
+            client_turn_id="goal-step-2",
+            delivery="normal",
+        ),
+        manager,  # type: ignore[arg-type]
+        bindings,  # type: ignore[arg-type]
+        visible_text="Continue active Goal",
+        turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
+    )
+
+    assert len(sent_calls) == 1
+    effective_text, effective_visible, metadata = sent_calls[0]
+    assert "Continue the active Goal." in effective_text
+    assert "[Hub Sub-agent Result]" in effective_text
+    assert "sa-bg-1 completed: all checks green." in effective_text
+    assert "The user steered this Chat" not in effective_text
+    assert (
+        "The Hub sub-agent result(s) above completed during the previous Goal turn."
+        in effective_text
+    )
+    assert effective_visible == "Continue active Goal"
+    assert metadata == {"origin": "goal", "protocol": "goal-continuation-v1"}
+    assert settled_calls == [("tab-goal-sub", [("msg-sub-1", "sa-bg-1", "sub-turn-1")])]
+
+
+@pytest.mark.asyncio
+async def test_goal_signal_recovery_and_plan_only_turns_do_not_consume_waiting_subagent_results(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Read-only signal_recovery and unapproved plan_first turns must NOT
+    consume waiting subagent_result items, and peek_subagent_context_for_steer
+    with user_steered=False must return empty when only sibling_status exists."""
+    from claude_hub.api.goal_runs import _dispatch_goal_turn
+    from claude_hub.models import GoalDispatchState, GoalRun, GoalRunStatus
+    from claude_hub.services import subagent_parent_notify
+
+    # 1. Verify peek_subagent_context_for_steer(user_steered=False) returns ("", [])
+    #    when there are no absorbed_entries even if a sibling subagent is running.
+    monkeypatch.setattr(
+        subagent_parent_notify,
+        "format_sibling_subagent_status",
+        lambda tab_id, exclude_subagent_ids=None: "Still running: sa-running-1 (Explore)",
+    )
+    ctx_auto, targets_auto = subagent_parent_notify.peek_subagent_context_for_steer(
+        "tab-goal-readonly",
+        user_steered=False,
+    )
+    assert ctx_auto == ""
+    assert targets_auto == []
+    ctx_steer, targets_steer = subagent_parent_notify.peek_subagent_context_for_steer(
+        "tab-goal-readonly",
+        user_steered=True,
+    )
+    assert "Still running: sa-running-1" in ctx_steer
+    assert "The user steered this Chat." in ctx_steer
+    assert targets_steer == []
+
+    # 2. Verify _dispatch_goal_turn skips subagent_result consumption on signal_recovery
+    #    and plan_first planning-only turns.
+    peek_calls: list[str] = []
+
+    def fail_if_peeked(tab_id: str, **kwargs: object) -> tuple[str, list[object]]:
+        peek_calls.append(tab_id)
+        return ("SHOULD NOT BE CONSUMED", [("msg-1", "sa-1", "t-1")])
+
+    monkeypatch.setattr(subagent_parent_notify, "peek_subagent_context_for_steer", fail_if_peeked)
+
+    dispatched_meta: list[dict[str, object] | None] = []
+    session = SimpleNamespace(
+        id="terminal-tab-tab-goal-readonly",
+        tab_id="tab-goal-readonly",
+        workspace_id="ws-1",
+    )
+
+    async def fake_send_message(
+        sess: object,
+        text: str,
+        images: list[bytes],
+        client_turn_id: str,
+        *,
+        turn_metadata: dict[str, object] | None = None,
+        **kwargs: object,
+    ) -> None:
+        dispatched_meta.append(turn_metadata)
+
+    manager = SimpleNamespace(
+        active_turn_id=lambda sess: _return_none(),
+        get_tailer=lambda sid: None,
+        send_message=fake_send_message,
+    )
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda tab_id: session)
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream_api._agent_stream_bindings, "is_chat_native", lambda sess: True)
+
+    recovery_goal = GoalRun(
+        id="goal-rec-1",
+        tab_id="tab-goal-readonly",
+        objective="Check recovery",
+        status=GoalRunStatus.ACTIVE,
+        dispatch_state=GoalDispatchState.PENDING,
+        pending_step_id="step-rec-1",
+        signal_recovery_attempts=1,
+        signal_recovery_text="prior output without signal",
+    )
+    await _dispatch_goal_turn(
+        recovery_goal,
+        "Continue the active Goal.\nProtocol recovery only: the previous successful provider turn",
+    )
+    assert peek_calls == []
+    assert dispatched_meta[-1] is not None
+    assert dispatched_meta[-1].get("goal_turn_kind") == "signal_recovery"
+    assert dispatched_meta[-1].get("skip_subagent_results") is True
+
+    plan_goal = GoalRun(
+        id="goal-plan-1",
+        tab_id="tab-goal-readonly",
+        objective="Plan first",
+        status=GoalRunStatus.ACTIVE,
+        dispatch_state=GoalDispatchState.PENDING,
+        pending_step_id="step-plan-1",
+        plan_first=True,
+        plan_pending=True,
+    )
+    await _dispatch_goal_turn(
+        plan_goal,
+        "Plan the active Goal. Do not start it.\nObjective: Plan first",
+    )
+    assert peek_calls == []
+    assert dispatched_meta[-1] is not None
+    assert dispatched_meta[-1].get("goal_turn_kind") == "plan_only"
+    assert dispatched_meta[-1].get("skip_subagent_results") is True
+
+
+async def _return_none():
+    return None

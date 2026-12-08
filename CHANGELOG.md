@@ -7,6 +7,13 @@
 
 ## Released
 
+### fix(steer): unify cross-provider in-place steer readiness and preserve subagents across Chat and Goal steers
+
+- Unify in-place steer readiness probing on `ProviderSession.can_steer_in_place()` across `SessionCore`, `MasoHttpSession`, `CodexProtocolSession`, and `ClaudeSession` (exposed via `SessionTailer.can_steer_active_turn_in_place` and `TailerManager.can_steer_active_turn_in_place`), eliminating MASO-specific private `getattr` checks in `api/goal_runs.py` and preventing `runtime/input.py` and `api/routes/agent_stream/dispatch.py` from emitting false `steered=True` edges when runtime state (such as Codex `_pending_questions` or a non-reusable Claude process) requires a cancel-and-resend fallback.
+- Steer active `provider_native` Goals (`NativeGoalCoordinator.mutate(..., "steer")` and `api/routes/goal_provider.py`) in place via `delivery="steer"` (`turn/steer`) without calling `set_goal({"status": "paused"})` or `stop_turn()` (`turn/interrupt`) when `can_steer_in_place` is `True` (pausing via `before_steer_fallback` before `cancel_active_turn` and resuming `active` if in-place steer falls back under `_send_lock`), preserving running Codex native `spawnAgent` subagents, and fold waiting `ChatMessageInbox` `subagent_result` items into non-read-only automatic Goal continuation turns (`turn_metadata.origin == "goal"`, `user_steered=False`) in `dispatch.py`.
+- Retire cancelled Cursor ACP `subagent_spawned` child session IDs in `CursorCliTranscriptAdapter._clear_turn_state`, clear in-flight reasoning on `CodexOwnership._clear_turn_state`, retain multi-steer discarded turn IDs on `TraexSession`, and synchronize Claude `Agent` terminal lifecycles and cancelled standalone subagent tool cards across steered turns in `frontend/src/features/chat/timeline/reducer.ts` and `subthreads.ts`.
+- See [cross-provider matrix and validation](docs/working-logs/2026-12-08-cross-provider-steer-subagent-convergence.md).
+
 ### fix(goal-steer): preserve running MASO native subagents during active Goal steering
 
 - Skip pre-cancellation (`manager.cancel_turn()` -> `POST /api/sessions/{id}/control`
