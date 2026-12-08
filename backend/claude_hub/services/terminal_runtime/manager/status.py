@@ -469,7 +469,9 @@ class ManagerStatusMixin(ManagerHost):
         activity_dt = effective_activity_at or getattr(process, "created_at", None)
         if isinstance(activity_dt, datetime):
             ref_dt = (
-                sampled_at if isinstance(sampled_at, datetime) else self._runtime.datetime.now()
+                sampled_at
+                if isinstance(sampled_at, datetime)
+                else self._runtime.datetime.now(timezone.utc)
             )
             if ref_dt.timestamp() - activity_dt.timestamp() <= _RECENT_ACTIVE_REVIEW_SECONDS:
                 return "recent_active", None, None
@@ -565,7 +567,7 @@ class ManagerStatusMixin(ManagerHost):
         if not process:
             return None
 
-        sampled_at = self._runtime.datetime.now()
+        sampled_at = self._runtime.datetime.now(timezone.utc)
         if (
             process.session_kind == SessionKind.CHAT
             and process.cursor_transport != "terminal_transcript"
@@ -688,7 +690,7 @@ class ManagerStatusMixin(ManagerHost):
         if (
             use_cache
             and cached
-            and (sampled_at - cached.sampled_at).total_seconds() < _STATUS_CACHE_TTL_SECONDS
+            and (sampled_at.timestamp() - cached.sampled_at.timestamp()) < _STATUS_CACHE_TTL_SECONDS
         ):
             return cached
 
@@ -818,7 +820,7 @@ class ManagerStatusMixin(ManagerHost):
             )
             return [status for status in results if status]
 
-        sampled_now = self._runtime.datetime.now()
+        sampled_now = self._runtime.datetime.now(timezone.utc)
         needs_tmux_probe = False
         chat_summary_paths: Dict[str, Path] = {}
         can_batch_summaries = (
@@ -860,7 +862,7 @@ class ManagerStatusMixin(ManagerHost):
                 cached = self._status_cache.get(tab_id)
                 if (
                     cached is None
-                    or (sampled_now - cached.sampled_at).total_seconds()
+                    or (sampled_now.timestamp() - cached.sampled_at.timestamp())
                     >= _STATUS_CACHE_TTL_SECONDS
                 ):
                     needs_tmux_probe = True

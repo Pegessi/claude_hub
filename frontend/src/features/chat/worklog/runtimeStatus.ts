@@ -21,13 +21,24 @@ function sampledAtMs(raw: string): number {
   return Date.parse(normalised)
 }
 
-/** Reduce a polled status to what a footer sentence needs, or ``null``. */
+/** Reduce a polled status to what a footer sentence needs, or ``null``.
+ *
+ *  When ``turnStartedAt`` is supplied, a sample captured before the current
+ *  turn started belongs to the previous turn (for example its terminal
+ *  ``attention`` or ``idle`` outcome) and must not be read as the new turn's
+ *  runtime status before the next poll arrives. Both timestamps come from the
+ *  Hub server clock. */
 export function runtimeStatusFor(
   sample: RuntimeStatusSample | null | undefined,
   now: number = Date.now(),
+  turnStartedAt: string | null | undefined = null,
 ): ChatRuntimeStatus | null {
   if (!sample) return null
   const parsed = sample.sampled_at ? sampledAtMs(sample.sampled_at) : Number.NaN
+  if (!Number.isNaN(parsed) && turnStartedAt) {
+    const startedMs = sampledAtMs(turnStartedAt)
+    if (!Number.isNaN(startedMs) && parsed < startedMs) return null
+  }
   // No timestamp is treated as "just now": the payload came from a live poll,
   // and dropping it would trade a fact for silence.
   const ageMs = Number.isNaN(parsed) ? 0 : Math.max(0, now - parsed)

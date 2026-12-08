@@ -274,6 +274,18 @@ async def check_maso_service(
         return await maso_model_catalog(client)
 
 
+def _plugin_statuses_active(plugin_statuses: Any) -> bool:
+    if not isinstance(plugin_statuses, dict):
+        return False
+    for bucket in plugin_statuses.values():
+        if not isinstance(bucket, dict):
+            continue
+        for spec in bucket.values():
+            if isinstance(spec, dict) and bool(spec) and spec.get("active") is not False:
+                return True
+    return False
+
+
 def _tree_is_active(status: Dict[str, Any]) -> bool:
     indicator = status.get("indicator") or {}
     if (
@@ -281,6 +293,7 @@ def _tree_is_active(status: Dict[str, Any]) -> bool:
         or status.get("status") in {"running", "waiting", "paused", "aborting"}
         or indicator.get("running")
         or indicator.get("condensing")
+        or _plugin_statuses_active(indicator.get("plugin_statuses"))
     ):
         return True
     return any(_tree_is_active(child) for child in status.get("children", []))
@@ -288,6 +301,7 @@ def _tree_is_active(status: Dict[str, Any]) -> bool:
 
 class MasoHttpSession(ProviderSession):
     adapter_id = "maso_http"
+    _active_liveness_poll_s: float = 30.0
     # Capability flags (HTTP-chunked images, tool timeline, HTTP confirm
     # cards, Hub-managed goals, tree settlement completion) come from the
     # ProviderSpec registry via SessionCore property defaults.
@@ -308,6 +322,9 @@ class MasoHttpSession(ProviderSession):
         self._tree_end: Optional[Dict[str, Any]] = None
         self._tree_open = False
         self._activity_serial = 0
+        self._last_stream_activity_at = (
+            asyncio.get_running_loop().time() if self._has_running_loop() else 0.0
+        )
         self._submission_serial = 0
         self._submission_in_progress = False
         self._awaiting_message_id: Optional[str] = None
@@ -1069,6 +1086,7 @@ class MasoHttpSession(ProviderSession):
             if self._guidance_in_this_send:
                 self._hub_runtime_guidance_injected = False
             raise
+        self._last_stream_activity_at = asyncio.get_running_loop().time()
         if self._reader_task is None or self._reader_task.done():
             self._root_started = False
             self._stream_ready = asyncio.get_running_loop().create_future()
@@ -1147,17 +1165,46 @@ class MasoHttpSession(ProviderSession):
             )
         )
 
+    @staticmethod
+    def _has_running_loop() -> bool:
+        try:
+            asyncio.get_running_loop()
+            return True
+        except RuntimeError:
+            return False
+
     async def _watch_settlement(self, generation: int) -> None:
         quiet_serial: Optional[int] = None
         while True:
             await asyncio.sleep(0.25)
             if (
-                self._tree_end is None
-                or not self._accept_events
+                not self._accept_events
                 or self._submission_in_progress
                 or self._awaiting_message_id is not None
             ):
                 quiet_serial = None
+                continue
+            now = asyncio.get_running_loop().time()
+            if self._tree_end is None:
+                quiet_serial = None
+                if (
+                    not self.turn_in_flight
+                    or (now - self._last_stream_activity_at) < self._active_liveness_poll_s
+                ):
+                    continue
+                self._last_stream_activity_at = now
+                status = await self._request("GET", self._path("status"))
+                if not isinstance(status, dict) or status.get("agent_id") != self._root_agent_id:
+                    raise RuntimeError("MASO returned invalid settlement status")
+                if (
+                    generation != self._stdout_generation
+                    or not self._accept_events
+                    or self._submission_in_progress
+                    or self._awaiting_message_id is not None
+                ):
+                    continue
+                if _tree_is_active(status):
+                    self._queue_event(generation, "hub_tree_waiting", {})
                 continue
             serial = self._activity_serial
             status = await self._request("GET", self._path("status"))
@@ -1213,12 +1260,45 @@ class MasoHttpSession(ProviderSession):
                     if data_lines:
                         data = json.loads("\n".join(data_lines))
                         if isinstance(data, dict):
+                            self._last_stream_activity_at = asyncio.get_running_loop().time()
                             if kind == "indicator_snapshot":
                                 baseline = True
                                 self._active_agents = set(data.get("running", []))
+                                plugin_statuses = data.get("plugin_statuses")
+                                if isinstance(plugin_statuses, dict):
+                                    for aid, bucket in plugin_statuses.items():
+                                        if (
+                                            isinstance(aid, str)
+                                            and isinstance(bucket, dict)
+                                            and any(
+                                                isinstance(spec, dict)
+                                                and bool(spec)
+                                                and spec.get("active") is not False
+                                                for spec in bucket.values()
+                                            )
+                                        ):
+                                            self._active_agents.add(aid)
                                 self._root_started = bool(self._active_agents)
                                 if self._stream_ready is not None and not self._stream_ready.done():
                                     self._stream_ready.set_result(None)
+                            elif (
+                                baseline
+                                and self._accept_events
+                                and kind == "status_records_snapshot"
+                            ):
+                                records = data.get("status_records")
+                                if isinstance(records, list):
+                                    for rec in records:
+                                        if not isinstance(rec, dict) or not (
+                                            rec.get("active") is True
+                                            or rec.get("state") == "retrying"
+                                        ):
+                                            continue
+                                        if rec.get("agent_id") == self._root_agent_id:
+                                            self._root_started = True
+                                        if self._root_started:
+                                            self._activity_serial += 1
+                                            self._queue_event(generation, "status_record", rec)
                             elif baseline and self._accept_events:
                                 root = data.get("agent_id") == self._root_agent_id
                                 if root and kind == "message_injected":
@@ -1242,12 +1322,15 @@ class MasoHttpSession(ProviderSession):
                                         # includes our queued user input.
                                         self._awaiting_message_id = None
                                         self._tree_end = None
+                                        self._root_started = True
                                         if isinstance(self._root_agent_id, str):
                                             self._active_agents.add(self._root_agent_id)
                                 if root and kind in {
                                     "agent_start",
                                     "turn_start",
                                     "agent_error",
+                                    "status_record",
+                                    "context_condensing",
                                 }:
                                     self._root_started = True
                                 if self._root_started:

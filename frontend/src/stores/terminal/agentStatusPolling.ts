@@ -27,24 +27,33 @@ export function createAgentStatusPolling(runtime: AgentStatusPollingRuntime) {
     )
   }
 
+  let pendingRefetch = false
+
   async function fetchAgentStatuses() {
-    if (runtime.isLoading.value) return
+    if (runtime.isLoading.value) {
+      pendingRefetch = true
+      return
+    }
     runtime.isLoading.value = true
     try {
-      const response = await fetch(`${API_BASE}/tabs/status`)
-      if (!response.ok) throw new Error('Failed to fetch agent statuses')
-      const statuses: TerminalAgentStatus[] = await response.json()
-      const finished = completedTurns(runtime.statuses.value, statuses)
-      if (!statusesEqual(runtime.statuses.value, statuses)) {
-        runtime.statuses.value = statuses
-      }
-      const knownTabIds = new Set(runtime.tabs.value.map(tab => tab.id))
-      if (finished || statuses.some(status => !knownTabIds.has(status.tab_id))) {
-        void runtime.fetchTabs()
-      }
+      do {
+        pendingRefetch = false
+        const response = await fetch(`${API_BASE}/tabs/status`)
+        if (!response.ok) throw new Error('Failed to fetch agent statuses')
+        const statuses: TerminalAgentStatus[] = await response.json()
+        const finished = completedTurns(runtime.statuses.value, statuses)
+        if (!statusesEqual(runtime.statuses.value, statuses)) {
+          runtime.statuses.value = statuses
+        }
+        const knownTabIds = new Set(runtime.tabs.value.map(tab => tab.id))
+        if (finished || statuses.some(status => !knownTabIds.has(status.tab_id))) {
+          void runtime.fetchTabs()
+        }
+      } while (pendingRefetch)
     } catch (error) {
       console.error('Error fetching agent statuses:', error)
     } finally {
+      pendingRefetch = false
       runtime.isLoading.value = false
     }
   }

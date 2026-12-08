@@ -308,6 +308,12 @@ class InputMixin(SessionState):
             self._last_error = None
             if not self.is_running():
                 await self.start()
+        elif (
+            not self.is_running()
+            and (self._stopped or self._subscribers or self._completion_subscribers)
+            and callable(getattr(transport, "read_line", None))
+        ):
+            await self.start()
         self._require_startable_incarnation()
 
         # A structured answer to a provider-native blocking question (e.g.

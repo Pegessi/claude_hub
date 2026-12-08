@@ -601,10 +601,17 @@ def _native_runtime_snapshot(
 ) -> Optional[NativeRuntimeSnapshot]:
     pending_question = tailer.has_pending_question()
     transport = tailer.native_transport
-    if transport is not None and (
-        getattr(transport, "_delivery_uncertain", False)
-        or getattr(transport, "_needs_abort", False)
-        or getattr(transport, "_adoption_journal", None) is not None
+    submission_in_progress = bool(
+        transport is not None and getattr(transport, "_submission_in_progress", False)
+    )
+    if (
+        transport is not None
+        and not submission_in_progress
+        and (
+            getattr(transport, "_delivery_uncertain", False)
+            or getattr(transport, "_needs_abort", False)
+            or getattr(transport, "_adoption_journal", None) is not None
+        )
     ):
         return NativeRuntimeSnapshot(
             status=AgentRuntimeStatus.ATTENTION,
@@ -626,11 +633,11 @@ def _native_runtime_snapshot(
             pending_question=pending_question,
         )
     terminal_status = tailer.native_terminal_status
-    if terminal_status is not None:
+    if terminal_status is not None and tailer._active_turn_id is None:
         # The terminal snapshot was captured at turn end, before a later
         # question card could appear, so only the question flag is refreshed.
         return replace(terminal_status, pending_question=pending_question)
-    if transport.turn_in_flight:
+    if transport.turn_in_flight or tailer._active_turn_id is not None:
         extras = turn_activity_extras(tailer)
         return NativeRuntimeSnapshot(
             status=AgentRuntimeStatus.WORKING,

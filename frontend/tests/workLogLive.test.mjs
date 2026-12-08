@@ -187,3 +187,52 @@ test('a turn that finishes while the footer is up stops claiming progress', asyn
   assert.match(failed, /· Thinking/, failed)
   assert.match(failed, /1 command · 1 failed/, failed)
 })
+
+test('a follow-up turn ignores a pre-turn attention sample and updates when post-send status arrives', async t => {
+  const load = moduleLoader()
+  const ChatTurnWorking = (await load('features/chat/components/ChatTurnWorking.vue')).default
+  const owners = await load('features/chat/owners.ts')
+  const reducerModule = await load('features/chat/timeline/reducer.ts')
+  const turns = vue.ref([])
+  const reducer = new reducerModule.IncrementalTimelineReducer()
+  const turnStartIso = new Date(Date.now() - 2_000).toISOString()
+  const preTurnSampleIso = new Date(Date.now() - 4_000).toISOString()
+  const postTurnSampleIso = new Date(Date.now() - 500).toISOString()
+  const runtimeSample = vue.ref({
+    status: 'attention',
+    activity: null,
+    sampled_at: preTurnSampleIso,
+  })
+  const connectionState = vue.ref('live')
+  const { renderer } = createRenderer()
+  const app = renderer.createApp({
+    setup() {
+      vue.provide(owners.chatTimelineKey, { turns, turnEventCount: () => null })
+      vue.provide(owners.chatIdentityKey, { runtimeSample, connectionState })
+      return () => vue.h(ChatTurnWorking, { startedAt: turnStartIso })
+    },
+  })
+  const vm = app.mount({ children: [], parent: null })
+  t.after(() => app.unmount())
+
+  turns.value = reducer.reduce([
+    event(1, 'turn_started', { summary: 'continue' }, { created_at: turnStartIso }),
+  ])
+  await flush()
+  const initialText = renderedText(vm.$.subTree).replace(/\s+/g, ' ').trim()
+  assert.match(initialText, /Waiting for the first response/, initialText)
+  assert.doesNotMatch(
+    initialText,
+    /reported a problem/,
+    'stale pre-turn attention sample must not claim the new turn failed',
+  )
+
+  runtimeSample.value = {
+    status: 'working',
+    activity: 'Responding',
+    sampled_at: postTurnSampleIso,
+  }
+  await flush()
+  const updatedText = renderedText(vm.$.subTree).replace(/\s+/g, ' ').trim()
+  assert.match(updatedText, /The provider is responding — nothing written yet\./, updatedText)
+})

@@ -32,8 +32,25 @@ class WatchdogMixin(SessionState):
         self._active_turn_tool_calls.clear()
         self._active_subagent_threads.clear()
         self._blocking_approval_call_ids.clear()
+        self._provider_retry_until.clear()
         self._reset_queue_wait_state()
         self._goal_terminal_at = None
+
+    def _prune_expired_provider_retries(self, now: Optional[float] = None) -> bool:
+        """Prune finished provider retry sleeps and advance ``_last_event_at`` to wake time."""
+        if not self._provider_retry_until:
+            return False
+        current = time.monotonic() if now is None else now
+        expired_wake: Optional[float] = None
+        for agent_id, wake_at in list(self._provider_retry_until.items()):
+            if current >= wake_at:
+                self._provider_retry_until.pop(agent_id, None)
+                if expired_wake is None or wake_at > expired_wake:
+                    expired_wake = wake_at
+        if expired_wake is not None:
+            if self._last_event_at is None or expired_wake > self._last_event_at:
+                self._last_event_at = expired_wake
+        return bool(self._provider_retry_until)
 
     def _reset_turn_watchdog_state(self) -> None:
         """Initialize this turn's clocks, output buffers and external-wait tracking."""
@@ -76,17 +93,19 @@ class WatchdogMixin(SessionState):
         )
 
     def _waiting_for_external_activity(self) -> bool:
-        """True while the model is legitimately blocked on a tool or question.
+        """True while the model is legitimately blocked on a tool, question, or retry sleep.
 
         Those waits are not model-stream gaps: a test suite, shell command,
-        subagent, or approval answer can take far longer than the streaming
-        timeout without producing model deltas.
+        subagent, approval answer, or provider-declared retry backoff can take
+        longer than the streaming timeout without producing model deltas.
         """
+        has_active_retry = self._prune_expired_provider_retries()
         return bool(
             self._active_tool_call_ids
             or self._active_subagent_threads
             or self._blocking_approval_call_ids
             or self._waiting_for_model_capacity
+            or has_active_retry
         )
 
     def _stream_inactive(self) -> bool:
@@ -122,7 +141,7 @@ class WatchdogMixin(SessionState):
         window — never trips it. A blocking approval card (a human wait) does
         suppress it.
         """
-        if self._blocking_approval_call_ids:
+        if self._blocking_approval_call_ids or self._prune_expired_provider_retries():
             return False
         last = self._last_event_at
         if last is None:
@@ -499,6 +518,13 @@ class WatchdogMixin(SessionState):
         # a later re-queue starts a fresh stretch (and re-persists its marker).
         if event.type in self._deps._GENERATION_ACTIVITY_TYPES:
             self._reset_queue_wait_state()
+            sub_thread = (
+                event.payload.get("subagent_thread") if isinstance(event.payload, dict) else None
+            )
+            if isinstance(sub_thread, str) and sub_thread.strip():
+                self._provider_retry_until.pop(sub_thread.strip(), None)
+            else:
+                self._provider_retry_until.clear()
         if (
             event.type == AgentStreamEventType.STATUS
             and isinstance(event.payload, dict)
@@ -572,7 +598,7 @@ class WatchdogMixin(SessionState):
             self._active_tool_labels.pop(call_id, None)
 
     def _note_raw_provider_wait(self, record: Any) -> bool:
-        """Track provider-level capacity queueing from a raw JSON-RPC record.
+        """Track provider-level capacity queueing and retry backoff from raw records.
 
         TraeX/Codex app-servers emit ``queue/status`` notifications while the
         turn waits for model capacity; no model deltas arrive during that wait,
@@ -581,8 +607,39 @@ class WatchdogMixin(SessionState):
         (``state`` of ``queued``/``waiting``); ``ready`` and any later model
         delta clear the wait. This reads the raw record rather than adding an
         internal field to the persisted, user-visible STATUS payload.
+
+        MASO SSE streams emit ``status_record`` frames (for example
+        ``KeepAlivePlugin`` exponential backoff up to 600s on HTTP 429/timeout)
+        with ``state='retrying'`` and ``retry_in_seconds``. Those are real
+        in-turn retry notifications: record the scheduled retry sleep window in
+        ``_provider_retry_until`` and return ``False`` so ``_last_event_at`` is
+        refreshed.
         """
-        if not isinstance(record, dict) or record.get("method") != "queue/status":
+        if not isinstance(record, dict):
+            return False
+        if record.get("type") == "status_record":
+            data = record.get("data")
+            if isinstance(data, dict):
+                raw_agent = data.get("agent_id") or record.get("root_agent_id") or "main"
+                agent_id = str(raw_agent).strip() or "main"
+                state_str = str(data.get("state") or "").strip().lower()
+                is_retrying = data.get("active") is True or state_str == "retrying"
+                now = time.monotonic()
+                if is_retrying:
+                    retry_in = data.get("retry_in_seconds")
+                    delay_s = (
+                        float(retry_in)
+                        if isinstance(retry_in, (int, float))
+                        and not isinstance(retry_in, bool)
+                        and retry_in > 0
+                        else 0.0
+                    )
+                    self._provider_retry_until[agent_id] = now + delay_s
+                else:
+                    self._provider_retry_until.pop(agent_id, None)
+                self._last_event_at = now
+            return False
+        if record.get("method") != "queue/status":
             return False
         params = record.get("params")
         state = params.get("state") if isinstance(params, dict) else None

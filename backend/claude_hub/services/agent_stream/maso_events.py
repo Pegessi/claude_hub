@@ -343,6 +343,55 @@ class MasoEventAdapter(AgentStreamAdapter):
                     message_id=f"{ctx.turn_id}:maso:{agent}:condense",
                 )
             ]
+        if kind == "status_record":
+            state_str = str(data.get("state") or "").strip().lower()
+            is_retrying = data.get("active") is True or state_str == "retrying"
+            if not is_retrying and state_str != "recovered":
+                return []
+            raw_key = data.get("key")
+            record_key = (
+                raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else "keep_alive"
+            )
+            raw_label = data.get("label")
+            label = (
+                raw_label.strip().rstrip("….")
+                if isinstance(raw_label, str) and raw_label.strip()
+                else ("Reconnecting" if is_retrying else "Reconnected")
+            )
+            raw_detail = data.get("detail") or data.get("message")
+            detail = (
+                raw_detail.strip() if isinstance(raw_detail, str) and raw_detail.strip() else ""
+            )
+            text = f"{label}: {detail}" if detail else label
+            retry_in = data.get("retry_in_seconds")
+            if (
+                is_retrying
+                and isinstance(retry_in, (int, float))
+                and not isinstance(retry_in, bool)
+                and retry_in > 0
+            ):
+                text = f"{text} (retry in {int(round(retry_in))}s)"
+            status_payload: Dict[str, Any] = {
+                "text": text,
+                "provider_status": "retrying" if is_retrying else "recovered",
+                "snapshot": True,
+            }
+            if (
+                isinstance(retry_in, (int, float))
+                and not isinstance(retry_in, bool)
+                and retry_in >= 0
+            ):
+                status_payload["retry_in_seconds"] = float(retry_in)
+            retry_count = data.get("retry_count")
+            if isinstance(retry_count, int) and not isinstance(retry_count, bool):
+                status_payload["retry_count"] = retry_count
+            return [
+                event(
+                    AgentStreamEventType.STATUS,
+                    status_payload,
+                    message_id=f"{ctx.turn_id}:maso:{agent}:status_record:{record_key}",
+                )
+            ]
         if kind in {"confirmation_required", "confirmation_resolved"}:
             call_id = data.get("tool_call_id")
             if not isinstance(call_id, str) or not call_id:
