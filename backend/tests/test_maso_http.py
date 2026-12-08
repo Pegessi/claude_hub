@@ -211,11 +211,31 @@ class MasoServer:
                         "model": self.model,
                     },
                 )
+
+            def _child_tree_running(nodes: list[dict[str, Any]]) -> bool:
+                for node in nodes:
+                    if not isinstance(node, dict):
+                        continue
+                    if node.get("memory_maintenance") or node.get("artifact_maintenance"):
+                        continue
+                    if (
+                        node.get("is_running") is True
+                        or node.get("status") in {"running", "waiting", "paused", "aborting"}
+                        or _child_tree_running(node.get("children") or [])
+                    ):
+                        return True
+                return False
+
+            tree_running = (
+                self.running
+                or _child_tree_running(self.children)
+                or bool(self.indicator.get("running"))
+            )
             return httpx.Response(
                 200,
                 json={
                     "agent_id": "main",
-                    "is_running": self.running,
+                    "is_running": tree_running,
                     "children": self.children,
                     "indicator": self.indicator,
                     "status": "running" if self.running else "idle",
@@ -4989,6 +5009,154 @@ async def test_maso_stream_fails_closed_on_explicit_close_ended_session_or_repla
         assert done_ev.payload["delivery_uncertain"] is True
         if failure_mode == "close-event":
             assert len(server.streams) == 1
+    finally:
+        tailer.unsubscribe_completion(completion)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_maso_reconnect_replayed_agent_end_wins_over_lagging_indicator_and_symmetric_maintenance_filter() -> (
+    None
+):
+    from claude_hub.services.agent_stream.maso_stream import _active_tree_agent_ids
+
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    completion = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Run subagent and maintenance", [], "turn-race-maint")
+        stream1 = server.streams[-1]
+        stream1.emit("post_llm_response", {"agent_id": "main", "content": "Dispatched."}, 10)
+        stream1.emit("agent_start", {"agent_id": "team-1"}, 11)
+        # Live SSE memory_maintenance agent_start must not enter _active_agents.
+        stream1.emit(
+            "agent_start",
+            {"agent_id": "mem-maint-live", "memory_maintenance": True},
+            12,
+        )
+        await asyncio.sleep(0.02)
+        assert "mem-maint-live" not in provider._active_agents
+        assert "mem-maint-live" in provider._maintenance_agents
+
+        # Root finishes into IDLE while team-1 and mem-maint-2 are running.
+        # Real MASO reports top-level is_running=True while status='idle'.
+        server.running = False
+        server.children = [
+            {"agent_id": "team-1", "status": "running", "children": []},
+            {
+                "agent_id": "mem-maint-2",
+                "status": "running",
+                "memory_maintenance": True,
+                "children": [],
+            },
+        ]
+        server.indicator = {
+            "running": ["team-1", "mem-maint-2"],
+            "condensing": {},
+            "plugin_statuses": {},
+        }
+        stream1.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"}, 13)
+        await asyncio.sleep(0.3)
+
+        # Verify _active_tree_agent_ids does not mark idle root 'main' active
+        # when top-level is_running is True due to running children, and skips
+        # memory_maintenance children.
+        assert provider._last_known_status is not None
+        assert provider._last_known_status["is_running"] is True
+        assert provider._last_known_status["status"] == "idle"
+        assert _active_tree_agent_ids(provider._last_known_status) == {"team-1"}
+
+        # Simulate SSE disconnect right as team-1 emits agent_end (id=14) in
+        # the ring buffer, BEFORE registry.set_status(IDLE) updates indicator.running
+        # (so indicator_snapshot still lags with running=['team-1']), and
+        # mem-maint-2 vanishes from indicator.running without an agent_end.
+        server.stream_replay_events = [
+            ("agent_end", {"agent_id": "team-1", "stop_reason": "completed"}, 14),
+        ]
+        server.indicator = {
+            "running": ["team-1"],
+            "condensing": {},
+            "plugin_statuses": {},
+        }
+        stream1.queue.put_nowait(None)
+
+        for _ in range(50):
+            if len(server.streams) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        assert len(server.streams) == 2
+        # Because agent_end for team-1 was replayed on reconnect, replayed_ended
+        # prevents the lagging indicator_snapshot from re-adding team-1 to _active_agents.
+        assert "team-1" not in provider._active_agents
+
+        # Once status reflects team-1 idle (while mem-maint-2 is still running),
+        # the turn settles cleanly without deadlocking on hub_tree_waiting.
+        server.children[0]["status"] = "idle"
+        server.indicator["running"] = []
+        done = await asyncio.wait_for(completion.get(), 3)
+        assert done.type == AgentStreamEventType.TURN_COMPLETED
+        assert done.turn_id == "turn-race-maint"
+        assert done.payload["status"] == "completed"
+    finally:
+        tailer.unsubscribe_completion(completion)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_maso_steer_message_injected_does_not_resurrect_finished_subagent_from_stale_status() -> (
+    None
+):
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    completion = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Start subagent", [], "turn-steer-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "team-stale"}, 10)
+        server.running = False
+        server.children = [{"agent_id": "team-stale", "status": "running", "children": []}]
+        server.indicator = {"running": ["team-stale"], "condensing": {}, "plugin_statuses": {}}
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"}, 11)
+        await asyncio.sleep(0.3)
+        # _last_known_status now has team-stale running.
+        assert provider._last_known_status is not None
+
+        # team-stale finishes right before steer message_injected is processed.
+        server.children = [{"agent_id": "team-stale", "status": "idle", "children": []}]
+        server.indicator = {"running": [], "condensing": {}, "plugin_statuses": {}}
+        stream.emit("agent_end", {"agent_id": "team-stale", "stop_reason": "completed"}, 12)
+        await asyncio.sleep(0.02)
+        assert "team-stale" not in provider._active_agents
+
+        # Steer turn injects message: must NOT re-add team-stale from _last_known_status.
+        await tailer.send_message("Steer follow-up", [], "turn-steer-2", delivery="steer")
+        assert "team-stale" not in provider._active_agents
+        stream.emit("post_llm_response", {"agent_id": "main", "content": "Steered answer."}, 13)
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"}, 14)
+
+        done = await asyncio.wait_for(completion.get(), 3)
+        if done.turn_id == "turn-steer-1":
+            done = await asyncio.wait_for(completion.get(), 3)
+        assert done.type == AgentStreamEventType.TURN_COMPLETED
+        assert done.turn_id == "turn-steer-2"
+        assert done.payload["status"] == "completed"
     finally:
         tailer.unsubscribe_completion(completion)
         await tailer.stop()

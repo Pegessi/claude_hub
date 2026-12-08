@@ -116,10 +116,16 @@ def _active_tree_agent_ids(
     active: set[str] = set()
     agent_id = status.get("agent_id")
     if isinstance(agent_id, str) and agent_id and agent_id not in ignored:
-        if (
-            status.get("is_running") is True
-            or status.get("status") in {"running", "waiting", "paused", "aborting"}
-            or _plugin_statuses_active(status.get("plugin_statuses"), ignored_agent_ids=ignored)
+        node_status = status.get("status")
+        # Real MASO sets top-level ``is_running=True`` whenever any agent in the
+        # session tree is running, even when the root agent's own ``status`` is
+        # ``"idle"``. Only treat ``is_running=True`` as node-level activity when
+        # ``status`` is not explicitly ``"idle"``.
+        node_running = node_status in {"running", "waiting", "paused", "aborting"} or (
+            status.get("is_running") is True and node_status != "idle"
+        )
+        if node_running or _plugin_statuses_active(
+            status.get("plugin_statuses"), ignored_agent_ids=ignored
         ):
             active.add(agent_id)
     indicator = status.get("indicator")
@@ -212,6 +218,7 @@ class MasoStreamMixin:
     _stdout_generation: int
     _activity_serial: int
     _active_agents: set[str]
+    _maintenance_agents: set[str]
     _pending_message_ids: List[str]
     _pending_confirmations: Dict[str, str]
     _last_sse_event_id: Optional[int]
@@ -259,12 +266,26 @@ class MasoStreamMixin:
         raw_running = indicator.get("running")
         running_ids: List[Any] = raw_running if isinstance(raw_running, list) else []
         condensing = indicator.get("condensing")
-        root_condensing = root_id in condensing if isinstance(condensing, (dict, list)) else False
+        if isinstance(condensing, dict):
+            root_condensing = bool(condensing.get(root_id))
+        elif isinstance(condensing, list):
+            root_condensing = root_id in condensing
+        else:
+            root_condensing = False
+        plugin_statuses = indicator.get("plugin_statuses")
+        root_plugin_active = (
+            _plugin_statuses_active({root_id: plugin_statuses.get(root_id)})
+            if isinstance(plugin_statuses, dict)
+            else False
+        )
+        # In real MASO Cowork, top-level ``is_running`` is session-tree-scoped
+        # (True while any non-maintenance child is running even when root is
+        # idle). Check root-scoped fields instead of ``is_running``.
         if (
-            status.get("is_running") is not False
-            or status.get("status") != "idle"
+            status.get("status") != "idle"
             or root_id in running_ids
             or root_condensing
+            or root_plugin_active
         ):
             return False
         return _tree_is_active(status)
@@ -299,18 +320,31 @@ class MasoStreamMixin:
             if status.get("agent_id") != self._root_agent_id:
                 raise RuntimeError("MASO returned invalid settlement status")
             self._last_known_status = status
+            maint_ids = _maintenance_child_ids(status.get("children"))
+            if maint_ids:
+                self._maintenance_agents |= maint_ids
+                self._active_agents -= maint_ids
             return status
 
     def _can_reconnect_with_status(self, status: Dict[str, Any]) -> bool:
         if status.get("status") == "ended" or status.get("active") is False:
             return False
-        if self._tree_end is not None or self._has_active_subagents():
-            tracked_subagents = {aid for aid in self._active_agents if aid != self._root_agent_id}
+        ignored_maintenance = self._maintenance_agents | _maintenance_child_ids(
+            status.get("children")
+        )
+        tracked_subagents = {
+            aid
+            for aid in self._active_agents
+            if aid != self._root_agent_id and aid not in ignored_maintenance
+        }
+        if self._tree_end is not None or tracked_subagents or self._has_active_subagents():
             known_children = _all_child_nodes(status.get("children"))
-            known_ids = set(known_children.keys()) | _active_tree_agent_ids(status)
+            known_ids = set(known_children.keys()) | _active_tree_agent_ids(
+                status, _ignored_ids=ignored_maintenance
+            )
             if tracked_subagents and not tracked_subagents.issubset(known_ids):
                 return False
-            if _tree_is_active(status):
+            if _tree_is_active(status, _ignored_ids=ignored_maintenance):
                 return True
             if tracked_subagents and tracked_subagents.issubset(known_children.keys()):
                 return True
@@ -323,7 +357,7 @@ class MasoStreamMixin:
             self._last_sse_event_id is not None
             and self._last_sse_event_id > 0
             and status.get("status") == "idle"
-            and status.get("is_running") is False
+            and not _tree_is_active(status, _ignored_ids=ignored_maintenance)
         ):
             return True
         return False
@@ -334,11 +368,21 @@ class MasoStreamMixin:
         indicator_data: Dict[str, Any],
         status_snapshot: Optional[Dict[str, Any]],
         indicator_active: set[str],
+        *,
+        replayed_ended: Optional[set[str]] = None,
     ) -> None:
-        ignored_maintenance = _maintenance_child_ids(
+        ignored_maintenance = self._maintenance_agents | _maintenance_child_ids(
             status_snapshot.get("children") if isinstance(status_snapshot, dict) else None
         )
-        remote_active = {aid for aid in indicator_active if aid not in ignored_maintenance}
+        if ignored_maintenance:
+            self._maintenance_agents |= ignored_maintenance
+            self._active_agents -= ignored_maintenance
+        ended_on_replay = replayed_ended or set()
+        remote_active = {
+            aid
+            for aid in indicator_active
+            if aid not in ignored_maintenance and aid not in ended_on_replay
+        }
         missing_end = self._active_agents - remote_active
         if missing_end:
             raise _StreamClosedByServer(
@@ -378,9 +422,7 @@ class MasoStreamMixin:
                     self._queue_event(generation, "confirmation_required", conf)
         self._active_agents = remote_active
         self._root_started = self._root_started or bool(self._active_agents)
-        if self._active_agents or (
-            isinstance(status_snapshot, dict) and _tree_is_active(status_snapshot)
-        ):
+        if self._active_agents:
             self._queue_event(generation, "hub_tree_waiting", {})
 
     def _process_stream_event(
@@ -394,7 +436,13 @@ class MasoStreamMixin:
         if event_id is not None and event_id > 0:
             if self._last_sse_event_id is None or event_id > self._last_sse_event_id:
                 self._last_sse_event_id = event_id
-        root = data.get("agent_id") == self._root_agent_id
+        agent_id = data.get("agent_id")
+        if isinstance(agent_id, str) and agent_id:
+            if _is_maintenance_node(data) or agent_id in self._maintenance_agents:
+                self._maintenance_agents.add(agent_id)
+                self._active_agents.discard(agent_id)
+                return
+        root = agent_id == self._root_agent_id
         if root and kind == "message_injected":
             injected_ids = {
                 item.get("id")
@@ -411,10 +459,6 @@ class MasoStreamMixin:
                 self._root_started = True
                 if isinstance(self._root_agent_id, str):
                     self._active_agents.add(self._root_agent_id)
-                if self._last_known_status is not None:
-                    for aid in _active_tree_agent_ids(self._last_known_status):
-                        if aid != self._root_agent_id:
-                            self._active_agents.add(aid)
         if root and kind in {
             "agent_start",
             "turn_start",
@@ -425,7 +469,6 @@ class MasoStreamMixin:
             self._root_started = True
         if not self._root_started:
             return
-        agent_id = data.get("agent_id")
         if kind == "turn_start" and isinstance(agent_id, str):
             self._agent_last_content.pop(agent_id, None)
         elif kind in {"post_llm_response", "turn_end"} and isinstance(agent_id, str):
@@ -580,6 +623,7 @@ class MasoStreamMixin:
         data_lines: List[str] = []
         baseline = False
         saw_live_event = False
+        replayed_ended: set[str] = set()
         prev_last_id = self._last_sse_event_id or 0
         expected_next_id: Optional[int] = (
             prev_last_id + 1 if (is_reconnect and prev_last_id > 0) else None
@@ -658,6 +702,12 @@ class MasoStreamMixin:
                                             "MASO stream replay sequence gap detected"
                                         )
                                     expected_next_id = cur_id + 1
+                                    replayed_aid = data.get("agent_id")
+                                    if isinstance(replayed_aid, str) and replayed_aid:
+                                        if cur_kind == "agent_end":
+                                            replayed_ended.add(replayed_aid)
+                                        elif cur_kind in {"agent_start", "turn_start"}:
+                                            replayed_ended.discard(replayed_aid)
                                     saw_live_event = True
                                     self._process_stream_event(
                                         generation, cur_kind, data, event_id=cur_id
@@ -665,12 +715,25 @@ class MasoStreamMixin:
                                 continue
                     if cur_kind == "indicator_snapshot":
                         baseline = True
-                        active = set(data.get("running", []))
+                        ignored_maint = self._maintenance_agents | _maintenance_child_ids(
+                            status_snapshot.get("children")
+                            if isinstance(status_snapshot, dict)
+                            else None
+                        )
+                        if ignored_maint:
+                            self._maintenance_agents |= ignored_maint
+                            self._active_agents -= ignored_maint
+                        active = {
+                            aid
+                            for aid in (data.get("running") or [])
+                            if isinstance(aid, str) and aid not in self._maintenance_agents
+                        }
                         plugin_statuses = data.get("plugin_statuses")
                         if isinstance(plugin_statuses, dict):
                             for aid, bucket in plugin_statuses.items():
                                 if (
                                     isinstance(aid, str)
+                                    and aid not in self._maintenance_agents
                                     and isinstance(bucket, dict)
                                     and any(
                                         isinstance(spec, dict)
@@ -683,15 +746,28 @@ class MasoStreamMixin:
                         condensing = data.get("condensing")
                         if isinstance(condensing, dict):
                             for aid, val in condensing.items():
-                                if isinstance(aid, str) and aid and val:
+                                if (
+                                    isinstance(aid, str)
+                                    and aid
+                                    and val
+                                    and aid not in self._maintenance_agents
+                                ):
                                     active.add(aid)
                         elif isinstance(condensing, list):
                             for aid in condensing:
-                                if isinstance(aid, str) and aid:
+                                if (
+                                    isinstance(aid, str)
+                                    and aid
+                                    and aid not in self._maintenance_agents
+                                ):
                                     active.add(aid)
                         if is_reconnect:
                             self._reconcile_reconnect_state(
-                                generation, data, status_snapshot, active
+                                generation,
+                                data,
+                                status_snapshot,
+                                active,
+                                replayed_ended=replayed_ended,
                             )
                             self._reconnecting_stream = False
                         else:
@@ -725,7 +801,10 @@ class MasoStreamMixin:
                                     rec.get("active") is True or rec.get("state") == "retrying"
                                 ):
                                     continue
-                                if rec.get("agent_id") == self._root_agent_id:
+                                rec_aid = rec.get("agent_id")
+                                if isinstance(rec_aid, str) and rec_aid in self._maintenance_agents:
+                                    continue
+                                if rec_aid == self._root_agent_id:
                                     self._root_started = True
                                 if self._root_started:
                                     self._activity_serial += 1
