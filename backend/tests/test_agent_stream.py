@@ -48,7 +48,10 @@ from claude_hub.services.agent_stream.base import (
     TranscriptSnapshot,
 )
 from claude_hub.services.agent_stream.native import ProviderSession
-from claude_hub.services.agent_stream.redaction import MAX_CHAT_TEXT_CHARS, MAX_FIELD_CHARS
+from claude_hub.services.agent_stream.redaction import (
+    MAX_CHAT_TEXT_CHARS,
+    MAX_FIELD_CHARS,
+)
 from claude_hub.services.agent_stream.store import AgentStreamStore
 from claude_hub.services.agent_stream.tailer import (
     ExternalTurnRetirement,
@@ -1415,7 +1418,10 @@ def test_store_history_compaction_respects_message_and_snapshot_boundaries(
         first = _event(text="a").model_copy(update={"message_id": "one"})
         second = _event(text="b").model_copy(update={"message_id": "two"})
         snapshot = _event(text="snapshot").model_copy(
-            update={"message_id": "two", "payload": {"text": "snapshot", "snapshot": True}}
+            update={
+                "message_id": "two",
+                "payload": {"text": "snapshot", "snapshot": True},
+            }
         )
         await store.append(first)
         await store.append(second)
@@ -1423,7 +1429,11 @@ def test_store_history_compaction_respects_message_and_snapshot_boundaries(
 
         page = await store.read_since(-1, limit=10, compact=True)
 
-        assert [event.payload["text"] for event in page.events] == ["a", "b", "snapshot"]
+        assert [event.payload["text"] for event in page.events] == [
+            "a",
+            "b",
+            "snapshot",
+        ]
         assert page.next_sequence == 2
 
     asyncio.run(run())
@@ -1530,7 +1540,9 @@ def test_store_count_and_last_event_at(store: AgentStreamStore):
     asyncio.run(run())
 
 
-def test_store_cached_read_offset_sees_events_appended_after_eof(store: AgentStreamStore) -> None:
+def test_store_cached_read_offset_sees_events_appended_after_eof(
+    store: AgentStreamStore,
+) -> None:
     async def run() -> None:
         for i in range(3):
             await store.append(_event(text=str(i)))
@@ -1547,7 +1559,9 @@ def test_store_cached_read_offset_sees_events_appended_after_eof(store: AgentStr
     asyncio.run(run())
 
 
-def test_store_replace_all_invalidates_cached_read_offsets(store: AgentStreamStore) -> None:
+def test_store_replace_all_invalidates_cached_read_offsets(
+    store: AgentStreamStore,
+) -> None:
     async def run() -> None:
         for i in range(5):
             await store.append(_event(text=f"old-{i}"))
@@ -1723,7 +1737,9 @@ def test_snapshot_tailer_allows_cursor_style_replacement_of_tail_end_marker(
     asyncio.run(run())
 
 
-def test_snapshot_tailer_backfill_does_not_fan_out_then_live_delta_does(store: AgentStreamStore):
+def test_snapshot_tailer_backfill_does_not_fan_out_then_live_delta_does(
+    store: AgentStreamStore,
+):
     """Cold-start backfill must persist without fanning out; subsequent live
     deltas must fan out.
 
@@ -2008,7 +2024,10 @@ def test_claude_two_assistant_messages_with_tool_no_reconcile_error() -> None:
     adapter = ClaudeJsonlAdapter()
     ctx = _ctx()
     lines: List[Dict[str, Any]] = [
-        {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg1"}}},
+        {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"id": "msg1"}},
+        },
         {
             "type": "stream_event",
             "event": {
@@ -2042,7 +2061,12 @@ def test_claude_two_assistant_messages_with_tool_no_reconcile_error() -> None:
             "message": {
                 "content": [
                     {"type": "thinking", "thinking": "pre-tool thinking"},
-                    {"type": "tool_use", "id": "tu1", "name": "WebSearch", "input": {"q": "poem"}},
+                    {
+                        "type": "tool_use",
+                        "id": "tu1",
+                        "name": "WebSearch",
+                        "input": {"q": "poem"},
+                    },
                 ]
             },
         },
@@ -2050,11 +2074,18 @@ def test_claude_two_assistant_messages_with_tool_no_reconcile_error() -> None:
             "type": "user",
             "message": {
                 "content": [
-                    {"type": "tool_result", "tool_use_id": "tu1", "content": "search result"}
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "tu1",
+                        "content": "search result",
+                    }
                 ]
             },
         },
-        {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg2"}}},
+        {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"id": "msg2"}},
+        },
         {
             "type": "stream_event",
             "event": {
@@ -2112,7 +2143,10 @@ def test_claude_genuine_text_mismatch_still_errors() -> None:
     adapter = ClaudeJsonlAdapter()
     ctx = _ctx()
     lines: List[Dict[str, Any]] = [
-        {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg1"}}},
+        {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"id": "msg1"}},
+        },
         {
             "type": "stream_event",
             "event": {
@@ -2148,7 +2182,10 @@ def test_claude_streamed_tool_use_with_block_index_emits_single_tool_start() -> 
     adapter = ClaudeJsonlAdapter()
     ctx = _ctx()
     lines: List[Dict[str, Any]] = [
-        {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg1"}}},
+        {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"id": "msg1"}},
+        },
         {
             "type": "stream_event",
             "event": {
@@ -2184,7 +2221,12 @@ def test_claude_streamed_tool_use_with_block_index_emits_single_tool_start() -> 
             "type": "assistant",
             "message": {
                 "content": [
-                    {"type": "tool_use", "id": "tu1", "name": "WebSearch", "input": {"q": "poem"}},
+                    {
+                        "type": "tool_use",
+                        "id": "tu1",
+                        "name": "WebSearch",
+                        "input": {"q": "poem"},
+                    },
                 ]
             },
         },
@@ -2277,7 +2319,10 @@ def test_claude_ask_user_question_streaming_emits_approval_once() -> None:
         ]
     }
     lines: List[Dict[str, Any]] = [
-        {"type": "stream_event", "event": {"type": "message_start", "message": {"id": "msg1"}}},
+        {
+            "type": "stream_event",
+            "event": {"type": "message_start", "message": {"id": "msg1"}},
+        },
         {
             "type": "stream_event",
             "event": {
@@ -2296,7 +2341,10 @@ def test_claude_ask_user_question_streaming_emits_approval_once() -> None:
             "event": {
                 "type": "content_block_delta",
                 "index": 0,
-                "delta": {"type": "input_json_delta", "partial_json": json.dumps(ask_input)},
+                "delta": {
+                    "type": "input_json_delta",
+                    "partial_json": json.dumps(ask_input),
+                },
             },
         },
         {"type": "stream_event", "event": {"type": "content_block_stop", "index": 0}},
@@ -2505,7 +2553,12 @@ def test_claude_final_only_two_assistant_messages_scoped_by_message_id() -> None
                 "id": "msg_389",
                 "content": [
                     {"type": "thinking", "thinking": "pre-tool thinking"},
-                    {"type": "tool_use", "id": "tu1", "name": "WebSearch", "input": {"q": "poem"}},
+                    {
+                        "type": "tool_use",
+                        "id": "tu1",
+                        "name": "WebSearch",
+                        "input": {"q": "poem"},
+                    },
                 ],
             },
         },
@@ -2559,7 +2612,10 @@ def test_claude_consecutive_same_message_id_rows_accumulate() -> None:
     lines: List[Dict[str, Any]] = [
         {
             "type": "assistant",
-            "message": {"id": "msg_same", "content": [{"type": "thinking", "thinking": "thought"}]},
+            "message": {
+                "id": "msg_same",
+                "content": [{"type": "thinking", "thinking": "thought"}],
+            },
         },
         {
             "type": "assistant",
@@ -2788,7 +2844,10 @@ def test_codex_adapter_question_skips_invalid_entries():
 
     # No questions at all → no events.
     empty = adapter.normalize_line(
-        {"method": "item/tool/requestUserInput", "params": {"itemId": "it-5", "questions": []}},
+        {
+            "method": "item/tool/requestUserInput",
+            "params": {"itemId": "it-5", "questions": []},
+        },
         _ctx(),
     )
     assert empty == []
@@ -3494,7 +3553,9 @@ async def test_user_cancel_does_not_report_runtime_interruption(
 
 
 @pytest.mark.asyncio
-async def test_cancel_turn_rejects_stale_expected_turn_id(store: AgentStreamStore) -> None:
+async def test_cancel_turn_rejects_stale_expected_turn_id(
+    store: AgentStreamStore,
+) -> None:
     """A delayed Goal stop must never cancel a newer user or Goal turn."""
     from claude_hub.services.agent_stream.claude_jsonl import ClaudeJsonlAdapter
 
@@ -4277,7 +4338,9 @@ async def test_stream_inactivity_timeout_reaps_silent_turn(
 
 
 @pytest.mark.asyncio
-async def test_retry_preserves_healthy_inflight_tailer(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_retry_preserves_healthy_inflight_tailer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A manual Retry must not cancel a healthy in-flight turn (AC2).
 
     After a transient reconnect the frontend calls ``retry`` while the tailer
@@ -4319,7 +4382,9 @@ async def test_retry_preserves_healthy_inflight_tailer(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
-async def test_retry_replaces_hard_failed_tailer(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_retry_replaces_hard_failed_tailer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A hard-failed tailer is still replaced; the AC2 preserve path is narrow
     (only healthy + running + in-flight)."""
     from claude_hub.services.agent_stream.claude_jsonl import ClaudeJsonlAdapter
@@ -4391,7 +4456,10 @@ async def test_native_first_turn_is_fanned_out_not_swallowed_by_backfill() -> No
     transport._records.put_nowait(
         {
             "type": "stream_event",
-            "event": {"type": "message_start", "message": {"id": "m1", "role": "assistant"}},
+            "event": {
+                "type": "message_start",
+                "message": {"id": "m1", "role": "assistant"},
+            },
         }
     )
     transport._records.put_nowait(
@@ -4496,7 +4564,9 @@ async def test_wrapped_feishu_question_answer_is_not_consumed_as_native_answer(
     """Phase one fails busy instead of consuming an untracked Feishu answer."""
 
     from claude_hub.services.agent_stream.claude_jsonl import ClaudeJsonlAdapter
-    from claude_hub.services.agent_stream.turn_source import format_feishu_provider_text_v1
+    from claude_hub.services.agent_stream.turn_source import (
+        format_feishu_provider_text_v1,
+    )
 
     _isolate_state_root(monkeypatch, tmp_path)
     transport = _FakeNativeTransport()
@@ -4538,7 +4608,9 @@ async def test_wrapped_feishu_question_answer_is_not_consumed_as_native_answer(
 
 
 @pytest.mark.asyncio
-async def test_web_tab_send_marks_source_server_side(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_web_tab_send_marks_source_server_side(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from claude_hub.api import agent_stream as agent_stream_api
 
     captured: list[dict] = []
@@ -5066,7 +5138,10 @@ async def test_goal_turn_without_envelope_is_still_reaped_silent(
             "event": {
                 "type": "content_block_delta",
                 "index": 0,
-                "delta": {"type": "text_delta", "text": "Still working, no envelope yet."},
+                "delta": {
+                    "type": "text_delta",
+                    "text": "Still working, no envelope yet.",
+                },
             },
         }
     )
@@ -5116,7 +5191,11 @@ async def test_approval_resolve_clears_synthetic_tool_wait() -> None:
     )
     required = ctx.event(
         AgentStreamEventType.APPROVAL_REQUIRED,
-        {"tool_call_id": "q1", "kind": "ask_question", "questions": [{"id": "a", "label": "x"}]},
+        {
+            "tool_call_id": "q1",
+            "kind": "ask_question",
+            "questions": [{"id": "a", "label": "x"}],
+        },
         call_id="q1",
     )
     resolved = ctx.event(
@@ -5339,7 +5418,10 @@ async def test_native_codex_answer_emits_persisted_approval_resolved(
 
     # The composer's answer is consumed as the JSON-RPC response (not a new turn).
     answer = json.dumps(
-        {"type": "ask_question_response", "answers": [{"questionId": "q1", "selected": ["red"]}]}
+        {
+            "type": "ask_question_response",
+            "answers": [{"questionId": "q1", "selected": ["red"]}],
+        }
     )
     assert not await tailer.answer_pending_question(answer, "wrong-turn")
     assert await tailer.answer_pending_question(answer, "turn-codex")
@@ -5709,7 +5791,10 @@ async def test_native_claude_answer_emits_persisted_approval_resolved(
 
     # The answer is delivered as a steer (Claude falls through to the steer path).
     answer = json.dumps(
-        {"type": "ask_question_response", "answers": [{"questionId": "0", "selected": ["Fast"]}]}
+        {
+            "type": "ask_question_response",
+            "answers": [{"questionId": "0", "selected": ["Fast"]}],
+        }
     )
     assert tailer.accepts_question_followup(answer, "turn-claude")
     assert not tailer.accepts_question_followup(answer, "wrong-turn")
@@ -5788,7 +5873,10 @@ async def test_native_claude_answer_after_turn_end_emits_approval_resolved(
 
     # Only now does the user answer.
     answer = json.dumps(
-        {"type": "ask_question_response", "answers": [{"questionId": "0", "selected": ["Fast"]}]}
+        {
+            "type": "ask_question_response",
+            "answers": [{"questionId": "0", "selected": ["Fast"]}],
+        }
     )
     await tailer.send_message(answer, [], client_turn_id="turn-claude-answer")
 
@@ -5800,7 +5888,9 @@ async def test_native_claude_answer_after_turn_end_emits_approval_resolved(
 
 
 @pytest.mark.asyncio
-async def test_native_idle_reap_stops_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_native_idle_reap_stops_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """When the tailer has zero subscribers for longer than IDLE_TTL_S, the
     native push consumer must call ``transport.stop()`` before exiting so the
     provider subprocess (e.g. Codex app-server) is reaped."""
@@ -6183,7 +6273,12 @@ async def test_native_clean_exit_after_completed_tool_requires_final_answer(
                     "id": "msg-before-tool",
                     "content": [
                         {"type": "text", "text": commentary},
-                        {"type": "tool_use", "id": "read-1", "name": "Read", "input": {}},
+                        {
+                            "type": "tool_use",
+                            "id": "read-1",
+                            "name": "Read",
+                            "input": {},
+                        },
                     ],
                 },
             }
@@ -6192,7 +6287,13 @@ async def test_native_clean_exit_after_completed_tool_requires_final_answer(
             {
                 "type": "user",
                 "message": {
-                    "content": [{"type": "tool_result", "tool_use_id": "read-1", "content": "42"}]
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "read-1",
+                            "content": "42",
+                        }
+                    ]
                 },
             }
         )
@@ -7198,7 +7299,12 @@ async def test_format_only_final_adopts_received_authoritative_answer(
         transport._records.put_nowait(_text_delta(nonvisible))
         transport._records.put_nowait(_message_stop())
         transport._records.put_nowait(
-            {"type": "result", "subtype": "success", "is_error": False, "result": answer}
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": answer,
+            }
         )
         transport._records.put_nowait(None)
 
@@ -7283,7 +7389,12 @@ async def test_normal_answer_with_embedded_zwsp_completes_unmodified() -> None:
         transport._records.put_nowait(_text_delta(answer))
         transport._records.put_nowait(_message_stop())
         transport._records.put_nowait(
-            {"type": "result", "subtype": "success", "is_error": False, "result": answer}
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "result": answer,
+            }
         )
         transport._records.put_nowait(None)
 
@@ -7330,7 +7441,13 @@ def test_is_substantive_answer_ignores_isolated_combining_marks_but_keeps_cluste
         ("\u034f", "已完成。"),
         ("\U000e0100", "已完成。"),
     ],
-    ids=["vs16-long", "vs16-short", "vs15-short", "cgj-short", "supplementary-vs-short"],
+    ids=[
+        "vs16-long",
+        "vs16-short",
+        "vs15-short",
+        "cgj-short",
+        "supplementary-vs-short",
+    ],
 )
 async def test_standalone_mark_final_uses_authoritative_answer(mark: str, answer: str) -> None:
     """P1-A: post-tool text that is ONLY a base-less combining mark (VS16/VS15/
@@ -7420,7 +7537,9 @@ async def test_selector_only_closed_eof_does_not_certify_answer() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "authority", ["", "​", "﻿", "   ", None], ids=["empty", "zwsp", "bom", "spaces", "missing"]
+    "authority",
+    ["", "​", "﻿", "   ", None],
+    ids=["empty", "zwsp", "bom", "spaces", "missing"],
 )
 async def test_no_posttool_final_and_nonsubstantive_result_fails_not_plan(
     authority: object,
@@ -7680,7 +7799,9 @@ async def test_open_final_valid_short_stream_and_result_completes(answer: str) -
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("answer", ["好", ""], ids=["streamed-short", "empty"])
-async def test_no_tool_empty_result_does_not_gain_retryable_failure(answer: str) -> None:
+async def test_no_tool_empty_result_does_not_gain_retryable_failure(
+    answer: str,
+) -> None:
     """Control: with NO tool, an empty-result success stays the provider's own
     completed status (never rewritten to a retryable failure); streamed short
     text is delivered, and the all-empty case is rejected at dispatch."""
@@ -7721,7 +7842,9 @@ async def test_no_tool_empty_result_does_not_gain_retryable_failure(answer: str)
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("post_tool_text", ["已生成部分", ""], ids=["with-text-control", "no-text"])
-async def test_explicit_provider_cancelled_result_remains_cancelled(post_tool_text: str) -> None:
+async def test_explicit_provider_cancelled_result_remains_cancelled(
+    post_tool_text: str,
+) -> None:
     """P1: a provider result subtype=cancelled must keep status 'cancelled' with
     no retryable/error rewrite, whether post-tool text streamed or not."""
     from claude_hub.services.agent_stream.claude_jsonl import ClaudeJsonlAdapter
@@ -7760,7 +7883,9 @@ async def test_explicit_provider_cancelled_result_remains_cancelled(post_tool_te
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("plan", ["备注ȩ́", "键帽1️⃣"], ids=["multiple-mn", "keycap"])
-async def test_authority_adoption_keeps_whole_commentary_combining_cluster(plan: str) -> None:
+async def test_authority_adoption_keeps_whole_commentary_combining_cluster(
+    plan: str,
+) -> None:
     """P2: commentary ending in a legal grapheme cluster (base + multiple Mn, or
     1 + VS16 + keycap U+20E3) is preserved byte-for-byte when the short
     authoritative answer is adopted — no combining mark is stripped."""
@@ -8260,7 +8385,10 @@ async def test_approval_forces_delivery_to_a_full_completion_queue(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("subscribe_method", "subscriber_attr"),
-    [("subscribe", "_subscribers"), ("subscribe_completion", "_completion_subscribers")],
+    [
+        ("subscribe", "_subscribers"),
+        ("subscribe_completion", "_completion_subscribers"),
+    ],
 )
 @pytest.mark.parametrize("cancelled", [False, True])
 async def test_subscribe_rolls_back_queue_when_start_does_not_complete(
@@ -8323,7 +8451,8 @@ async def test_error_append_failure_wakes_live_completion_owner(
     monkeypatch.setattr(tailer.store, "append", fail_error_append)
     assert tailer.native_transport is not None
     with pytest.raises(
-        RuntimeError, match="turn stopped but its cancelled state could not be persisted"
+        RuntimeError,
+        match="turn stopped but its cancelled state could not be persisted",
     ):
         async with tailer._send_lock:
             await tailer._cancel_active_turn_locked(
@@ -8430,7 +8559,11 @@ async def test_child_completion_preserves_parent_turn_and_final_text(
         emit("item/agentMessage/delta", delta="before ")
         emit("turn/started", "child-thread", turn={"id": "child-turn"})
         emit("item/agentMessage/delta", "child-thread", delta="child report")
-        emit("turn/completed", "child-thread", turn={"id": "child-turn", "status": "completed"})
+        emit(
+            "turn/completed",
+            "child-thread",
+            turn={"id": "child-turn", "status": "completed"},
+        )
         emit("item/agentMessage/delta", delta="after")
         received = []
         while True:
@@ -9110,7 +9243,15 @@ def test_codex_model_options_reuses_parsed_catalog_until_bytes_change(
     cache_file = codex_home / "models_cache.json"
     cache_file.write_text(
         json.dumps(
-            {"models": [{"slug": "gpt-5.4-a", "display_name": "GPT 5.4 A", "visibility": "list"}]}
+            {
+                "models": [
+                    {
+                        "slug": "gpt-5.4-a",
+                        "display_name": "GPT 5.4 A",
+                        "visibility": "list",
+                    }
+                ]
+            }
         ),
         encoding="utf-8",
     )
@@ -9133,7 +9274,15 @@ def test_codex_model_options_reuses_parsed_catalog_until_bytes_change(
 
     cache_file.write_text(
         json.dumps(
-            {"models": [{"slug": "gpt-5.4-b", "display_name": "GPT 5.4 B", "visibility": "list"}]}
+            {
+                "models": [
+                    {
+                        "slug": "gpt-5.4-b",
+                        "display_name": "GPT 5.4 B",
+                        "visibility": "list",
+                    }
+                ]
+            }
         ),
         encoding="utf-8",
     )
@@ -9214,3 +9363,71 @@ async def test_hard_failed_native_tailer_recovers_on_wait_and_send_without_409_d
     finally:
         manager.unsubscribe(session.id, queue)
         await manager.stop_all()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_main_generation_activity_preserves_subagent_retry_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Main-agent generation activity must only pop 'main' from
+    _provider_retry_until, preserving concurrent sub-agent KeepAlive retry
+    windows."""
+    from claude_hub.services.agent_stream.maso_events import MasoEventAdapter
+
+    _isolate_state_root(monkeypatch, tmp_path)
+    session = _native_session(AgentType.MASO)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: session,
+        native_transport=_as_provider_session(_FakeNativeTransport()),
+    )
+    tailer._active_turn_id = "turn-retry-preserve"
+    now = time.monotonic()
+
+    # Sub-agent and main agent both enter KeepAlive retry backoff.
+    tailer._note_raw_provider_wait(
+        {
+            "type": "status_record",
+            "root_agent_id": "root-1",
+            "data": {
+                "agent_id": "subagent-team-1",
+                "key": "keep_alive",
+                "state": "retrying",
+                "active": True,
+                "retry_in_seconds": 320.0,
+            },
+        }
+    )
+    tailer._note_raw_provider_wait(
+        {
+            "type": "status_record",
+            "root_agent_id": "root-1",
+            "data": {
+                "agent_id": "root-1",
+                "key": "keep_alive",
+                "state": "retrying",
+                "active": True,
+                "retry_in_seconds": 40.0,
+            },
+        }
+    )
+    assert "subagent-team-1" in tailer._provider_retry_until
+    assert "main" in tailer._provider_retry_until
+
+    # Main agent resumes generation and emits a text delta.
+    ctx = NormalizeContext(
+        session_id=session.id,
+        tab_id=session.tab_id,
+        agent_type=session.agent_type,
+        run_epoch=1,
+        turn_id="turn-retry-preserve",
+    )
+    tailer._record_watchdog_activity(
+        ctx.event(AgentStreamEventType.TEXT_DELTA, {"text": "root progress"})
+    )
+    assert "main" not in tailer._provider_retry_until
+    assert "subagent-team-1" in tailer._provider_retry_until
+    assert tailer._provider_retry_until["subagent-team-1"] > now + 300.0
+    assert tailer._waiting_for_external_activity() is True
