@@ -298,6 +298,7 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
         self._accept_events = False
         self._root_started = False
         self._active_agents: set[str] = set()
+        self._maintenance_agents: set[str] = set()
         self._tree_end: Optional[Dict[str, Any]] = None
         self._tree_open = False
         self._activity_serial = 0
@@ -656,6 +657,12 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
         self._root_agent_id = status["agent_id"]
         self._effective_model = status.get("preferred_model") or status.get("model")
         self._last_known_status = status
+        from .maso_stream import _maintenance_child_ids
+
+        maint_ids = _maintenance_child_ids(status.get("children"))
+        if maint_ids:
+            self._maintenance_agents |= maint_ids
+            self._active_agents -= maint_ids
         self._handshake_complete = True
 
     async def rotate_conversation(self) -> str:
@@ -938,6 +945,7 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
         self._tree_open = False
         self._awaiting_message_id = None
         self._active_agents.clear()
+        self._maintenance_agents.clear()
         self._last_sse_event_id = None
         self._baseline_sse_signatures.clear()
         self._seen_block_ids.clear()
@@ -1018,8 +1026,12 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
             self._submission_in_progress = False
 
     def _has_active_subagents(self) -> bool:
-        return any(agent_id != self._root_agent_id for agent_id in self._active_agents) or any(
-            agent_id != self._root_agent_id for agent_id in self._pending_confirmations.values()
+        return any(
+            agent_id != self._root_agent_id and agent_id not in self._maintenance_agents
+            for agent_id in self._active_agents
+        ) or any(
+            agent_id != self._root_agent_id and agent_id not in self._maintenance_agents
+            for agent_id in self._pending_confirmations.values()
         )
 
     def can_steer_in_place(self) -> bool:
