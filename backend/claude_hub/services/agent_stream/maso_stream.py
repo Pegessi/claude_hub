@@ -624,6 +624,11 @@ class MasoStreamMixin:
         baseline = False
         saw_live_event = False
         replayed_ended: set[str] = set()
+        if isinstance(status_snapshot, dict):
+            maint_ids = _maintenance_child_ids(status_snapshot.get("children"))
+            if maint_ids:
+                self._maintenance_agents |= maint_ids
+                self._active_agents -= maint_ids
         prev_last_id = self._last_sse_event_id or 0
         expected_next_id: Optional[int] = (
             prev_last_id + 1 if (is_reconnect and prev_last_id > 0) else None
@@ -672,15 +677,24 @@ class MasoStreamMixin:
                             if cur_kind == "in_flight_snapshot":
                                 if self._accept_events and self._root_started:
                                     for stream_entry in data.get("streams") or []:
-                                        if isinstance(stream_entry, dict) and isinstance(
-                                            stream_entry.get("agent_id"), str
+                                        stream_aid = (
+                                            stream_entry.get("agent_id")
+                                            if isinstance(stream_entry, dict)
+                                            else None
+                                        )
+                                        if (
+                                            isinstance(stream_entry, dict)
+                                            and isinstance(stream_aid, str)
+                                            and stream_aid
+                                            and stream_aid not in self._maintenance_agents
+                                            and not _is_maintenance_node(stream_entry)
                                         ):
                                             saw_live_event = True
                                             self._queue_event(
                                                 generation,
                                                 "llm_token",
                                                 {
-                                                    "agent_id": stream_entry["agent_id"],
+                                                    "agent_id": stream_aid,
                                                     "content": stream_entry.get("content") or "",
                                                     "content_offset": 0,
                                                     "reasoning": stream_entry.get("reasoning")
@@ -778,15 +792,24 @@ class MasoStreamMixin:
                     elif cur_kind == "in_flight_snapshot":
                         if is_reconnect and self._accept_events and self._root_started:
                             for stream_entry in data.get("streams") or []:
-                                if isinstance(stream_entry, dict) and isinstance(
-                                    stream_entry.get("agent_id"), str
+                                stream_aid = (
+                                    stream_entry.get("agent_id")
+                                    if isinstance(stream_entry, dict)
+                                    else None
+                                )
+                                if (
+                                    isinstance(stream_entry, dict)
+                                    and isinstance(stream_aid, str)
+                                    and stream_aid
+                                    and stream_aid not in self._maintenance_agents
+                                    and not _is_maintenance_node(stream_entry)
                                 ):
                                     saw_live_event = True
                                     self._queue_event(
                                         generation,
                                         "llm_token",
                                         {
-                                            "agent_id": stream_entry["agent_id"],
+                                            "agent_id": stream_aid,
                                             "content": stream_entry.get("content") or "",
                                             "content_offset": 0,
                                             "reasoning": stream_entry.get("reasoning") or "",

@@ -7,6 +7,12 @@
 
 ## Released
 
+### fix(harness): preserve delivery rejection details, gate quarantined dispatch, and inject Turn-1 env snapshot
+
+- Preserve `submit_exception` `error_class` and secret-redacted `detail` on `ERROR` and `TURN_COMPLETED` (`delivery_rejected=True`) events in `backend/claude_hub/services/agent_stream/runtime/input.py` with fresh UTC timestamps (`replace(ctx, now=datetime.now(timezone.utc))`).
+- Gate queued and scheduled `ChatMessageInbox` dispatch in `backend/claude_hub/api/routes/agent_stream/messages.py` (`ensure_chat_runtime`) when a transport remains quarantined (`capabilities().recovery_required`) or on a failed stream generation (`_stream_failed_generation == _stdout_generation`) after attempting non-destructive MASO delivery reconciliation (`_finish_conversation_adoption` / `_reconcile_uncertain_delivery`).
+- Inject a bounded (`<= 1024` bytes), zero-secret, read-only (`git --no-optional-locks`) Turn-1 startup environment snapshot (`cwd`, `git` root/branch/dirty count, repo `.venv` paths, and workspace guidance/ignore anchors) once on local sessions in `backend/claude_hub/services/agent_stream/providers/guidance.py` and `session.py`.
+
 ### fix(maso): prevent false-positive silent-stream reaping during KeepAlive backoff and stale attention hints on follow-up turns
 
 - Normalize MASO `status_record` SSE notifications (`KeepAlivePlugin` retry backoff and recovery) into in-place `STATUS` snapshots (`provider_status="retrying"` / `"recovered"`) in `MasoEventAdapter`, track scheduled retry sleep windows (`_provider_retry_until`) in `WatchdogMixin` so backoff sleeps up to 600s suppress false-positive `STREAM_INACTIVITY_TIMEOUT_S` reaping and advance `_last_event_at` to the wake timestamp (clearing only `"main"` on root generation activity so concurrent sub-agent retry windows are preserved), and probe MASO `/status` from `MasoHttpSession._watch_settlement` during quiet in-flight turns to emit `hub_tree_waiting` when remote execution is still active.
