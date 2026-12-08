@@ -35,6 +35,14 @@ from ...models import (
     StreamReasoningEffortOption,
 )
 from .fork_seed import build_seed_body, discard_seed_sidecar, write_seed_sidecar
+from .maso_stream import (
+    MasoStreamMixin,
+    _active_tree_agent_ids,
+    _all_child_nodes,
+    _plugin_statuses_active,
+    _status_has_known_activity_metadata,
+    _tree_is_active,
+)
 from .native import ProviderSession, _detect_image_mime
 from .store import AgentStreamStore
 
@@ -274,37 +282,8 @@ async def check_maso_service(
         return await maso_model_catalog(client)
 
 
-def _plugin_statuses_active(plugin_statuses: Any) -> bool:
-    if not isinstance(plugin_statuses, dict):
-        return False
-    for bucket in plugin_statuses.values():
-        if not isinstance(bucket, dict):
-            continue
-        for spec in bucket.values():
-            if isinstance(spec, dict) and bool(spec) and spec.get("active") is not False:
-                return True
-    return False
-
-
-def _tree_is_active(status: Dict[str, Any]) -> bool:
-    indicator = status.get("indicator") or {}
-    if (
-        status.get("is_running") is True
-        or status.get("status") in {"running", "waiting", "paused", "aborting"}
-        or indicator.get("running")
-        or indicator.get("condensing")
-        or _plugin_statuses_active(indicator.get("plugin_statuses"))
-    ):
-        return True
-    return any(_tree_is_active(child) for child in status.get("children", []))
-
-
-class MasoHttpSession(ProviderSession):
+class MasoHttpSession(MasoStreamMixin, ProviderSession):
     adapter_id = "maso_http"
-    _active_liveness_poll_s: float = 30.0
-    # Capability flags (HTTP-chunked images, tool timeline, HTTP confirm
-    # cards, Hub-managed goals, tree settlement completion) come from the
-    # ProviderSpec registry via SessionCore property defaults.
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -342,6 +321,16 @@ class MasoHttpSession(ProviderSession):
         self._guidance_in_this_send = False
         self._pending_rotation: Optional[Tuple[str, Optional[Dict[str, Any]]]] = None
         self._adoption_journal: Optional[Dict[str, Any]] = None
+        self._last_sse_event_id: Optional[int] = None
+        self._baseline_sse_signatures: set[Tuple[Optional[int], str, str]] = set()
+        self._seen_block_ids: set[str] = set()
+        self._seen_tool_uses: set[str] = set()
+        self._seen_tool_results: set[str] = set()
+        self._agent_last_content: Dict[str, str] = {}
+        self._agent_seen_contents: Dict[str, set[str]] = {}
+        self._reconnecting_stream = False
+        self._last_known_status: Optional[Dict[str, Any]] = None
+        self._root_completed_before_disconnect = False
         if self._delivery_path.exists():
             try:
                 delivery = json.loads(self._delivery_path.read_text())
@@ -375,6 +364,7 @@ class MasoHttpSession(ProviderSession):
                         delivery.get("post_acknowledged") is True or not self._delivery_uncertain
                     )
                     self._needs_abort = delivery.get("abort_required") is True
+                    self._root_completed_before_disconnect = delivery.get("root_completed") is True
                     turn_id = delivery.get("turn_id")
                     if isinstance(turn_id, str) and turn_id:
                         self._quarantined_turn_id = turn_id
@@ -530,7 +520,7 @@ class MasoHttpSession(ProviderSession):
             first_status = await self._request("GET", self._path("status"))
         except RuntimeError:
             return False
-        if not self._status_is_idle(first_status):
+        if not self._status_can_reconcile_delivery(first_status):
             return False
         pending_ids = list(self._pending_message_ids)
         if self._message_id and self._message_id not in pending_ids:
@@ -543,7 +533,7 @@ class MasoHttpSession(ProviderSession):
         except RuntimeError:
             return False
         if (
-            not self._status_is_idle(second_status)
+            not self._status_can_reconcile_delivery(second_status)
             or second_status.get("agent_id") != first_status.get("agent_id")
             or self._activity_serial != serial
         ):
@@ -665,6 +655,7 @@ class MasoHttpSession(ProviderSession):
     def _apply_session_status(self, status: Dict[str, Any]) -> None:
         self._root_agent_id = status["agent_id"]
         self._effective_model = status.get("preferred_model") or status.get("model")
+        self._last_known_status = status
         self._handshake_complete = True
 
     async def rotate_conversation(self) -> str:
@@ -752,6 +743,7 @@ class MasoHttpSession(ProviderSession):
         self._post_acknowledged = False
         self._quarantined_turn_id = None
         self._needs_abort = False
+        self._root_completed_before_disconnect = False
         self._pending_rotation = None
         self._stream_failed_generation = None
         self._last_error = None
@@ -906,6 +898,8 @@ class MasoHttpSession(ProviderSession):
             "post_acknowledged": acknowledged,
             "abort_required": self._needs_abort,
         }
+        if self._root_completed_before_disconnect:
+            payload["root_completed"] = True
         if len(self._pending_message_ids) > 1:
             payload["pending_message_ids"] = list(self._pending_message_ids)
         if resolved_turn_id:
@@ -926,6 +920,7 @@ class MasoHttpSession(ProviderSession):
         self._delivery_uncertain = False
         self._post_acknowledged = False
         self._quarantined_turn_id = None
+        self._root_completed_before_disconnect = False
 
     def acknowledge_turn_complete(self) -> None:
         # A completed root run consumed its message. A transport error may
@@ -937,11 +932,19 @@ class MasoHttpSession(ProviderSession):
 
     async def _close_stream(self) -> None:
         self._accept_events = False
+        self._reconnecting_stream = False
         self._pending_confirmations.clear()
         self._tree_end = None
         self._tree_open = False
         self._awaiting_message_id = None
         self._active_agents.clear()
+        self._last_sse_event_id = None
+        self._baseline_sse_signatures.clear()
+        self._seen_block_ids.clear()
+        self._seen_tool_uses.clear()
+        self._seen_tool_results.clear()
+        self._agent_last_content.clear()
+        self._agent_seen_contents.clear()
         self._invalidate_stdout_stream()
         task, self._reader_task = self._reader_task, None
         if task is not None:
@@ -1003,6 +1006,12 @@ class MasoHttpSession(ProviderSession):
         self._submission_serial += 1
         self._submission_in_progress = True
         self._tree_end = None
+        self._root_completed_before_disconnect = False
+        self._seen_block_ids.clear()
+        self._seen_tool_uses.clear()
+        self._seen_tool_results.clear()
+        self._agent_last_content.clear()
+        self._agent_seen_contents.clear()
         try:
             await self._deliver_text(text)
         finally:
@@ -1172,218 +1181,6 @@ class MasoHttpSession(ProviderSession):
             return True
         except RuntimeError:
             return False
-
-    async def _watch_settlement(self, generation: int) -> None:
-        quiet_serial: Optional[int] = None
-        while True:
-            await asyncio.sleep(0.25)
-            if (
-                not self._accept_events
-                or self._submission_in_progress
-                or self._awaiting_message_id is not None
-            ):
-                quiet_serial = None
-                continue
-            now = asyncio.get_running_loop().time()
-            if self._tree_end is None:
-                quiet_serial = None
-                if (
-                    not self.turn_in_flight
-                    or (now - self._last_stream_activity_at) < self._active_liveness_poll_s
-                ):
-                    continue
-                self._last_stream_activity_at = now
-                status = await self._request("GET", self._path("status"))
-                if not isinstance(status, dict) or status.get("agent_id") != self._root_agent_id:
-                    raise RuntimeError("MASO returned invalid settlement status")
-                if (
-                    generation != self._stdout_generation
-                    or not self._accept_events
-                    or self._submission_in_progress
-                    or self._awaiting_message_id is not None
-                ):
-                    continue
-                if _tree_is_active(status):
-                    self._queue_event(generation, "hub_tree_waiting", {})
-                continue
-            serial = self._activity_serial
-            status = await self._request("GET", self._path("status"))
-            if not isinstance(status, dict) or status.get("agent_id") != self._root_agent_id:
-                raise RuntimeError("MASO returned invalid settlement status")
-            if generation != self._stdout_generation:
-                return
-            if (
-                self._tree_end is None
-                or serial != self._activity_serial
-                or self._submission_in_progress
-                or self._awaiting_message_id is not None
-            ):
-                quiet_serial = None
-                continue
-            if self._active_agents or _tree_is_active(status):
-                quiet_serial = None
-                # This is verified remote liveness, not a synthetic timer
-                # heartbeat: keep the manager from reaping a legitimate wait.
-                self._queue_event(generation, "hub_tree_waiting", {})
-                continue
-            if quiet_serial != serial:
-                quiet_serial = serial
-                continue
-            ended, self._tree_end = self._tree_end, None
-            self._tree_open = False
-            self._queue_event(generation, "hub_tree_settled", ended)
-
-    async def _consume_stream(self, generation: int) -> None:
-        try:
-            # One owner cancels both the reader and its status monitor on Stop
-            # or either channel's failure. A broken monitor cannot hang a turn.
-            async with asyncio.TaskGroup() as tasks:
-                tasks.create_task(self._read_stream(generation))
-                tasks.create_task(self._watch_settlement(generation))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            await self._stream_disconnected(generation)
-
-    async def _read_stream(self, generation: int) -> None:
-        kind = ""
-        data_lines: List[str] = []
-        baseline = False
-        async with self._http().stream("GET", self._path("stream"), timeout=None) as response:
-            response.raise_for_status()
-            async for line in response.aiter_lines():
-                if line.startswith("event:"):
-                    kind = line[6:].strip()
-                elif line.startswith("data:"):
-                    data_lines.append(line[5:].lstrip(" "))
-                elif line == "":
-                    if data_lines:
-                        data = json.loads("\n".join(data_lines))
-                        if isinstance(data, dict):
-                            self._last_stream_activity_at = asyncio.get_running_loop().time()
-                            if kind == "indicator_snapshot":
-                                baseline = True
-                                self._active_agents = set(data.get("running", []))
-                                plugin_statuses = data.get("plugin_statuses")
-                                if isinstance(plugin_statuses, dict):
-                                    for aid, bucket in plugin_statuses.items():
-                                        if (
-                                            isinstance(aid, str)
-                                            and isinstance(bucket, dict)
-                                            and any(
-                                                isinstance(spec, dict)
-                                                and bool(spec)
-                                                and spec.get("active") is not False
-                                                for spec in bucket.values()
-                                            )
-                                        ):
-                                            self._active_agents.add(aid)
-                                self._root_started = bool(self._active_agents)
-                                if self._stream_ready is not None and not self._stream_ready.done():
-                                    self._stream_ready.set_result(None)
-                            elif (
-                                baseline
-                                and self._accept_events
-                                and kind == "status_records_snapshot"
-                            ):
-                                records = data.get("status_records")
-                                if isinstance(records, list):
-                                    for rec in records:
-                                        if not isinstance(rec, dict) or not (
-                                            rec.get("active") is True
-                                            or rec.get("state") == "retrying"
-                                        ):
-                                            continue
-                                        if rec.get("agent_id") == self._root_agent_id:
-                                            self._root_started = True
-                                        if self._root_started:
-                                            self._activity_serial += 1
-                                            self._queue_event(generation, "status_record", rec)
-                            elif baseline and self._accept_events:
-                                root = data.get("agent_id") == self._root_agent_id
-                                if root and kind == "message_injected":
-                                    injected_ids = {
-                                        item.get("id")
-                                        for item in data.get("injected", [])
-                                        if isinstance(item, dict)
-                                        and isinstance(item.get("id"), str)
-                                    }
-                                    if injected_ids:
-                                        self._pending_message_ids = [
-                                            mid
-                                            for mid in self._pending_message_ids
-                                            if mid not in injected_ids
-                                        ]
-                                    if (
-                                        self._awaiting_message_id is not None
-                                        and self._awaiting_message_id in injected_ids
-                                    ):
-                                        # Only this echo proves that a later end
-                                        # includes our queued user input.
-                                        self._awaiting_message_id = None
-                                        self._tree_end = None
-                                        self._root_started = True
-                                        if isinstance(self._root_agent_id, str):
-                                            self._active_agents.add(self._root_agent_id)
-                                if root and kind in {
-                                    "agent_start",
-                                    "turn_start",
-                                    "agent_error",
-                                    "status_record",
-                                    "context_condensing",
-                                }:
-                                    self._root_started = True
-                                if self._root_started:
-                                    self._activity_serial += 1
-                                    agent_id = data.get("agent_id")
-                                    if kind == "agent_start" and isinstance(agent_id, str):
-                                        self._active_agents.add(agent_id)
-                                        if not self._tree_open:
-                                            self._tree_open = True
-                                            self._queue_event(generation, "hub_tree_started", {})
-                                        if root:
-                                            self._tree_end = None
-                                    elif kind == "turn_start" and isinstance(agent_id, str):
-                                        self._active_agents.add(agent_id)
-                                        if root:
-                                            self._tree_end = None
-                                    elif kind == "agent_end" and isinstance(agent_id, str):
-                                        self._active_agents.discard(agent_id)
-                                        if self._awaiting_message_id is None and (
-                                            root
-                                            or (
-                                                self._tree_end is None
-                                                and self._root_agent_id not in self._active_agents
-                                            )
-                                        ):
-                                            self._tree_end = {
-                                                **data,
-                                                "agent_id": self._root_agent_id,
-                                            }
-                                    call_id = data.get("tool_call_id")
-                                    if isinstance(call_id, str) and isinstance(agent_id, str):
-                                        if kind == "confirmation_required":
-                                            self._pending_confirmations[call_id] = agent_id
-                                        elif kind == "confirmation_resolved":
-                                            self._pending_confirmations.pop(call_id, None)
-                                    self._queue_event(generation, kind, data)
-                    kind, data_lines = "", []
-        raise RuntimeError("MASO session event stream closed")
-
-    async def _stream_disconnected(self, generation: int) -> None:
-        self._stream_failed_generation = generation
-        message = "MASO event stream disconnected; remote execution was not stopped. Inspect the MASO session before retrying."
-        self._last_error = message
-        if self._stream_ready is not None and not self._stream_ready.done():
-            self._stream_ready.set_exception(RuntimeError("MASO event stream could not be opened"))
-        elif self._accept_events and generation == self._stdout_generation:
-            if self._message_id:
-                self._save_delivery(
-                    self._message_id,
-                    uncertain=True,
-                    post_acknowledged=self._post_acknowledged,
-                )
-            self._queue_event(generation, "hub_transport_error", {"error": message})
 
     def accepts_notification(self, record: Dict[str, Any]) -> bool:
         return record.get("generation") == self._stdout_generation and (

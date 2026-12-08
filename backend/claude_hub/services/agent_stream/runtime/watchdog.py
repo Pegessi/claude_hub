@@ -323,7 +323,10 @@ class WatchdogMixin(SessionState):
             # completed turn from the prefix; the EOF handler fail-closes this
             # as retryable instead.
             return False
-        payload: Dict[str, Any] = {"status": "completed", "assistant_text": self._assistant_text}
+        payload: Dict[str, Any] = {
+            "status": "completed",
+            "assistant_text": self._assistant_text,
+        }
         # Mirror the normal turn_completed finalizer: expose only the answer
         # emitted after the last tool call as final_text, and only when it
         # differs from the whole-turn assistant text.
@@ -524,7 +527,7 @@ class WatchdogMixin(SessionState):
             if isinstance(sub_thread, str) and sub_thread.strip():
                 self._provider_retry_until.pop(sub_thread.strip(), None)
             else:
-                self._provider_retry_until.clear()
+                self._provider_retry_until.pop("main", None)
         if (
             event.type == AgentStreamEventType.STATUS
             and isinstance(event.payload, dict)
@@ -620,8 +623,17 @@ class WatchdogMixin(SessionState):
         if record.get("type") == "status_record":
             data = record.get("data")
             if isinstance(data, dict):
-                raw_agent = data.get("agent_id") or record.get("root_agent_id") or "main"
-                agent_id = str(raw_agent).strip() or "main"
+                root_agent = str(record.get("root_agent_id") or "").strip()
+                raw_agent = str(data.get("agent_id") or "").strip()
+                agent_id = (
+                    "main"
+                    if (
+                        not raw_agent
+                        or raw_agent == "main"
+                        or (root_agent and raw_agent == root_agent)
+                    )
+                    else raw_agent
+                )
                 state_str = str(data.get("state") or "").strip().lower()
                 is_retrying = data.get("active") is True or state_str == "retrying"
                 now = time.monotonic()

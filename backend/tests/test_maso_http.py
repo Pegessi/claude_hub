@@ -110,6 +110,7 @@ class MasoServer:
         self.fail_runtime_options = False
         self.ignore_cron_policy = False
         self.fail_status = False
+        self.status_failures_remaining = 0
         self.fail_pending_get = False
         self.fail_model_patch = False
         self.malformed_status = False
@@ -120,6 +121,9 @@ class MasoServer:
             "plugin_statuses": {},
         }
         self.status_records_snapshot: list[dict[str, Any]] = []
+        self.stream_headers: list[dict[str, str]] = []
+        self.stream_replay_events: list[tuple[str, dict[str, Any], int]] = []
+        self.in_flight_streams: list[dict[str, Any]] = []
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -186,6 +190,9 @@ class MasoServer:
                 self.runtime_overrides.update(body.get("runtime_options", {}))
             return httpx.Response(201, json={"session_id": session_id, "agent_id": "main"})
         if path.endswith("/status"):
+            if self.status_failures_remaining > 0:
+                self.status_failures_remaining -= 1
+                return httpx.Response(503, json={"error": "transient status glitch"})
             if self.fail_status:
                 return httpx.Response(503, json={"error": "status unavailable"})
             if self.malformed_status:
@@ -263,15 +270,40 @@ class MasoServer:
         if path.endswith("/confirm"):
             return httpx.Response(200, json={"result": "confirmed"})
         if path.endswith("/stream"):
+            req_headers = {k.lower(): v for k, v in request.headers.items()}
+            self.stream_headers.append(req_headers)
+            last_event_id_raw = req_headers.get("last-event-id")
+            last_event_id = (
+                int(last_event_id_raw) if last_event_id_raw and last_event_id_raw.isdigit() else 0
+            )
             stream = EventStream()
             self.streams.append(stream)
             # Old authoritative output and an in-flight snapshot are a
             # connection baseline, not fresh assistant output for the new turn.
-            stream.emit("post_llm_response", {"agent_id": "main", "content": "old answer"}, 8)
-            stream.emit("turn_end", {"agent_id": "main", "turn": 0, "outcome": "completed"}, 9)
+            if last_event_id < 8:
+                stream.emit(
+                    "post_llm_response",
+                    {"agent_id": "main", "content": "old answer"},
+                    8,
+                )
+            if last_event_id < 9:
+                stream.emit(
+                    "turn_end",
+                    {"agent_id": "main", "turn": 0, "outcome": "completed"},
+                    9,
+                )
+            for r_kind, r_data, r_id in self.stream_replay_events:
+                if r_id > last_event_id:
+                    stream.emit(r_kind, r_data, r_id)
             stream.emit(
                 "in_flight_snapshot",
-                {"streams": [{"agent_id": "main", "content": "old"}]},
+                {
+                    "streams": (
+                        list(self.in_flight_streams)
+                        if self.in_flight_streams
+                        else [{"agent_id": "main", "content": "old"}]
+                    )
+                },
                 0,
             )
             stream.emit("indicator_snapshot", dict(self.indicator), 0)
@@ -1390,7 +1422,8 @@ async def test_transport_uncertainty_preserves_goal_for_explicit_recovery(
     completion = await tailer.subscribe_completion()
     try:
         goal = await manager.create_and_start(
-            record.tab_id, GoalRunCreate(objective="Verify the feature", client_request_id="start")
+            record.tab_id,
+            GoalRunCreate(objective="Verify the feature", client_request_id="start"),
         )
         stream = server.streams[-1]
         stream.emit("post_llm_response", {"agent_id": "main", "content": "Recovered response."})
@@ -1401,7 +1434,12 @@ async def test_transport_uncertainty_preserves_goal_for_explicit_recovery(
             stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
         stream.emit(
             "tool_result",
-            {"agent_id": "child-one", "tool_call_id": "check", "tool": "Read", "output": "ok"},
+            {
+                "agent_id": "child-one",
+                "tool_call_id": "check",
+                "tool": "Read",
+                "output": "ok",
+            },
         )
         if failure == "status-monitor":
             server.fail_status = True
@@ -3289,7 +3327,11 @@ async def test_steer_during_running_subagent_preserves_subagent_and_settles_acro
                 "id": "call-main-1",
                 "model": "gpt55",
                 "content": "Dispatched trial_runner-9ba873d6, waiting for report.",
-                "usage": {"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "total_tokens": 120,
+                },
             },
         )
         # Root enters IDLE waiting on sub-agent while trial_runner-9ba873d6 stays active.
@@ -3353,7 +3395,11 @@ async def test_steer_during_running_subagent_preserves_subagent_and_settles_acro
                 "id": "call-main-2",
                 "model": "gpt55",
                 "content": "Checked GPU utilization; still waiting for trial_runner-9ba873d6.",
-                "usage": {"input_tokens": 150, "output_tokens": 30, "total_tokens": 180},
+                "usage": {
+                    "input_tokens": 150,
+                    "output_tokens": 30,
+                    "total_tokens": 180,
+                },
             },
         )
         stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
@@ -3382,7 +3428,10 @@ async def test_steer_during_running_subagent_preserves_subagent_and_settles_acro
                 "usage": {"input_tokens": 80, "output_tokens": 40, "total_tokens": 120},
             },
         )
-        stream.emit("agent_end", {"agent_id": "trial_runner-9ba873d6", "stop_reason": "completed"})
+        stream.emit(
+            "agent_end",
+            {"agent_id": "trial_runner-9ba873d6", "stop_reason": "completed"},
+        )
         stream.emit("agent_start", {"agent_id": "main"})
         stream.emit("turn_start", {"agent_id": "main", "turn": 2})
         stream.emit(
@@ -3392,7 +3441,11 @@ async def test_steer_during_running_subagent_preserves_subagent_and_settles_acro
                 "id": "call-main-3",
                 "model": "gpt55",
                 "content": "Trial runner finished cleanly.",
-                "usage": {"input_tokens": 200, "output_tokens": 25, "total_tokens": 225},
+                "usage": {
+                    "input_tokens": 200,
+                    "output_tokens": 25,
+                    "total_tokens": 225,
+                },
             },
         )
         server.running = False
@@ -3514,7 +3567,8 @@ async def test_steer_pre_post_model_patch_failure_preserves_subagents_and_settle
         record.env["MASO_MODEL"] = "seed-high"
         server.fail_model_patch = True
         with pytest.raises(
-            RuntimeError, match="MASO PATCH /api/sessions/opaque-sid/model returned HTTP 503"
+            RuntimeError,
+            match="MASO PATCH /api/sessions/opaque-sid/model returned HTTP 503",
         ):
             await tailer.send_message(
                 "Steer with failing model patch", [], "turn-2", delivery="steer"
@@ -4270,7 +4324,8 @@ async def test_maso_status_record_keep_alive_retry_suppresses_inactivity_watchdo
         assert "main" not in tailer._provider_retry_until
 
         stream.emit(
-            "post_llm_response", {"agent_id": "main", "content": "Completed after backoff."}
+            "post_llm_response",
+            {"agent_id": "main", "content": "Completed after backoff."},
         )
         server.running = False
         stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
@@ -4449,6 +4504,333 @@ async def test_maso_inactivity_reap_followup_send_restarts_consumer_and_reports_
         assert done2.type == AgentStreamEventType.TURN_COMPLETED
         assert done2.turn_id == "turn-followup"
         assert done2.payload["status"] == "completed"
+    finally:
+        tailer.unsubscribe_completion(completion)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_maso_idle_root_waiting_on_subagents_survives_multiple_sse_disconnects_and_status_glitches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(MasoHttpSession, "_stream_reconnect_delays", (0.01, 0.02, 0.04))
+    monkeypatch.setattr(MasoHttpSession, "_status_retry_delays", (0.01, 0.02, 0.04))
+
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    live = await tailer.subscribe()
+    completion = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Dispatch 4 worker subagents", [], "turn-subagent-wait")
+        stream1 = server.streams[-1]
+        stream1.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "blk-root-1",
+                "content": "Dispatched 4 subagents; entering IDLE wait for reports.",
+            },
+            10,
+        )
+        for idx, cid in enumerate(("team-1", "team-2", "team-3", "team-4"), start=11):
+            stream1.emit("agent_start", {"agent_id": cid}, idx)
+        # Root finishes its turn and enters IDLE while 4 subagents remain active.
+        server.running = False
+        server.children = [
+            {
+                "agent_id": "team-1",
+                "status": "running",
+                "is_running": True,
+                "children": [],
+            },
+            {
+                "agent_id": "team-2",
+                "status": "running",
+                "is_running": True,
+                "children": [],
+            },
+            {
+                "agent_id": "team-3",
+                "status": "running",
+                "is_running": True,
+                "children": [],
+            },
+            {
+                "agent_id": "team-4",
+                "status": "running",
+                "is_running": True,
+                "children": [],
+            },
+        ]
+        server.indicator = {
+            "running": ["team-1", "team-2", "team-3", "team-4"],
+            "condensing": {},
+            "plugin_statuses": {},
+        }
+        stream1.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"}, 15)
+        await asyncio.sleep(0.05)
+
+        # Disconnect #1 + transient /status 503 glitches while team-1 finishes
+        # during the disconnect window (via Last-Event-Id ring buffer + child status).
+        server.status_failures_remaining = 2
+        server.children[0] = {
+            "agent_id": "team-1",
+            "status": "idle",
+            "is_running": False,
+            "stop_reason": "completed",
+            "last_message": "team-1 verified parity",
+            "block_id": "blk-team-1",
+            "children": [],
+        }
+        server.indicator["running"] = ["team-2", "team-3", "team-4"]
+        server.stream_replay_events = [
+            (
+                "post_llm_response",
+                {
+                    "agent_id": "team-1",
+                    "id": "blk-team-1",
+                    "content": "team-1 verified parity",
+                },
+                16,
+            ),
+            ("agent_end", {"agent_id": "team-1", "stop_reason": "completed"}, 17),
+        ]
+        stream1.queue.put_nowait(None)
+
+        # Wait for reconnect #1 (streams count becomes 2).
+        for _ in range(50):
+            if len(server.streams) >= 2:
+                break
+            await asyncio.sleep(0.02)
+        assert len(server.streams) == 2
+        assert server.stream_headers[-1].get("last-event-id") == "15"
+        assert provider.turn_in_flight is True
+        assert completion.empty()
+
+        # Disconnect #2 while team-2 and team-3 finish in the disconnect gap
+        # (caught up from status.children without SSE replay) and team-4 is still running.
+        stream2 = server.streams[-1]
+        stream2.emit(
+            "tool_use",
+            {
+                "agent_id": "team-2",
+                "tool_call_id": "tc-b2",
+                "tool": "Bash",
+                "args": {"cmd": "pytest"},
+            },
+            18,
+        )
+        await asyncio.sleep(0.03)
+        server.children[1] = {
+            "agent_id": "team-2",
+            "status": "idle",
+            "is_running": False,
+            "stop_reason": "completed",
+            "messages": [
+                {
+                    "role": "tool",
+                    "tool_call_id": "tc-b2",
+                    "tool": "Bash",
+                    "output": "passed",
+                    "success": True,
+                },
+                {
+                    "role": "assistant",
+                    "id": "blk-team-2",
+                    "content": "team-2 benchmark done",
+                },
+            ],
+            "children": [],
+        }
+        server.children[2] = {
+            "agent_id": "team-3",
+            "status": "idle",
+            "is_running": False,
+            "stop_reason": "completed",
+            "last_message": "team-3 latency verified",
+            "block_id": "blk-team-3",
+            "children": [],
+        }
+        server.indicator["running"] = ["team-4"]
+        stream2.queue.put_nowait(None)
+
+        for _ in range(50):
+            if len(server.streams) >= 3:
+                break
+            await asyncio.sleep(0.02)
+        assert len(server.streams) == 3
+        assert server.stream_headers[-1].get("last-event-id") == "18"
+        assert provider.turn_in_flight is True
+        assert completion.empty()
+
+        # On stream #3, team-4 finishes, wakes root via SendMessage, and root completes.
+        stream3 = server.streams[-1]
+        server.children[3] = {
+            "agent_id": "team-4",
+            "status": "idle",
+            "is_running": False,
+            "stop_reason": "completed",
+            "children": [],
+        }
+        server.running = True
+        server.indicator["running"] = ["main"]
+        stream3.emit("agent_end", {"agent_id": "team-4", "stop_reason": "completed"}, 19)
+        stream3.emit("agent_start", {"agent_id": "main"}, 20)
+        stream3.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "id": "blk-root-final",
+                "content": "All 4 subagent teams completed; 128K benchmark verified.",
+            },
+            21,
+        )
+        server.running = False
+        server.indicator["running"] = []
+        stream3.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"}, 22)
+
+        done = await asyncio.wait_for(completion.get(), 3)
+        assert done.type == AgentStreamEventType.TURN_COMPLETED
+        assert done.turn_id == "turn-subagent-wait"
+        assert done.payload["status"] == "completed"
+
+        # Verify no ERROR events were emitted and root/subagent outputs were
+        # persisted without duplicate text deltas.
+        persisted = await tailer.store.read_since(0, limit=500)
+        error_events = [e for e in persisted.events if e.type == AgentStreamEventType.ERROR]
+        assert error_events == []
+        text_chunks = [
+            e.payload.get("text", "")
+            for e in persisted.events
+            if e.type == AgentStreamEventType.TEXT_DELTA
+        ]
+        combined_text = "".join(text_chunks)
+        assert "Dispatched 4 subagents; entering IDLE wait for reports." in combined_text
+        assert "All 4 subagent teams completed; 128K benchmark verified." in combined_text
+        assert combined_text.count("All 4 subagent teams completed; 128K benchmark verified.") == 1
+    finally:
+        tailer.unsubscribe(live)
+        tailer.unsubscribe_completion(completion)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_maso_followup_continuation_after_disconnect_preserves_running_subagents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Exhaust reconnect budget quickly so we can test recovery from an
+    # already-stopped turn while remote subagents are still running.
+    monkeypatch.setattr(MasoHttpSession, "_stream_reconnect_delays", (0.01,))
+    monkeypatch.setattr(MasoHttpSession, "_status_retry_delays", (0.01,))
+
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    completion = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Start 2 subagent teams", [], "turn-initial")
+        stream1 = server.streams[-1]
+        stream1.emit(
+            "post_llm_response",
+            {"agent_id": "main", "content": "Waiting for teams."},
+            10,
+        )
+        stream1.emit("agent_start", {"agent_id": "team-a"}, 11)
+        stream1.emit("agent_start", {"agent_id": "team-b"}, 12)
+        server.running = False
+        server.children = [
+            {
+                "agent_id": "team-a",
+                "status": "running",
+                "is_running": True,
+                "children": [],
+            },
+            {
+                "agent_id": "team-b",
+                "status": "running",
+                "is_running": True,
+                "children": [],
+            },
+        ]
+        server.indicator = {
+            "running": ["team-a", "team-b"],
+            "condensing": {},
+            "plugin_statuses": {},
+        }
+        stream1.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"}, 13)
+        await asyncio.sleep(0.05)
+
+        # Simulate prolonged outage exhausting reconnect attempts so the turn
+        # lands in Stopped (delivery_uncertain=True, root_completed=True).
+        server.fail_status = True
+        stream1.queue.put_nowait(None)
+        err_ev = await asyncio.wait_for(completion.get(), 2)
+        assert err_ev.type == AgentStreamEventType.ERROR
+        failed_ev = await asyncio.wait_for(completion.get(), 2)
+        assert failed_ev.type == AgentStreamEventType.TURN_COMPLETED
+        assert failed_ev.payload["status"] == "failed"
+        assert failed_ev.payload["delivery_uncertain"] is True
+
+        # Remote MASO recovers, and team-a / team-b are STILL running while root is idle.
+        server.fail_status = False
+        calls_before_continue = list(server.calls)
+
+        # User clicks 'Continue active Goal' or sends a follow-up prompt.
+        # Must reconcile non-destructively WITHOUT calling /control (abort) or /exit!
+        await tailer.send_message("Continue active Goal", [], "turn-continue")
+        new_calls = server.calls[len(calls_before_continue) :]
+        assert not any(
+            path.endswith("/control") or path.endswith("/exit") for _, path, _ in new_calls
+        )
+
+        stream_cont = server.streams[-1]
+        stream_cont.emit("agent_end", {"agent_id": "team-a", "stop_reason": "completed"}, 14)
+        stream_cont.emit("agent_end", {"agent_id": "team-b", "stop_reason": "completed"}, 15)
+        server.children = [
+            {
+                "agent_id": "team-a",
+                "status": "idle",
+                "is_running": False,
+                "children": [],
+            },
+            {
+                "agent_id": "team-b",
+                "status": "idle",
+                "is_running": False,
+                "children": [],
+            },
+        ]
+        server.indicator = {"running": [], "condensing": {}, "plugin_statuses": {}}
+        stream_cont.emit(
+            "post_llm_response",
+            {
+                "agent_id": "main",
+                "content": "Both teams finished without being aborted.",
+            },
+            16,
+        )
+        server.running = False
+        stream_cont.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"}, 17)
+
+        done_cont = await asyncio.wait_for(completion.get(), 3)
+        assert done_cont.type == AgentStreamEventType.TURN_COMPLETED
+        assert done_cont.turn_id == "turn-continue"
+        assert done_cont.payload["status"] == "completed"
     finally:
         tailer.unsubscribe_completion(completion)
         await tailer.stop()
