@@ -233,7 +233,10 @@ class RetirementMixin(SessionState):
         completed_payload: Dict[str, Any] = {"status": status}
         if extra_payload:
             completed_payload.update(extra_payload)
-        if not isinstance(completed_payload.get("usage"), dict):
+        if (
+            not isinstance(completed_payload.get("usage"), dict)
+            and completed_payload.get("steered") is not True
+        ):
             fallback_usage = self.adapter.consume_turn_usage(ctx)
             if isinstance(fallback_usage, dict):
                 completed_payload["usage"] = fallback_usage
@@ -399,9 +402,17 @@ class RetirementMixin(SessionState):
             return None
         if is_background_turn_metadata(turn_id, self._active_turn_metadata):
             return None
+        is_goal_turn = bool(
+            isinstance(self._active_turn_metadata, dict)
+            and self._active_turn_metadata.get("origin") == "goal"
+        )
         vis_text = clean_user_prompt_text(self._active_turn_summary)
-        usr_text = clean_user_prompt_text(
-            self._active_turn_provider_text or self._active_turn_summary
+        usr_text = (
+            vis_text
+            if is_goal_turn
+            else clean_user_prompt_text(
+                self._active_turn_provider_text or self._active_turn_summary
+            )
         )
         tool_summaries: List[InterruptedToolSummary] = []
         for cid, tinfo in self._active_turn_tool_calls.items():

@@ -1157,6 +1157,20 @@ async def test_resume_during_chat_turn_waits_for_that_turn_boundary(
     assert deferred.status == GoalRunStatus.ACTIVE
     assert deferred.dispatch_state == GoalDispatchState.IDLE
     assert deferred.resume_after_turn is True
+
+    # An in-place steered Chat turn (status="cancelled", steered=True) must not
+    # falsely cancel the deferred Goal resume while the steered continuation runs.
+    still_deferred = await manager.on_turn_completed(
+        "tab-1",
+        "chat-turn-1",
+        "cancelled",
+        "",
+        steered=True,
+    )
+    assert still_deferred is not None
+    assert still_deferred.status == GoalRunStatus.ACTIVE
+    assert still_deferred.resume_after_turn is True
+    assert still_deferred.dispatch_state == GoalDispatchState.IDLE
     assert deferred.status_message == "resumes when the current Chat turn finishes"
     assert len(dispatched) == 1
 

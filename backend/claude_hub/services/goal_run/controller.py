@@ -231,7 +231,7 @@ class GoalRunController:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _cancel_current(self, goal: GoalRun) -> GoalRun:
+    async def _cancel_current(self, goal: GoalRun, *, for_steer: bool = False) -> GoalRun:
         was_reviewing = goal.strict_review_in_progress
         self._review_steer_images.pop(goal.id, None)
         await self._cancel_strict_review(goal.id)
@@ -271,7 +271,19 @@ class GoalRunController:
             if acceptance is not None:
                 await asyncio.shield(acceptance)
             latest = self.store.get(goal.id)
-            result = self.cancel(latest.model_copy(deep=True))
+            snapshot = latest.model_copy(deep=True)
+            accepts_for_steer = False
+            try:
+                params = inspect.signature(self.cancel).parameters
+                accepts_for_steer = "for_steer" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+            except (TypeError, ValueError):
+                accepts_for_steer = False
+            if for_steer and accepts_for_steer:
+                result = self.cancel(snapshot, for_steer=True)  # type: ignore[call-arg]
+            else:
+                result = self.cancel(snapshot)
             if inspect.isawaitable(result):
                 await result
         except (Exception, asyncio.CancelledError) as exc:
@@ -554,7 +566,7 @@ class GoalRunController:
                         ]
 
                 goal = self._mutate_once(goal_id, client_request_id, operation, apply)
-            goal = await self._cancel_current(goal)
+            goal = await self._cancel_current(goal, for_steer=True)
             if goal.dispatch_state != GoalDispatchState.IDLE:
                 raise GoalPolicyError(goal.status_message or "Goal turn could not be reconciled")
             async with self._lock_for(goal_id):
@@ -717,11 +729,13 @@ class GoalRunController:
         *,
         retryable: bool = False,
         delivery_uncertain: bool = False,
+        steered: bool = False,
     ) -> GoalRun | None:
         handled, native = await self.native.refresh(tab_id)
         if handled:
             if (
-                native is not None
+                not steered
+                and native is not None
                 and turn_id in native.provider_owned_turn_ids
                 and turn_id not in native.completed_turn_ids
             ):
@@ -731,8 +745,8 @@ class GoalRunController:
                 native = self.store.put(native)
             return native
         goal = self.store.current_for_tab(tab_id)
-        if goal is None:
-            return None
+        if goal is None or steered:
+            return goal
         async with self._lock_for(goal.id):
             goal = self.store.get(goal.id)
             # The side effects below also need deduplication: returning a
@@ -1389,6 +1403,10 @@ class GoalRunController:
                     and goal.pending_step_id == step_id
                 ):
                     _invalidate_push_authorization(goal)
+                    preserved_turn_id = getattr(exc, "_preserved_goal_turn_id", None)
+                    if isinstance(preserved_turn_id, str) and preserved_turn_id:
+                        goal.current_turn_id = preserved_turn_id
+                        goal.pending_step_id = preserved_turn_id
                     if goal.status == GoalRunStatus.ACTIVE:
                         goal.status = GoalRunStatus.PAUSED
                     goal.status_message = f"continuation dispatch failed: {exc}"

@@ -257,3 +257,85 @@ test('sub-agent approval cards render on the turn and resolve across steered tur
   turns = reducer.reduce(events)
   assert.equal(turns[0].approvals[0].resolved, true)
 })
+
+test('multi-steer Goal chain preserves 3 running MASO sub-agents without Stopped marker until final settlement', async () => {
+  const { goalTurnCompletionReflected, goalObservationVersion } = await loadChatUtility('chatGoalObservation')
+  const events = [
+    event(1, 'turn_started', { summary: 'Continue active Goal' }, 'goal-turn-1'),
+    event(2, 'tool_call_started', {
+      tool_call_id: 'task-3-teams',
+      name: 'Task',
+      args: {
+        description: 'Launch 3 benchmark teams',
+        tasks: [
+          { subagent_name: 'bench_alpha_team', subagent_type: 'GeneralPurpose', prompt: 'Run alpha benchmark' },
+          { subagent_name: 'bench_beta_team', subagent_type: 'GeneralPurpose', prompt: 'Run beta profiling' },
+          { subagent_name: 'bench_gamma_team', subagent_type: 'GeneralPurpose', prompt: 'Run gamma metrics' },
+        ],
+      },
+    }, 'goal-turn-1'),
+    event(3, 'tool_call_completed', {
+      tool_call_id: 'task-3-teams',
+      name: 'Task',
+      status: 'completed',
+      result: 'Spawned agents: bench_alpha_team-1001, bench_beta_team-2002, bench_gamma_team-3003',
+    }, 'goal-turn-1'),
+    lifecycle(4, 'active', 'bench_alpha_team-1001', 'goal-turn-1'),
+    lifecycle(5, 'active', 'bench_beta_team-2002', 'goal-turn-1'),
+    lifecycle(6, 'active', 'bench_gamma_team-3003', 'goal-turn-1'),
+    event(7, 'text_delta', { text: 'Dispatched all 3 teams and waiting for their reports.' }, 'goal-turn-1'),
+    // Steer 1 while root is IDLE waiting on the 3 sub-agents:
+    event(8, 'turn_completed', { status: 'cancelled', steered: true }, 'goal-turn-1'),
+    event(9, 'turn_started', { summary: 'Has beta team finished yet?' }, 'goal-turn-2'),
+    event(10, 'text_delta', { subagent_thread: 'bench_beta_team-2002', text: 'Collecting profiling counters' }, 'goal-turn-2'),
+    // Steer 2 while the 3 sub-agents are still running:
+    event(11, 'turn_completed', { status: 'cancelled', steered: true }, 'goal-turn-2'),
+    event(12, 'turn_started', { summary: 'Also check gamma utilization' }, 'goal-turn-3'),
+  ]
+
+  const reducer = new IncrementalTimelineReducer()
+  const memo = new Map()
+  let turns = reducer.reduce(events)
+  assert.equal(turns.length, 3)
+  assert.equal(turns[0].steered, true)
+  assert.equal(turns[1].steered, true)
+  assert.equal(turns[2].completed, false)
+
+  // All 3 sub-agents must remain running across both steered turns.
+  assert.deepEqual(running(turns).sort(), [
+    'bench_alpha_team-1001',
+    'bench_beta_team-2002',
+    'bench_gamma_team-3003',
+  ])
+
+  const baselineGoal = {
+    id: 'goal-1',
+    updated_at: '2026-12-08T00:00:00Z',
+    status: 'active',
+    turns_completed: 0,
+    current_turn_id: 'goal-turn-1',
+    completed_turn_ids: [],
+    execution_owner: 'hub_managed',
+  }
+  const baselineVersion = goalObservationVersion(baselineGoal)
+  const steeredGoal = {
+    ...baselineGoal,
+    updated_at: '2026-12-08T00:01:00Z',
+    current_turn_id: 'goal-turn-2',
+  }
+  assert.equal(goalTurnCompletionReflected(steeredGoal, 'goal-turn-1', baselineVersion), true)
+
+  // All 3 sub-agents finish and goal-turn-3 completes.
+  events.push(
+    lifecycle(13, 'completed', 'bench_alpha_team-1001', 'goal-turn-3'),
+    lifecycle(14, 'completed', 'bench_beta_team-2002', 'goal-turn-3'),
+    lifecycle(15, 'completed', 'bench_gamma_team-3003', 'goal-turn-3'),
+    event(16, 'turn_completed', { status: 'completed' }, 'goal-turn-3'),
+  )
+  turns = reducer.reduce(events)
+  assert.deepEqual(running(turns), [])
+  const finalRows = nativeSubagentRows(turns, memo)
+  assert.equal(finalRows.length, 3)
+  assert.ok(finalRows.every(row => row.state === 'completed'))
+})
+

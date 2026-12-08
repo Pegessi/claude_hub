@@ -55,6 +55,9 @@ export function goalTurnCompletionReflected(
   if (!goal || goal.status !== 'active') return true
   if (goal.strict_review_in_progress) return false
   if (turnId && (goal.completed_turn_ids?.includes(turnId) || goal.checkpoint?.turn_id === turnId)) return true
+  if (turnId && goal.current_turn_id && goal.current_turn_id !== turnId && goalObservationVersion(goal) !== baselineVersion) {
+    return true
+  }
   if (goal.execution_owner === 'provider_native') return goalObservationVersion(goal) !== baselineVersion
   return turnId ? false : goalObservationVersion(goal) !== baselineVersion
 }
