@@ -1,8 +1,9 @@
-"""Durable global default and per-Chat companion LLM preferences.
+"""Durable global default and per-Chat companion LLM and wake-word preferences.
 
 Stored atomically at ``<runtime_home>/voice/preferences.json`` with ``0700``
-directory and ``0600`` file permissions. Only preset IDs/names and model
-identifiers are stored here — never API keys or auth tokens.
+directory and ``0600`` file permissions. Only preset IDs/names, model
+identifiers, and wake-word policy settings are stored here — never API keys or
+auth tokens.
 """
 
 from __future__ import annotations
@@ -17,6 +18,13 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Literal, Mapping, Optional
+
+from .wake import (
+    DEFAULT_FOLLOW_UP_WINDOW_SECONDS,
+    DEFAULT_WAKE_WINDOW_SECONDS,
+    DEFAULT_WAKE_WORDS,
+    WakeWordPolicy,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +117,7 @@ class CompanionLLMSelection:
 class VoicePreferences:
     default_companion: Optional[CompanionLLMSelection] = None
     tab_companion: Dict[str, CompanionLLMSelection] = field(default_factory=dict)
+    wake_policy: Optional[WakeWordPolicy] = None
 
     def effective_selection(self, tab_id: Optional[str] = None) -> Optional[CompanionLLMSelection]:
         if tab_id and tab_id in self.tab_companion:
@@ -123,6 +132,32 @@ class VoicePreferences:
         if self.default_companion is not None:
             return self.default_companion, "default"
         return CompanionLLMSelection(source="default"), "env"
+
+    def effective_wake_policy(self, settings: Optional[Any] = None) -> WakeWordPolicy:
+        if self.wake_policy is not None:
+            return self.wake_policy
+        if settings is not None:
+            with contextlib.suppress(ValueError):
+                return WakeWordPolicy(
+                    enabled=bool(getattr(settings, "wake_word_enabled", False)),
+                    wake_words=getattr(settings, "wake_words", DEFAULT_WAKE_WORDS),
+                    wake_window_seconds=getattr(
+                        settings, "wake_window_seconds", DEFAULT_WAKE_WINDOW_SECONDS
+                    ),
+                    follow_up_window_seconds=getattr(
+                        settings,
+                        "follow_up_window_seconds",
+                        DEFAULT_FOLLOW_UP_WINDOW_SECONDS,
+                    ),
+                )
+        return WakeWordPolicy()
+
+    def with_wake_policy(self, wake_policy: Optional[WakeWordPolicy]) -> VoicePreferences:
+        return VoicePreferences(
+            default_companion=self.default_companion,
+            tab_companion=dict(self.tab_companion),
+            wake_policy=wake_policy,
+        )
 
     def with_update(
         self,
@@ -146,7 +181,11 @@ class VoicePreferences:
                 next_tabs[tab_id] = selection
                 while len(next_tabs) > MAX_TAB_PREFERENCES:
                     next_tabs.pop(next(iter(next_tabs)))
-        return VoicePreferences(default_companion=next_default, tab_companion=next_tabs)
+        return VoicePreferences(
+            default_companion=next_default,
+            tab_companion=next_tabs,
+            wake_policy=self.wake_policy,
+        )
 
 
 class VoicePreferencesStore:
@@ -196,9 +235,17 @@ class VoicePreferencesStore:
                     tab_companion[key] = parsed
                 while len(tab_companion) > MAX_TAB_PREFERENCES:
                     tab_companion.pop(next(iter(tab_companion)))
+            wake_policy: Optional[WakeWordPolicy] = None
+            wake_raw = raw.get("wake_policy")
+            if isinstance(wake_raw, dict):
+                try:
+                    wake_policy = WakeWordPolicy.from_dict(wake_raw)
+                except ValueError:
+                    logger.warning("Skipping invalid wake_policy in %s", self.path)
             return VoicePreferences(
                 default_companion=default_companion,
                 tab_companion=tab_companion,
+                wake_policy=wake_policy,
             )
 
     def save(self, preferences: VoicePreferences) -> None:
@@ -218,10 +265,15 @@ class VoicePreferencesStore:
                 for tab_id, sel in preferences.tab_companion.items()
                 if _TAB_ID_RE.fullmatch(tab_id) and sel.source != "default"
             ][-MAX_TAB_PREFERENCES:]
-            payload = {
+            payload: Dict[str, Any] = {
                 "version": 1,
                 "default_companion": default_val.to_dict() if default_val is not None else None,
                 "tab_companion": {tab_id: sel.to_dict() for tab_id, sel in tab_items},
+                "wake_policy": (
+                    preferences.wake_policy.to_dict()
+                    if preferences.wake_policy is not None
+                    else None
+                ),
             }
             encoded = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
             tmp_path = self.root / f".preferences.{os.getpid()}.{secrets.token_hex(6)}.tmp"
@@ -259,5 +311,13 @@ class VoicePreferencesStore:
             )
             if validator is not None:
                 validator(staged)
+            self.save(staged)
+            return staged
+
+    def update_wake_policy(self, policy: WakeWordPolicy) -> VoicePreferences:
+        """Atomically persist the wake-word and continuous follow-up policy."""
+        with _STORE_LOCK:
+            current = self.load()
+            staged = current.with_wake_policy(policy)
             self.save(staged)
             return staged

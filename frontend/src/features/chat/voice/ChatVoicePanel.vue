@@ -187,6 +187,82 @@
           type="checkbox"
         >
       </label>
+
+      <label
+        class="voice-pop-check"
+        title="Keep the microphone in Standby and ignore room noise until you say a wake word (e.g. Ted, Hey Ted, or Fairy). After TTS finishes, Follow-up stays open briefly for continuous multi-turn conversation."
+      >
+        <span>Wake word (Standby / Follow-up)</span>
+        <input
+          :checked="wakePolicy.enabled"
+          type="checkbox"
+          aria-label="Wake word mode"
+          @change="onWakeEnabledChange(($event.target as HTMLInputElement).checked)"
+        >
+      </label>
+
+      <template v-if="wakePolicy.enabled">
+        <div class="voice-pop-group">
+          <label class="voice-pop-label">
+            <span>Wake words</span>
+            <div class="voice-custom-model">
+              <input
+                v-model="wakeWordsInput"
+                type="text"
+                aria-label="Wake words"
+                placeholder="Ted, Hey Ted, Fairy"
+                maxlength="160"
+                @keydown.enter.prevent="applyWakeWords"
+                @blur="applyWakeWords"
+              >
+              <button
+                type="button"
+                class="voice-mini-btn is-primary"
+                @mousedown.prevent
+                @click="applyWakeWords"
+              >
+                Save
+              </button>
+            </div>
+          </label>
+        </div>
+
+        <div class="voice-pop-row-pair">
+          <div class="voice-pop-group voice-pop-engine">
+            <label class="voice-pop-label">
+              <span>Awake window</span>
+              <select
+                :value="wakePolicy.wake_window_seconds"
+                aria-label="Awake window"
+                @change="onWakeWindowChange(Number(($event.target as HTMLSelectElement).value))"
+              >
+                <option
+                  v-for="sec in wakeWindowOptions"
+                  :key="sec"
+                  :value="sec"
+                >{{ sec }}s</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="voice-pop-group voice-pop-engine">
+            <label class="voice-pop-label">
+              <span>Follow-up window</span>
+              <select
+                :value="wakePolicy.follow_up_window_seconds"
+                aria-label="Follow-up window"
+                @change="onFollowUpWindowChange(Number(($event.target as HTMLSelectElement).value))"
+              >
+                <option
+                  v-for="sec in followUpWindowOptions"
+                  :key="sec"
+                  :value="sec"
+                >{{ sec }}s</option>
+              </select>
+            </label>
+          </div>
+        </div>
+      </template>
     </div>
 
     <!-- Unified Morphing Composer Box -->
@@ -264,6 +340,13 @@
               class="voice-barge-notice"
               role="status"
             >· {{ bargeInNotice }}</span>
+            <span
+              v-if="view.wakePolicy.enabled && view.wakeState !== 'off'"
+              class="voice-badge voice-wake-badge"
+              :class="`is-wake-${view.wakeState}`"
+              role="status"
+              aria-label="Wake state"
+            >{{ voiceWakeStateLabel(view.wakeState) }}</span>
             <span
               v-if="activeBackendBadge"
               class="voice-badge"
@@ -675,8 +758,10 @@ import {
   companionProviderId,
   companionSelectionsMatch,
   groupVoiceRounds,
+  normalizeWakeWordsInput,
   shortCompanionModel,
   voiceStatusLabel,
+  voiceWakeStateLabel,
   type CompanionLLMSelection,
   type CompanionModelOption,
   type CompanionProviderOption,
@@ -686,12 +771,15 @@ import {
 } from './voiceProtocol'
 
 const SPEED_OPTIONS = [1, 1.15, 1.3] as const
+const BASE_WAKE_WINDOW_OPTIONS = [5, 8, 12, 15] as const
+const BASE_FOLLOW_UP_WINDOW_OPTIONS = [6, 10, 15, 20] as const
 
 const props = defineProps<{ tabId: string }>()
 const { closeVoice, voiceMode, voiceDraft: typed, voicePendingText } = requireChatOwner(chatVoiceKey)
 const {
   voices, cpuVoices, voice, setVoice,
   backendMode, setBackendMode, speechSpeed, setSpeechSpeed,
+  wakePolicy, setWakePolicy,
   inputLevel, pushToTalkActive, beginPushToTalk, endPushToTalk,
   bargeInNotice, companionUpdating, setCompanionLLM,
   view, muted, microphoneStarting, microphoneError, soundEnabled, connected, capabilities,
@@ -713,6 +801,25 @@ const settingsOpen = ref(false)
 const popoverDownward = ref(false)
 const customModelMode = ref(false)
 const customModelInput = ref('')
+const wakeWordsInput = ref(wakePolicy.value.wake_words.join(', '))
+
+watch(() => wakePolicy.value.wake_words, words => {
+  wakeWordsInput.value = words.join(', ')
+}, { deep: true })
+
+const wakeWindowOptions = computed(() => {
+  const cur = wakePolicy.value.wake_window_seconds
+  return BASE_WAKE_WINDOW_OPTIONS.includes(cur as (typeof BASE_WAKE_WINDOW_OPTIONS)[number])
+    ? [...BASE_WAKE_WINDOW_OPTIONS]
+    : [...BASE_WAKE_WINDOW_OPTIONS, cur].sort((a, b) => a - b)
+})
+
+const followUpWindowOptions = computed(() => {
+  const cur = wakePolicy.value.follow_up_window_seconds
+  return BASE_FOLLOW_UP_WINDOW_OPTIONS.includes(cur as (typeof BASE_FOLLOW_UP_WINDOW_OPTIONS)[number])
+    ? [...BASE_FOLLOW_UP_WINDOW_OPTIONS]
+    : [...BASE_FOLLOW_UP_WINDOW_OPTIONS, cur].sort((a, b) => a - b)
+})
 
 const companionState = computed(() => view.value.companionLlm ?? capabilities.value?.companion_llm ?? null)
 const companionProviders = computed(() => companionState.value?.providers ?? [])
@@ -904,9 +1011,19 @@ const activeVoiceShortLabel = computed(() => {
   return dotIdx > 0 ? label.slice(0, dotIdx).trim() : label
 })
 
+const primaryWakeWord = computed(() => view.value.wakePolicy.wake_words[0] || 'Ted')
+
 const statusText = computed(() => {
   if (view.value.userSpeaking && !muted.value) return 'Hearing you…'
-  if (view.value.status === 'listening') return muted.value ? 'Mic off' : 'Listening'
+  if (view.value.status === 'listening') {
+    if (muted.value) return 'Mic off'
+    if (view.value.wakePolicy.enabled) {
+      if (view.value.wakeState === 'standby') return `Standby · Say "${primaryWakeWord.value}"`
+      if (view.value.wakeState === 'awake') return 'Awake · Listening'
+      if (view.value.wakeState === 'follow_up') return 'Follow-up · Listening'
+    }
+    return 'Listening'
+  }
   return voiceStatusLabel(view.value.status)
 })
 
@@ -1089,6 +1206,30 @@ function saveAsDefaultCompanion() {
     setDefault: true,
     clearTabOverride: true,
   })
+}
+
+function onWakeEnabledChange(enabled: boolean) {
+  void setWakePolicy({ enabled })
+}
+
+function applyWakeWords() {
+  const normalized = normalizeWakeWordsInput(wakeWordsInput.value)
+  wakeWordsInput.value = normalized.join(', ')
+  if (normalized.join('|') !== wakePolicy.value.wake_words.join('|')) {
+    void setWakePolicy({ wake_words: normalized })
+  }
+}
+
+function onWakeWindowChange(seconds: number) {
+  if (Number.isFinite(seconds) && seconds >= 2) {
+    void setWakePolicy({ wake_window_seconds: seconds })
+  }
+}
+
+function onFollowUpWindowChange(seconds: number) {
+  if (Number.isFinite(seconds) && seconds >= 2) {
+    void setWakePolicy({ follow_up_window_seconds: seconds })
+  }
 }
 
 function onBackendModeChange(next: VoiceBackendMode) {
@@ -1395,6 +1536,22 @@ onMounted(() => {
 .voice-companion-default-badge {
   border-color: var(--ch-color-accent-ring, #7cb7ff);
   background: var(--ch-color-accent-soft, rgba(90, 156, 240, 0.14));
+}
+
+.voice-wake-badge.is-wake-standby {
+  color: var(--ch-color-text-muted, #adadb5);
+}
+
+.voice-wake-badge.is-wake-awake {
+  border-color: var(--ch-color-success, #4ade80);
+  background: var(--ch-color-success-bg, rgba(74, 222, 128, 0.14));
+  color: var(--ch-color-success, #4ade80);
+}
+
+.voice-wake-badge.is-wake-follow_up {
+  border-color: var(--ch-color-accent-ring, #7cb7ff);
+  background: var(--ch-color-accent-soft, rgba(90, 156, 240, 0.14));
+  color: var(--ch-color-accent, #7cb7ff);
 }
 
 .voice-strip-actions {

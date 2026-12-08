@@ -62,6 +62,7 @@ window.voiceFixture = {
   autoAck: true,
   histories: {},
   companionPrefs: { defaultSelection: null, tabSelections: {} },
+  wakePolicy: { enabled: false, wake_words: ['Ted', 'Hey Ted', 'Fairy'], wake_window_seconds: 8, follow_up_window_seconds: 10 },
   applyCompanionUpdate(tab, update) {
     const sel = {
       source: update.source || 'default',
@@ -137,6 +138,20 @@ class VoiceSocket {
     if (value.type === 'companion_llm') {
       const updated = window.voiceFixture.applyCompanionUpdate(this.tab, value);
       setTimeout(() => this.emit({type: 'companion_llm', llm: updated.resolved, companion_llm: updated}), 5);
+      return;
+    }
+    if (value.type === 'wake_policy') {
+      window.voiceFixture.wakePolicy = {
+        enabled: Boolean(value.enabled),
+        wake_words: Array.isArray(value.wake_words) ? value.wake_words : ['Ted', 'Hey Ted', 'Fairy'],
+        wake_window_seconds: value.wake_window_seconds || 8,
+        follow_up_window_seconds: value.follow_up_window_seconds || 10,
+      };
+      setTimeout(() => this.emit({
+        type: 'wake_state',
+        state: value.enabled ? 'standby' : 'off',
+        ...window.voiceFixture.wakePolicy,
+      }), 5);
       return;
     }
     if (value.type === 'text' && window.voiceFixture.autoAck) setTimeout(() => {
@@ -255,6 +270,13 @@ async def main(browser_run: BrowserRun) -> None:
         )
         await page.get_by_role("button", name="Set as default companion model", exact=True).click()
         await expect(page.locator(".voice-companion-default-badge").first).to_have_text("Default")
+        await page.get_by_label("Wake word mode", exact=True).check()
+        await expect(page.get_by_label("Wake state", exact=True)).to_have_text("Standby")
+        await expect(page.get_by_label("Wake words", exact=True)).to_have_value(
+            "Ted, Hey Ted, Fairy"
+        )
+        await page.get_by_label("Wake word mode", exact=True).uncheck()
+        await expect(page.get_by_label("Wake state", exact=True)).to_have_count(0)
         await page.keyboard.press("Escape")
         await expect(page.get_by_role("dialog", name="Voice settings")).to_have_count(0)
 

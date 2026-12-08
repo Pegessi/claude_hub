@@ -731,3 +731,101 @@ test('Dot tab honors companion mode without forcing direct and populates compani
     assert.deepEqual(JSON.parse(env.requests.filter(r => r.url.endsWith('/ticket')).at(-1).init.body), { mode: 'direct' })
   } finally { env.cleanup() }
 })
+
+test('rapid mode switch before ready still retries a transient 4009 teardown race', async () => {
+  const env = setup()
+  try {
+    await env.session.start('direct')
+    assert.equal(env.session.connected.value, false)
+    await env.session.start('companion')
+    const secondSocket = env.sockets.at(-1)
+    secondSocket.emit({ type: 'error', fatal: true, message: 'Voice mode is already open for this Chat' })
+    secondSocket.onclose({ code: 4009 })
+    assert.equal(env.session.view.value.status, 'connecting')
+    await new Promise(resolve => setTimeout(resolve, 280))
+    assert.equal(env.sockets.length, 3)
+    env.sockets.at(-1).ready()
+    assert.equal(env.session.connected.value, true)
+    assert.equal(env.session.view.value.mode, 'companion')
+  } finally { env.cleanup() }
+})
+
+test('superseded connection (4010 / code=superseded) releases audio and never auto-retries', async () => {
+  const env = setup()
+  try {
+    await env.connect('companion')
+    await env.session.startMicrophone()
+    assert.equal(env.session.muted.value, false)
+    const activeSocket = env.sockets.at(-1)
+    activeSocket.emit({
+      type: 'error',
+      fatal: true,
+      code: 'superseded',
+      message: 'Voice mode was opened in another window or session.',
+    })
+    activeSocket.onclose?.({ code: 4010 })
+    assert.equal(env.session.view.value.status, 'error')
+    assert.match(env.session.view.value.error, /another window or session/)
+    assert.equal(env.session.muted.value, true)
+    assert.equal(env.tracks[0].stopped, true)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(env.sockets.length, 1, 'evicted socket must never auto-reconnect')
+
+    // Even during a pre-ready handshake with recentlyClosedConnections set, 4010 must not retry.
+    await env.connect('companion')
+    await env.session.start('direct')
+    const preReadySocket = env.sockets.at(-1)
+    preReadySocket.emit({
+      type: 'error',
+      fatal: true,
+      code: 'superseded',
+      message: 'Voice mode was opened in another window or session.',
+    })
+    preReadySocket.onclose?.({ code: 4010 })
+    assert.equal(env.session.view.value.status, 'error')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    assert.equal(env.sockets.length, 3, '4010 during handshake must never auto-retry')
+  } finally { env.cleanup() }
+})
+
+test('wake-word mode persists policy, blocks VAD ducking in standby, and bypasses standby on push-to-talk', async () => {
+  const env = setup()
+  try {
+    await env.connect('companion')
+    await env.session.enableSound()
+    await env.session.setWakePolicy({
+      enabled: true,
+      wake_words: ['Ted', 'Hey Ted', 'Fairy'],
+      wake_window_seconds: 6,
+      follow_up_window_seconds: 12,
+    })
+    assert.equal(env.session.view.value.wakePolicy.enabled, true)
+    assert.equal(env.session.view.value.wakeState, 'standby')
+    assert.ok(env.sockets[0].sent.some(m => m.type === 'wake_policy' && m.enabled === true))
+
+    // While in Standby, raw VAD speaking must NOT duck playback volume.
+    env.audio(91)
+    env.sockets[0].emit({ type: 'vad', speaking: true })
+    await new Promise(resolve => setTimeout(resolve, 220))
+    assert.deepEqual(env.contexts[0].levels, [], 'standby ambient speech must not duck TTS playback')
+    env.sockets[0].emit({ type: 'vad', speaking: false })
+
+    // Server transitions to awake -> VAD speaking ducks playback normally.
+    env.sockets[0].emit({ type: 'wake_state', state: 'awake', enabled: true, matched_wake_word: 'Ted' })
+    assert.equal(env.session.view.value.wakeState, 'awake')
+    env.sockets[0].emit({ type: 'vad', speaking: true })
+    await new Promise(resolve => setTimeout(resolve, 220))
+    assert.deepEqual(env.contexts[0].levels, [0.25])
+    env.sockets[0].emit({ type: 'vad', speaking: false })
+
+    // Return to standby, then use push-to-talk to bypass wake word.
+    env.sockets[0].emit({ type: 'wake_state', state: 'standby', enabled: true, reason: 'timeout' })
+    assert.equal(env.session.view.value.wakeState, 'standby')
+    await env.session.beginPushToTalk()
+    assert.equal(env.session.view.value.wakeState, 'awake')
+    assert.ok(env.sockets[0].sent.some(m => m.type === 'ptt' && m.active === true))
+    env.session.endPushToTalk()
+    assert.ok(env.sockets[0].sent.some(m => m.type === 'flush' && m.bypass_wake === true))
+    assert.ok(env.sockets[0].sent.some(m => m.type === 'ptt' && m.active === false))
+  } finally { env.cleanup() }
+})

@@ -13,6 +13,23 @@ export interface VoiceOption {
 export const VOICE_STORAGE_KEY = 'claude-hub.voice.speaker'
 export const VOICE_BACKEND_STORAGE_KEY = 'claude-hub.voice.backend'
 export const VOICE_SPEED_STORAGE_KEY = 'claude-hub.voice.speed'
+export const VOICE_WAKE_ENABLED_STORAGE_KEY = 'claude-hub.voice.wake.enabled'
+export const VOICE_WAKE_WORDS_STORAGE_KEY = 'claude-hub.voice.wake.words'
+export const VOICE_WAKE_WINDOW_STORAGE_KEY = 'claude-hub.voice.wake.window'
+export const VOICE_FOLLOW_UP_WINDOW_STORAGE_KEY = 'claude-hub.voice.wake.followup'
+
+export const DEFAULT_WAKE_WORDS = ['Ted', 'Hey Ted', 'Fairy'] as const
+export const DEFAULT_WAKE_WINDOW_SECONDS = 8
+export const DEFAULT_FOLLOW_UP_WINDOW_SECONDS = 10
+
+export type VoiceWakeState = 'off' | 'standby' | 'awake' | 'follow_up'
+
+export interface VoiceWakePolicy {
+  enabled: boolean
+  wake_words: string[]
+  wake_window_seconds: number
+  follow_up_window_seconds: number
+}
 
 export type VoiceBackendMode = 'auto' | 'cpu'
 
@@ -99,6 +116,9 @@ export interface VoiceViewState {
   error: string | null
   candidate: string | null
   backends: VoiceBackends | null
+  wakeState: VoiceWakeState
+  wakePolicy: VoiceWakePolicy
+  matchedWakeWord: string | null
 }
 
 export type VoiceServerMessage =
@@ -112,8 +132,21 @@ export type VoiceServerMessage =
     voices?: VoiceOption[]
     cpu_voices?: VoiceOption[]
     backends?: VoiceBackends
+    wake_policy?: VoiceWakePolicy
+    wake_state?: VoiceWakeState
   }
   | { type: 'companion_llm'; llm?: CompanionResolvedLLM | null; companion_llm: CompanionLLMState }
+  | {
+    type: 'wake_state'
+    state: VoiceWakeState
+    enabled: boolean
+    wake_words?: string[]
+    wake_window_seconds?: number
+    follow_up_window_seconds?: number
+    expires_in?: number
+    matched_wake_word?: string
+    reason?: string
+  }
   | { type: 'backends'; backends: VoiceBackends }
   | { type: 'history'; lines: VoiceLine[] }
   | { type: 'reply_start'; turn_id: string }
@@ -129,9 +162,47 @@ export type VoiceServerMessage =
   | { type: 'worker'; running: boolean }
   | { type: 'stop_audio' }
   | { type: 'pong' }
-  | { type: 'error'; message: string; fatal?: boolean; call_id?: string }
+  | { type: 'error'; message: string; fatal?: boolean; call_id?: string; code?: string }
 
 export const MAX_VOICE_LINES = 40
+
+export function normalizeWakeWordsInput(raw: string | readonly string[] | null | undefined): string[] {
+  const parts = typeof raw === 'string'
+    ? raw.split(/[,，;；/|\n\r]+/)
+    : Array.isArray(raw)
+      ? raw.flatMap(item => typeof item === 'string' ? item.split(/[,，;；/|\n\r]+/) : [])
+      : []
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const part of parts) {
+    const cleaned = part.replace(/^[\s,，.。!！?？:：;；、~～—\-'"]+|[\s,，.。!！?？:：;；、~～—\-'"]+$/g, '').replace(/\s+/g, ' ').trim()
+    if (!cleaned || cleaned.length > 48) continue
+    const key = cleaned.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(cleaned)
+    if (out.length >= 16) break
+  }
+  return out.length > 0 ? out : [...DEFAULT_WAKE_WORDS]
+}
+
+export function defaultWakePolicy(): VoiceWakePolicy {
+  return {
+    enabled: false,
+    wake_words: [...DEFAULT_WAKE_WORDS],
+    wake_window_seconds: DEFAULT_WAKE_WINDOW_SECONDS,
+    follow_up_window_seconds: DEFAULT_FOLLOW_UP_WINDOW_SECONDS,
+  }
+}
+
+export function voiceWakeStateLabel(state: VoiceWakeState): string {
+  switch (state) {
+    case 'standby': return 'Standby'
+    case 'awake': return 'Awake'
+    case 'follow_up': return 'Follow-up'
+    case 'off': return 'Off'
+  }
+}
 
 export function initialVoiceState(): VoiceViewState {
   return {
@@ -146,6 +217,9 @@ export function initialVoiceState(): VoiceViewState {
     error: null,
     candidate: null,
     backends: null,
+    wakeState: 'off',
+    wakePolicy: defaultWakePolicy(),
+    matchedWakeWord: null,
   }
 }
 
@@ -204,15 +278,32 @@ function pushLine(lines: VoiceLine[], line: VoiceLine): VoiceLine[] {
 
 export function reduceVoiceMessage(state: VoiceViewState, message: VoiceServerMessage): VoiceViewState {
   switch (message.type) {
-    case 'ready':
+    case 'ready': {
+      const nextWakePolicy = message.wake_policy
+        ? {
+          enabled: Boolean(message.wake_policy.enabled),
+          wake_words: normalizeWakeWordsInput(message.wake_policy.wake_words),
+          wake_window_seconds: Number.isFinite(message.wake_policy.wake_window_seconds)
+            ? message.wake_policy.wake_window_seconds
+            : state.wakePolicy.wake_window_seconds,
+          follow_up_window_seconds: Number.isFinite(message.wake_policy.follow_up_window_seconds)
+            ? message.wake_policy.follow_up_window_seconds
+            : state.wakePolicy.follow_up_window_seconds,
+        }
+        : state.wakePolicy
+      const nextWakeState: VoiceWakeState = message.wake_state
+        ?? (nextWakePolicy.enabled ? (state.wakeState === 'off' ? 'standby' : state.wakeState) : 'off')
       return {
         ...state,
         model: message.llm?.model ?? message.companion_llm?.resolved?.model ?? null,
         companionLlm: message.companion_llm ?? state.companionLlm,
         mode: message.mode ?? state.mode,
         backends: message.backends ?? state.backends,
+        wakePolicy: nextWakePolicy,
+        wakeState: nextWakeState,
         error: null,
       }
+    }
     case 'companion_llm':
       return {
         ...state,
@@ -220,6 +311,24 @@ export function reduceVoiceMessage(state: VoiceViewState, message: VoiceServerMe
         companionLlm: message.companion_llm,
         error: null,
       }
+    case 'wake_state': {
+      const nextPolicy: VoiceWakePolicy = {
+        enabled: Boolean(message.enabled),
+        wake_words: message.wake_words?.length ? normalizeWakeWordsInput(message.wake_words) : state.wakePolicy.wake_words,
+        wake_window_seconds: typeof message.wake_window_seconds === 'number' && Number.isFinite(message.wake_window_seconds)
+          ? message.wake_window_seconds
+          : state.wakePolicy.wake_window_seconds,
+        follow_up_window_seconds: typeof message.follow_up_window_seconds === 'number' && Number.isFinite(message.follow_up_window_seconds)
+          ? message.follow_up_window_seconds
+          : state.wakePolicy.follow_up_window_seconds,
+      }
+      return {
+        ...state,
+        wakeState: message.state,
+        wakePolicy: nextPolicy,
+        matchedWakeWord: message.matched_wake_word ?? (message.state === 'standby' || message.state === 'off' ? null : state.matchedWakeWord),
+      }
+    }
     case 'backends':
       return { ...state, backends: message.backends }
     case 'history':

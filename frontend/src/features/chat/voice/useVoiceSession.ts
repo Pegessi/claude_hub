@@ -1,10 +1,14 @@
 import { onScopeDispose, ref, shallowRef, type Ref } from 'vue'
 import {
-  Pcm16Resampler, initialVoiceState, pcm16ToFloat32, reduceVoiceMessage, voiceSocketUrl,
-  VOICE_BACKEND_STORAGE_KEY, VOICE_SPEED_STORAGE_KEY, VOICE_STORAGE_KEY,
+  DEFAULT_FOLLOW_UP_WINDOW_SECONDS, DEFAULT_WAKE_WINDOW_SECONDS,
+  Pcm16Resampler, defaultWakePolicy, initialVoiceState, normalizeWakeWordsInput,
+  pcm16ToFloat32, reduceVoiceMessage, voiceSocketUrl,
+  VOICE_BACKEND_STORAGE_KEY, VOICE_FOLLOW_UP_WINDOW_STORAGE_KEY, VOICE_SPEED_STORAGE_KEY,
+  VOICE_STORAGE_KEY, VOICE_WAKE_ENABLED_STORAGE_KEY, VOICE_WAKE_WINDOW_STORAGE_KEY,
+  VOICE_WAKE_WORDS_STORAGE_KEY,
   type CompanionLLMSource, type CompanionLLMState, type CompanionResolvedLLM,
   type VoiceBackendMode, type VoiceBackends, type VoiceMode, type VoiceOption,
-  type VoicePendingText, type VoiceServerMessage, type VoiceViewState,
+  type VoicePendingText, type VoiceServerMessage, type VoiceViewState, type VoiceWakePolicy,
 } from './voiceProtocol'
 
 const CAPTURE_WORKLET = `
@@ -29,6 +33,7 @@ const MAX_BUFFERED_BYTES = 128 * 1024
 const MAX_PLAYBACK_SECONDS = 30
 const CAPABILITIES_TTL_MS = 30000
 const ALLOWED_SPEEDS = [1, 1.15, 1.3] as const
+const SUPERSEDED_CLOSE_CODE = 4010
 // Split/grid panes may stay mounted and active together; only one owns audio.
 let releaseActiveAudio: (() => void) | null = null
 // A closed panel can remount before its server-side inference has joined.
@@ -45,6 +50,7 @@ interface VoiceCapabilities {
   llm?: CompanionResolvedLLM
   llm_error?: string
   companion_llm?: CompanionLLMState
+  wake_policy?: VoiceWakePolicy
 }
 
 export interface UpdateCompanionLLMInput {
@@ -53,6 +59,13 @@ export interface UpdateCompanionLLMInput {
   model?: string | null
   setDefault?: boolean
   clearTabOverride?: boolean
+}
+
+export interface UpdateWakePolicyInput {
+  enabled?: boolean
+  wake_words?: string[] | string
+  wake_window_seconds?: number
+  follow_up_window_seconds?: number
 }
 
 const DUCKED_LEVEL = 0.25
@@ -79,8 +92,54 @@ function readStoredSpeed(): number {
   }
 }
 
+function clampWindowSeconds(value: unknown, fallback: number): number {
+  const num = Number(value)
+  if (!Number.isFinite(num) || num < 2 || num > 60) return fallback
+  return Math.round(num * 100) / 100
+}
+
+function readStoredWakePolicy(): VoiceWakePolicy {
+  const fallback = defaultWakePolicy()
+  try {
+    const enabled = localStorage.getItem(VOICE_WAKE_ENABLED_STORAGE_KEY) === 'true'
+    const wordsRaw = localStorage.getItem(VOICE_WAKE_WORDS_STORAGE_KEY)
+    const wakeWindow = clampWindowSeconds(
+      localStorage.getItem(VOICE_WAKE_WINDOW_STORAGE_KEY),
+      DEFAULT_WAKE_WINDOW_SECONDS,
+    )
+    const followUpWindow = clampWindowSeconds(
+      localStorage.getItem(VOICE_FOLLOW_UP_WINDOW_STORAGE_KEY),
+      DEFAULT_FOLLOW_UP_WINDOW_SECONDS,
+    )
+    return {
+      enabled,
+      wake_words: wordsRaw ? normalizeWakeWordsInput(wordsRaw) : fallback.wake_words,
+      wake_window_seconds: wakeWindow,
+      follow_up_window_seconds: followUpWindow,
+    }
+  } catch {
+    return fallback
+  }
+}
+
+function persistWakePolicyToStorage(policy: VoiceWakePolicy) {
+  try {
+    localStorage.setItem(VOICE_WAKE_ENABLED_STORAGE_KEY, policy.enabled ? 'true' : 'false')
+    localStorage.setItem(VOICE_WAKE_WORDS_STORAGE_KEY, policy.wake_words.join(', '))
+    localStorage.setItem(VOICE_WAKE_WINDOW_STORAGE_KEY, String(policy.wake_window_seconds))
+    localStorage.setItem(VOICE_FOLLOW_UP_WINDOW_STORAGE_KEY, String(policy.follow_up_window_seconds))
+  } catch {
+    /* storage unavailable */
+  }
+}
+
 export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendingText | null> = ref(null)) {
-  const view = ref<VoiceViewState>(initialVoiceState())
+  const wakePolicy = ref<VoiceWakePolicy>(readStoredWakePolicy())
+  const view = ref<VoiceViewState>({
+    ...initialVoiceState(),
+    wakePolicy: { ...wakePolicy.value },
+    wakeState: wakePolicy.value.enabled ? 'standby' : 'off',
+  })
   const muted = ref(true)
   const microphoneStarting = ref(false)
   const microphoneError = ref<string | null>(null)
@@ -112,6 +171,7 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
   let generation = 0
   let microphoneGeneration = 0
   let pushToTalkOwnedMic = false
+  let supersededByPeer = false
   let cachedCapabilities: { tabId: string; status: VoiceCapabilities; expiresAt: number } | null = null
   let request: AbortController | null = null
   let connectionTimeout: ReturnType<typeof setTimeout> | null = null
@@ -193,7 +253,11 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     stream = null
     resampler = null
     control(cancelPending ? { type: 'mute', muted: true } : { type: 'mute', muted: true, cancel: false })
-    view.value = { ...view.value, userSpeaking: false }
+    view.value = {
+      ...view.value,
+      userSpeaking: false,
+      wakeState: wakePolicy.value.enabled ? 'standby' : 'off',
+    }
   }
 
   function releaseAudio() {
@@ -210,7 +274,11 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     for (const [id, deadline] of recentlyClosedConnections) {
       if (deadline <= now) recentlyClosedConnections.delete(id)
     }
-    if (rememberClosure && connected.value && connectionTabId) recentlyClosedConnections.set(connectionTabId, now + 30000)
+    // Remember in-flight or connected sockets so rapid mode switches (e.g. Dot <-> Companion)
+    // before `ready` arrives can still retry a transient 4009 teardown race.
+    if (rememberClosure && connectionTabId && (connected.value || socket.value !== null || request !== null)) {
+      recentlyClosedConnections.set(connectionTabId, now + 30000)
+    }
     connectionTabId = null
     if (reconnectTimer) clearTimeout(reconnectTimer)
     reconnectTimer = null
@@ -322,6 +390,10 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     }
     let message: VoiceServerMessage
     try { message = JSON.parse(event.data) as VoiceServerMessage } catch { return }
+    if (message.type === 'error' && message.fatal && message.code === 'superseded') {
+      supersededByPeer = true
+      if (connectionTabId) recentlyClosedConnections.delete(connectionTabId)
+    }
     if (deferFatal && message.type === 'error' && message.fatal) {
       // Read the following close code before deciding whether teardown is retryable.
       view.value = { ...view.value, error: message.message }
@@ -329,6 +401,7 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     }
     if (message.type === 'pong') return
     if (message.type === 'ready') {
+      supersededByPeer = false
       if (connectionTabId) recentlyClosedConnections.delete(connectionTabId)
       if (connectionTimeout) clearTimeout(connectionTimeout)
       connectionTimeout = null
@@ -341,6 +414,18 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
         if (message.audio_available !== undefined) capabilities.value.available = message.audio_available
         if (message.companion_llm) capabilities.value.companion_llm = message.companion_llm
         if (message.llm) capabilities.value.llm = message.llm
+        if (message.wake_policy) capabilities.value.wake_policy = message.wake_policy
+      }
+      if (message.wake_policy) {
+        wakePolicy.value = {
+          enabled: Boolean(message.wake_policy.enabled),
+          wake_words: normalizeWakeWordsInput(message.wake_policy.wake_words),
+          wake_window_seconds: clampWindowSeconds(message.wake_policy.wake_window_seconds, DEFAULT_WAKE_WINDOW_SECONDS),
+          follow_up_window_seconds: clampWindowSeconds(message.wake_policy.follow_up_window_seconds, DEFAULT_FOLLOW_UP_WINDOW_SECONDS),
+        }
+        persistWakePolicyToStorage(wakePolicy.value)
+      } else if (wakePolicy.value.enabled) {
+        control({ type: 'wake_policy', ...wakePolicy.value })
       }
       if (!message.backends && capabilities.value?.backends) {
         view.value = { ...view.value, backends: capabilities.value.backends }
@@ -362,6 +447,15 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
       control({ type: 'voice', id: voice.value })
       if (backendMode.value !== 'auto') control({ type: 'backend', mode: backendMode.value })
       if (speechSpeed.value !== 1) control({ type: 'speed', speed: speechSpeed.value })
+    }
+    if (message.type === 'wake_state') {
+      wakePolicy.value = {
+        enabled: Boolean(message.enabled),
+        wake_words: message.wake_words?.length ? normalizeWakeWordsInput(message.wake_words) : wakePolicy.value.wake_words,
+        wake_window_seconds: clampWindowSeconds(message.wake_window_seconds, wakePolicy.value.wake_window_seconds),
+        follow_up_window_seconds: clampWindowSeconds(message.follow_up_window_seconds, wakePolicy.value.follow_up_window_seconds),
+      }
+      persistWakePolicyToStorage(wakePolicy.value)
     }
     if (message.type === 'companion_llm') {
       companionUpdating.value = false
@@ -396,7 +490,8 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
       ignoreAudio = false
     }
     if (message.type === 'vad') {
-      if (message.speaking && options.value.bargeIn && playing.value) {
+      const standbyBlocked = view.value.wakePolicy.enabled && view.value.wakeState === 'standby' && !pushToTalkActive.value
+      if (message.speaking && options.value.bargeIn && playing.value && !standbyBlocked) {
         clearTimeout(restoreTimer)
         restoreTimer = undefined
         if (!isDucked && !duckTimer) {
@@ -438,12 +533,14 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     if (message.type === 'barge_in') {
       if (message.action === 'ignore') {
         setPlaybackLevel(1)
-        clearTimeout(bargeInNoticeTimer)
-        bargeInNotice.value = 'Background noise ignored'
-        bargeInNoticeTimer = setTimeout(() => {
-          bargeInNotice.value = null
-          bargeInNoticeTimer = undefined
-        }, BARGE_IN_NOTICE_MS)
+        if (message.reason !== 'wake_word_standby') {
+          clearTimeout(bargeInNoticeTimer)
+          bargeInNotice.value = 'Background noise ignored'
+          bargeInNoticeTimer = setTimeout(() => {
+            bargeInNotice.value = null
+            bargeInNoticeTimer = undefined
+          }, BARGE_IN_NOTICE_MS)
+        }
       } else if (message.action === 'confirm') {
         setPlaybackLevel(1)
       }
@@ -455,9 +552,17 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
 
   async function start(mode: VoiceMode = 'direct') {
     stop()
+    supersededByPeer = false
     const run = generation
     const id = tabId()
-    view.value = { ...initialVoiceState(), mode, status: 'connecting' }
+    connectionTabId = id
+    view.value = {
+      ...initialVoiceState(),
+      mode,
+      status: 'connecting',
+      wakePolicy: { ...wakePolicy.value },
+      wakeState: wakePolicy.value.enabled ? 'standby' : 'off',
+    }
     microphoneError.value = null
     const abort = new AbortController()
     request = abort
@@ -485,6 +590,13 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
         ws.onerror = () => { if (current()) fail('Voice connection failed. Retry to reconnect.') }
         ws.onclose = event => {
           if (!current()) return
+          if (event?.code === SUPERSEDED_CLOSE_CODE || supersededByPeer) {
+            // Another window/session explicitly took over this Chat's voice connection;
+            // never auto-retry to avoid ping-pong takeover loops.
+            recentlyClosedConnections.delete(id)
+            fail(view.value.error ?? 'Voice mode was opened in another window or session.')
+            return
+          }
           if (event?.code === 4009 && !connected.value && (recentlyClosedConnections.get(id) ?? 0) > Date.now()) {
             // Retry only our own recent teardown, with a fresh one-use ticket.
             // The original 30-second deadline and generation still own this attempt.
@@ -514,6 +626,15 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
       }
       capabilities.value = status
       if (status.cpu_voices?.length) cpuVoices.value = status.cpu_voices
+      if (status.wake_policy) {
+        wakePolicy.value = {
+          enabled: Boolean(status.wake_policy.enabled),
+          wake_words: normalizeWakeWordsInput(status.wake_policy.wake_words),
+          wake_window_seconds: clampWindowSeconds(status.wake_policy.wake_window_seconds, DEFAULT_WAKE_WINDOW_SECONDS),
+          follow_up_window_seconds: clampWindowSeconds(status.wake_policy.follow_up_window_seconds, DEFAULT_FOLLOW_UP_WINDOW_SECONDS),
+        }
+        persistWakePolicyToStorage(wakePolicy.value)
+      }
       const selectedMode = mode
       if (!status.modes.includes(selectedMode)) throw new Error('This conversation mode is unavailable')
       view.value = {
@@ -522,10 +643,67 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
         model: selectedMode === 'companion' ? (status.llm?.model ?? status.companion_llm?.resolved?.model ?? view.value.model) : null,
         companionLlm: status.companion_llm ?? view.value.companionLlm,
         backends: status.backends ?? view.value.backends,
+        wakePolicy: { ...wakePolicy.value },
+        wakeState: wakePolicy.value.enabled ? 'standby' : 'off',
       }
       await connect(selectedMode)
     } catch (error) {
       if (run === generation) fail(error instanceof Error ? error.message : 'Voice connection unavailable')
+    }
+  }
+
+  async function setWakePolicy(input: UpdateWakePolicyInput): Promise<boolean> {
+    cachedCapabilities = null
+    const next: VoiceWakePolicy = {
+      enabled: input.enabled !== undefined ? Boolean(input.enabled) : wakePolicy.value.enabled,
+      wake_words: input.wake_words !== undefined
+        ? normalizeWakeWordsInput(input.wake_words)
+        : wakePolicy.value.wake_words,
+      wake_window_seconds: input.wake_window_seconds !== undefined
+        ? clampWindowSeconds(input.wake_window_seconds, wakePolicy.value.wake_window_seconds)
+        : wakePolicy.value.wake_window_seconds,
+      follow_up_window_seconds: input.follow_up_window_seconds !== undefined
+        ? clampWindowSeconds(input.follow_up_window_seconds, wakePolicy.value.follow_up_window_seconds)
+        : wakePolicy.value.follow_up_window_seconds,
+    }
+    wakePolicy.value = next
+    persistWakePolicyToStorage(next)
+    view.value = {
+      ...view.value,
+      wakePolicy: { ...next },
+      wakeState: next.enabled ? (view.value.wakeState === 'off' ? 'standby' : view.value.wakeState) : 'off',
+    }
+    const ws = socket.value
+    if (connected.value && ws?.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'wake_policy', ...next }))
+      return true
+    }
+    try {
+      const response = await fetch('/api/voice/wake-policy', {
+        method: 'PUT',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      })
+      if (!response.ok) return false
+      const body = await response.json().catch(() => ({})) as { wake_policy?: VoiceWakePolicy }
+      if (body.wake_policy) {
+        wakePolicy.value = {
+          enabled: Boolean(body.wake_policy.enabled),
+          wake_words: normalizeWakeWordsInput(body.wake_policy.wake_words),
+          wake_window_seconds: clampWindowSeconds(body.wake_policy.wake_window_seconds, next.wake_window_seconds),
+          follow_up_window_seconds: clampWindowSeconds(body.wake_policy.follow_up_window_seconds, next.follow_up_window_seconds),
+        }
+        persistWakePolicyToStorage(wakePolicy.value)
+        view.value = {
+          ...view.value,
+          wakePolicy: { ...wakePolicy.value },
+          wakeState: wakePolicy.value.enabled ? 'standby' : 'off',
+        }
+      }
+      return true
+    } catch {
+      return false
     }
   }
 
@@ -699,6 +877,12 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
   async function beginPushToTalk() {
     if (!connected.value || !capabilities.value?.available || pushToTalkActive.value) return
     pushToTalkActive.value = true
+    if (view.value.wakePolicy.enabled) {
+      control({ type: 'ptt', active: true })
+      if (view.value.wakeState === 'standby') {
+        view.value = { ...view.value, wakeState: 'awake' }
+      }
+    }
     if (muted.value && !microphoneStarting.value) {
       pushToTalkOwnedMic = true
       await startMicrophone()
@@ -717,7 +901,10 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     const wasStarting = microphoneStarting.value
     pushToTalkActive.value = false
     pushToTalkOwnedMic = false
-    control({ type: 'flush' })
+    control(view.value.wakePolicy.enabled ? { type: 'flush', bypass_wake: true } : { type: 'flush' })
+    if (view.value.wakePolicy.enabled) {
+      control({ type: 'ptt', active: false })
+    }
     if (shouldStopMic && (!muted.value || wasStarting)) {
       stopMicrophone(wasStarting)
     }
@@ -750,6 +937,7 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
   return {
     voices, cpuVoices, voice, setVoice,
     backendMode, setBackendMode, speechSpeed, setSpeechSpeed,
+    wakePolicy, setWakePolicy,
     inputLevel, pushToTalkActive, beginPushToTalk, endPushToTalk,
     bargeInNotice, companionUpdating, setCompanionLLM,
     view, muted, microphoneStarting, microphoneError, soundEnabled, connected, capabilities,

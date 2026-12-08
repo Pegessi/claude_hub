@@ -8,7 +8,17 @@ import re
 import uuid
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Optional, Protocol, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    Optional,
+    Protocol,
+    Union,
+)
 
 from ...models import AgentStreamEvent, AgentStreamEventType
 from .activity import ActivitySnapshot, event_anchor
@@ -16,6 +26,13 @@ from .companion import VoiceCompanion
 from .speech_text import DirectStreamNarrator, speakable
 
 logger = logging.getLogger(__name__)
+_CJK = re.compile(r"[\u4e00-\u9fff]")
+RELAY_FAILED_ZH = "转交失败了，请查看文字提示。"
+RELAY_FAILED_EN = "Delivery failed. Please check the message."
+SPOKEN_INPUT_NOTE = (
+    "[Voice input via speech recognition; technical terms may be homophone errors, "
+    "e.g. 用力 for 用例. Interpret by context and ask if the meaning is unclear.]\n"
+)
 
 SendJson = Callable[[Dict[str, Any]], Awaitable[None]]
 SendBytes = Callable[[bytes], Awaitable[None]]
@@ -48,6 +65,7 @@ class _Utterance:
     spoken_text: str = ""
     generation: int = 0
     capture_rms: Optional[float] = None
+    bypass_wake: bool = False
 
 
 @dataclass
@@ -177,6 +195,17 @@ class _SessionWorkerWatcherMixin:
     _notice_queued: bool
     _deliveries: dict[str, dict[str, Any]]
     _seen_inputs: OrderedDict[str, _AcceptedInput]
+    _awaiting_direct_reply: bool
+    _wake_policy: Any
+    _woken_turn_active: bool
+    _input_id: str
+    _input_spoken: bool
+
+    if TYPE_CHECKING:
+
+        def _has_pending_assistant_output(self) -> bool: ...
+
+        async def _enter_follow_up(self, *, reason: str = "reply_finished") -> None: ...
 
     async def send(
         self,
@@ -193,14 +222,111 @@ class _SessionWorkerWatcherMixin:
     async def interrupt(self) -> None:
         raise NotImplementedError
 
-    async def _speak(self, text: str, *, epoch: Optional[int] = None) -> None:
+    async def _speak(self, text: str, *, record: bool = True, epoch: Optional[int] = None) -> None:
         raise NotImplementedError
 
     async def _enqueue(self, item: _Input) -> bool:
         raise NotImplementedError
 
+    async def _direct(self, text: str, *, spoken: bool = False) -> None:
+        payload = SPOKEN_INPUT_NOTE + text if spoken else text
+        try:
+            receipt = await self.bridge.direct(self.tab_id, payload, f"voice-{self._input_id}")
+        except Exception as exc:
+            self._awaiting_direct_reply = False
+            self._seen_inputs.pop(self._input_id, None)
+            failure = {
+                "type": "delivery",
+                "state": "failed",
+                "text": text,
+                "call_id": self._input_id,
+                "error": str(exc)[:300],
+            }
+            await self.send(failure)
+            await self._announce_delivery(failure)
+            return
+        if (
+            self._wake_policy.enabled
+            and self._woken_turn_active
+            and self.announce_turns
+            and receipt.get("state") in {"queued", "waiting", "dispatching", "accepted"}
+        ):
+            self._awaiting_direct_reply = True
+        record = {**receipt, "text": text, "call_id": self._input_id}
+        self._deliveries[receipt["message_id"]] = record
+        response = {"type": "delivery", **record}
+        if self._input_id in self._seen_inputs:
+            self._seen_inputs[self._input_id].response = response
+        await self.send(response)
+        await self._announce_delivery(record)
+
     async def _announce_delivery(self, record: Dict[str, Any]) -> None:
-        raise NotImplementedError
+        state = record.get("state")
+        reason = str(record.get("waiting_reason") or "")
+        zh = bool(_CJK.search(str(record.get("text") or "")))
+        if state == "waiting":
+            if "goal" in reason.lower():
+                text = (
+                    "消息仍在排队，请在聊天中处理当前 Goal。"
+                    if zh
+                    else "Your message is waiting. Please handle the current Goal in Chat."
+                )
+            elif "current" in reason.lower() and "turn" in reason.lower():
+                text = (
+                    "消息正在等待当前工作回合结束。"
+                    if zh
+                    else "Your message is waiting for the current turn to finish."
+                )
+            else:
+                text = (
+                    "消息尚未送达，请查看聊天中的等待原因。"
+                    if zh
+                    else "Your message is still waiting. Please check the reason in Chat."
+                )
+        elif state in {"failed", "cancelled", "uncertain"}:
+            text = (
+                "消息未能确认送达，请查看聊天中的回执。"
+                if zh
+                else "Delivery was not confirmed. Please check the receipt in Chat."
+            )
+        else:
+            return
+        await self._speak(text, record=False)
+
+    async def _relay(self, text: str, context_cursor: int, context_anchor: str) -> None:
+        assert self.companion is not None
+        try:
+            if not await self.bridge.matches(self.tab_id, context_cursor, context_anchor):
+                self.companion.observe(
+                    ActivitySnapshot(
+                        "The Chat history changed while preparing this reply. Its worker claims are stale.",
+                        False,
+                        history_reset=True,
+                    )
+                )
+                raise RuntimeError(
+                    "工作历史已编辑，本次指令未转交；刚才的说明可能基于旧记录，请重新确认。"
+                )
+            payload = SPOKEN_INPUT_NOTE + text if self._input_spoken else text
+            receipt = await self.bridge.relay(self.tab_id, payload, f"voice-relay-{self._input_id}")
+            if receipt["state"] not in {
+                "queued",
+                "waiting",
+                "dispatching",
+                "accepted",
+                "completed",
+            }:
+                raise RuntimeError(
+                    f"Delivery receipt is {receipt['state']}; check the original Chat receipt before retrying"
+                )
+        except Exception as exc:
+            self._seen_inputs.pop(self._input_id, None)
+            self.companion.record_relay_result(False, error=str(exc)[:300], text=text)
+            await self.send({"type": "relay", "ok": False, "text": text, "error": str(exc)[:300]})
+            await self._speak(RELAY_FAILED_ZH if _CJK.search(text) else RELAY_FAILED_EN)
+            return
+        self.companion.record_relay_result(True, text=text)
+        await self.send({"type": "relay", "ok": True, "text": text, **receipt})
 
     async def _emit_direct_clauses(self, turn: _DirectTurnState, clauses: list[str]) -> None:
         for clause in clauses:
@@ -308,12 +434,19 @@ class _SessionWorkerWatcherMixin:
                         if identity in self._seen_turns:
                             continue
                         self._seen_turns.add(identity)
+                        self._awaiting_direct_reply = False
                         active = self._direct_turn
                         same_turn = active is not None and (
                             not event_key or not active.key or event_key == active.key
                         )
                         self._direct_turn = None
                         if not self.announce_turns:
+                            if (
+                                self._wake_policy.enabled
+                                and self._woken_turn_active
+                                and not self._has_pending_assistant_output()
+                            ):
+                                await self._enter_follow_up(reason="direct_turn_completed")
                             continue
                         if same_turn:
                             assert active is not None
@@ -363,6 +496,12 @@ class _SessionWorkerWatcherMixin:
                             cleaned = speakable(text)
                             if cleaned:
                                 await self._emit_direct_clauses(fallback, [cleaned])
+                        if (
+                            self._wake_policy.enabled
+                            and self._woken_turn_active
+                            and not self._has_pending_assistant_output()
+                        ):
+                            await self._enter_follow_up(reason="direct_turn_completed")
                     await self._refresh_deliveries()
                 elif (
                     last is not None
@@ -396,3 +535,15 @@ class _SessionWorkerWatcherMixin:
                 await self._announce_delivery(record)
             if receipt.get("state") in {"completed", "failed", "cancelled", "uncertain"}:
                 self._deliveries.pop(message_id, None)
+                if (
+                    receipt.get("state") in {"failed", "cancelled", "uncertain"}
+                    and not self._deliveries
+                    and self._awaiting_direct_reply
+                ):
+                    self._awaiting_direct_reply = False
+                    if (
+                        self._wake_policy.enabled
+                        and self._woken_turn_active
+                        and not self._has_pending_assistant_output()
+                    ):
+                        await self._enter_follow_up(reason="delivery_settled")
