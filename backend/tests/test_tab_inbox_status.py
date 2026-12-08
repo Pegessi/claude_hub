@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -861,3 +861,44 @@ async def test_active_wait_never_hides_pending_question_or_failure_states(
         result = await manager.get_tab_agent_status("tab-1", use_cache=False)
         assert result is not None
         assert result.status == expected_status
+        assert result.sampled_at.tzinfo == timezone.utc
+
+
+@pytest.mark.asyncio
+async def test_tab_agent_status_sampled_at_is_aware_utc_across_chat_and_terminal_tabs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    chat_mgr = _chat_manager(state_root=tmp_path)
+    monkeypatch.setattr(
+        ttyd_manager_module,
+        "get_tab_native_runtime_snapshot",
+        lambda _tab_id: SimpleNamespace(
+            status=AgentRuntimeStatus.ATTENTION,
+            detail="Turn stopped after the stream went silent.",
+        ),
+    )
+    chat_status = await chat_mgr.get_tab_agent_status("tab-1", use_cache=False)
+    assert chat_status is not None
+    assert chat_status.sampled_at.tzinfo == timezone.utc
+
+    term_mgr = TTYDManager.__new__(TTYDManager)
+    term_mgr._maso_archive_source = None
+    term_mgr._status_snapshots = {}
+    term_mgr._status_cache = {}
+    term_proc = TTYDProcess(
+        tab_id="term-1",
+        port=12346,
+        name="Terminal Tab",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.TERMINAL,
+    )
+    term_mgr.processes = {term_proc.tab_id: term_proc}
+    term_status = await term_mgr.get_tab_agent_status(
+        "term-1", use_cache=False, live_sessions=set()
+    )
+    assert term_status is not None
+    assert term_status.sampled_at.tzinfo == timezone.utc
+    cached_status = await term_mgr.get_tab_agent_status(
+        "term-1", use_cache=True, live_sessions=set()
+    )
+    assert cached_status is term_status

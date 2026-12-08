@@ -7,6 +7,12 @@
 
 ## Released
 
+### fix(maso): prevent false-positive silent-stream reaping during KeepAlive backoff and stale attention hints on follow-up turns
+
+- Normalize MASO `status_record` SSE notifications (`KeepAlivePlugin` retry backoff and recovery) into in-place `STATUS` snapshots (`provider_status="retrying"` / `"recovered"`) in `MasoEventAdapter`, track scheduled retry sleep windows (`_provider_retry_until`) in `WatchdogMixin` so backoff sleeps up to 600s suppress false-positive `STREAM_INACTIVITY_TIMEOUT_S` reaping and advance `_last_event_at` to the wake timestamp, and probe MASO `/status` from `MasoHttpSession._watch_settlement` during quiet in-flight turns to emit `hub_tree_waiting` when remote execution is still active.
+- Restart stopped `SessionTailer` consumer loops on `send_message()` even when `_hard_failed` is `False` (such as after `_reap_active_turn_locked`), report `AgentRuntimeStatus.WORKING` from `_native_runtime_snapshot` while a new turn's submission is in flight (`_submission_in_progress` / `_active_turn_id`), stamp `TerminalAgentStatus.sampled_at` as aware UTC (`datetime.now(timezone.utc)`) in `ManagerStatusMixin`, ignore pre-turn `runtimeSample` snapshots (`sampled_at < turn.startedAt`) in `runtimeStatusFor` / `ChatTurnWorking.vue`, and coalesce concurrent `fetchAgentStatuses()` calls in `agentStatusPolling.ts`.
+- See [investigation and validation](docs/working-logs/2026-12-08-maso-stream-silent-and-followup-recovery.md).
+
 ### feat(voice): smooth 4009 session takeover, dynamic Hub/Dot prompt context, and wake-word continuous mode
 
 - Replace hard 4009 rejection on same-Chat WebSocket reconnects or cross-window takeovers in `backend/claude_hub/api/voice.py` and `frontend/src/features/chat/voice/useVoiceSession.ts` with serialized per-tab handoff: evict the superseded connection with `code="superseded"` and close code `4010` (which releases audio hardware and never auto-retries), wait up to 5s for the prior session's history commit and native inference cleanup, and remember pre-`ready` client closures so rapid `Dot <-> Companion` mode switches never get stuck in `Unavailable`.

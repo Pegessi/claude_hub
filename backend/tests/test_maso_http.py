@@ -114,7 +114,12 @@ class MasoServer:
         self.fail_model_patch = False
         self.malformed_status = False
         self.children: list[dict[str, Any]] = []
-        self.indicator: dict[str, Any] = {"running": [], "condensing": {}}
+        self.indicator: dict[str, Any] = {
+            "running": [],
+            "condensing": {},
+            "plugin_statuses": {},
+        }
+        self.status_records_snapshot: list[dict[str, Any]] = []
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -269,7 +274,18 @@ class MasoServer:
                 {"streams": [{"agent_id": "main", "content": "old"}]},
                 0,
             )
-            stream.emit("indicator_snapshot", {"running": []}, 0)
+            stream.emit("indicator_snapshot", dict(self.indicator), 0)
+            if self.status_records_snapshot:
+                stream.emit(
+                    "status_records_snapshot",
+                    {
+                        "status_records": list(self.status_records_snapshot),
+                        "available": True,
+                        "truncated": False,
+                        "server_time": 1700000000.0,
+                    },
+                    0,
+                )
             return httpx.Response(200, stream=stream, headers={"content-type": "text/event-stream"})
         if path.endswith("/messages"):
             assert self.streams, "subscribe before posting the prompt"
@@ -4149,4 +4165,290 @@ async def test_active_strict_goal_steer_preserves_three_running_maso_subagents_w
         assert superseded_2.payload.get("steered") is True
     finally:
         tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_maso_status_record_keep_alive_retry_suppresses_inactivity_watchdog_and_emits_status_snapshots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    from claude_hub.services.agent_stream import tailer as tailer_module
+
+    monkeypatch.setattr(tailer_module, "STREAM_INACTIVITY_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(tailer_module, "_MIN_TURN_SILENCE_S", 0.0)
+
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    live = await tailer.subscribe()
+    completion = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Run long retry turn", [], "turn-retry")
+        stream = server.streams[-1]
+        stream.emit(
+            "status_record",
+            {
+                "id": "rec-1",
+                "key": "keep_alive",
+                "agent_id": "main",
+                "state": "retrying",
+                "active": True,
+                "label": "Reconnecting…",
+                "detail": "Rate limited · attempt 8",
+                "reason": "rate_limited",
+                "status_code": 429,
+                "retry_in_seconds": 600,
+                "retry_count": 8,
+            },
+            0,
+        )
+
+        retry_status = None
+        while retry_status is None:
+            ev = await asyncio.wait_for(live.get(), 2)
+            if (
+                ev.type == AgentStreamEventType.STATUS
+                and ev.payload.get("provider_status") == "retrying"
+            ):
+                retry_status = ev
+        assert retry_status.payload["snapshot"] is True
+        assert retry_status.payload["retry_count"] == 8
+        assert retry_status.payload["retry_in_seconds"] == 600.0
+        assert (
+            "Reconnecting: Rate limited · attempt 8 (retry in 600s)" == retry_status.payload["text"]
+        )
+        assert retry_status.message_id == "turn-retry:maso:main:status_record:keep_alive"
+
+        # Back-date _last_event_at past STREAM_INACTIVITY_TIMEOUT_S while the
+        # scheduled retry sleep is still active: the watchdog must NOT reap.
+        tailer._last_event_at = time.monotonic() - 120.0
+        assert tailer._waiting_for_external_activity() is True
+        assert tailer._stream_inactive() is False
+        assert tailer._turn_hard_liveness_expired() is False
+
+        # Once the scheduled retry sleep reaches its wake timestamp, pruning
+        # advances _last_event_at to wake_at so the post-sleep attempt gets a
+        # full STREAM_INACTIVITY_TIMEOUT_S window.
+        wake_at = time.monotonic() - 2.0
+        tailer._provider_retry_until["main"] = wake_at
+        assert tailer._waiting_for_external_activity() is False
+        assert tailer._last_event_at == pytest.approx(wake_at, abs=0.05)
+        assert tailer._stream_inactive() is False
+
+        stream.emit(
+            "status_record",
+            {
+                "id": "rec-1",
+                "key": "keep_alive",
+                "agent_id": "main",
+                "state": "recovered",
+                "active": False,
+                "label": "Reconnected",
+                "detail": "A valid response was received.",
+            },
+            0,
+        )
+        recovered_status = None
+        while recovered_status is None:
+            ev = await asyncio.wait_for(live.get(), 2)
+            if (
+                ev.type == AgentStreamEventType.STATUS
+                and ev.payload.get("provider_status") == "recovered"
+            ):
+                recovered_status = ev
+        assert recovered_status.message_id == retry_status.message_id
+        assert "Reconnected: A valid response was received." == recovered_status.payload["text"]
+        assert "main" not in tailer._provider_retry_until
+
+        stream.emit(
+            "post_llm_response", {"agent_id": "main", "content": "Completed after backoff."}
+        )
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+        done = await asyncio.wait_for(completion.get(), 2)
+        assert done.type == AgentStreamEventType.TURN_COMPLETED
+        assert done.payload["status"] == "completed"
+    finally:
+        tailer.unsubscribe(live)
+        tailer.unsubscribe_completion(completion)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_maso_active_liveness_poll_keeps_silent_running_turn_alive_past_inactivity_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from claude_hub.services.agent_stream import tailer as tailer_module
+
+    monkeypatch.setattr(tailer_module, "STREAM_INACTIVITY_TIMEOUT_S", 0.35)
+    monkeypatch.setattr(tailer_module, "_MIN_TURN_SILENCE_S", 0.0)
+    monkeypatch.setattr(MasoHttpSession, "_active_liveness_poll_s", 0.05)
+
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    live = await tailer.subscribe()
+    completion = await tailer.subscribe_completion()
+    try:
+        server.status_records_snapshot = [
+            {
+                "id": "rec-snap-1",
+                "key": "keep_alive",
+                "agent_id": "main",
+                "state": "retrying",
+                "active": True,
+                "label": "Reconnecting…",
+                "detail": "Timeout · attempt 1",
+                "retry_in_seconds": 0.1,
+                "retry_count": 1,
+            }
+        ]
+        server.indicator = {
+            "running": [],
+            "condensing": {},
+            "plugin_statuses": {
+                "main": {
+                    "keep_alive": {
+                        "label": "Reconnecting…",
+                        "severity": "warning",
+                        "priority": 50,
+                        "detail": "Timeout · attempt 1",
+                        "retry_in_seconds": 5.0,
+                    }
+                }
+            },
+        }
+        await tailer.send_message("Long quiet model call", [], "turn-quiet")
+        seeded_status = None
+        while seeded_status is None:
+            ev = await asyncio.wait_for(live.get(), 2)
+            if (
+                ev.type == AgentStreamEventType.STATUS
+                and ev.payload.get("provider_status") == "retrying"
+            ):
+                seeded_status = ev
+        assert seeded_status.payload["retry_count"] == 1
+        # Even if server.running is False while indicator.plugin_statuses has
+        # an active keep_alive spec, _tree_is_active(status) recognizes the
+        # nested indicator.plugin_statuses dict and _watch_settlement's liveness
+        # poll keeps the turn alive well past STREAM_INACTIVITY_TIMEOUT_S (0.35s).
+        server.running = False
+        await asyncio.sleep(0.6)
+        assert provider.turn_in_flight is True
+        assert completion.empty()
+
+        server.status_records_snapshot = []
+        server.indicator = {"running": [], "condensing": {}, "plugin_statuses": {}}
+        stream = server.streams[-1]
+        stream.emit("post_llm_response", {"agent_id": "main", "content": "Finished cleanly."})
+        stream.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+        done = await asyncio.wait_for(completion.get(), 2)
+        assert done.type == AgentStreamEventType.TURN_COMPLETED
+        assert done.payload["status"] == "completed"
+    finally:
+        tailer.unsubscribe(live)
+        tailer.unsubscribe_completion(completion)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_maso_inactivity_reap_followup_send_restarts_consumer_and_reports_working_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from claude_hub.models import AgentRuntimeStatus
+    from claude_hub.services.agent_stream import tailer as tailer_module
+    from claude_hub.services.agent_stream.tailer import _native_runtime_snapshot
+
+    monkeypatch.setattr(tailer_module, "STREAM_INACTIVITY_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(tailer_module, "_MIN_TURN_SILENCE_S", 0.0)
+
+    server = MasoServer()
+    record = session()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    completion = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Turn that goes silent", [], "turn-silent")
+        # Simulate remote MASO going idle without emitting agent_end so the
+        # inactivity watchdog legitimately reaps the turn.
+        server.running = False
+        reaped = await asyncio.wait_for(completion.get(), 2)
+        assert reaped.type == AgentStreamEventType.ERROR
+        assert reaped.payload["message"] == "Turn stopped after the stream went silent."
+        cancelled = await asyncio.wait_for(completion.get(), 2)
+        assert cancelled.type == AgentStreamEventType.TURN_COMPLETED
+        assert cancelled.payload["status"] == "cancelled"
+
+        snap_after_reap = _native_runtime_snapshot(tailer)
+        assert snap_after_reap is not None
+        assert snap_after_reap.status == AgentRuntimeStatus.ATTENTION
+
+        # Wait for the consumer loop to exit after _reap_active_turn_locked.
+        for _ in range(40):
+            if not tailer.is_running():
+                break
+            await asyncio.sleep(0.01)
+        assert tailer.is_running() is False
+        assert tailer.hard_failed is False
+        provider._client = httpx.AsyncClient(
+            base_url="http://maso.test",
+            transport=httpx.MockTransport(server.handle),
+            trust_env=False,
+        )
+
+        # Restore normal timeout and pause POST /messages so we can inspect
+        # _native_runtime_snapshot while the follow-up send is in flight.
+        monkeypatch.setattr(tailer_module, "STREAM_INACTIVITY_TIMEOUT_S", 600.0)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        server.send_entered = entered
+        server.send_release = release
+
+        send_task = asyncio.create_task(tailer.send_message("Please continue", [], "turn-followup"))
+        await asyncio.wait_for(entered.wait(), 2)
+        # While POST /messages is in flight (_submission_in_progress=True and
+        # _delivery_uncertain=True), runtime snapshot must report WORKING, never
+        # the previous turn's ATTENTION or uncertain-delivery ATTENTION.
+        snap_in_flight = _native_runtime_snapshot(tailer)
+        assert snap_in_flight is not None
+        assert snap_in_flight.status == AgentRuntimeStatus.WORKING
+
+        server.send_entered = None
+        server.send_release = None
+        release.set()
+        await asyncio.wait_for(send_task, 2)
+        assert tailer.is_running() is True
+
+        stream2 = server.streams[-1]
+        stream2.emit("post_llm_response", {"agent_id": "main", "content": "Resumed smoothly."})
+        server.running = False
+        stream2.emit("agent_end", {"agent_id": "main", "stop_reason": "completed"})
+        done2 = await asyncio.wait_for(completion.get(), 2)
+        assert done2.type == AgentStreamEventType.TURN_COMPLETED
+        assert done2.turn_id == "turn-followup"
+        assert done2.payload["status"] == "completed"
+    finally:
+        tailer.unsubscribe_completion(completion)
         await tailer.stop()

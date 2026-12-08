@@ -163,6 +163,7 @@ class SessionState(ABC):
         # for "is anything running".
         self._active_tool_labels: Dict[str, str] = {}
         self._blocking_approval_call_ids: Set[str] = set()
+        self._provider_retry_until: Dict[str, float] = {}
         self._waiting_for_model_capacity = False
         # Capacity-queue waiting state (TraeX/Codex ``queue/status``). The turn
         # is accepted but generation has not started. ``_queued_since`` stamps

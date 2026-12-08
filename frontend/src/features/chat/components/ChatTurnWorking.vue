@@ -163,7 +163,7 @@ const hint = computed(() => {
   return firstResponseHint({
     elapsedMs: elapsedMs.value,
     connectionState: identity?.connectionState?.value ?? 'live',
-    runtime: runtimeStatusFor(identity?.runtimeSample?.value ?? null, now.value),
+    runtime: runtimeStatusFor(identity?.runtimeSample?.value ?? null, now.value, props.startedAt),
   })
 })
 </script>

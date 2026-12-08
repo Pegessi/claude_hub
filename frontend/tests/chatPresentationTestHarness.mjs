@@ -32,3 +32,7 @@ export async function loadChatUtility(name) {
 export async function loadChatFeature(path) {
   return import(await moduleUrl(new URL(`../src/features/chat/${path}.ts`, import.meta.url)))
 }
+
+export async function loadSrcModule(path) {
+  return import(await moduleUrl(new URL(`../src/${path}.ts`, import.meta.url)))
+}

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFileSync } from 'node:fs'
-import { loadChatFeature, loadChatUtility } from './chatPresentationTestHarness.mjs'
+import { ref } from 'vue'
+import { loadChatFeature, loadChatUtility, loadSrcModule } from './chatPresentationTestHarness.mjs'
 
 const { countWorkLog, countWorkLogParts, currentStep, describeRunningTool, describeRunningTools, emptyWorkLogCounts, firstResponseHint, FIRST_RESPONSE_HINT_AFTER_MS, FIRST_RESPONSE_STUCK_AFTER_MS, workLogCountLabel, workLogCountParts } =
   await loadChatFeature('worklog/workLog')
 const { groupEventsIntoTurns } = await loadChatUtility('agentStreamTimeline')
 const { RUNTIME_STATUS_MAX_AGE_MS, runtimeStatusFor } = await loadChatFeature('worklog/runtimeStatus')
+const { createAgentStatusPolling } = await loadSrcModule('stores/terminal/agentStatusPolling')
 // The label helper lives in a utility module; load it the same way the other
 // utility tests do.
 const hl = await loadChatUtility('codeHighlight')
@@ -318,6 +320,111 @@ test('a polled tab status is read as server time and dropped once it stales', ()
     { status: 'offline', activity: null, ageMs: 0 },
   )
   assert.equal(runtimeStatusFor(undefined, now), null)
+
+  // A sample captured before the current turn started belongs to the previous
+  // turn (for example its terminal 'attention' after "stream went silent" or
+  // 'idle' after completion) and must not be reported as the new turn's status.
+  const turnStartedAt = '2026-11-10T17:18:55.000Z'
+  assert.equal(
+    runtimeStatusFor(
+      { status: 'attention', sampled_at: '2026-11-10T17:18:52.000Z' },
+      now,
+      turnStartedAt,
+    ),
+    null,
+    'pre-turn attention sample from previous turn is ignored',
+  )
+  assert.equal(
+    runtimeStatusFor(
+      { status: 'idle', sampled_at: '2026-11-10T17:18:54.999' },
+      now,
+      turnStartedAt,
+    ),
+    null,
+    'pre-turn idle sample from previous turn is ignored',
+  )
+  assert.deepEqual(
+    runtimeStatusFor(
+      { status: 'working', activity: 'Responding', sampled_at: '2026-11-10T17:18:55.000' },
+      now,
+      turnStartedAt,
+    ),
+    { status: 'working', activity: 'Responding', ageMs: 5_000 },
+    'sample at or after turnStartedAt is accepted',
+  )
+})
+
+test('agentStatusPolling queues a follow-up refresh when fetchAgentStatuses is called during an in-flight poll', async () => {
+  const tabs = ref([{ id: 'tab-1', name: 'Chat 1' }])
+  const statuses = ref([])
+  const isLoading = ref(false)
+  let fetchTabsCalls = 0
+  const polling = createAgentStatusPolling({
+    tabs,
+    statuses,
+    isLoading,
+    fetchTabs: async () => { fetchTabsCalls += 1 },
+  })
+
+  let resolveFirstFetch
+  const firstFetchGate = new Promise(resolve => { resolveFirstFetch = resolve })
+  const payloads = [
+    [{
+      tab_id: 'tab-1',
+      tab_name: 'Chat 1',
+      agent_type: 'maso',
+      status: 'attention',
+      status_text: 'Needs attention',
+      detail: 'Turn stopped after the stream went silent.',
+      tmux_session: 'inert',
+      sampled_at: '2026-11-10T17:18:52.000Z',
+    }],
+    [{
+      tab_id: 'tab-1',
+      tab_name: 'Chat 1',
+      agent_type: 'maso',
+      status: 'working',
+      status_text: 'Working',
+      detail: 'Responding',
+      tmux_session: 'inert',
+      sampled_at: '2026-11-10T17:18:56.000Z',
+    }],
+  ]
+  let fetchCalls = 0
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async () => {
+    const idx = fetchCalls
+    fetchCalls += 1
+    if (idx === 0) await firstFetchGate
+    const body = payloads[Math.min(idx, payloads.length - 1)]
+    return {
+      ok: true,
+      json: async () => body,
+    }
+  }
+
+  try {
+    const firstPromise = polling.fetchAgentStatuses()
+    assert.equal(isLoading.value, true)
+    assert.equal(fetchCalls, 1)
+
+    // A second call arrives while the first poll is still in flight (e.g. right
+    // after send_message completes): it must coalesce into one trailing refresh.
+    await polling.fetchAgentStatuses()
+    await polling.fetchAgentStatuses()
+    assert.equal(fetchCalls, 1, 'still waiting on the first in-flight request')
+
+    resolveFirstFetch()
+    await firstPromise
+
+    assert.equal(fetchCalls, 2, 'coalesced concurrent calls into exactly one trailing refresh')
+    assert.equal(isLoading.value, false)
+    assert.equal(statuses.value[0]?.status, 'working')
+    assert.equal(statuses.value[0]?.sampled_at, '2026-11-10T17:18:56.000Z')
+    assert.equal(fetchTabsCalls, 0)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
 })
 
 test('a runtime activity keeps its paths and flags while reading as a sentence', () => {
