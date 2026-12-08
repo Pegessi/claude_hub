@@ -9,11 +9,57 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import httpx
 
 
-def _plugin_statuses_active(plugin_statuses: Any) -> bool:
+class _StreamClosedByServer(RuntimeError):
+    """Non-reconnectable SSE termination or unrecoverable state gap."""
+
+
+def _is_maintenance_node(node: Any) -> bool:
+    return isinstance(node, dict) and bool(
+        node.get("memory_maintenance") or node.get("artifact_maintenance")
+    )
+
+
+def _maintenance_child_ids(children: Any) -> set[str]:
+    ids: set[str] = set()
+    if not isinstance(children, list):
+        return ids
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        if _is_maintenance_node(child):
+            cid = child.get("agent_id")
+            if isinstance(cid, str) and cid:
+                ids.add(cid)
+            for sub_id in _all_raw_child_ids(child.get("children")):
+                ids.add(sub_id)
+        else:
+            ids |= _maintenance_child_ids(child.get("children"))
+    return ids
+
+
+def _all_raw_child_ids(children: Any) -> set[str]:
+    ids: set[str] = set()
+    if not isinstance(children, list):
+        return ids
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        cid = child.get("agent_id")
+        if isinstance(cid, str) and cid:
+            ids.add(cid)
+        ids |= _all_raw_child_ids(child.get("children"))
+    return ids
+
+
+def _plugin_statuses_active(
+    plugin_statuses: Any, *, ignored_agent_ids: Optional[set[str]] = None
+) -> bool:
     """True when MASO's ``indicator.plugin_statuses`` dict reports an active plugin status."""
     if not isinstance(plugin_statuses, dict):
         return False
-    for agent_bucket in plugin_statuses.values():
+    for aid, agent_bucket in plugin_statuses.items():
+        if ignored_agent_ids and isinstance(aid, str) and aid in ignored_agent_ids:
+            continue
         if not isinstance(agent_bucket, dict):
             continue
         for spec in agent_bucket.values():
@@ -24,51 +70,85 @@ def _plugin_statuses_active(plugin_statuses: Any) -> bool:
     return False
 
 
-def _tree_is_active(status: Dict[str, Any]) -> bool:
+def _tree_is_active(status: Dict[str, Any], *, _ignored_ids: Optional[set[str]] = None) -> bool:
+    if _is_maintenance_node(status):
+        return False
+    ignored = (
+        _ignored_ids if _ignored_ids is not None else _maintenance_child_ids(status.get("children"))
+    )
     indicator = status.get("indicator") or {}
+    running_list = [
+        aid
+        for aid in (indicator.get("running") or [])
+        if isinstance(aid, str) and aid not in ignored
+    ]
+    condensing_raw = indicator.get("condensing")
+    if isinstance(condensing_raw, dict):
+        condensing_active = any(bool(v) for k, v in condensing_raw.items() if k not in ignored)
+    elif isinstance(condensing_raw, list):
+        condensing_active = any(isinstance(k, str) and k not in ignored for k in condensing_raw)
+    else:
+        condensing_active = bool(condensing_raw)
     if (
         status.get("is_running") is True
         or status.get("status") in {"running", "waiting", "paused", "aborting"}
-        or indicator.get("running")
-        or indicator.get("condensing")
-        or _plugin_statuses_active(indicator.get("plugin_statuses"))
+        or running_list
+        or condensing_active
+        or _plugin_statuses_active(indicator.get("plugin_statuses"), ignored_agent_ids=ignored)
     ):
         return True
-    return any(_tree_is_active(child) for child in status.get("children", []))
+    return any(
+        isinstance(child, dict)
+        and not _is_maintenance_node(child)
+        and _tree_is_active(child, _ignored_ids=ignored)
+        for child in status.get("children", [])
+    )
 
 
-def _active_tree_agent_ids(status: Dict[str, Any]) -> set[str]:
+def _active_tree_agent_ids(
+    status: Dict[str, Any], *, _ignored_ids: Optional[set[str]] = None
+) -> set[str]:
+    if _is_maintenance_node(status):
+        return set()
+    ignored = (
+        _ignored_ids if _ignored_ids is not None else _maintenance_child_ids(status.get("children"))
+    )
     active: set[str] = set()
     agent_id = status.get("agent_id")
-    if isinstance(agent_id, str) and agent_id:
+    if isinstance(agent_id, str) and agent_id and agent_id not in ignored:
         if (
             status.get("is_running") is True
             or status.get("status") in {"running", "waiting", "paused", "aborting"}
-            or _plugin_statuses_active(status.get("plugin_statuses"))
+            or _plugin_statuses_active(status.get("plugin_statuses"), ignored_agent_ids=ignored)
         ):
             active.add(agent_id)
     indicator = status.get("indicator")
     if isinstance(indicator, dict):
         for running_id in indicator.get("running") or []:
-            if isinstance(running_id, str) and running_id:
+            if isinstance(running_id, str) and running_id and running_id not in ignored:
                 active.add(running_id)
         condensing = indicator.get("condensing")
         if isinstance(condensing, dict):
             for cid, val in condensing.items():
-                if isinstance(cid, str) and cid and val:
+                if isinstance(cid, str) and cid and val and cid not in ignored:
                     active.add(cid)
         elif isinstance(condensing, list):
             for cid in condensing:
-                if isinstance(cid, str) and cid:
+                if isinstance(cid, str) and cid and cid not in ignored:
                     active.add(cid)
         plugin_statuses = indicator.get("plugin_statuses")
         if isinstance(plugin_statuses, dict):
             for pid, bucket in plugin_statuses.items():
-                if isinstance(pid, str) and pid and _plugin_statuses_active({pid: bucket}):
+                if (
+                    isinstance(pid, str)
+                    and pid
+                    and pid not in ignored
+                    and _plugin_statuses_active({pid: bucket})
+                ):
                     active.add(pid)
     for child in status.get("children") or []:
-        if isinstance(child, dict):
-            active |= _active_tree_agent_ids(child)
+        if isinstance(child, dict) and not _is_maintenance_node(child):
+            active |= _active_tree_agent_ids(child, _ignored_ids=ignored)
     return active
 
 
@@ -77,7 +157,7 @@ def _all_child_nodes(children: Any) -> Dict[str, Dict[str, Any]]:
     if not isinstance(children, list):
         return nodes
     for child in children:
-        if not isinstance(child, dict):
+        if not isinstance(child, dict) or _is_maintenance_node(child):
             continue
         cid = child.get("agent_id")
         if isinstance(cid, str) and cid:
@@ -87,15 +167,28 @@ def _all_child_nodes(children: Any) -> Dict[str, Dict[str, Any]]:
 
 
 def _status_has_known_activity_metadata(status: Dict[str, Any]) -> bool:
-    if isinstance(status.get("children"), list) and status["children"]:
+    if _all_child_nodes(status.get("children")):
         return True
+    ignored = _maintenance_child_ids(status.get("children"))
     indicator = status.get("indicator")
     if not isinstance(indicator, dict):
         return False
+    running = [
+        aid
+        for aid in (indicator.get("running") or [])
+        if isinstance(aid, str) and aid not in ignored
+    ]
+    condensing = indicator.get("condensing")
+    if isinstance(condensing, dict):
+        cond_active = any(bool(v) for k, v in condensing.items() if k not in ignored)
+    elif isinstance(condensing, list):
+        cond_active = any(isinstance(k, str) and k not in ignored for k in condensing)
+    else:
+        cond_active = bool(condensing)
     return bool(
-        indicator.get("running")
-        or indicator.get("condensing")
-        or _plugin_statuses_active(indicator.get("plugin_statuses"))
+        running
+        or cond_active
+        or _plugin_statuses_active(indicator.get("plugin_statuses"), ignored_agent_ids=ignored)
     )
 
 
@@ -103,8 +196,9 @@ class MasoStreamMixin:
     """SSE stream reader, settlement monitor, and reconnect catch-up for MasoHttpSession."""
 
     _active_liveness_poll_s: float = 30.0
-    _status_retry_delays: Tuple[float, ...] = (0.05, 0.1, 0.2, 0.4)
-    _stream_reconnect_delays: Tuple[float, ...] = (0.05, 0.1, 0.2, 0.4)
+    _settlement_active_poll_s: float = 2.0
+    _status_retry_delays: Tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
+    _stream_reconnect_delays: Tuple[float, ...] = (0.5, 1.0, 2.0, 4.0, 8.0)
 
     _root_agent_id: Optional[str]
     _accept_events: bool
@@ -155,6 +249,8 @@ class MasoStreamMixin:
             return True
         if not self._root_completed_before_disconnect or not isinstance(status, dict):
             return False
+        if status.get("status") == "ended" or status.get("active") is False:
+            return False
         root_id = status.get("agent_id")
         if not isinstance(root_id, str) or not root_id:
             return False
@@ -178,7 +274,11 @@ class MasoStreamMixin:
         attempt = 0
         while True:
             try:
-                status = await self._request("GET", self._path("status"))
+                status = await self._request(
+                    "GET",
+                    self._path("status"),
+                    params={"auto_resume": "false"},
+                )
             except RuntimeError as exc:
                 if "returned HTTP 404" in str(exc):
                     raise
@@ -192,12 +292,18 @@ class MasoStreamMixin:
                 attempt += 1
                 await asyncio.sleep(delay)
                 continue
-            if not isinstance(status, dict) or status.get("agent_id") != self._root_agent_id:
+            if not isinstance(status, dict):
+                raise RuntimeError("MASO returned invalid settlement status")
+            if status.get("status") == "ended" or status.get("active") is False:
+                raise _StreamClosedByServer("MASO session ended")
+            if status.get("agent_id") != self._root_agent_id:
                 raise RuntimeError("MASO returned invalid settlement status")
             self._last_known_status = status
             return status
 
     def _can_reconnect_with_status(self, status: Dict[str, Any]) -> bool:
+        if status.get("status") == "ended" or status.get("active") is False:
+            return False
         if self._tree_end is not None or self._has_active_subagents():
             tracked_subagents = {aid for aid in self._active_agents if aid != self._root_agent_id}
             known_children = _all_child_nodes(status.get("children"))
@@ -211,91 +317,16 @@ class MasoStreamMixin:
             if not tracked_subagents and status.get("status") == "idle":
                 return True
             return False
-        return _status_has_known_activity_metadata(status)
-
-    def _emit_caught_up_response(
-        self,
-        generation: int,
-        *,
-        agent_id: str,
-        content: str,
-        reasoning: str = "",
-        block_id: Optional[str] = None,
-        usage: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        if not content and not reasoning:
-            return
-        if block_id and block_id in self._seen_block_ids:
-            return
-        if content and content in self._agent_seen_contents.get(agent_id, set()):
-            if block_id:
-                self._seen_block_ids.add(block_id)
-            return
-        self._root_started = True
-        if not self._tree_open:
-            self._tree_open = True
-            self._queue_event(generation, "hub_tree_started", {})
-        payload: Dict[str, Any] = {
-            "agent_id": agent_id,
-            "content": content,
-        }
-        if reasoning:
-            payload["reasoning_content"] = reasoning
-        if block_id:
-            payload["id"] = block_id
-        if isinstance(usage, dict) and usage:
-            payload["usage"] = usage
-        self._process_stream_event(generation, "post_llm_response", payload)
-
-    def _emit_caught_up_message_dict(
-        self, generation: int, default_agent_id: str, msg: Any
-    ) -> None:
-        if not isinstance(msg, dict):
-            return
-        role = msg.get("role")
-        raw_aid = msg.get("agent_id")
-        agent_id: str = raw_aid if isinstance(raw_aid, str) and raw_aid else default_agent_id
-        if role == "assistant":
-            raw_content = msg.get("content")
-            content: str = raw_content if isinstance(raw_content, str) else ""
-            raw_reasoning = msg.get("reasoning_content")
-            reasoning: str = raw_reasoning if isinstance(raw_reasoning, str) else ""
-            raw_block_id = msg.get("id")
-            block_id: Optional[str] = raw_block_id if isinstance(raw_block_id, str) else None
-            raw_usage = msg.get("usage")
-            usage: Optional[Dict[str, Any]] = raw_usage if isinstance(raw_usage, dict) else None
-            self._emit_caught_up_response(
-                generation,
-                agent_id=agent_id,
-                content=content,
-                reasoning=reasoning,
-                block_id=block_id,
-                usage=usage,
-            )
-            for tc in msg.get("tool_calls") or []:
-                if isinstance(tc, dict) and isinstance(tc.get("tool_call_id"), str):
-                    self._process_stream_event(
-                        generation,
-                        "tool_use",
-                        {
-                            "agent_id": agent_id,
-                            "tool_call_id": tc["tool_call_id"],
-                            "tool": tc.get("tool", "unknown"),
-                            "args": tc.get("args", {}),
-                        },
-                    )
-        elif role == "tool" and isinstance(msg.get("tool_call_id"), str):
-            self._process_stream_event(
-                generation,
-                "tool_result",
-                {
-                    "agent_id": agent_id,
-                    "tool_call_id": msg["tool_call_id"],
-                    "tool": msg.get("tool", "unknown"),
-                    "output": msg.get("output", ""),
-                    "success": msg.get("success", True),
-                },
-            )
+        if _status_has_known_activity_metadata(status):
+            return True
+        if (
+            self._last_sse_event_id is not None
+            and self._last_sse_event_id > 0
+            and status.get("status") == "idle"
+            and status.get("is_running") is False
+        ):
+            return True
+        return False
 
     def _reconcile_reconnect_state(
         self,
@@ -304,69 +335,28 @@ class MasoStreamMixin:
         status_snapshot: Optional[Dict[str, Any]],
         indicator_active: set[str],
     ) -> None:
-        remote_active = set(indicator_active)
-        if isinstance(status_snapshot, dict):
-            remote_active |= _active_tree_agent_ids(status_snapshot)
-        known_children = _all_child_nodes(
+        ignored_maintenance = _maintenance_child_ids(
             status_snapshot.get("children") if isinstance(status_snapshot, dict) else None
         )
-        for cid, child_node in known_children.items():
-            if isinstance(child_node.get("messages"), list):
-                for msg in child_node["messages"]:
-                    self._emit_caught_up_message_dict(generation, cid, msg)
-            last_msg = child_node.get("last_message")
-            block_id = child_node.get("block_id")
-            if isinstance(last_msg, str) and last_msg.strip():
-                self._emit_caught_up_response(
-                    generation,
-                    agent_id=cid,
-                    content=last_msg,
-                    block_id=block_id if isinstance(block_id, str) else None,
-                )
-            if cid in self._active_agents and cid not in remote_active:
-                self._active_agents.discard(cid)
-                self._activity_serial += 1
-                self._queue_event(
-                    generation,
-                    "agent_end",
-                    {
-                        "agent_id": cid,
-                        "stop_reason": child_node.get("stop_reason") or "completed",
-                    },
-                )
-            elif cid in remote_active and cid not in self._active_agents:
-                self._active_agents.add(cid)
-                self._activity_serial += 1
-                if not self._tree_open:
-                    self._tree_open = True
-                    self._queue_event(generation, "hub_tree_started", {})
-                self._queue_event(generation, "agent_start", {"agent_id": cid})
-        if isinstance(status_snapshot, dict) and isinstance(self._root_agent_id, str):
-            if isinstance(status_snapshot.get("messages"), list):
-                for msg in status_snapshot["messages"]:
-                    self._emit_caught_up_message_dict(generation, self._root_agent_id, msg)
-            root_last_msg = status_snapshot.get("last_message")
-            root_block_id = status_snapshot.get("block_id")
-            if isinstance(root_last_msg, str) and root_last_msg.strip():
-                self._emit_caught_up_response(
-                    generation,
-                    agent_id=self._root_agent_id,
-                    content=root_last_msg,
-                    block_id=root_block_id if isinstance(root_block_id, str) else None,
-                )
-            if self._root_agent_id in remote_active:
-                if self._root_agent_id not in self._active_agents:
-                    self._active_agents.add(self._root_agent_id)
-                    self._activity_serial += 1
-                    self._queue_event(generation, "agent_start", {"agent_id": self._root_agent_id})
+        remote_active = {aid for aid in indicator_active if aid not in ignored_maintenance}
+        missing_end = self._active_agents - remote_active
+        if missing_end:
+            raise _StreamClosedByServer(
+                "MASO stream missed agent_end for previously active agent across reconnect"
+            )
+        if self._tree_end is None and not remote_active:
+            raise _StreamClosedByServer(
+                "MASO stream reconnected to idle session without root agent_end"
+            )
+        for aid in sorted(remote_active - self._active_agents):
+            self._active_agents.add(aid)
+            self._activity_serial += 1
+            if aid == self._root_agent_id:
                 self._tree_end = None
-            else:
-                self._active_agents.discard(self._root_agent_id)
-                if self._awaiting_message_id is None and self._tree_end is None:
-                    self._tree_end = {
-                        "agent_id": self._root_agent_id,
-                        "stop_reason": status_snapshot.get("stop_reason") or "completed",
-                    }
+            if not self._tree_open:
+                self._tree_open = True
+                self._queue_event(generation, "hub_tree_started", {})
+            self._queue_event(generation, "agent_start", {"agent_id": aid})
         if isinstance(status_snapshot, dict) and isinstance(
             status_snapshot.get("pending_confirmations"), list
         ):
@@ -374,15 +364,16 @@ class MasoStreamMixin:
                 if not isinstance(conf, dict):
                     continue
                 call_id = conf.get("tool_call_id")
-                aid = conf.get("agent_id") or self._root_agent_id
+                conf_aid = conf.get("agent_id") or self._root_agent_id
                 if (
                     isinstance(call_id, str)
                     and call_id
-                    and isinstance(aid, str)
-                    and aid
+                    and isinstance(conf_aid, str)
+                    and conf_aid
+                    and conf_aid not in ignored_maintenance
                     and call_id not in self._pending_confirmations
                 ):
-                    self._pending_confirmations[call_id] = aid
+                    self._pending_confirmations[call_id] = conf_aid
                     self._activity_serial += 1
                     self._queue_event(generation, "confirmation_required", conf)
         self._active_agents = remote_active
@@ -508,7 +499,12 @@ class MasoStreamMixin:
     async def _watch_settlement(self, generation: int) -> None:
         quiet_serial: Optional[int] = None
         while True:
-            await asyncio.sleep(0.25)
+            poll_s = (
+                self._settlement_active_poll_s
+                if (self._tree_end is not None and self._active_agents)
+                else 0.25
+            )
+            await asyncio.sleep(poll_s)
             if (
                 not self._accept_events
                 or self._reconnecting_stream
@@ -585,6 +581,9 @@ class MasoStreamMixin:
         baseline = False
         saw_live_event = False
         prev_last_id = self._last_sse_event_id or 0
+        expected_next_id: Optional[int] = (
+            prev_last_id + 1 if (is_reconnect and prev_last_id > 0) else None
+        )
         headers: Optional[Dict[str, str]] = None
         if is_reconnect and self._last_sse_event_id is not None and self._last_sse_event_id > 0:
             headers = {"Last-Event-Id": str(self._last_sse_event_id)}
@@ -613,13 +612,18 @@ class MasoStreamMixin:
                         continue
                     self._last_stream_activity_at = asyncio.get_running_loop().time()
                     if cur_kind == "close":
-                        break
+                        raise _StreamClosedByServer("MASO session event stream closed by server")
                     if not baseline:
                         if not is_reconnect:
                             if cur_id is not None and cur_id > 0:
                                 self._baseline_sse_signatures.add(
                                     (cur_id, cur_kind, json.dumps(data, sort_keys=True))
                                 )
+                                if (
+                                    self._last_sse_event_id is None
+                                    or cur_id > self._last_sse_event_id
+                                ):
+                                    self._last_sse_event_id = cur_id
                         else:
                             if cur_kind == "in_flight_snapshot":
                                 if self._accept_events and self._root_started:
@@ -649,6 +653,11 @@ class MasoStreamMixin:
                                     and cur_id is not None
                                     and cur_id > prev_last_id
                                 ):
+                                    if expected_next_id is not None and cur_id > expected_next_id:
+                                        raise _StreamClosedByServer(
+                                            "MASO stream replay sequence gap detected"
+                                        )
+                                    expected_next_id = cur_id + 1
                                     saw_live_event = True
                                     self._process_stream_event(
                                         generation, cur_kind, data, event_id=cur_id
@@ -747,6 +756,8 @@ class MasoStreamMixin:
 
             if not self._accept_events or generation != self._stdout_generation:
                 return
+            if isinstance(stream_exc, _StreamClosedByServer):
+                raise stream_exc
             if (
                 self._stream_ready is None
                 or not self._stream_ready.done()
