@@ -121,7 +121,47 @@ async def ensure_chat_runtime(tab_id: str) -> bool:
     # Persistent app-servers also require a completed protocol handshake.
     if not tailer.native_started:
         await asyncio.sleep(0)
-    return tailer.native_ready
+    if not tailer.native_ready:
+        return False
+    # Reconcile recoverable MASO adoption/uncertain-delivery state before gating
+    # so a post-disconnect idle session (or post-root-completion subagent tree)
+    # can clear _delivery_uncertain and _stream_failed_generation on inbox wake.
+    if getattr(transport, "_adoption_journal", None) is not None:
+        finish_fn = getattr(transport, "_finish_conversation_adoption", None)
+        if callable(finish_fn):
+            try:
+                finish_fn()
+            except Exception:
+                pass
+    if getattr(transport, "_delivery_uncertain", False) and not getattr(
+        transport, "turn_in_flight", False
+    ):
+        reconcile_fn = getattr(transport, "_reconcile_uncertain_delivery", None)
+        if callable(reconcile_fn):
+            try:
+                send_lock = getattr(transport, "_send_lock", None)
+                if isinstance(send_lock, asyncio.Lock):
+                    async with send_lock:
+                        await reconcile_fn()
+                else:
+                    await reconcile_fn()
+            except Exception:
+                pass
+    # Do not dispatch queued/scheduled turns into a quarantined or failed-stream
+    # transport; parking in waiting avoids 0ms delivery_rejected tombstone storms.
+    caps_fn = getattr(transport, "capabilities", None)
+    if callable(caps_fn):
+        try:
+            caps = caps_fn()
+            if getattr(caps, "recovery_required", False):
+                return False
+        except Exception:
+            pass
+    failed_gen = getattr(transport, "_stream_failed_generation", None)
+    stdout_gen = getattr(transport, "_stdout_generation", None)
+    if isinstance(failed_gen, int) and isinstance(stdout_gen, int) and failed_gen == stdout_gen:
+        return False
+    return True
 
 
 async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from ....models import AgentStreamEventType
@@ -816,9 +818,21 @@ class InputMixin(SessionState):
                 # The provider rejected or failed to start the turn. Publish an
                 # error and a failed completion for the same turn_id so the
                 # frontend can mark it failed instead of leaving it pending.
-                err_event = ctx.event(
+                err_ctx = replace(ctx, now=datetime.now(timezone.utc))
+                exc_detail = str(submit_exception).strip()
+                err_payload: Dict[str, Any] = {
+                    "message": (
+                        f"failed to deliver turn to provider: {exc_detail}"
+                        if exc_detail
+                        else "failed to deliver turn to provider"
+                    ),
+                    "error_class": type(submit_exception).__name__,
+                }
+                if exc_detail:
+                    err_payload["detail"] = exc_detail
+                err_event = err_ctx.event(
                     AgentStreamEventType.ERROR,
-                    {"message": "failed to deliver turn to provider"},
+                    err_payload,
                 )
                 err_event = redact_event(err_event)
                 try:
@@ -831,6 +845,7 @@ class InputMixin(SessionState):
                 completed_payload: Dict[str, Any] = {
                     "status": "failed",
                     "delivery_rejected": True,
+                    "error_class": type(submit_exception).__name__,
                 }
                 if getattr(transport, "_delivery_uncertain", False) or getattr(
                     transport, "_needs_abort", False
@@ -839,7 +854,7 @@ class InputMixin(SessionState):
                     quarantined_id = getattr(transport, "_quarantined_turn_id", None)
                     if isinstance(quarantined_id, str) and quarantined_id:
                         completed_payload["quarantined_turn_id"] = quarantined_id
-                completed = ctx.event(
+                completed = err_ctx.event(
                     AgentStreamEventType.TURN_COMPLETED,
                     completed_payload,
                 )

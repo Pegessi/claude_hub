@@ -6,8 +6,9 @@ injected and passes its compatibility constants into the formatting helpers.
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
-from typing import Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from ...agent_execution_policy import EXECUTION_POLICY
 
@@ -219,3 +220,127 @@ def strip_guidance_block(text: str, *, markers: Sequence[Tuple[str, str]]) -> st
         return text
     end += len(closing)
     return text[:start] + text[end:].lstrip("\n")
+
+
+def build_startup_env_snapshot(
+    workspace_path: Optional[str],
+    *,
+    max_bytes: int = 1024,
+    git_timeout_s: float = 0.15,
+) -> str:
+    """Build a compact, deterministic, zero-secret Turn-1 environment snapshot.
+
+    Eliminates 2-4 exploratory orientation tool turns (cwd, git branch/worktree,
+    repo .venv/python path, AGENTS.md/.rgignore anchors) without emitting
+    volatile timestamps or secrets that would hurt prompt caching or security.
+    """
+    if not workspace_path:
+        return ""
+    try:
+        root = Path(workspace_path).expanduser()
+        if not root.is_dir():
+            return ""
+        resolved_root = root.resolve()
+        stop_dirs = {Path("/"), Path("/tmp").resolve(), Path("/var/tmp").resolve()}
+        if resolved_root in stop_dirs:
+            return ""
+    except OSError:
+        return ""
+
+    lines: List[str] = [
+        "[Startup environment snapshot (Turn 1, read-only facts)]",
+        f"- cwd: {root}",
+    ]
+
+    has_git = False
+    try:
+        for candidate in (resolved_root, *resolved_root.parents):
+            if candidate in stop_dirs:
+                break
+            if (candidate / ".git").exists():
+                has_git = True
+                break
+    except OSError:
+        has_git = False
+
+    # Fast local git orientation (branch + toplevel + dirty count) without index locks
+    if has_git:
+        try:
+            git_base = ["git", "--no-optional-locks", "-C", str(root)]
+            top = subprocess.run(
+                [*git_base, "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=git_timeout_s,
+                check=False,
+            )
+            if top.returncode == 0 and top.stdout.strip():
+                git_root = top.stdout.strip().splitlines()[0]
+                br = subprocess.run(
+                    [*git_base, "symbolic-ref", "--short", "HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=git_timeout_s,
+                    check=False,
+                )
+                branch = br.stdout.strip() if br.returncode == 0 and br.stdout.strip() else ""
+                if not branch:
+                    rev = subprocess.run(
+                        [*git_base, "rev-parse", "--short", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        timeout=git_timeout_s,
+                        check=False,
+                    )
+                    branch = (
+                        f"detached@{rev.stdout.strip()}"
+                        if rev.returncode == 0 and rev.stdout.strip()
+                        else "HEAD"
+                    )
+                st = subprocess.run(
+                    [*git_base, "status", "--porcelain"],
+                    capture_output=True,
+                    text=True,
+                    timeout=git_timeout_s,
+                    check=False,
+                )
+                dirty = len(st.stdout.splitlines()) if st.returncode == 0 else -1
+                dirty_s = f", dirty={dirty}" if dirty >= 0 else ""
+                lines.append(f"- git: root={git_root}, branch={branch}{dirty_s}")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    # Repo-local Python virtualenvs (avoids system python3 ModuleNotFoundError blind-tries)
+    venvs: List[str] = []
+    for rel in (".venv/bin/python", "backend/.venv/bin/python"):
+        cand = root / rel
+        if cand.is_file():
+            venvs.append(str(cand))
+    if venvs:
+        lines.append(f"- python_venv: {', '.join(venvs)}")
+
+    # High-signal guidance & ignore anchors present at workspace root
+    anchors = [
+        name
+        for name in (
+            "AGENTS.md",
+            "CLAUDE.md",
+            "CONTRIBUTING.md",
+            ".rgignore",
+            ".cursorignore",
+            "scripts/verify.sh",
+        )
+        if (root / name).exists()
+    ]
+    if anchors:
+        lines.append(f"- anchors: {', '.join(anchors)}")
+
+    if len(lines) <= 2:
+        # Plain directory with no git/venv/anchors: avoid unnecessary tokens
+        return ""
+
+    out = "\n".join(lines)
+    encoded = out.encode("utf-8")
+    if len(encoded) > max_bytes:
+        out = encoded[: max_bytes - 3].decode("utf-8", errors="ignore").rstrip() + "..."
+    return out

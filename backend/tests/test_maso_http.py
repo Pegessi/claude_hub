@@ -2795,9 +2795,11 @@ async def test_local_rejection_under_existing_uncertain_quarantine_closes_user_a
                 AgentStreamEventType.ERROR,
                 AgentStreamEventType.TURN_COMPLETED,
             ]
+            assert events[1].payload["error_class"] == "RuntimeError"
             assert events[-1].payload == {
                 "status": "failed",
                 "delivery_rejected": True,
+                "error_class": "RuntimeError",
                 "delivery_uncertain": True,
                 "quarantined_turn_id": "turn-1",
             }

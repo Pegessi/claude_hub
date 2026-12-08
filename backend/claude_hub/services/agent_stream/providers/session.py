@@ -22,6 +22,7 @@ from typing import (
 from ....models import (
     AgentType,
     ChatMode,
+    ExecutionTarget,
     ManagedSession,
     StreamCapabilities,
     StreamModelOption,
@@ -34,7 +35,7 @@ from .contracts import (
     ProviderGoalSnapshot,
     ProviderRuntime,
 )
-from .guidance import SUBAGENT_HUB_RUNTIME_GUIDANCE
+from .guidance import SUBAGENT_HUB_RUNTIME_GUIDANCE, build_startup_env_snapshot
 from .spec import ApprovalChannel, ImageTransport, ProviderSpec, Surface, get_spec
 
 
@@ -587,17 +588,40 @@ class SessionCore(ABC):
             return text, False
         if not self._hub_runtime_guidance_injected:
             self._hub_runtime_guidance_injected = True
+            env_snapshot = await self._collect_startup_env_snapshot()
+            first_context = "\n\n".join(part for part in (env_snapshot, turn_context) if part)
             wrap = self._runtime.wrap_runtime_guidance()
             if getattr(self.session, "subagent_id", None):
                 # Subagent Chats do not get the `agent run` recipe (bounded fan-out).
                 # The tab's link decides, not its env: a copied or restored tab
                 # is an ordinary Chat.
-                text = wrap(text, guidance=SUBAGENT_HUB_RUNTIME_GUIDANCE, context=turn_context)
+                text = wrap(text, guidance=SUBAGENT_HUB_RUNTIME_GUIDANCE, context=first_context)
             else:
-                text = wrap(text, context=turn_context)
+                text = wrap(text, context=first_context)
         elif turn_context:
             text = self._runtime.wrap_runtime_guidance()(text, guidance=None, context=turn_context)
         return prefix + text, seed_included
+
+    async def _collect_startup_env_snapshot(self) -> str:
+        """Collect bounded, fail-silent Turn-1 local environment facts."""
+        if getattr(self.session, "target", ExecutionTarget.LOCAL) != ExecutionTarget.LOCAL:
+            return ""
+        base_url = getattr(self, "_base", None)
+        if isinstance(base_url, str) and base_url:
+            from urllib.parse import urlsplit
+
+            if urlsplit(base_url).hostname not in {None, "127.0.0.1", "localhost", "::1"}:
+                return ""
+        workspace_path = getattr(self.session, "workspace_path", None)
+        if not workspace_path:
+            return ""
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(build_startup_env_snapshot, workspace_path),
+                timeout=0.25,
+            )
+        except Exception:
+            return ""
 
     async def _prepare_turn_context(self, text: str) -> str:
         """Prepares provider-neutral Dot context and conversation rotation."""
