@@ -11,7 +11,18 @@ import os as os
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from contextlib import nullcontext as nullcontext
 from datetime import datetime as datetime
-from typing import Any, AsyncIterator, Callable, Dict, List, Literal, NoReturn, Optional, Tuple
+from typing import (
+    Any,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Dict,
+    List,
+    Literal,
+    NoReturn,
+    Optional,
+    Tuple,
+)
 
 from fastapi import (
     APIRouter,
@@ -726,6 +737,7 @@ async def _send_to_native(
     *,
     visible_text: Optional[str] = None,
     turn_metadata: Optional[Dict[str, Any]] = None,
+    before_steer_fallback: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> None:
     await dispatch.send_to_native(
         session,
@@ -734,6 +746,7 @@ async def _send_to_native(
         _agent_stream_bindings,
         visible_text=visible_text,
         turn_metadata=turn_metadata,
+        before_steer_fallback=before_steer_fallback,
     )
 
 

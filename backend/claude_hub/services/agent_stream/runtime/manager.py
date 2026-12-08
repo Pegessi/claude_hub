@@ -185,6 +185,7 @@ class TailerManager(EditResendMixin):
         before_send: Optional[Callable[[], Awaitable[None]]] = None,
         before_delivery: Optional[Callable[[], None]] = None,
         delivery_guard: Optional[Callable[[], None]] = None,
+        before_steer_fallback: Optional[Callable[[], Awaitable[None]]] = None,
         allow_question_answer: bool = True,
     ) -> None:
         """Atomically deliver a user turn (text + images) for ``session``.
@@ -210,6 +211,7 @@ class TailerManager(EditResendMixin):
             before_send=before_send,
             before_delivery=before_delivery,
             delivery_guard=delivery_guard,
+            before_steer_fallback=before_steer_fallback,
             allow_question_answer=allow_question_answer,
         )
 
@@ -262,6 +264,17 @@ class TailerManager(EditResendMixin):
             (transport is not None and transport.turn_in_flight)
             or getattr(tailer, "_steer_in_progress", False)
         )
+
+    def can_steer_active_turn_in_place(
+        self, session: ManagedSession, expected_turn_id: Optional[str] = None
+    ) -> bool:
+        """Whether ``session`` has an active turn that can be steered in place."""
+        if not self.session_is_current(session):
+            return False
+        tailer = self.get_tailer(session.id)
+        if tailer is None or not tailer.matches_session(session):
+            return False
+        return tailer.can_steer_active_turn_in_place(expected_turn_id)
 
     async def accepts_question_followup(
         self,

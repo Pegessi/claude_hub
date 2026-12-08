@@ -526,6 +526,20 @@ async def _dispatch_goal_turn(goal: GoalRun, prompt: str) -> str:
     manager = _get_tab_tailer_manager()
     active_turn_fn = getattr(manager, "active_turn_id", None)
     active_before = await active_turn_fn(session) if callable(active_turn_fn) else None
+    turn_metadata: dict[str, object] = {
+        "origin": "goal",
+        "protocol": "goal-continuation-v1",
+    }
+    if goal.signal_recovery_text is not None or goal.signal_recovery_attempts > 0:
+        turn_metadata["goal_turn_kind"] = "signal_recovery"
+        if not steered:
+            turn_metadata["skip_subagent_results"] = True
+    elif goal.plan_first and (
+        goal.plan_pending or (goal.plan is not None and not goal.plan_answered)
+    ):
+        turn_metadata["goal_turn_kind"] = "plan_only"
+        if not steered:
+            turn_metadata["skip_subagent_results"] = True
     try:
         await _send_to_native(
             session,
@@ -537,7 +551,7 @@ async def _dispatch_goal_turn(goal: GoalRun, prompt: str) -> str:
             ),
             manager,
             visible_text=visible_text,
-            turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
+            turn_metadata=turn_metadata,
         )
     except BaseException as exc:
         active_after = await active_turn_fn(session) if callable(active_turn_fn) else None
@@ -578,6 +592,9 @@ async def _can_steer_goal_turn_in_place(
         active_id = await active_turn_fn(session)
         if active_id != expected_turn_id:
             return False
+    manager_probe = getattr(manager, "can_steer_active_turn_in_place", None)
+    if callable(manager_probe):
+        return bool(manager_probe(session, expected_turn_id))
     get_tailer = getattr(manager, "get_tailer", None)
     session_id = getattr(session, "id", None)
     tailer = (
@@ -585,6 +602,9 @@ async def _can_steer_goal_turn_in_place(
     )
     if tailer is None or getattr(tailer, "_active_turn_id", None) != expected_turn_id:
         return False
+    tailer_probe = getattr(tailer, "can_steer_active_turn_in_place", None)
+    if callable(tailer_probe):
+        return bool(tailer_probe(expected_turn_id))
     if is_background_turn_metadata(
         expected_turn_id, getattr(tailer, "_active_turn_metadata", None)
     ):
@@ -592,27 +612,13 @@ async def _can_steer_goal_turn_in_place(
     transport = getattr(tailer, "native_transport", None)
     if transport is None or not getattr(transport, "turn_in_flight", False):
         return False
-    if not (
-        bool(getattr(transport, "supports_active_steering", False))
+    probe = getattr(transport, "can_steer_in_place", None)
+    if callable(probe):
+        return bool(probe())
+    return bool(
+        getattr(transport, "supports_active_steering", False)
         and callable(getattr(transport, "steer_active_turn", None))
-    ):
-        return False
-    if getattr(transport, "_delivery_uncertain", False) or getattr(
-        transport, "_needs_abort", False
-    ):
-        return False
-    if getattr(transport, "_stream_failed_generation", None) == getattr(
-        transport, "_stdout_generation", object()
-    ):
-        return False
-    has_subagents = getattr(transport, "_has_active_subagents", None)
-    if (
-        getattr(transport, "_pending_confirmations", None)
-        and callable(has_subagents)
-        and not has_subagents()
-    ):
-        return False
-    return True
+    )
 
 
 async def _cancel_goal_turn(goal: GoalRun, *, for_steer: bool = False) -> None:

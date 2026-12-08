@@ -304,6 +304,15 @@ class CodexOwnership(AgentStreamAdapter):
             self._turn_usage_scope[ctx.session_id] = scope
             self._latest_usage.pop(ctx.session_id, None)
 
+    def _clear_turn_state(self, ctx: NormalizeContext) -> None:
+        super()._clear_turn_state(ctx)
+        if not (isinstance(ctx.sub_thread_id, str) and ctx.sub_thread_id):
+            if ctx.turn_id:
+                self._inflight_reasoning.pop(ctx.turn_id, None)
+        else:
+            if ctx.turn_id:
+                self._inflight_reasoning.get(ctx.turn_id, {}).pop(ctx.sub_thread_id, None)
+
     def migrate_turn_state(
         self,
         session_id: str,

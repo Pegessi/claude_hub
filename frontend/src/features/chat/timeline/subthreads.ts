@@ -117,6 +117,7 @@ function countClaimedThreadsForTool(turn: TimelineTurn, toolKey: string): number
 }
 
 function attachPendingLaunchTool(
+  state: ReducerState,
   turn: TimelineTurn,
   thread: TimelineSubthread,
   launchCallId: string | null = null,
@@ -128,44 +129,64 @@ function attachPendingLaunchTool(
     }
     return
   }
-  for (let i = turn.tools.length - 1; i >= 0; i -= 1) {
-    const candidate = turn.tools[i]
-    if (!candidate.subagent || candidate.subagent.directive) continue
-    if (candidate.subagent.provider === 'claude' && candidate.callId === thread.threadId) {
-      detachToolFromMainParts(turn, candidate)
-      thread.launchTool = candidate
-      return
+  const searchTurns: TimelineTurn[] = [turn]
+  const turnIdx = state.turns.indexOf(turn)
+  if (turnIdx > 0) {
+    for (let t = turnIdx - 1; t >= 0; t -= 1) {
+      const prev = state.turns[t]
+      if (!prev || !prev.steered) break
+      searchTurns.push(prev)
     }
-    if (
-      candidate.subagent.provider === 'cursor' &&
-      (candidate.callId === thread.threadId ||
-        (launchCallId !== null && candidate.callId === launchCallId) ||
-        candidate.subagent.threadIds.includes(thread.threadId))
-    ) {
-      if (subagentName && !candidate.subagent.agentType) {
-        candidate.subagent = { ...candidate.subagent, agentType: subagentName }
+  }
+  for (const sourceTurn of searchTurns) {
+    for (let i = sourceTurn.tools.length - 1; i >= 0; i -= 1) {
+      const candidate = sourceTurn.tools[i]
+      if (!candidate.subagent || candidate.subagent.directive) continue
+      if (candidate.subagent.provider === 'claude' && candidate.callId === thread.threadId) {
+        if (sourceTurn !== turn && countClaimedThreadsForTool(sourceTurn, candidate.key) > 0) {
+          return
+        }
+        detachToolFromMainParts(sourceTurn, candidate)
+        if (sourceTurn !== turn) sourceTurn.renderRevision += 1
+        thread.launchTool = candidate
+        return
       }
-      detachToolFromMainParts(turn, candidate)
-      thread.launchTool = candidate
-      return
-    }
-    if (masoTaskMatchesThreadId(candidate.subagent, thread.threadId)) {
-      const resolvedIdx = candidate.subagent.threadIds.indexOf(thread.threadId)
-      const claimedCount = countClaimedThreadsForTool(turn, candidate.key)
       if (
-        resolvedIdx < 0 &&
-        candidate.subagent.tasks &&
-        claimedCount >= candidate.subagent.tasks.length
+        candidate.subagent.provider === 'cursor' &&
+        (candidate.callId === thread.threadId ||
+          (launchCallId !== null && candidate.callId === launchCallId) ||
+          candidate.subagent.threadIds.includes(thread.threadId))
       ) {
-        continue
+        if (sourceTurn !== turn && countClaimedThreadsForTool(sourceTurn, candidate.key) > 0) {
+          return
+        }
+        if (subagentName && !candidate.subagent.agentType) {
+          candidate.subagent = { ...candidate.subagent, agentType: subagentName }
+        }
+        detachToolFromMainParts(sourceTurn, candidate)
+        if (sourceTurn !== turn) sourceTurn.renderRevision += 1
+        thread.launchTool = candidate
+        return
       }
-      detachToolFromMainParts(turn, candidate)
-      thread.launchTool = bindLaunchToolForThread(
-        candidate,
-        thread.threadId,
-        resolvedIdx >= 0 ? resolvedIdx : claimedCount,
-      )
-      return
+      if (masoTaskMatchesThreadId(candidate.subagent, thread.threadId)) {
+        const resolvedIdx = candidate.subagent.threadIds.indexOf(thread.threadId)
+        const claimedCount = countClaimedThreadsForTool(sourceTurn, candidate.key)
+        if (
+          resolvedIdx < 0 &&
+          candidate.subagent.tasks &&
+          claimedCount >= candidate.subagent.tasks.length
+        ) {
+          continue
+        }
+        detachToolFromMainParts(sourceTurn, candidate)
+        if (sourceTurn !== turn) sourceTurn.renderRevision += 1
+        thread.launchTool = bindLaunchToolForThread(
+          candidate,
+          thread.threadId,
+          resolvedIdx >= 0 ? resolvedIdx : claimedCount,
+        )
+        return
+      }
     }
   }
 }
@@ -215,8 +236,9 @@ export function ensureSubthread(
         if (!prev.steered) break
         const prevChild = state.threadsByTurn.get(prev.turnId ?? prev.key)?.get(threadId)
         if (prevChild) {
-          if (!inheritedProvider && prevChild.thread.provider) {
-            inheritedProvider = prevChild.thread.provider
+          const prevProvider = prevChild.thread.provider ?? prevChild.thread.launchTool?.subagent?.provider
+          if (!inheritedProvider && prevProvider) {
+            inheritedProvider = prevProvider
           }
           if (inheritedLifecycle === 'unknown' && prevChild.thread.lifecycleStatus !== 'unknown') {
             inheritedLifecycle = prevChild.thread.lifecycleStatus
@@ -228,8 +250,9 @@ export function ensureSubthread(
         const next = state.turns[i]
         const nextChild = state.threadsByTurn.get(next.turnId ?? next.key)?.get(threadId)
         if (nextChild) {
-          if (!inheritedProvider && nextChild.thread.provider) {
-            inheritedProvider = nextChild.thread.provider
+          const nextProvider = nextChild.thread.provider ?? nextChild.thread.launchTool?.subagent?.provider
+          if (!inheritedProvider && nextProvider) {
+            inheritedProvider = nextProvider
           }
           if (nextChild.thread.lifecycleStatus !== 'unknown') {
             inheritedLifecycle = nextChild.thread.lifecycleStatus
@@ -246,12 +269,12 @@ export function ensureSubthread(
       renderRevision: 0,
       ...(inheritedProvider ? { provider: inheritedProvider } : {}),
     }
-    attachPendingLaunchTool(turn, thread)
+    attachPendingLaunchTool(state, turn, thread)
     child = { thread, tools: [], toolMap: new Map() }
     byThread.set(threadId, child)
     region.threads.push(thread)
   } else if (!child.thread.launchTool) {
-    attachPendingLaunchTool(turn, child.thread)
+    attachPendingLaunchTool(state, turn, child.thread)
   }
   return child
 }
@@ -331,13 +354,17 @@ export function applySubthreadEvent(
   const lifecycle = subagentLifecycleOf(event)
   if (!subthreadEventCanMount(event, lifecycle)) return false
   const child = ensureSubthread(state, turn, threadId, toolMapKey)
-  if ((event.agent_type === 'maso' || event.agent_type === 'cursor') && !child.thread.provider) {
-    child.thread.provider = event.agent_type
+  if (!child.thread.provider) {
+    if (event.agent_type === 'maso' || event.agent_type === 'cursor' || event.agent_type === 'claude') {
+      child.thread.provider = event.agent_type
+    } else if (event.agent_type === 'codex' || event.agent_type === 'traex') {
+      child.thread.provider = 'traex'
+    }
   }
   if (lifecycle !== null) {
     const launchCallId = (event.payload.tool_call_id as string | null) ?? event.call_id ?? null
     const subagentName = payloadString(event, 'subagent_name') || null
-    attachPendingLaunchTool(turn, child.thread, launchCallId, subagentName)
+    attachPendingLaunchTool(state, turn, child.thread, launchCallId, subagentName)
   }
   let lifecycleChanged = false
   const canRun = (!turn.completed && turn === state.turns[state.turns.length - 1]) ||
@@ -355,34 +382,43 @@ export function applySubthreadEvent(
     const isTerminal =
       nextLifecycle === 'completed' || nextLifecycle === 'failed' || nextLifecycle === 'cancelled'
     const turnIdx = state.turns.indexOf(turn)
-    for (let i = turnIdx - 1; i >= 0; i -= 1) {
-      const prev = state.turns[i]
-      if (!prev.steered) break
-      const prevChild = state.threadsByTurn.get(prev.turnId ?? prev.key)?.get(threadId)
-      if (!prevChild) continue
-      let prevChanged = false
-      if (!prevChild.thread.provider && child.thread.provider) {
-        prevChild.thread.provider = child.thread.provider
-        prevChanged = true
+    let startIdx = turnIdx >= 0 ? turnIdx : 0
+    while (startIdx > 0 && state.turns[startIdx - 1]?.steered) {
+      startIdx -= 1
+    }
+    let endIdx = turnIdx >= 0 ? turnIdx : state.turns.length - 1
+    while (endIdx < state.turns.length - 1 && state.turns[endIdx]?.steered) {
+      endIdx += 1
+    }
+    for (let i = startIdx; i <= endIdx; i += 1) {
+      if (i === turnIdx) continue
+      const peer = state.turns[i]
+      if (!peer) continue
+      const peerChild = state.threadsByTurn.get(peer.turnId ?? peer.key)?.get(threadId)
+      if (!peerChild) continue
+      let peerChanged = false
+      if (!peerChild.thread.provider && child.thread.provider) {
+        peerChild.thread.provider = child.thread.provider
+        peerChanged = true
       }
       if (
-        (isTerminal && prevChild.thread.lifecycleStatus !== nextLifecycle) ||
-        (nextLifecycle === 'active' && prevChild.thread.lifecycleStatus === 'unknown')
+        (isTerminal && peerChild.thread.lifecycleStatus !== nextLifecycle) ||
+        (nextLifecycle === 'active' && peerChild.thread.lifecycleStatus === 'unknown')
       ) {
-        prevChild.thread.lifecycleStatus = nextLifecycle
-        prevChanged = true
+        peerChild.thread.lifecycleStatus = nextLifecycle
+        peerChanged = true
       }
       if (isTerminal) {
-        for (const tool of prevChild.tools) {
+        for (const tool of peerChild.tools) {
           if (tool.status === 'running') {
             tool.status = nextLifecycle
-            prevChanged = true
+            peerChanged = true
           }
         }
       }
-      if (prevChanged) {
-        prevChild.thread.renderRevision += 1
-        prev.renderRevision += 1
+      if (peerChanged) {
+        peerChild.thread.renderRevision += 1
+        peer.renderRevision += 1
       }
     }
   }

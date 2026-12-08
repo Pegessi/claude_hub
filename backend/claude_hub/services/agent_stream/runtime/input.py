@@ -148,6 +148,23 @@ class InputMixin(SessionState):
                 expected_call_id=expected_call_id,
             )
 
+    def can_steer_active_turn_in_place(self, expected_turn_id: Optional[str] = None) -> bool:
+        """Return True when the active turn can be steered in place without cancelling."""
+        transport = self._native_transport
+        if transport is None or not transport.turn_in_flight:
+            return False
+        if expected_turn_id is not None and self._active_turn_id != expected_turn_id:
+            return False
+        if is_background_turn_metadata(self._active_turn_id, self._active_turn_metadata):
+            return False
+        probe = getattr(transport, "can_steer_in_place", None)
+        if callable(probe):
+            return bool(probe())
+        return bool(
+            getattr(transport, "supports_active_steering", False)
+            and callable(getattr(transport, "steer_active_turn", None))
+        )
+
     def accepts_question_followup(
         self,
         text: str,
@@ -192,6 +209,7 @@ class InputMixin(SessionState):
         before_send: Optional[Callable[[], Awaitable[None]]] = None,
         before_delivery: Optional[Callable[[], None]] = None,
         delivery_guard: Optional[Callable[[], None]] = None,
+        before_steer_fallback: Optional[Callable[[], Awaitable[None]]] = None,
         allow_question_answer: bool = True,
         retain_previews_on_delivery_failure: bool = True,
     ) -> None:
@@ -326,6 +344,15 @@ class InputMixin(SessionState):
             #    _run_epoch are never overwritten — unless the caller steers.
             use_active_steering = False
             steer_handed_off = False
+            steer_fallback_prepared = False
+
+            async def _prepare_steer_fallback() -> None:
+                nonlocal steer_fallback_prepared
+                if steer_fallback_prepared or before_steer_fallback is None:
+                    return
+                steer_fallback_prepared = True
+                await before_steer_fallback()
+
             try:
                 if transport.turn_in_flight:
                     active_meta = self._active_turn_metadata or {}
@@ -348,8 +375,7 @@ class InputMixin(SessionState):
                         can_native_steer = (
                             delivery == "steer"
                             and not is_bg_active
-                            and bool(getattr(transport, "supports_active_steering", False))
-                            and callable(getattr(transport, "steer_active_turn", None))
+                            and self.can_steer_active_turn_in_place()
                         )
                         if can_native_steer:
                             use_active_steering = True
@@ -362,12 +388,18 @@ class InputMixin(SessionState):
                             # false-idle window.
                             if delivery == "steer":
                                 self._steer_in_progress = True
+                                await _prepare_steer_fallback()
                             await self._cancel_active_turn_locked(transport, await_teardown=True)
                     else:
                         raise RuntimeError(
                             "a turn is already in flight; wait for it to complete before "
                             "sending another message"
                         )
+                elif delivery == "steer" and before_steer_fallback is not None:
+                    self._steer_in_progress = True
+                    await _prepare_steer_fallback()
+                    if transport.turn_in_flight:
+                        await self._cancel_active_turn_locked(transport, await_teardown=True)
 
                 # 2. Session existence check.
                 session = self._session_getter()
@@ -639,6 +671,7 @@ class InputMixin(SessionState):
                                 self._active_turn_carried_interrupted_turns = []
                             return
                         self._steer_in_progress = True
+                        await _prepare_steer_fallback()
                         if hasattr(transport, "_last_cancelled_turn_retained"):
                             setattr(transport, "_last_cancelled_turn_retained", None)
                         await transport.cancel_active_turn()
@@ -661,6 +694,11 @@ class InputMixin(SessionState):
                                 turn_id=client_turn_id,
                             )
                         )
+                    elif use_active_steering and before_steer_fallback is not None:
+                        self._steer_in_progress = True
+                        await _prepare_steer_fallback()
+                        if transport.turn_in_flight:
+                            await transport.cancel_active_turn()
                     await self._maybe_recover_cold_interrupted_turns(transport)
                     provider_text, provider_images, carried_for_turn = (
                         self._prepare_provider_input_with_interrupted_context(

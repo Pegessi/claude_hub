@@ -745,6 +745,19 @@ class ClaudeSession(ProcessSession):
         finally:
             self._prepared_provider_env = None
 
+    def can_steer_in_place(self) -> bool:
+        if not (self.supports_active_steering and self._turn_in_flight):
+            return False
+        if (
+            getattr(type(self), "_steer_text", None) is not ClaudeSession._steer_text
+            or getattr(type(self), "steer_active_turn", None) is not ClaudeSession.steer_active_turn
+        ):
+            return True
+        return bool(
+            self._persistent_process_Reusable()
+            or (self._eof_recovery_task is not None and not self._eof_recovery_task.done())
+        )
+
     async def _steer_text(self, text: str) -> bool:
         """Append a user steering message to the active persistent stream-json turn."""
         if not self._turn_in_flight:

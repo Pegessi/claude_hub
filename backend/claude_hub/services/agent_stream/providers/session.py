@@ -378,6 +378,10 @@ class SessionCore(ABC):
         """True while provider-managed background work needs this transport kept alive."""
         return False
 
+    def can_steer_in_place(self) -> bool:
+        """Whether the active turn is currently ready for native in-place steering."""
+        return bool(self.supports_active_steering and self.turn_in_flight)
+
     @property
     def eof_is_fatal(self) -> bool:
         """Whether an EOF on the transport's stdout is a fatal error.
