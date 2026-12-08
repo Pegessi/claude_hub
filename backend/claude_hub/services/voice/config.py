@@ -83,10 +83,16 @@ class VoiceSettings(BaseSettings):
     # Recognition hint for the service ASR; biases technical and Companion voice terms.
     service_asr_context: str = (
         "中英文编程与语音交互对话。常见词：伴生对话、伴生会话、伴生模式、伴生助手、工作代理、工作会话、"
-        "工作树、主仓库、分支、克隆、打断、留气口、语音播报、流式响应、首包延迟、意图识别、消息中继、"
-        "用例、测试、提交、合并、回滚、部署、快照、迁移、接口、"
-        "Claude Hub, Companion, Fairy, Dot, Agent, worktree, PR, main, commit, rebase, pytest, CI, staging, debug, TypeScript, Vue, Docker, README"
+        "工作区、工作树、主仓库、分支、克隆、打断、留气口、语音播报、流式响应、首包延迟、意图识别、消息中继、"
+        "盲审、待验收、唤醒词、连续对话、泰德、菲莉、用例、测试、提交、合并、回滚、部署、快照、迁移、接口、"
+        "Claude Hub, Companion, Fairy, Dot, Ted, Workspace, Hub Task, Agent, worktree, PR, main, commit, rebase, pytest, CI, staging, debug, TypeScript, Vue, Docker, README"
     )
+
+    # Optional wake-word + continuous follow-up mode for always-on microphone sessions.
+    wake_word_enabled: bool = False
+    wake_words: str = "Ted, Hey Ted, Fairy"
+    wake_window_seconds: float = Field(default=8.0, ge=2.0, le=60.0)
+    follow_up_window_seconds: float = Field(default=10.0, ge=2.0, le=60.0)
 
     # Companion LLM. Unset fields fall back to the Chat tab's Claude launch env.
     llm_prompt_cache: bool = False

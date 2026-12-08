@@ -239,3 +239,64 @@ test('groupVoiceRounds groups Q&A turns and preserves relay receipt state', () =
   ])
 })
 
+test('wake-word policy normalization and reducer track standby, awake, and follow_up states', () => {
+  assert.deepEqual(
+    voice.normalizeWakeWordsInput('  Ted, Hey Ted , ted / Fairy ; 菲莉  '),
+    ['Ted', 'Hey Ted', 'Fairy', '菲莉'],
+  )
+  assert.deepEqual(voice.normalizeWakeWordsInput('   '), ['Ted', 'Hey Ted', 'Fairy'])
+  assert.equal(voice.voiceWakeStateLabel('standby'), 'Standby')
+  assert.equal(voice.voiceWakeStateLabel('awake'), 'Awake')
+  assert.equal(voice.voiceWakeStateLabel('follow_up'), 'Follow-up')
+  assert.equal(voice.voiceWakeStateLabel('off'), 'Off')
+
+  let state = voice.initialVoiceState()
+  assert.equal(state.wakeState, 'off')
+  assert.equal(state.wakePolicy.enabled, false)
+
+  state = voice.reduceVoiceMessage(state, {
+    type: 'ready',
+    sample_rate: 16000,
+    wake_policy: {
+      enabled: true,
+      wake_words: ['Ted', 'Fairy'],
+      wake_window_seconds: 9,
+      follow_up_window_seconds: 12,
+    },
+    wake_state: 'standby',
+  })
+  assert.equal(state.wakeState, 'standby')
+  assert.equal(state.wakePolicy.enabled, true)
+  assert.deepEqual(state.wakePolicy.wake_words, ['Ted', 'Fairy'])
+  assert.equal(state.wakePolicy.wake_window_seconds, 9)
+  assert.equal(state.wakePolicy.follow_up_window_seconds, 12)
+
+  state = voice.reduceVoiceMessage(state, {
+    type: 'wake_state',
+    state: 'awake',
+    enabled: true,
+    matched_wake_word: 'Ted',
+    reason: 'wake_word',
+  })
+  assert.equal(state.wakeState, 'awake')
+  assert.equal(state.matchedWakeWord, 'Ted')
+
+  state = voice.reduceVoiceMessage(state, {
+    type: 'wake_state',
+    state: 'follow_up',
+    enabled: true,
+    reason: 'reply_finished',
+  })
+  assert.equal(state.wakeState, 'follow_up')
+  assert.equal(state.matchedWakeWord, 'Ted')
+
+  state = voice.reduceVoiceMessage(state, {
+    type: 'wake_state',
+    state: 'standby',
+    enabled: true,
+    reason: 'timeout',
+  })
+  assert.equal(state.wakeState, 'standby')
+  assert.equal(state.matchedWakeWord, null)
+})
+

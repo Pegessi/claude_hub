@@ -83,9 +83,12 @@ and close. Inside **Voice settings**, each session configures **Voice**
 is installed — falling back to `Built-in · Kokoro (CPU)` — or GPU / cloned profiles
 when **Engine** is `Auto`), **Speed** (`1×` / `1.15×` / `1.3×`), **Engine** (`Auto`
 / `CPU`), **Companion provider / model** (with global **Set default**), and
-**Interrupt by voice**. Companion mode displays the latest Q&A round by default and
-expands earlier rounds on demand; closing voice mode restores any unsent Chat draft.
-Engine, voice and speed choices are remembered per browser.
+**Interrupt by voice**, and optional **Wake word (Standby / Follow-up)** (`Ted`,
+`Hey Ted`, `Fairy` by default, with configurable wake words, awake window, and
+post-TTS follow-up window persisted in `voice/preferences.json`). Companion mode
+displays the latest Q&A round by default and expands earlier rounds on demand;
+closing voice mode restores any unsent Chat draft. Engine, voice, speed, and
+wake-word choices are remembered per browser and synced with the Hub.
 
 The device captures and plays audio; the Hub host runs recognition and synthesis:
 
@@ -154,6 +157,30 @@ Uncertain speech (`CONFIRM`) is shown as **Not sent**, with **Send this**,
 **Dismiss** controls. Manual stop, mute, sound-off or typed input invalidates
 earlier ASR results. With **Interrupt by voice** disabled, microphone streaming
 pauses during playback.
+
+### Optional Wake-Word and Continuous Follow-Up Mode
+
+When **Wake word (Standby / Follow-up)** is enabled (`PUT /api/voice/wake-policy`,
+WebSocket `wake_policy`, or `CLAUDE_HUB_VOICE_WAKE_WORD_ENABLED=true`), the
+session runs a three-state state machine (`standby` -> `awake` -> `follow_up`):
+
+1. **Standby (`standby`)**: while the microphone is live, ambient speech without a
+   configured wake word (`Ted`, `Hey Ted`, `Fairy`, or custom words, with
+   case/punctuation insensitivity and Mandarin/English ASR homophone tolerance
+   such as `泰德`, `太德`, `菲莉`, `费莉`) is silently ignored and never sent to
+   the LLM or allowed to duck/interrupt playback.
+2. **One-shot wake + command or Awake window (`awake`)**: speaking a wake word
+   and instruction together (`"Hey Ted, 帮我看一下日志"`) automatically strips the
+   wake prefix and delivers the instruction directly; speaking only the wake word
+   (`"Hey Ted"` or `"你好菲莉"`) opens the configurable **Awake window** (`8 s`
+   default, `2..60 s`) and returns to `standby` on silent timeout.
+3. **Post-TTS Follow-up window (`follow_up`)**: after TTS playback (or a muted
+   turn) finishes, the session stays open in `follow_up` (`10 s` default,
+   `2..60 s`) so multi-turn follow-up questions do not require repeating the wake
+   word; each reply renews the follow-up window, and speaking a dismiss phrase
+   (`"没事了"`, `"退下吧"`, `"不用了谢谢"`, `"that's all"`, `"never mind"`) or
+   silent timeout returns immediately to `standby`. **Hold to talk** and typed
+   text bypass the wake-word requirement automatically.
 
 Stop phrases tolerate filler words, repetition and particle variants ("嗯，停一下",
 "停停停", "你先别说了", "OK stop", "够勒"). "Enough" phrases such as 够了, 好了好了,

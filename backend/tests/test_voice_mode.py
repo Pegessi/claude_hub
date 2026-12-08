@@ -886,20 +886,34 @@ def test_ticket_is_invalidated_when_chat_incarnation_changes(voice_app, monkeypa
         assert "Chat changed" in message["message"]
 
 
-def test_second_connection_cannot_replace_an_active_chat_voice_session(voice_app):
+def test_second_connection_smoothly_supersedes_active_chat_voice_session(voice_app):
     client, _ = voice_app
     first_ticket, second_ticket = _ticket(client), _ticket(client)
     with client.websocket_connect(f"/api/voice/tabs/tab/ws?ticket={first_ticket}") as first:
         assert first.receive_json()["type"] == "ready"
         with client.websocket_connect(f"/api/voice/tabs/tab/ws?ticket={second_ticket}") as second:
-            message = second.receive_json()
-            assert message["type"] == "error" and message["fatal"]
-            assert "already open" in message["message"]
-        first.send_json({"type": "text", "text": "Still connected", "call_id": "owner"})
-        seen = _receive_until(
-            first, lambda item: isinstance(item, dict) and item.get("type") == "delivery"
-        )
-        assert _has(seen, "delivery", state="queued", call_id="owner")
+            assert second.receive_json()["type"] == "ready"
+            evicted = _receive_until(
+                first,
+                lambda item: isinstance(item, dict)
+                and item.get("type") == "error"
+                and item.get("fatal") is True,
+            )
+            assert _has(
+                evicted,
+                "error",
+                fatal=True,
+                code="superseded",
+                message="Voice mode was opened in another window or session.",
+            )
+            close_frame = first.receive()
+            assert close_frame["type"] == "websocket.close"
+            assert close_frame["code"] == 4010
+            second.send_json({"type": "text", "text": "Taken over cleanly", "call_id": "new-owner"})
+            seen = _receive_until(
+                second, lambda item: isinstance(item, dict) and item.get("type") == "delivery"
+            )
+            assert _has(seen, "delivery", state="queued", call_id="new-owner")
 
 
 async def test_dot_direct_and_relay_delivery_yield_and_wake_inbox(monkeypatch):

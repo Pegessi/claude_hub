@@ -162,11 +162,11 @@ _STOP = _stop_grammar(_ZH_STOP, _EN_STOP)
 _STOP_WHILE_SPEAKING = _stop_grammar(f"(?:{_ZH_STOP}|{_ZH_ENOUGH})", f"(?:{_EN_STOP}|{_EN_ENOUGH})")
 
 _WAKE_ADDRESS = re.compile(
-    r"^(?:" r"(?:hey|hi|okay|ok)[,，\s]+(?:assistant|fairy|claude|dot|agent)\b[,，：:\s]*\S"
+    r"^(?:" r"(?:hey|hi|okay|ok)[,，\s]+(?:assistant|fairy|claude|dot|ted|agent)\b[,，：:\s]*\S"
     # Recognition often drops the comma and confuses 助手 with homophones
     # such as 助授/助首, so the Chinese address needs no separator.
-    r"|(?:嘿|喂|你好|嗨)?[,，\s]*小?[助住入駐][手首授守][,，：:\s]*\S"
-    r"|(?:(?:嘿|喂|你好|嗨)[,，\s]*)?(?:Fairy|Claude|Dot|Agent|Assistant)(?:[,，：:\s]+|(?=[\u4e00-\u9fff]))\S"
+    r"|(?:嘿|喂|你好|嗨)?[,，\s]*(?:小?[助住入駐][手首授守]|[泰太特]德|[菲费法飞][莉丽]|[多到]特)[,，：:\s]*\S"
+    r"|(?:(?:嘿|喂|你好|嗨)[,，\s]*)?(?:Fairy|Claude|Dot|Ted|Agent|Assistant)(?:[,，：:\s]+|(?=[\u4e00-\u9fff]))\S"
     r")",
     re.I,
 )

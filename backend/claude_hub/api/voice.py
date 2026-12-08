@@ -12,9 +12,9 @@ import secrets
 import threading
 import time
 import weakref
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, AsyncIterator, Dict, Literal, Optional
+from typing import Any, AsyncIterator, Dict, Literal, Optional, Union
 
 import anyio
 import httpx
@@ -42,11 +42,13 @@ from ..services.voice import (
     VoicePreferencesStore,
     VoiceSession,
     VoiceSettings,
+    WakeWordPolicy,
     get_speech_engine,
     get_voice_settings,
     list_companion_providers,
     read_tail_events,
     resolve_endpoint,
+    sanitize_companion_context,
     stream_reply,
     summarize_events,
 )
@@ -66,6 +68,9 @@ MAX_TICKETS = 256
 MAX_AUDIO_FRAME_BYTES = 64 * 1024
 CATCHUP_TAIL_EVENTS = 64
 CATCHUP_PAGE_LIMIT = 64
+HANDOFF_TIMEOUT_SECONDS = 5.0
+SUPERSEDED_CLOSE_CODE = 4010
+SUPERSEDED_MESSAGE = "Voice mode was opened in another window or session."
 VoiceMode = Literal["direct", "companion"]
 
 
@@ -84,6 +89,14 @@ class CompanionLLMUpdate(BaseModel):
     clear_tab_override: bool = False
 
 
+class WakePolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    wake_words: Optional[Union[list[str], str]] = None
+    wake_window_seconds: Optional[float] = None
+    follow_up_window_seconds: Optional[float] = None
+
+
 @dataclass
 class _Ticket:
     tab_id: str
@@ -93,8 +106,19 @@ class _Ticket:
     expires: float
 
 
+@dataclass
+class _ActiveVoiceConnection:
+    tab_id: str
+    websocket: WebSocket
+    evicted: asyncio.Event = field(default_factory=asyncio.Event)
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+    session: Optional[VoiceSession] = None
+
+
 _tickets: dict[str, _Ticket] = {}
 _connections: dict[str, WebSocket] = {}
+_active_handles: dict[int, _ActiveVoiceConnection] = {}
+_tab_handoff_locks: dict[str, asyncio.Lock] = {}
 _companion_endpoints: dict[str, list[Optional[LLMEndpoint]]] = {}
 _warm_engines: weakref.WeakSet[Any] = weakref.WeakSet()
 _warm_lock = threading.Lock()
@@ -124,6 +148,281 @@ def _is_dot(tab_id: str) -> bool:
     from ..services.dot import get_dot_service
 
     return get_dot_service().is_dot_tab(tab_id)
+
+
+def _clip_line(value: Any, limit: int = 120) -> str:
+    text = " ".join(str(value or "").split())
+    if len(text) <= limit:
+        return text
+    return text[: max(1, limit - 1)] + "…"
+
+
+def _format_task_status_label(task: Any, fallback_status: str = "unknown") -> str:
+    raw_status = getattr(getattr(task, "status", None), "value", None) or str(
+        getattr(task, "status", None) or fallback_status or "unknown"
+    )
+    fb_cf = str(fallback_status or "").strip().lower()
+    if raw_status == "review":
+        if (
+            getattr(task, "review_requested_at", None) is not None
+            and getattr(task, "review_completed_at", None) is None
+        ):
+            return "review (in blind review 盲审)"
+        if getattr(task, "human_acceptance_requested_at", None) is not None:
+            return "review (blind review passed / awaiting_acceptance 待验收)"
+        if getattr(task, "review_skipped_at", None) is not None:
+            return "review (review skipped / awaiting_acceptance 待验收)"
+        mark = getattr(task, "lifecycle_mark", None)
+        mark_phase = (
+            str(getattr(getattr(mark, "phase", None), "value", getattr(mark, "phase", "")) or "")
+            .strip()
+            .lower()
+        )
+        if mark_phase == "awaiting_acceptance":
+            return "review (blind review passed / awaiting_acceptance 待验收)"
+        if mark_phase == "needs_user":
+            return "review (needs user attention)"
+        if mark_phase == "reviewing":
+            return "review (in blind review 盲审)"
+        exec_ctrl = (
+            str(
+                getattr(
+                    getattr(task, "execution_control", None),
+                    "value",
+                    getattr(task, "execution_control", ""),
+                )
+                or ""
+            )
+            .strip()
+            .lower()
+        )
+        if exec_ctrl == "initiator":
+            return "review (awaiting_acceptance 待验收)"
+        if (
+            fb_cf == "awaiting_acceptance"
+            or str(getattr(task, "review_status", "") or "").strip().lower() == "passed"
+        ):
+            return "review (blind review passed / awaiting_acceptance 待验收)"
+        return "review (in blind review 盲审)"
+    if raw_status == "awaiting_acceptance":
+        return "awaiting_acceptance (待验收)"
+    return raw_status
+
+
+def _build_dot_companion_context() -> str:
+    from ..services import workspace_manager
+    from ..services.dot import get_dot_service
+
+    dot = get_dot_service()
+    store = dot.store
+    identity = store.read_identity()
+    sec_name = _clip_line(identity.get("name") or "Dot", 40) or "Dot"
+    lines: list[str] = []
+    if sec_name.casefold() != "dot":
+        lines.append(
+            f'Chat role: Personal secretary "{sec_name}" (Dot secretary in Claude Hub). '
+            f'The working agent in this Chat is "{sec_name}" (Dot). When the user says '
+            f'"{sec_name}" or "Dot", they are addressing this secretary Chat.'
+        )
+    else:
+        lines.append(
+            'Chat role: Personal secretary "Dot" in Claude Hub. '
+            "The working agent in this Chat is Dot."
+        )
+
+    if not store.home.exists():
+        lines.append("Active Focus priorities: none")
+        lines.append("Tracked Hub Tasks (open): none")
+        return sanitize_companion_context("\n".join(lines))
+
+    raw_focus = store._read_json("focus.json", [])
+    active_focus = [
+        item
+        for item in (raw_focus if isinstance(raw_focus, list) else [])
+        if isinstance(item, dict) and item.get("status", "active") == "active"
+    ]
+    active_focus.sort(key=lambda item: int(item.get("priority", 3) or 3))
+    if active_focus:
+        lines.append("Active Focus priorities:")
+        for item in active_focus[:7]:
+            fid = _clip_line(item.get("id") or "focus", 24)
+            prio = item.get("priority", 3)
+            title = _clip_line(item.get("title") or "", 90)
+            why = _clip_line(item.get("why") or "", 70)
+            waiting = item.get("waiting_on")
+            steps = item.get("steps")
+            active_step = ""
+            if isinstance(steps, list):
+                for step in steps:
+                    if isinstance(step, dict) and step.get("status") == "active":
+                        step_label = _clip_line(step.get("label") or "", 48)
+                        if step_label:
+                            active_step = f" [active: {step_label}]"
+                            break
+            why_part = f" — {why}" if why else ""
+            wait_part = f" (waiting on {waiting})" if waiting in ("user", "agent") else ""
+            lines.append(f"- [{fid}] P{prio} {title}{why_part}{active_step}{wait_part}")
+    else:
+        lines.append("Active Focus priorities: none")
+
+    raw_work = store._read_json("work.json", [])
+    open_work = [
+        item
+        for item in (raw_work if isinstance(raw_work, list) else [])
+        if isinstance(item, dict) and not item.get("closed") and not item.get("stopped")
+    ]
+    tasks_map = getattr(workspace_manager, "tasks", {}) or {}
+    workspaces_map = getattr(workspace_manager, "workspaces", {}) or {}
+    if open_work:
+        lines.append("Tracked Hub Tasks (open):")
+        for item in open_work[-8:]:
+            tid = str(item.get("task_id") or "").strip()
+            live_task = tasks_map.get(tid) if tid else None
+            title = _clip_line(
+                getattr(live_task, "title", None) or item.get("title") or tid or "task", 90
+            )
+            status_desc = _format_task_status_label(live_task, str(item.get("status") or "unknown"))
+            ws_id = str(
+                getattr(live_task, "workspace_id", None) or item.get("workspace_id") or ""
+            ).strip()
+            ws_obj = workspaces_map.get(ws_id) if ws_id else None
+            ws_name = _clip_line(getattr(ws_obj, "name", None) or ws_id or "workspace", 40)
+            tracking = "watched" if item.get("watched") else "delegated"
+            short_id = _clip_line(tid[:8] if tid else "task", 12)
+            lines.append(
+                f"- [{short_id}] {title} — {status_desc} ({tracking}; workspace {ws_name})"
+            )
+    else:
+        lines.append("Tracked Hub Tasks (open): none")
+
+    return sanitize_companion_context("\n".join(lines))
+
+
+def _build_workspace_tab_companion_context(tab_id: str) -> str:
+    from ..services import workspace_manager
+
+    tab = ttyd_manager.get_tab(tab_id)
+    tab_name = _clip_line(getattr(tab, "name", None) or tab_id, 60)
+    raw_agent = getattr(tab, "agent_type", None)
+    agent_type = _clip_line(getattr(raw_agent, "value", None) or raw_agent or "claude", 24)
+    raw_mode = getattr(tab, "chat_mode", None)
+    chat_mode = _clip_line(getattr(raw_mode, "value", None) or raw_mode or "default", 24)
+    raw_cwd = str(getattr(tab, "cwd", None) or "").strip()
+    checkout_leaf = _clip_line(Path(raw_cwd).name, 48) if raw_cwd else ""
+
+    sessions_map = getattr(workspace_manager, "sessions", {}) or {}
+    workspaces_map = getattr(workspace_manager, "workspaces", {}) or {}
+    tasks_map = getattr(workspace_manager, "tasks", {}) or {}
+
+    tab_sessions = [
+        sess for sess in sessions_map.values() if getattr(sess, "tab_id", None) == tab_id
+    ]
+    tab_session_ids = {
+        str(getattr(sess, "id", "")) for sess in tab_sessions if getattr(sess, "id", None)
+    }
+
+    ws_obj: Any = None
+    for sess in tab_sessions:
+        ws_id = str(getattr(sess, "workspace_id", "") or "")
+        if ws_id and ws_id in workspaces_map:
+            ws_obj = workspaces_map[ws_id]
+            break
+    if ws_obj is None and raw_cwd:
+        finder = getattr(workspace_manager, "find_workspace_for_local_path", None)
+        if callable(finder):
+            with contextlib.suppress(Exception):
+                ws_obj = finder(raw_cwd)
+
+    lines: list[str] = [
+        f'Chat role: Workspace Chat "{tab_name}" (primary working agent: {agent_type}, mode: {chat_mode}).'
+    ]
+    ws_id_matched = str(getattr(ws_obj, "id", "") or "") if ws_obj is not None else ""
+    if ws_obj is not None:
+        ws_name = _clip_line(getattr(ws_obj, "name", None) or ws_id_matched, 48)
+        default_branch = _clip_line(getattr(ws_obj, "default_branch", None) or "main", 32)
+        checkout_note = f", checkout: {checkout_leaf}" if checkout_leaf else ""
+        lines.append(f'Workspace: "{ws_name}" (default branch: {default_branch}{checkout_note}).')
+    elif checkout_leaf:
+        lines.append(f"Working directory checkout: {checkout_leaf}.")
+
+    with contextlib.suppress(Exception):
+        from ..models.goal_run import TERMINAL_GOAL_STATUSES
+        from ..services.goal_run import get_goal_manager
+
+        goal = get_goal_manager().current(tab_id)
+        if goal is not None:
+            goal_status_obj = getattr(goal, "status", None)
+            g_status = str(getattr(goal_status_obj, "value", goal_status_obj) or "").strip()
+            terminal_values = {s.value for s in TERMINAL_GOAL_STATUSES} | {
+                "complete",
+                "completed",
+                "cancelled",
+                "failed",
+                "stopped",
+            }
+            if (
+                g_status
+                and goal_status_obj not in TERMINAL_GOAL_STATUSES
+                and g_status not in terminal_values
+            ):
+                g_text = _clip_line(
+                    getattr(goal, "objective", None) or getattr(goal, "goal", None) or "",
+                    110,
+                )
+                if g_text:
+                    lines.append(f"Active Goal ({g_status}): {g_text}")
+
+    linked_tasks: list[Any] = []
+    workspace_active_tasks: list[Any] = []
+    for task in tasks_map.values():
+        t_status = str(
+            getattr(getattr(task, "status", None), "value", getattr(task, "status", "")) or ""
+        )
+        source_tab = getattr(getattr(task, "source", None), "tab_id", None)
+        t_sess = str(getattr(task, "session_id", "") or "")
+        t_rev_sess = str(getattr(task, "review_session_id", "") or "")
+        t_wt = str(getattr(task, "worktree_path", "") or "")
+        is_linked = bool(
+            source_tab == tab_id
+            or (t_sess and t_sess in tab_session_ids)
+            or (t_rev_sess and t_rev_sess in tab_session_ids)
+            or (checkout_leaf and t_wt and Path(t_wt).name == checkout_leaf)
+        )
+        if is_linked:
+            linked_tasks.append(task)
+        elif ws_id_matched and getattr(task, "workspace_id", None) == ws_id_matched:
+            if t_status not in ("done", "failed"):
+                workspace_active_tasks.append(task)
+
+    shown_tasks = [*linked_tasks[:4], *workspace_active_tasks[: max(0, 5 - len(linked_tasks[:4]))]]
+    if shown_tasks:
+        lines.append("Relevant Hub Tasks:")
+        for task in shown_tasks:
+            tid = str(getattr(task, "id", "") or "")[:8] or "task"
+            title = _clip_line(getattr(task, "title", None) or tid, 90)
+            status_desc = _format_task_status_label(task)
+            is_linked = task in linked_tasks
+            scope_tag = "this Chat" if is_linked else "workspace"
+            progress_note = ""
+            if is_linked:
+                lp = getattr(task, "latest_progress", None)
+                summary = _clip_line(getattr(lp, "summary", None) or "", 80) if lp else ""
+                if summary:
+                    progress_note = f" — latest: {summary}"
+            lines.append(f"- [{tid}] {title} — {status_desc} ({scope_tag}){progress_note}")
+
+    return sanitize_companion_context("\n".join(lines))
+
+
+def build_tab_companion_context(tab_id: str) -> str:
+    """Build bounded, secret-free dynamic Companion prompt context for ``tab_id``."""
+    try:
+        if _is_dot(tab_id):
+            return _build_dot_companion_context()
+        return _build_workspace_tab_companion_context(tab_id)
+    except Exception:
+        logger.debug("Building companion context for tab=%s failed", tab_id, exc_info=True)
+        return ""
 
 
 def _require_tab(tab_id: str) -> str:
@@ -191,6 +490,9 @@ class HubChatBridge:
         if tab_id not in self._stores:
             self._stores[tab_id] = _stream_store(tab_id)
         return self._stores[tab_id]
+
+    async def companion_context(self, tab_id: str) -> str:
+        return await asyncio.to_thread(build_tab_companion_context, tab_id)
 
     async def snapshot(self, tab_id: str) -> ActivitySnapshot:
         path = self.store(tab_id).path
@@ -520,14 +822,43 @@ def _apply_companion_llm_update(
     return resolved_ep, companion_status
 
 
+def _apply_wake_policy_update(
+    settings: VoiceSettings,
+    runtime_home: Path,
+    payload: WakePolicyUpdate,
+) -> WakeWordPolicy:
+    store = VoicePreferencesStore(runtime_home)
+    current = store.load().effective_wake_policy(settings)
+    policy = WakeWordPolicy(
+        enabled=payload.enabled,
+        wake_words=(
+            payload.wake_words if payload.wake_words is not None else current.wake_words  # type: ignore[arg-type]
+        ),
+        wake_window_seconds=(
+            payload.wake_window_seconds
+            if payload.wake_window_seconds is not None
+            else current.wake_window_seconds
+        ),
+        follow_up_window_seconds=(
+            payload.follow_up_window_seconds
+            if payload.follow_up_window_seconds is not None
+            else current.follow_up_window_seconds
+        ),
+    )
+    store.update_wake_policy(policy)
+    return policy
+
+
 @router.get("/status")
 async def voice_status(
     tab_id: Optional[str] = Query(None), user: User = Depends(get_current_user)
 ) -> Dict[str, Any]:
     settings = get_voice_settings()
     engine = get_speech_engine(settings)
+    runtime_home = resolve_runtime_home()
     # Both may probe the local voice service over HTTP; keep the event loop free.
     status = await asyncio.to_thread(engine.status)
+    prefs = await asyncio.to_thread(VoicePreferencesStore(runtime_home).load)
     result: Dict[str, Any] = {
         "available": status.available,
         "reason": status.reason,
@@ -535,12 +866,12 @@ async def voice_status(
         "backends": await asyncio.to_thread(_backends, engine),
         "voices": await asyncio.to_thread(_voices, engine),
         "cpu_voices": await asyncio.to_thread(_cpu_voices, engine),
+        "wake_policy": prefs.effective_wake_policy(settings).to_dict(),
     }
     if tab_id:
         _require_tab(tab_id)
         is_dot = _is_dot(tab_id)
         result.update(is_dot=is_dot, modes=["direct", "companion"])
-        runtime_home = resolve_runtime_home()
         resolved_ep: Optional[LLMEndpoint] = None
         try:
             resolved_ep = resolve_endpoint(settings, runtime_home, tab_id)
@@ -548,7 +879,7 @@ async def voice_status(
         except VoiceLLMError as exc:
             result["llm_error"] = str(exc)
         result["companion_llm"] = await asyncio.to_thread(
-            _build_companion_llm_status, settings, runtime_home, tab_id, resolved_ep
+            _build_companion_llm_status, settings, runtime_home, tab_id, resolved_ep, prefs
         )
     return result
 
@@ -574,6 +905,23 @@ async def update_companion_llm(
     }
 
 
+@router.put("/wake-policy")
+async def update_wake_policy(
+    payload: WakePolicyUpdate, user: User = Depends(get_current_user)
+) -> Dict[str, Any]:
+    settings = get_voice_settings()
+    runtime_home = resolve_runtime_home()
+    try:
+        policy = await asyncio.to_thread(_apply_wake_policy_update, settings, runtime_home, payload)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    for handle in list(_active_handles.values()):
+        if handle.session is not None and not handle.evicted.is_set():
+            with contextlib.suppress(Exception):
+                await handle.session.set_wake_policy(policy)
+    return {"wake_policy": policy.to_dict()}
+
+
 @router.post("/tabs/{tab_id}/ticket")
 async def voice_ticket(
     tab_id: str, payload: VoiceConnect = VoiceConnect(), user: User = Depends(get_current_user)
@@ -597,9 +945,12 @@ async def voice_websocket(
     entry = _redeem_ticket(ticket, tab_id)
     await websocket.accept()
 
-    async def fail(message: str, code: int = 1011) -> None:
+    async def fail(message: str, code: int = 1011, *, error_code: Optional[str] = None) -> None:
         with contextlib.suppress(Exception):
-            await websocket.send_json({"type": "error", "fatal": True, "message": message})
+            payload: Dict[str, Any] = {"type": "error", "fatal": True, "message": message}
+            if error_code:
+                payload["code"] = error_code
+            await websocket.send_json(payload)
             await websocket.close(code=code)
 
     if entry is None:
@@ -612,13 +963,37 @@ async def voice_websocket(
     except HTTPException as exc:
         await fail(str(exc.detail), 4001)
         return
-    if tab_id in _connections:
-        await fail("Voice mode is already open for this Chat", 4009)
-        return
-    if len(_connections) >= 16:
-        await fail("Too many active voice connections", 4009)
-        return
-    _connections[tab_id] = websocket
+
+    handoff_lock = _tab_handoff_locks.setdefault(tab_id, asyncio.Lock())
+    async with handoff_lock:
+        existing_ws = _connections.get(tab_id)
+        old_handle = _active_handles.get(id(existing_ws)) if existing_ws is not None else None
+        if existing_ws is not None and existing_ws is not websocket:
+            if old_handle is not None:
+                old_handle.evicted.set()
+            with contextlib.suppress(Exception):
+                await existing_ws.send_json(
+                    {
+                        "type": "error",
+                        "fatal": True,
+                        "code": "superseded",
+                        "message": SUPERSEDED_MESSAGE,
+                    }
+                )
+                await existing_ws.close(code=SUPERSEDED_CLOSE_CODE)
+            if old_handle is not None:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(old_handle.done.wait(), timeout=HANDOFF_TIMEOUT_SECONDS)
+            if _connections.get(tab_id) is existing_ws:
+                _connections.pop(tab_id, None)
+                _companion_endpoints.pop(tab_id, None)
+        if tab_id not in _connections and len(_connections) >= 16:
+            await fail("Too many active voice connections", 4009)
+            return
+        handle = _ActiveVoiceConnection(tab_id=tab_id, websocket=websocket)
+        _connections[tab_id] = websocket
+        _active_handles[id(websocket)] = handle
+
     session: Optional[VoiceSession] = None
     runner: Optional[asyncio.Task[None]] = None
     try:
@@ -626,6 +1001,9 @@ async def voice_websocket(
         if not settings.enabled:
             await fail("Voice mode is disabled")
             return
+        runtime_home = resolve_runtime_home()
+        prefs = await asyncio.to_thread(VoicePreferencesStore(runtime_home).load)
+        initial_wake_policy = prefs.effective_wake_policy(settings)
         engine = get_speech_engine(settings)
         status = await asyncio.to_thread(engine.status)
         bridge = HubChatBridge(entry.user)
@@ -645,7 +1023,6 @@ async def voice_websocket(
 
         try:
             if entry.mode == "companion":
-                runtime_home = resolve_runtime_home()
                 endpoint = resolve_endpoint(settings, runtime_home, tab_id)
                 active_endpoint[0] = endpoint
                 _companion_endpoints[tab_id] = active_endpoint
@@ -684,11 +1061,22 @@ async def voice_websocket(
                     f"{tab_id}:{tab.created_at.isoformat()}".encode()
                 ).hexdigest()
                 history = VoiceHistoryStore(runtime_home / "voice").load(identity)
+                initial_context: Optional[str] = None
+                context_fn = getattr(bridge, "companion_context", None)
+                if callable(context_fn):
+                    with contextlib.suppress(Exception):
+                        maybe_ctx = context_fn(tab_id)
+                        resolved_ctx = (
+                            await maybe_ctx if asyncio.iscoroutine(maybe_ctx) else maybe_ctx
+                        )
+                        if isinstance(resolved_ctx, str):
+                            initial_context = resolved_ctx
                 companion = VoiceCompanion(
                     stream,
                     history=history,
                     summarize_stream=summarize,
                     recall=lambda query: bridge.recall(tab_id, query),
+                    session_context=initial_context,
                 )
             classifier_endpoint: Optional[LLMEndpoint] = endpoint
             resolved_classifier: Optional[BargeInClassifier] = (
@@ -756,7 +1144,9 @@ async def voice_websocket(
                     settings.early_barge_in_seconds if hasattr(engine, "settings") else 0.0
                 ),
                 coalesce_utterances=hasattr(engine, "settings"),
+                wake_policy=initial_wake_policy,
             )
+            handle.session = session
             ready_payload: Dict[str, Any] = {
                 "type": "ready",
                 "mode": entry.mode,
@@ -765,28 +1155,40 @@ async def voice_websocket(
                 "backends": await asyncio.to_thread(_backends, engine),
                 "voices": await asyncio.to_thread(_voices, engine),
                 "cpu_voices": await asyncio.to_thread(_cpu_voices, engine),
+                "wake_policy": initial_wake_policy.to_dict(),
+                "wake_state": session.wake_state,
             }
             if endpoint is not None:
                 ready_payload["llm"] = _public_endpoint(endpoint)
                 ready_payload["companion_llm"] = await asyncio.to_thread(
                     _build_companion_llm_status,
                     settings,
-                    resolve_runtime_home(),
+                    runtime_home,
                     tab_id,
                     endpoint,
+                    prefs,
                 )
             await session.send(ready_payload)
             if companion is not None:
                 await session.send({"type": "history", "lines": companion.history_lines()})
+            if initial_wake_policy.enabled:
+                await session.send(session.wake_state_payload(reason="ready"))
             await session.state("listening")
             runner = asyncio.create_task(session.run())
             receiver: Optional[asyncio.Task[Any]] = None
+            evicted_waiter = asyncio.create_task(handle.evicted.wait())
             try:
-                while True:
+                while not handle.evicted.is_set():
                     receiver = asyncio.create_task(websocket.receive())
                     done, _ = await asyncio.wait(
-                        (receiver, runner), return_when=asyncio.FIRST_COMPLETED
+                        (receiver, runner, evicted_waiter),
+                        return_when=asyncio.FIRST_COMPLETED,
                     )
+                    if evicted_waiter in done:
+                        receiver.cancel()
+                        await asyncio.gather(receiver, return_exceptions=True)
+                        receiver = None
+                        break
                     if runner in done:
                         await runner
                         break
@@ -817,7 +1219,11 @@ async def voice_websocket(
                             control["text"], call_id if isinstance(call_id, str) else None
                         )
                     elif kind == "flush":
+                        if control.get("bypass_wake") is True:
+                            await session.set_ptt_active(True)
                         await session.flush_audio()
+                    elif kind == "ptt" and isinstance(control.get("active"), bool):
+                        await session.set_ptt_active(control["active"])
                     elif kind == "backend" and control.get("mode") in ("auto", "cpu"):
                         await session.set_backend_preference(control["mode"])
                     elif (
@@ -842,6 +1248,30 @@ async def voice_websocket(
                         session.audio_played(control["id"])
                     elif kind == "ping":
                         await session.send({"type": "pong"})
+                    elif kind == "wake_policy":
+                        try:
+                            raw_enabled = control.get("enabled")
+                            if not isinstance(raw_enabled, bool):
+                                raise ValueError("Invalid wake_policy enabled flag")
+                            raw_words = control.get("wake_words")
+                            if raw_words is not None and not isinstance(raw_words, (str, list)):
+                                raise ValueError("Invalid wake_words")
+                            wake_update = WakePolicyUpdate(
+                                enabled=raw_enabled,
+                                wake_words=raw_words,
+                                wake_window_seconds=control.get("wake_window_seconds"),
+                                follow_up_window_seconds=control.get("follow_up_window_seconds"),
+                            )
+                            new_policy = await asyncio.to_thread(
+                                _apply_wake_policy_update,
+                                settings,
+                                resolve_runtime_home(),
+                                wake_update,
+                            )
+                        except (ValidationError, ValueError) as exc:
+                            await session.send({"type": "error", "message": str(exc)[:300]})
+                            continue
+                        await session.set_wake_policy(new_policy)
                     elif kind == "companion_llm":
                         try:
                             raw_source = control.get("source", "default")
@@ -884,12 +1314,14 @@ async def voice_websocket(
                 # Finish owned tasks (including native inference) before closing
                 # their HTTP client; a second scope cancellation must not skip it.
                 with anyio.CancelScope(shield=True):
+                    if not evicted_waiter.done():
+                        evicted_waiter.cancel()
                     session.close()
                     if receiver is not None:
                         receiver.cancel()
                     runner.cancel()
                     await asyncio.gather(
-                        *(task for task in (runner, receiver) if task is not None),
+                        *(task for task in (runner, receiver, evicted_waiter) if task is not None),
                         return_exceptions=True,
                     )
                     await session.aclose()
@@ -900,11 +1332,15 @@ async def voice_websocket(
     except WebSocketDisconnect:
         pass
     except (VoiceLLMError, HTTPException) as exc:
-        await fail(str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
+        if not handle.evicted.is_set():
+            await fail(str(exc.detail) if isinstance(exc, HTTPException) else str(exc))
     except Exception:
         logger.exception("Voice connection failed")
-        await fail("Voice connection failed; close and retry")
+        if not handle.evicted.is_set():
+            await fail("Voice connection failed; close and retry")
     finally:
         if _connections.get(tab_id) is websocket:
             _connections.pop(tab_id, None)
             _companion_endpoints.pop(tab_id, None)
+        _active_handles.pop(id(websocket), None)
+        handle.done.set()
