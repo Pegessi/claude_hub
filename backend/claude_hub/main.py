@@ -208,17 +208,21 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         if not safe_preview:
             # Start all saved tabs
             await ttyd_manager.start_all_tabs()
+            reviewers_ready = False
             try:
                 from .services.subagents import get_subagent_service
 
                 # Before restart continuation: closing an interrupted non-kept
                 # subagent archives its tab and vetoes that tab's continuation.
                 await get_subagent_service().start()
+                reviewers_ready = True
             except Exception:
                 logger.exception("Subagent service failed to start")
             from .services.restart_continuation import continue_interrupted_chats
 
-            continuation_task = asyncio.create_task(continue_interrupted_chats())
+            continuation_task = asyncio.create_task(
+                continue_interrupted_chats(reviewers_ready=reviewers_ready)
+            )
             from .api.task_notifications import deliver_task_notice, task_liveness_watch
 
             # Task notices (questions, acceptance, owner loss, plans) go out from the

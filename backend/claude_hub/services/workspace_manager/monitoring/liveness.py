@@ -17,6 +17,7 @@ from claude_hub.models.schemas import (
 )
 from claude_hub.models.task_mailbox import TaskActorRole, TaskEvent, TaskEventType
 from claude_hub.services.agent_stream.base import NativeInputNotSubmittedError
+from claude_hub.services.restart_continuation import resuming_worker
 from claude_hub.services.task_graph import task_supervisor_consumer_key
 from claude_hub.services.task_lifecycle import (
     NOTIFY_PHASES,
@@ -411,8 +412,6 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
         task = self.tasks.get(task_id)
         if task is None or task.status in {WorkspaceTaskStatus.DONE, WorkspaceTaskStatus.FAILED}:
             return
-        from ...restart_continuation import resuming_worker
-
         if resuming_worker(task.session_id):
             return
         facts = await self._liveness_facts(task)
