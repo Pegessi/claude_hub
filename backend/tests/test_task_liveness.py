@@ -1263,8 +1263,10 @@ def test_background_children_and_result_delivery_hold_parent_liveness(
 ):
     from unittest.mock import Mock
 
+    from claude_hub.api.routes.agent_stream import messages
     from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
     from claude_hub.services import subagents
+    from tests.test_chat_message_inbox import Harness
 
     manager, clock, _ = delivery_env
     task, session = as_worker(manager)
@@ -1319,12 +1321,30 @@ def test_background_children_and_result_delivery_hold_parent_liveness(
             turn.parent_notify_status = "pending"
             record.closed = True
     assert_waiting()
+    inbox = Harness(tmp_path / "inbox.json").inbox
+    monkeypatch.setattr(messages, "_inbox", inbox)
     for record in service._subagents.values():
         if record.parent_tab_id == session.tab_id:
+            receipt = asyncio.run(
+                inbox.enqueue_subagent_result(
+                    session.tab_id,
+                    subagent_id=record.id,
+                    subagent_name=record.name,
+                    turn_id=record.turns[0].turn_id,
+                    source_tab_id=record.tab_id,
+                    call_id=record.id,
+                    message="done",
+                    label="result",
+                )
+            )
             record.turns[0].parent_notify_status = "queued"
-            record.turns[0].parent_notify_message_id = "batch"
+            record.turns[0].parent_notify_message_id = receipt.message_id
     assert_waiting()
-    service.observe_parent_notification_terminal("batch", terminal)
+    # Model shutdown after the inbox committed the terminal receipt but
+    # before the child service saved its notification projection.
+    for message_id in list(inbox.messages):
+        inbox._change(message_id, state=terminal)
+    monkeypatch.setattr(messages, "_inbox", Harness(inbox.path).inbox)
     assert not asyncio.run(manager._liveness_facts(task)).active
     assert manager._liveness_worker_idle(session)
     asyncio.run(tick(manager))
