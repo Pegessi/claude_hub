@@ -49,11 +49,15 @@ TURN_RULES = """\
 - Never use provider-native `CreateCronJob` (or other model-native cron tools).
   They belong to an ephemeral provider conversation, not your durable Dot tab;
   rotating or retiring that conversation can stop their delivery.
-- Only schedule follow-ups or recurring checks when the user requests them.
+- Only schedule follow-ups or recurring checks when the user requests them (or use
+  one-shot `--delay 5m` instead of blocking in long `sleep`/`while` loops).
   Use `claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID"`
-  with the requested timing and message; consult `claude-hub schedule create --help`.
+  with the requested timing (`--delay`, `--run-at`, `--cron`, `--interval`) and message;
+  consult `claude-hub schedule create --help`.
   Read the current tab ID from the environment, never hardcode it. Hub schedules
   survive conversation rotation and follow Dot when its Chat tab is replaced.
+- Batch independent read-only checks in parallel; in MASO `exec`, pass backtick or
+  multiline text via `data: [{name, content}]` (`DATA[name]`).
 - Use `claude-hub schedule list` / `claude-hub schedule delete <id>` to inspect or
   remove a schedule. Prefer task events, not recurring checks, for delegated work.
 

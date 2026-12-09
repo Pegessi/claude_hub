@@ -54,6 +54,31 @@ _UNCERTAIN_MESSAGE = (
     "MASO message acceptance is uncertain. Further sends are refused for this Chat. "
     "The service may still execute the message; inspect and stop the session in MASO."
 )
+_IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD"})
+_TRANSIENT_GET_RETRY_DELAYS: Tuple[float, ...] = (0.1, 0.3)
+_TRANSIENT_GET_EXCEPTIONS = (httpx.RemoteProtocolError, httpx.ReadError)
+
+
+async def request_idempotent_with_retry(
+    client: httpx.AsyncClient,
+    method: str,
+    path: str,
+    *,
+    retry_delays: Tuple[float, ...] = _TRANSIENT_GET_RETRY_DELAYS,
+    **kwargs: Any,
+) -> httpx.Response:
+    """Execute an HTTP request, retrying only idempotent GET/HEAD on transient read/protocol drops."""
+    if method.upper() not in _IDEMPOTENT_HTTP_METHODS or not retry_delays:
+        return await client.request(method, path, **kwargs)
+    attempt = 0
+    while True:
+        try:
+            return await client.request(method, path, **kwargs)
+        except _TRANSIENT_GET_EXCEPTIONS:
+            if attempt >= len(retry_delays):
+                raise
+            await asyncio.sleep(retry_delays[attempt])
+            attempt += 1
 
 
 def configured_maso_base_url(env: Dict[str, str]) -> Optional[str]:
@@ -213,8 +238,10 @@ async def maso_endpoint_labels(client: httpx.AsyncClient) -> Dict[str, str]:
     "no names", never to a failed reading.
     """
     try:
-        async with asyncio.timeout(2.0):
-            response = await client.get("/api/models", timeout=2.0)
+        async with asyncio.timeout(2.5):
+            response = await request_idempotent_with_retry(
+                client, "GET", "/api/models", timeout=2.0
+            )
             response.raise_for_status()
             return endpoint_labels(response.json())
     except (httpx.HTTPError, TimeoutError, ValueError, RuntimeError):
@@ -231,15 +258,19 @@ async def maso_model_catalog(
     try:
         # Bound the entire probe, not just each individual request. Neither
         # endpoint invokes a model, creates a session, or changes MASO state.
-        async with asyncio.timeout(3.0):
-            response = await client.get("/api/models", timeout=2.0)
+        async with asyncio.timeout(3.2):
+            response = await request_idempotent_with_retry(
+                client, "GET", "/api/models", timeout=2.0
+            )
             response.raise_for_status()
             models = _model_options(response.json())
             if not models:
                 raise MasoServiceUnavailable(
                     "MASO has no usable models configured. Configure a model, then retry."
                 )
-            response = await client.get("/api/models/default", timeout=2.0)
+            response = await request_idempotent_with_retry(
+                client, "GET", "/api/models/default", timeout=2.0
+            )
             response.raise_for_status()
             default = response.json()
             key = default.get("key") if isinstance(default, dict) else None
@@ -284,6 +315,7 @@ async def check_maso_service(
 
 class MasoHttpSession(MasoStreamMixin, ProviderSession):
     adapter_id = "maso_http"
+    _transient_get_retry_delays: Tuple[float, ...] = _TRANSIENT_GET_RETRY_DELAYS
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -435,7 +467,13 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
 
     async def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         try:
-            response = await self._http().request(method, path, **kwargs)
+            response = await request_idempotent_with_retry(
+                self._http(),
+                method,
+                path,
+                retry_delays=self._transient_get_retry_delays,
+                **kwargs,
+            )
             response.raise_for_status()
             return None if response.status_code == 204 else response.json()
         except httpx.HTTPStatusError as exc:
@@ -479,7 +517,12 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
     async def _pending_message_is_absent(self, message_id: str) -> bool:
         path = self._path(f"messages/pending/{quote(message_id, safe='')}")
         try:
-            response = await self._http().request("GET", path)
+            response = await request_idempotent_with_retry(
+                self._http(),
+                "GET",
+                path,
+                retry_delays=self._transient_get_retry_delays,
+            )
         except httpx.HTTPError:
             return False
         return response.status_code == 404

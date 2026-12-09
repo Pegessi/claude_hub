@@ -390,6 +390,18 @@ def _dispatch_one_request(req: Dict[str, Any]) -> tuple[int, bytes]:
                 if out_fmt == "markdown"
                 else str(rep_c.model_dump_json()).encode("utf-8")
             )
+        elif op == "timing_bundle":
+            from .session_timing_bundle import (
+                analyze_timing_bundle_sync,
+                render_bundle_markdown,
+            )
+
+            rep_b = analyze_timing_bundle_sync(**p)
+            out = (
+                render_bundle_markdown(rep_b).encode("utf-8")
+                if out_fmt == "markdown"
+                else str(rep_b.model_dump_json()).encode("utf-8")
+            )
         elif op == "token_usage":
             from .token_usage import read_token_usage
 

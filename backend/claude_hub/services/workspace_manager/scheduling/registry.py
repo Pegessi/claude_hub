@@ -1,5 +1,7 @@
 """Scheduled-task implementation split from the compatibility mixin."""
 
+from claude_hub.models.schema_domains.schedules import normalize_schedule_local_naive
+
 from .._constants import (
     AgentType,
     Optional,
@@ -574,11 +576,14 @@ class _ScheduleRegistryMixin(_SchedulingHost):
 
     def _compute_next_run(self, task: ScheduledTask, after: datetime) -> Optional[datetime]:
         """Compute the next fire time for a task strictly after ``after``."""
+        after_local = normalize_schedule_local_naive(after) or after
         if task.run_at is not None:
+            run_at_local = normalize_schedule_local_naive(task.run_at) or task.run_at
+            task.run_at = run_at_local
             # One-shot: fire at run_at; if it is already in the past, fire now.
-            return task.run_at if task.run_at > after else after
+            return run_at_local if run_at_local > after_local else after_local
         if task.cron is not None:
-            nxt = self._next_cron_run(task.cron, after)
+            nxt = self._next_cron_run(task.cron, after_local)
             if nxt is None:
                 logger.warning(
                     "Scheduled task %s cron %r has no future match within the search "
@@ -588,5 +593,5 @@ class _ScheduleRegistryMixin(_SchedulingHost):
                 )
             return nxt
         if task.interval_seconds is not None:
-            return after + timedelta(seconds=task.interval_seconds)
+            return after_local + timedelta(seconds=task.interval_seconds)
         return None

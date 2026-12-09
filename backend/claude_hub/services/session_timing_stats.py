@@ -1056,6 +1056,7 @@ def compare_timing_windows_sync(
     min_sessions_guardrail: int = 10,
     max_provider_mix_tvd: float = 0.15,
     db_path: Optional[Path] = None,
+    precomputed_after: Optional[Tuple[_st.TimingOverviewReport, _st.TimingInsightsReport]] = None,
 ) -> _st.TimingComparisonReport:
     """Compare two date windows (Before vs After) across macro timing & quick-win forensic KPIs."""
     from .session_timing_forensics import analyze_forensic_insights_sync
@@ -1086,16 +1087,6 @@ def compare_timing_windows_sync(
         end_date=b_end.isoformat(),
         db_path=db_path,
     )
-    ov_after = analyze_timing_overview_sync(
-        time_range="all",
-        provider=provider,
-        include_automated=include_automated,
-        tz=tz,
-        utc_offset_minutes=utc_offset_minutes,
-        start_date=a_start.isoformat(),
-        end_date=a_end.isoformat(),
-        db_path=db_path,
-    )
     ins_before = analyze_forensic_insights_sync(
         time_range="all",
         provider=provider,
@@ -1106,16 +1097,35 @@ def compare_timing_windows_sync(
         end_date=b_end.isoformat(),
         db_path=db_path,
     )
-    ins_after = analyze_forensic_insights_sync(
-        time_range="all",
-        provider=provider,
-        include_automated=include_automated,
-        tz=tz,
-        utc_offset_minutes=utc_offset_minutes,
-        start_date=a_start.isoformat(),
-        end_date=a_end.isoformat(),
-        db_path=db_path,
-    )
+    if (
+        precomputed_after is not None
+        and precomputed_after[0].start_date == a_start.isoformat()
+        and precomputed_after[0].end_date == a_end.isoformat()
+        and precomputed_after[1].start_date == a_start.isoformat()
+        and precomputed_after[1].end_date == a_end.isoformat()
+    ):
+        ov_after, ins_after = precomputed_after
+    else:
+        ov_after = analyze_timing_overview_sync(
+            time_range="all",
+            provider=provider,
+            include_automated=include_automated,
+            tz=tz,
+            utc_offset_minutes=utc_offset_minutes,
+            start_date=a_start.isoformat(),
+            end_date=a_end.isoformat(),
+            db_path=db_path,
+        )
+        ins_after = analyze_forensic_insights_sync(
+            time_range="all",
+            provider=provider,
+            include_automated=include_automated,
+            tz=tz,
+            utc_offset_minutes=utc_offset_minutes,
+            start_date=a_start.isoformat(),
+            end_date=a_end.isoformat(),
+            db_path=db_path,
+        )
 
     b_samples = collect_window_turn_samples(
         overview=ov_before,

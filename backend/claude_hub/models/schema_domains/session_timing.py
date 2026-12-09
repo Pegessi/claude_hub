@@ -712,3 +712,14 @@ class TimingComparisonReport(BaseModel):
     macro_deltas: List[TimingMetricDelta] = Field(default_factory=list)
     quality_deltas: List[TimingMetricDelta] = Field(default_factory=list)
     forensic_deltas: List[TimingMetricDelta] = Field(default_factory=list)
+
+
+class TimingBundleReport(BaseModel):
+    """Single-pass Execution Efficiency bundle combining overview, forensic insights, and comparison."""
+
+    schema_version: str = Field(default="1.0")
+    generated_at: str
+    time_range: TimingTimeRange = "7d"
+    overview: TimingOverviewReport
+    insights: TimingInsightsReport
+    compare: Optional[TimingComparisonReport] = None

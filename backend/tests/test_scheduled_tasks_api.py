@@ -121,3 +121,75 @@ async def test_chat_schedule_run_returns_500_for_immediate_dispatch_failure(
 
     assert response.status_code == 500
     assert response.json()["detail"] == "provider transport failed"
+
+
+@pytest.mark.asyncio
+async def test_schedule_api_accepts_timezone_aware_iso_run_at_without_500(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    from datetime import timedelta, timezone
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from claude_hub.models import SessionKind
+    from claude_hub.services.ttyd_manager import ttyd_manager
+    from claude_hub.services.workspace_manager import WorkspaceManager
+
+    wm_pkg = import_module("claude_hub.services.workspace_manager")
+    root = tmp_path / "ws_api_tz"
+    root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(wm_pkg, "STATE_ROOT", root)
+    monkeypatch.setattr(wm_pkg, "INDEX_FILE", root / "index.json")
+    monkeypatch.setattr(wm_pkg, "SCHEDULED_TASKS_FILE", root / "scheduled_tasks.json")
+    monkeypatch.setattr(wm_pkg._persistence, "INDEX_FILE", root / "index.json")
+    monkeypatch.setattr(wm_pkg._state, "INDEX_FILE", root / "index.json")
+    monkeypatch.setattr(wm_pkg._scheduling, "SCHEDULED_TASKS_FILE", root / "scheduled_tasks.json")
+
+    isolated_wm = WorkspaceManager()
+    monkeypatch.setattr(scheduled_api, "workspace_manager", isolated_wm)
+    monkeypatch.setattr(
+        ttyd_manager,
+        "get_tab",
+        lambda tid: (
+            SimpleNamespace(
+                id="chat-tz-1",
+                agent_type=AgentType.MASO,
+                session_kind=SessionKind.CHAT,
+                workspace_role=None,
+                archived=False,
+            )
+            if tid == "chat-tz-1"
+            else None
+        ),
+    )
+
+    tz_plus8 = timezone(timedelta(hours=8))
+    iso_plus8 = (datetime.now(tz_plus8) + timedelta(minutes=5)).replace(microsecond=0).isoformat()
+    assert "+08:00" in iso_plus8
+
+    created = await client.post(
+        "/api/scheduled-tasks",
+        json={
+            "name": "followup-5m",
+            "kind": "chat_turn",
+            "run_at": iso_plus8,
+            "tab_id": "chat-tz-1",
+            "message": "Check background run",
+        },
+    )
+    assert created.status_code == 201, created.text
+    task_id = created.json()["id"]
+    assert created.json()["next_run_at"] is not None
+
+    iso_utc_z = (
+        (datetime.now(timezone.utc) + timedelta(minutes=15))
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+    patched = await client.patch(
+        f"/api/scheduled-tasks/{task_id}",
+        json={"run_at": iso_utc_z},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["next_run_at"] is not None

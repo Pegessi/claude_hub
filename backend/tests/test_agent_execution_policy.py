@@ -158,3 +158,36 @@ def test_concise_guidance_retains_feedback_and_schedule_boundaries() -> None:
     assert "cite the exact quote" in HUB_RUNTIME_GUIDANCE
     assert "Do not invent corrections" in HUB_RUNTIME_GUIDANCE
     assert "use `claude-hub task context` to inspect current context" in HUB_RUNTIME_GUIDANCE
+
+
+def test_execution_discipline_covers_top_bottlenecks_across_hub_dot_and_goals() -> None:
+    from claude_hub.models.goal_run import GoalRun, GoalRunStatus
+    from claude_hub.services.dot.prompts import TURN_RULES
+    from claude_hub.services.goal_run.prompts import build_continuation_prompt
+
+    # 1. HUB_RUNTIME_GUIDANCE & SUBAGENT_HUB_RUNTIME_GUIDANCE carry all 4 discipline rules
+    for guidance in (HUB_RUNTIME_GUIDANCE, SUBAGENT_HUB_RUNTIME_GUIDANCE):
+        assert "No long sync `sleep`/`while` polling" in guidance
+        assert "--delay 5m" in guidance
+        assert "Batch independent read-only lookups/verifications in parallel" in guidance
+        assert ">15m subtasks, avoid monolithic sync Subagent `Task`" in guidance
+        assert "DATA[name]" in guidance
+    assert "block in `agent result`" in HUB_RUNTIME_GUIDANCE
+    assert "agent run" not in SUBAGENT_HUB_RUNTIME_GUIDANCE
+
+    # 2. Dot TURN_RULES teaches async scheduling/batching/DATA[name] without forbidden "Never poll"
+    assert "--delay 5m" in TURN_RULES
+    assert "Batch independent read-only" in TURN_RULES
+    assert "Delegate long or many-step work to Hub Tasks" in TURN_RULES
+    assert "DATA[name]" in TURN_RULES
+    assert "Never poll" not in TURN_RULES
+
+    # 3. Goal continuation prompt includes non-blocking discipline too
+    goal = GoalRun(
+        tab_id="tab-1",
+        objective="Ship analytics SWR and bottleneck fixes",
+        status=GoalRunStatus.ACTIVE,
+    )
+    cont_prompt = build_continuation_prompt(goal)
+    assert "--delay 5m" in cont_prompt
+    assert "DATA[name]" in cont_prompt

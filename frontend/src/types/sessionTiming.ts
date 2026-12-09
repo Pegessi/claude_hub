@@ -1,4 +1,5 @@
 export type TimingSeverity = 'high' | 'medium' | 'low'
+export type TimingTimeRange = 'today' | '7d' | '30d' | 'all'
 export type ComparisonVerdict =
   | 'improved'
   | 'regressed'
@@ -211,4 +212,13 @@ export interface TimingComparisonReport {
   macro_deltas: TimingMetricDelta[]
   quality_deltas: TimingMetricDelta[]
   forensic_deltas: TimingMetricDelta[]
+}
+
+export interface TimingBundleReport {
+  schema_version: string
+  generated_at: string
+  time_range: TimingTimeRange
+  overview: TimingOverviewReport
+  insights: TimingInsightsReport
+  compare?: TimingComparisonReport | null
 }

@@ -1,7 +1,8 @@
 """Read-only Agent execution timing and system bottleneck analytics endpoints.
 
 All computations execute out-of-process in a ``nice -n 19`` child Python worker
-(``session_timing_worker``) with single-flight coalescing, ``Semaphore(1)``
+(``session_timing_worker``) backed by persistent Stale-While-Revalidate (SWR)
+disk snapshots, single-pass ``/api/timing/bundle`` coalescing, ``Semaphore(1)``
 concurrency cap, and owner-scoped ``proc.kill()`` on client disconnect so
 ``uvicorn``'s Global Interpreter Lock (GIL) and interactive Chat streams are
 never contended.
@@ -9,9 +10,7 @@ never contended.
 
 from __future__ import annotations
 
-import os
-import time
-from typing import Any, Dict, Optional, Tuple, Type
+from typing import Any, Callable, Dict, Optional, Type
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, PlainTextResponse
@@ -22,26 +21,45 @@ from ..auth.dependencies import get_current_user
 from ..models import (
     SessionTimingReport,
     TaskTimingReport,
+    TimingBundleReport,
     TimingComparisonReport,
     TimingInsightsReport,
     TimingOverviewReport,
     User,
 )
-from ..services.runtime_isolation import resolve_runtime_home, resolve_state_root
+from ..services.analytics_swr_cache import (
+    TIMING_TTL_S,
+    get_or_compute_swr,
+    run_standard_timing_bundle_compute,
+    swr_cache_enabled,
+    timing_bundle_key,
+    timing_compare_key,
+    timing_insights_key,
+    timing_overview_key,
+)
+from ..services.session_timing_bundle import range_for_compare_days
 from ..services.session_timing_worker import (
     IsolatedWorkerError,
     run_isolated_analytics_job,
 )
+from ..services.token_usage_helpers import (
+    normalize_time_range,
+    resolve_reference_today,
+    resolve_usage_timezone,
+)
 
 router = APIRouter(prefix="/api/timing", tags=["timing"])
-
-_CACHE_TTL_S = 180.0
-_MAX_CACHE_ENTRIES = 48
-_TIMING_BYTES_CACHE: Dict[Tuple[Any, ...], Tuple[float, bytes]] = {}
 
 
 def _unwrap_param(value: Any) -> Any:
     return value.default if isinstance(value, FieldInfo) else value
+
+
+def _norm_opt_lower(val: Optional[str]) -> Optional[str]:
+    if not isinstance(val, str):
+        return None
+    s = val.strip().lower()
+    return s or None
 
 
 class _PreSerializedJSONResponse(JSONResponse):
@@ -51,28 +69,6 @@ class _PreSerializedJSONResponse(JSONResponse):
 
     def render(self, content: Any) -> bytes:
         return self._raw_body
-
-
-def _cache_scope() -> Tuple[str, str]:
-    return (str(resolve_runtime_home()), str(resolve_state_root()))
-
-
-def _cache_get(key: Tuple[Any, ...], *, refresh: bool) -> Optional[bytes]:
-    if refresh or os.environ.get("PYTEST_CURRENT_TEST"):
-        return None
-    hit = _TIMING_BYTES_CACHE.get(key)
-    if hit is not None and (time.monotonic() - hit[0]) < _CACHE_TTL_S:
-        return hit[1]
-    return None
-
-
-def _cache_put(key: Tuple[Any, ...], body: bytes) -> None:
-    if os.environ.get("PYTEST_CURRENT_TEST"):
-        return
-    if len(_TIMING_BYTES_CACHE) >= _MAX_CACHE_ENTRIES:
-        oldest_key = min(_TIMING_BYTES_CACHE, key=lambda k: _TIMING_BYTES_CACHE[k][0])
-        _TIMING_BYTES_CACHE.pop(oldest_key, None)
-    _TIMING_BYTES_CACHE[key] = (time.monotonic(), body)
 
 
 def _format_worker_output(
@@ -94,36 +90,188 @@ async def _dispatch_timing_worker(
     params: Dict[str, Any],
     *,
     model_cls: Type[BaseModel],
-    cache_key: Optional[Tuple[Any, ...]] = None,
+    swr_key: Optional[str] = None,
+    swr_group_key: Optional[str] = None,
+    swr_local_date: Optional[str] = None,
+    swr_compute_fn: Optional[Callable[[bool], Any]] = None,
+    as_of_date: Optional[str] = None,
     refresh: bool = False,
     output_format: str = "json",
     fast_json: bool = True,
+    timeout_s: float = 60.0,
 ) -> Any:
-    if cache_key is not None:
-        hit = _cache_get(cache_key, refresh=refresh)
-        if hit is not None:
-            return _format_worker_output(
-                hit, output_format=output_format, fast_json=fast_json, model_cls=model_cls
-            )
-
     worker_params = dict(params)
     worker_params["output_format"] = output_format
+
+    if (
+        swr_key is not None
+        and swr_local_date is not None
+        and swr_cache_enabled(as_of_date=as_of_date)
+    ):
+        grp = swr_group_key or swr_key
+
+        async def _default_compute(force: bool) -> Dict[str, bytes]:
+            raw = await run_isolated_analytics_job(
+                op,
+                worker_params,
+                domain="timing",
+                coalesce=not force,
+                timeout_s=timeout_s,
+            )
+            return {swr_key: raw}
+
+        try:
+            body = await get_or_compute_swr(
+                cache_key=swr_key,
+                group_key=grp,
+                ttl_s=TIMING_TTL_S,
+                local_date=swr_local_date,
+                refresh=refresh,
+                compute_fn=swr_compute_fn or _default_compute,
+            )
+        except IsolatedWorkerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        return _format_worker_output(
+            body, output_format=output_format, fast_json=fast_json, model_cls=model_cls
+        )
+
     try:
         body = await run_isolated_analytics_job(
             op,
             worker_params,
             domain="timing",
             coalesce=not refresh,
-            timeout_s=60.0,
+            timeout_s=timeout_s,
         )
     except IsolatedWorkerError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    if cache_key is not None:
-        _cache_put(cache_key, body)
-
     return _format_worker_output(
         body, output_format=output_format, fast_json=fast_json, model_cls=model_cls
+    )
+
+
+@router.get("/bundle", response_model=TimingBundleReport)
+async def get_timing_bundle(
+    time_range: Optional[str] = Query(
+        "7d", description="Time range filter: today, 7d, 30d, or all."
+    ),
+    range_alias: Optional[str] = Query(
+        None, alias="range", description="Alias for time_range (today, 7d, 30d, all)."
+    ),
+    workspace_id: Optional[str] = Query(None, description="Filter by Workspace ID."),
+    provider: Optional[str] = Query(
+        None, description="Filter by provider (maso, codex, cursor, claude, antigravity)."
+    ),
+    origin: Optional[str] = Query(
+        None, description="Filter by turn origin (web, feishu, goal, ...)."
+    ),
+    include_archived: bool = Query(True, description="Include archived Chats."),
+    include_automated: bool = Query(
+        False, description="Include automated/scheduled/goal/workspace-triggered turns."
+    ),
+    idle_threshold_seconds: int = Query(1800, ge=60, le=86400),
+    max_sessions: int = Query(200, ge=1, le=1000),
+    min_turns_guardrail: int = Query(20, ge=1, le=500),
+    include_compare: bool = Query(True, description="Include matched comparison report."),
+    tz: Optional[str] = Query(None, description="IANA timezone name (e.g. Asia/Shanghai)."),
+    utc_offset_minutes: Optional[int] = Query(None, description="Client UTC offset in minutes."),
+    as_of_date: Optional[str] = Query(None, description="Optional YYYY-MM-DD reference date."),
+    refresh: bool = Query(
+        False, description="Force blocking recomputation bypassing SWR snapshot."
+    ),
+    output_format: str = Query("json", alias="format", pattern="^(json|markdown)$"),
+    current_user: User = Depends(get_current_user),
+    fast_json: bool = Depends(lambda: True),
+) -> Any:
+    """Return single-pass overview, forensic insights, and comparison bundle for the UI panel."""
+    _ = current_user
+    time_range = _unwrap_param(time_range)
+    range_alias = _unwrap_param(range_alias)
+    workspace_id = _unwrap_param(workspace_id)
+    provider = _unwrap_param(provider)
+    origin = _unwrap_param(origin)
+    include_archived = bool(_unwrap_param(include_archived))
+    include_automated = bool(_unwrap_param(include_automated))
+    idle_threshold_seconds = int(_unwrap_param(idle_threshold_seconds))
+    max_sessions = int(_unwrap_param(max_sessions))
+    min_turns_guardrail = int(_unwrap_param(min_turns_guardrail))
+    include_compare = bool(_unwrap_param(include_compare))
+    tz = _unwrap_param(tz)
+    utc_offset_minutes = _unwrap_param(utc_offset_minutes)
+    as_of_date = _unwrap_param(as_of_date)
+    refresh = bool(_unwrap_param(refresh))
+    output_format = str(_unwrap_param(output_format))
+
+    eff_range = range_alias or time_range
+    norm_range = normalize_time_range(eff_range or "7d")
+    prov_norm = _norm_opt_lower(provider)
+    orig_norm = _norm_opt_lower(origin)
+    target_tz, tz_label = resolve_usage_timezone(tz, utc_offset_minutes)
+    today_iso = resolve_reference_today(target_tz, as_of_date).isoformat()
+
+    is_standard = (
+        output_format == "json"
+        and workspace_id is None
+        and orig_norm is None
+        and include_archived is True
+        and idle_threshold_seconds == 1800
+        and max_sessions == 200
+        and min_turns_guardrail == 20
+        and include_compare is True
+    )
+    b_key = (
+        timing_bundle_key(
+            norm_range=norm_range,
+            provider_norm=prov_norm,
+            include_automated=include_automated,
+            tz_label=tz_label,
+        )
+        if is_standard
+        else None
+    )
+    return await _dispatch_timing_worker(
+        "timing_bundle",
+        {
+            "time_range": norm_range,
+            "workspace_id": workspace_id,
+            "provider": provider,
+            "origin": origin,
+            "include_archived": include_archived,
+            "include_automated": include_automated,
+            "idle_threshold_seconds": idle_threshold_seconds,
+            "max_sessions": max_sessions,
+            "min_turns_guardrail": min_turns_guardrail,
+            "include_compare": include_compare,
+            "tz": tz,
+            "utc_offset_minutes": utc_offset_minutes,
+            "as_of_date": as_of_date,
+        },
+        model_cls=TimingBundleReport,
+        swr_key=b_key,
+        swr_group_key=b_key,
+        swr_local_date=today_iso,
+        swr_compute_fn=(
+            (
+                lambda force: run_standard_timing_bundle_compute(
+                    norm_range=norm_range,
+                    provider=provider,
+                    provider_norm=prov_norm,
+                    include_automated=include_automated,
+                    tz=tz,
+                    utc_offset_minutes=utc_offset_minutes,
+                    tz_label=tz_label,
+                    force_refresh=force,
+                )
+            )
+            if is_standard
+            else None
+        ),
+        as_of_date=as_of_date,
+        refresh=refresh,
+        output_format=output_format,
+        fast_json=fast_json is True,
+        timeout_s=90.0,
     )
 
 
@@ -158,7 +306,9 @@ async def get_timing_overview(
     tz: Optional[str] = Query(None, description="IANA timezone name (e.g. Asia/Shanghai)."),
     utc_offset_minutes: Optional[int] = Query(None, description="Client UTC offset in minutes."),
     as_of_date: Optional[str] = Query(None, description="Optional YYYY-MM-DD reference date."),
-    refresh: bool = Query(False, description="Bypass short-lived read cache."),
+    refresh: bool = Query(
+        False, description="Force blocking recomputation bypassing SWR snapshot."
+    ),
     output_format: str = Query("json", alias="format", pattern="^(json|markdown)$"),
     current_user: User = Depends(get_current_user),
     fast_json: bool = Depends(lambda: True),
@@ -181,21 +331,41 @@ async def get_timing_overview(
     output_format = str(_unwrap_param(output_format))
 
     eff_range = range_alias or time_range
-    cache_key = (
-        "overview",
-        *_cache_scope(),
-        output_format,
-        eff_range,
-        workspace_id,
-        provider,
-        origin,
-        include_archived,
-        include_automated,
-        idle_threshold_seconds,
-        max_sessions,
-        tz,
-        utc_offset_minutes,
-        as_of_date,
+    norm_range = normalize_time_range(eff_range or "7d")
+    prov_norm = _norm_opt_lower(provider)
+    orig_norm = _norm_opt_lower(origin)
+    target_tz, tz_label = resolve_usage_timezone(tz, utc_offset_minutes)
+    today_iso = resolve_reference_today(target_tz, as_of_date).isoformat()
+
+    ov_key = timing_overview_key(
+        output_format=output_format,
+        norm_range=norm_range,
+        workspace_id=workspace_id,
+        provider_norm=prov_norm,
+        origin_norm=orig_norm,
+        include_archived=include_archived,
+        include_automated=include_automated,
+        idle_threshold_seconds=idle_threshold_seconds,
+        max_sessions=max_sessions,
+        tz_label=tz_label,
+    )
+    share_bundle = (
+        output_format == "json"
+        and workspace_id is None
+        and orig_norm is None
+        and include_archived is True
+        and idle_threshold_seconds == 1800
+        and max_sessions == 200
+    )
+    b_grp = (
+        timing_bundle_key(
+            norm_range=norm_range,
+            provider_norm=prov_norm,
+            include_automated=include_automated,
+            tz_label=tz_label,
+        )
+        if share_bundle
+        else ov_key
     )
     return await _dispatch_timing_worker(
         "timing_overview",
@@ -213,7 +383,26 @@ async def get_timing_overview(
             "as_of_date": as_of_date,
         },
         model_cls=TimingOverviewReport,
-        cache_key=cache_key,
+        swr_key=ov_key,
+        swr_group_key=b_grp,
+        swr_local_date=today_iso,
+        swr_compute_fn=(
+            (
+                lambda force: run_standard_timing_bundle_compute(
+                    norm_range=norm_range,
+                    provider=provider,
+                    provider_norm=prov_norm,
+                    include_automated=include_automated,
+                    tz=tz,
+                    utc_offset_minutes=utc_offset_minutes,
+                    tz_label=tz_label,
+                    force_refresh=force,
+                )
+            )
+            if share_bundle
+            else None
+        ),
+        as_of_date=as_of_date,
         refresh=refresh,
         output_format=output_format,
         fast_json=fast_json is True,
@@ -282,7 +471,9 @@ async def get_timing_insights(
     as_of_date: Optional[str] = Query(None),
     start_date: Optional[str] = Query(None),
     end_date: Optional[str] = Query(None),
-    refresh: bool = Query(False, description="Bypass short-lived read cache."),
+    refresh: bool = Query(
+        False, description="Force blocking recomputation bypassing SWR snapshot."
+    ),
     output_format: str = Query("json", alias="format", pattern="^(json|markdown)$"),
     current_user: User = Depends(get_current_user),
     fast_json: bool = Depends(lambda: True),
@@ -302,18 +493,30 @@ async def get_timing_insights(
     output_format = str(_unwrap_param(output_format))
 
     eff_range = range_alias or time_range
-    cache_key = (
-        "insights",
-        *_cache_scope(),
-        output_format,
-        eff_range,
-        provider,
-        include_automated,
-        tz,
-        utc_offset_minutes,
-        as_of_date,
-        start_date,
-        end_date,
+    norm_range = normalize_time_range(eff_range or "7d")
+    prov_norm = _norm_opt_lower(provider)
+    target_tz, tz_label = resolve_usage_timezone(tz, utc_offset_minutes)
+    today_iso = resolve_reference_today(target_tz, as_of_date).isoformat()
+
+    ins_key = timing_insights_key(
+        output_format=output_format,
+        norm_range=norm_range,
+        provider_norm=prov_norm,
+        include_automated=include_automated,
+        tz_label=tz_label,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    share_bundle = output_format == "json" and start_date is None and end_date is None
+    b_grp = (
+        timing_bundle_key(
+            norm_range=norm_range,
+            provider_norm=prov_norm,
+            include_automated=include_automated,
+            tz_label=tz_label,
+        )
+        if share_bundle
+        else ins_key
     )
     return await _dispatch_timing_worker(
         "timing_insights",
@@ -328,7 +531,26 @@ async def get_timing_insights(
             "end_date": end_date,
         },
         model_cls=TimingInsightsReport,
-        cache_key=cache_key,
+        swr_key=ins_key,
+        swr_group_key=b_grp,
+        swr_local_date=today_iso,
+        swr_compute_fn=(
+            (
+                lambda force: run_standard_timing_bundle_compute(
+                    norm_range=norm_range,
+                    provider=provider,
+                    provider_norm=prov_norm,
+                    include_automated=include_automated,
+                    tz=tz,
+                    utc_offset_minutes=utc_offset_minutes,
+                    tz_label=tz_label,
+                    force_refresh=force,
+                )
+            )
+            if share_bundle
+            else None
+        ),
+        as_of_date=as_of_date,
         refresh=refresh,
         output_format=output_format,
         fast_json=fast_json is True,
@@ -348,7 +570,9 @@ async def get_timing_compare(
     utc_offset_minutes: Optional[int] = Query(None),
     as_of_date: Optional[str] = Query(None),
     min_turns_guardrail: int = Query(20, ge=1, le=500),
-    refresh: bool = Query(False, description="Bypass short-lived read cache."),
+    refresh: bool = Query(
+        False, description="Force blocking recomputation bypassing SWR snapshot."
+    ),
     output_format: str = Query("json", alias="format", pattern="^(json|markdown)$"),
     current_user: User = Depends(get_current_user),
     fast_json: bool = Depends(lambda: True),
@@ -369,21 +593,41 @@ async def get_timing_compare(
     refresh = bool(_unwrap_param(refresh))
     output_format = str(_unwrap_param(output_format))
 
-    cache_key = (
-        "compare",
-        *_cache_scope(),
-        output_format,
-        days,
-        before_start,
-        before_end,
-        after_start,
-        after_end,
-        provider,
-        include_automated,
-        tz,
-        utc_offset_minutes,
-        as_of_date,
-        min_turns_guardrail,
+    prov_norm = _norm_opt_lower(provider)
+    target_tz, tz_label = resolve_usage_timezone(tz, utc_offset_minutes)
+    today_iso = resolve_reference_today(target_tz, as_of_date).isoformat()
+
+    cmp_key = timing_compare_key(
+        output_format=output_format,
+        days=days,
+        before_start=before_start,
+        before_end=before_end,
+        after_start=after_start,
+        after_end=after_end,
+        provider_norm=prov_norm,
+        include_automated=include_automated,
+        tz_label=tz_label,
+        min_turns_guardrail=min_turns_guardrail,
+    )
+    matched_range = range_for_compare_days(days)
+    share_bundle = (
+        output_format == "json"
+        and matched_range is not None
+        and before_start is None
+        and before_end is None
+        and after_start is None
+        and after_end is None
+        and min_turns_guardrail == 20
+    )
+    b_grp = (
+        timing_bundle_key(
+            norm_range=matched_range,
+            provider_norm=prov_norm,
+            include_automated=include_automated,
+            tz_label=tz_label,
+        )
+        if (share_bundle and matched_range is not None)
+        else cmp_key
     )
     return await _dispatch_timing_worker(
         "timing_compare",
@@ -401,7 +645,26 @@ async def get_timing_compare(
             "min_turns_guardrail": min_turns_guardrail,
         },
         model_cls=TimingComparisonReport,
-        cache_key=cache_key,
+        swr_key=cmp_key,
+        swr_group_key=b_grp,
+        swr_local_date=today_iso,
+        swr_compute_fn=(
+            (
+                lambda force: run_standard_timing_bundle_compute(
+                    norm_range=matched_range,
+                    provider=provider,
+                    provider_norm=prov_norm,
+                    include_automated=include_automated,
+                    tz=tz,
+                    utc_offset_minutes=utc_offset_minutes,
+                    tz_label=tz_label,
+                    force_refresh=force,
+                )
+            )
+            if (share_bundle and matched_range is not None)
+            else None
+        ),
+        as_of_date=as_of_date,
         refresh=refresh,
         output_format=output_format,
         fast_json=fast_json is True,

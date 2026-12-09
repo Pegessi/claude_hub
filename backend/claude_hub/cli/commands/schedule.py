@@ -10,6 +10,8 @@ Four kinds are supported:
 from __future__ import annotations
 
 import os
+import re
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 import click
@@ -37,6 +39,67 @@ SCHEDULE_COLUMNS = [
 SCHEDULE_KINDS = ["chat_turn", "tab_message", "new_session", "hub_task"]
 RUN_COLUMNS = ["scheduled_for", "status", "id", "error"]
 
+_DELAY_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)",
+    re.IGNORECASE,
+)
+_UNIT_SECONDS: Dict[str, float] = {
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+}
+
+
+def parse_delay_duration(raw: str) -> timedelta:
+    """Parse a positive relative delay string (e.g. '30s', '5m', '2h', '4h', '1h30m')."""
+    text = (raw or "").strip()
+    if not text:
+        raise click.ClickException(
+            "Invalid --delay duration ''; use positive s/m/h/d values such as 30s, 5m, 2h, or 4h."
+        )
+    pos = 0
+    total_seconds = 0.0
+    matched_any = False
+    for match in _DELAY_TOKEN_RE.finditer(text):
+        if text[pos : match.start()].strip():
+            matched_any = False
+            break
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        total_seconds += amount * _UNIT_SECONDS[unit]
+        pos = match.end()
+        matched_any = True
+    if not matched_any or text[pos:].strip() or total_seconds <= 0.0:
+        raise click.ClickException(
+            f"Invalid --delay duration {raw!r}; use positive s/m/h/d values such as 30s, 5m, 2h, or 4h."
+        )
+    return timedelta(seconds=total_seconds)
+
+
+def resolve_delay_run_at(delay: str, *, now: Optional[datetime] = None) -> str:
+    """Convert a relative delay string into a local naive ISO 8601 one-shot run_at timestamp."""
+    delta = parse_delay_duration(delay)
+    base = now if now is not None else datetime.now().astimezone().replace(tzinfo=None)
+    if base.tzinfo is not None and base.tzinfo.utcoffset(base) is not None:
+        base = base.astimezone().replace(tzinfo=None)
+    target = (base + delta).replace(microsecond=0)
+    return target.isoformat()
+
 
 def _schedule_body(
     payload_json: Optional[str],
@@ -53,18 +116,23 @@ def _schedule_body(
     message: Optional[str],
     task_title: Optional[str],
     env_preset: Optional[str] = None,
+    delay: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """Build a scheduled-task body, validating the schedule spec locally."""
-    schedule_fields = [run_at, cron, interval]
+    schedule_fields = [run_at, delay, cron, interval]
     provided = [f for f in schedule_fields if f is not None]
     if len(provided) > 1:
-        raise click.ClickException("Only one of --run-at, --cron, or --interval may be set.")
+        raise click.ClickException(
+            "Only one of --run-at, --delay, --cron, or --interval may be set."
+        )
+    effective_run_at = resolve_delay_run_at(delay, now=now) if delay is not None else run_at
     return merge_payload(
         payload_json,
         name=name,
         kind=kind,
         enabled=enabled,
-        run_at=run_at,
+        run_at=effective_run_at,
         cron=cron,
         interval_seconds=interval,
         tab_id=tab_id,
@@ -126,7 +194,11 @@ def schedule_get(ctx: click.Context, schedule_id: str) -> None:
 
 
 @schedule.command("create")
-@click.option("--name", required=True, help="Human-readable schedule name.")
+@click.option(
+    "--name",
+    default=None,
+    help="Human-readable schedule name (auto-filled when --delay is used).",
+)
 @click.option(
     "--kind",
     required=True,
@@ -134,6 +206,11 @@ def schedule_get(ctx: click.Context, schedule_id: str) -> None:
     help="How the schedule fires when due.",
 )
 @click.option("--run-at", default=None, help="One-shot fire time (ISO 8601).")
+@click.option(
+    "--delay",
+    default=None,
+    help="One-shot relative fire delay (e.g. 30s, 5m, 2h, 4h); writes local run_at.",
+)
 @click.option("--cron", default=None, help="5-field cron expression (e.g. '30 9 * * *').")
 @click.option("--interval", type=int, default=None, help="Repeat every N seconds.")
 @click.option(
@@ -163,9 +240,10 @@ def schedule_get(ctx: click.Context, schedule_id: str) -> None:
 @click.pass_context
 def schedule_create(
     ctx: click.Context,
-    name: str,
+    name: Optional[str],
     kind: str,
     run_at: Optional[str],
+    delay: Optional[str],
     cron: Optional[str],
     interval: Optional[int],
     tab_id: Optional[str],
@@ -177,8 +255,14 @@ def schedule_create(
     enabled: bool,
     payload_json: Optional[str],
 ) -> None:
-    """Create a scheduled task. Exactly one of --run-at / --cron / --interval."""
+    """Create a scheduled task. Exactly one of --run-at / --delay / --cron / --interval."""
     raw_payload = parse_json_object(payload_json)
+    effective_name = name
+    if effective_name is None and "name" not in raw_payload:
+        if delay is not None:
+            effective_name = f"followup-{delay.strip()}"
+        else:
+            raise click.UsageError("Missing option '--name'.")
     effective_tab = tab_id
     if (
         effective_tab is None
@@ -200,10 +284,11 @@ def schedule_create(
                 effective_ws = resolve_workspace_id(client, None)
             body = _schedule_body(
                 payload_json,
-                name=name,
+                name=effective_name,
                 kind=kind,
                 enabled=enabled,
                 run_at=run_at,
+                delay=delay,
                 cron=cron,
                 interval=interval,
                 tab_id=effective_tab,
@@ -224,6 +309,11 @@ def schedule_create(
 @click.option("--name", default=None, help="New schedule name.")
 @click.option("--enabled/--disabled", default=None, help="Enable or disable the schedule.")
 @click.option("--run-at", default=None, help="One-shot fire time (ISO 8601).")
+@click.option(
+    "--delay",
+    default=None,
+    help="One-shot relative fire delay (e.g. 30s, 5m, 2h, 4h); writes local run_at.",
+)
 @click.option("--cron", default=None, help="5-field cron expression.")
 @click.option("--interval", type=int, default=None, help="Repeat every N seconds.")
 @click.option("--tab-id", default=None, help="Target Chat/terminal tab (chat_turn/tab_message).")
@@ -244,6 +334,7 @@ def schedule_update(
     name: Optional[str],
     enabled: Optional[bool],
     run_at: Optional[str],
+    delay: Optional[str],
     cron: Optional[str],
     interval: Optional[int],
     tab_id: Optional[str],
@@ -261,6 +352,7 @@ def schedule_update(
         kind=None,
         enabled=enabled,
         run_at=run_at,
+        delay=delay,
         cron=cron,
         interval=interval,
         tab_id=tab_id,
