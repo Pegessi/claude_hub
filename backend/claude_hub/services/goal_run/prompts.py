@@ -172,13 +172,14 @@ def _strict_review_prompt(goal: GoalRun) -> str:
     extra = ""
     if goal.strict_review_preset == "cross_review_slim":
         extra += (
-            "Cross-Review & Slim focus: inspect the relevant code/diff with judgment across four "
-            "dimensions — (1) bugs and correctness (concrete reachable defects, data integrity, "
-            "security, broken verification), (2) elegant and reasonable design (clear boundaries, "
-            "reusing existing repository patterns), (3) restraint (avoid overengineering and "
-            "excessive defensive code; simplify where justified rather than adding parallel layers "
-            "or ceremony), and (4) performance. Cross-review uses the shared default subagent "
-            "priority configured in Settings.\n"
+            "Cross-Review & Slim focus: inspect the full branch/working-tree diff with judgment "
+            "across five dimensions — (1) full merge-base..HEAD scope (not just the last fix "
+            "commit), (2) cross-layer contracts and bugs/correctness (concrete reachable defects, "
+            "data integrity, security, error propagation), (3) design soundness and restraint "
+            "(reuse existing repository patterns, delete dead branches, redundant wrappers, and "
+            "excessive defensive code rather than adding parallel layers), (4) hot-path "
+            "performance, and (5) real test/CI wiring plus caller verification via rg. "
+            "Cross-review uses the configured reviewer override or shared Subagent Priority.\n"
         )
     elif goal.strict_review_preset == "readonly_brief":
         extra += (
@@ -204,6 +205,22 @@ def _strict_review_prompt(goal: GoalRun) -> str:
             "Review the independent feedback against the evidence without modifying repository files. "
             "Correct the diagnostic report or rebut unsupported findings with evidence:\n"
             f"{goal.strict_review_feedback.split(chr(10) + 'Fix the blocking defects', 1)[0]}\n"
+        )
+    if goal.strict_review_feedback and goal.strict_review_preset == "cross_review_slim":
+        return (
+            extra + "An independent blind Cross-Review & Slim round audited the workspace diff and "
+            "returned this checklist:\n"
+            f"{goal.strict_review_feedback}\n"
+            "Guidance for addressing Cross-Review & Slim feedback: fix every genuine P0/P1 "
+            "bug, contract defect, CI/test-wiring gap, and quantifiable P1 structural slimming "
+            "item; apply clearly justified P2/P3 simplifications when clean and low-risk; and "
+            "re-run real verification. If any finding is a false positive from missing context "
+            "or contradicts an intentional design tradeoff, refute it concisely (keep your "
+            "author response focused and <=2000 characters) with exact file:line and command "
+            "evidence in your reply and <goal-checkpoint> rather than adding defensive bloat.\n"
+            "Address any queued user input together with this outcome. Emit complete only when "
+            "verified and ready for independent re-review.\n"
+            "End of independent review feedback.\n\n"
         )
     if goal.strict_review_feedback:
         return (

@@ -1,0 +1,29 @@
+# Cross-Review & Slim: Blind-Review-First, Worktree Detection, Tiered Cross-Architecture Routing, and Timeline Report Cards
+
+## Symptom
+
+1. Starting **Cross-Review & Slim** (`strict_review_preset="cross_review_slim"`) ran an author Turn 1 first and injected up to `12,000` characters of the author's self-justification and `<goal-checkpoint>` into Round 1 of `strict_review.py`, causing strong confirmation bias (first-round `PASS` with zero findings on changes where a cold-start review session caught multiple real defects and structural redundancies).
+2. `PASS` verdicts truncated the reviewer summary to `240` characters inside `GoalRun.status_message` and hid `P2`/`P3` simplification findings inside the collapsed `GoalStatusBar` drawer; once the one-shot reviewer subagent exited (`keep=False`), the user could not open the review session to ask follow-up questions.
+3. `cross_reviewer.py` sorted `is_candidate_below_reserve` across all tiers together, allowing unconfigured weak or fast auto-discovered fallback models to jump ahead of unexhausted (`remaining > 0`) user-configured `preferred_candidates`; same-vendor variants (such as `gemini-4-argon` reviewing a `gemini-4-carbon` worker) were not deprioritized behind cross-architecture reviewers (`gpt`/`codex`/`claude`), `strict_review.py` only checked `MASO_MODEL` and `CURSOR_MODEL` for active worker `spec_key` resolution, and `SubagentCreate` did not receive `fast` (`cursor_models` also skipped loading when `fast=True` without `effort`).
+4. `_WORKTREE_PATH_RE` matched `*_worktree/<slug>` but missed nested `worktrees/<repo>/<slug>` paths and parent-tab recent tool directories when the parent tab `cwd` sat in a non-Git container directory, `merge_base` preferred local `main` before `origin/*` refs, and `_MAX_GIT_SUMMARY_CHARS = 2000` truncated multi-file diff lists.
+5. A fixed `900s` review timeout aborted deep multi-file audits on large diffs (`> 20` files or `> 1000` changed lines).
+
+## Root Cause
+
+- `GoalRunController.create_and_start()` always dispatched a worker turn first (`_prepare_dispatch_locked`) regardless of `strict_review_preset`, and `build_strict_review_prompt()` used an objective-completion rubric carrying `assistant_text[-12000:]` and `goal.checkpoint`.
+- `select_cross_reviewer_candidates()` and `resolve_cross_reviewer_targets()` applied a flat post-tier sort by `below_reserve` rather than sorting within each tier (`preferred` -> `builtin` -> `discovered` -> `same`), lacked vendor-architecture family comparison and lightweight-slug filtering on auto-discovered pools, and `StrictReviewOptions` had no per-run `strict_review_reviewer` override field.
+- Worktree path probing in `strict_review.py` relied on regex matching without `git rev-parse --show-toplevel` verification or `AgentStreamStore` tail tool-call inspection.
+
+## Fix
+
+- **Blind-Review-First & Five-Dimension Audit (`backend/claude_hub/services/goal_run/controller.py`, `review_execution.py`, `strict_review.py`, `prompts.py`)**:
+  - Launch Round 1 blind review asynchronously (`_spawn_background_strict_review` + `wait_for_strict_review`) when `strict_review_preset == "cross_review_slim"` and `not plan_first`, returning HTTP `201` immediately with `strict_review_in_progress=True` without dispatching an author Turn 1.
+  - Strip `assistant_text` and `goal.checkpoint` completely on Round 1 of `cross_review_slim`, supplying only objective repository/diff facts, original user intent, and observed verification commands/exit codes from `AgentStreamStore`, alongside a five-dimension adversarial code review and subtractive-refactoring checklist. Dispatch the author only on `BLOCK`; bound Round 2+ author responses to `<= 2000` chars and include `prior_head_sha..head_sha` incremental diffs.
+  - Keep the winning `cross_review_slim` reviewer session open (`keep=True`, closing failed fallback attempts) and persist `reviewer_tab_id`, `reviewed_scope`, and `reviewed_head_sha` on `GoalStrictReviewRound`.
+- **Worktree & `origin/*` `merge_base` Discovery + Dynamic Timeout (`backend/claude_hub/services/goal_run/review_context.py`)**:
+  - Support both `*_worktrees?/<slug>` and `worktrees/[<repo>/]<slug>` plus parent-tab recent tool directories verified via `git rev-parse --show-toplevel` (preserving unverified multi-worktree push fail-close in `inspect_push_candidate`).
+  - Prefer `origin/HEAD`, `origin/main`, `origin/master`, and `origin/develop` ahead of local branches for `merge_base`, output full `merge_base..HEAD` SHAs with `_MAX_GIT_SUMMARY_CHARS = 6000`, and scale review timeout to `1800s` when `diff_files_count > 20` or `diff_lines_count > 1000`.
+- **Tiered Quota-Reserve & Cross-Architecture Routing (`backend/claude_hub/services/cross_reviewer.py`, `cross_reviewer_models.py`, `models/goal_run.py`)**:
+  - Rank `below_reserve` strictly within each candidate tier so unexhausted (`remaining > 0`) configured `preferred_candidates` always precede unconfigured fallback tiers, prioritize cross-vendor architectures (`gemini` vs `gpt` vs `claude`), exclude lightweight/fast slugs from auto-discovered strict-review fallback pools, resolve active worker `spec_key` via `get_spec(tab.agent_type).model_env_key`, load `cursor_models` on `effort` or `fast`, forward `fast` to `SubagentCreate`, and support optional single-run `strict_review_reviewer` overrides.
+- **Dialog Override & Main-Timeline Review Card (`CrossReviewDialog.vue`, `GoalCrossReviewCard.vue`, `ChatTimeline.vue`, `GoalStatusBar.vue`, `crossReviewSession.ts`)**:
+  - Add a collapsible single-run reviewer override control in `CrossReviewDialog.vue` (resetting on reopen without mutating shared settings) and render live blind-review progress, `PASS`/`BLOCK` verdicts, coverage scope, full summaries, `P2`/`P3` slimming suggestions, and **Open review session** navigation directly in `ChatTimeline.vue` and `GoalStatusBar.vue`.

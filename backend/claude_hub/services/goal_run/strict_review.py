@@ -34,9 +34,12 @@ from ..cross_reviewer import (
     CrossReviewCandidate,
     StrictReviewerTarget,
     canonical_maso_base_model,
+    is_candidate_ineligible,
     is_candidate_quota_exhausted,
     read_cached_quota_map,
     resolve_active_maso_tab_model,
+    resolve_candidate_variant,
+    resolve_cursor_fast_model,
     select_cross_reviewer_candidates,
 )
 from ..maso_discovery import discover_maso_service
@@ -47,7 +50,59 @@ _GOAL_REVIEW_RE = re.compile(
     r"<goal-review>\s*(\{.*?\})\s*</goal-review>",
     re.IGNORECASE | re.DOTALL,
 )
-_WORKTREE_PATH_RE = re.compile(r"(/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*_worktree/[A-Za-z0-9._-]+)")
+from .review_context import (
+    _CD_PATH_RE,
+    _DEFAULT_REVIEW_TIMEOUT_SECONDS,
+    _EXIT_CODE_TEXT_RE,
+    _GIT_C_PATH_RE,
+    _GIT_CMD_TIMEOUT_SECONDS,
+    _GOAL_CHECKPOINT_STRIP_RE,
+    _GOAL_STATUS_STRIP_RE,
+    _LARGE_DIFF_FILE_THRESHOLD,
+    _LARGE_DIFF_LINE_THRESHOLD,
+    _LARGE_DIFF_REVIEW_TIMEOUT_SECONDS,
+    _MAX_ASSISTANT_EXCERPT_CHARS,
+    _MAX_GIT_STDERR_BYTES,
+    _MAX_GIT_STDOUT_BYTES,
+    _MAX_GIT_SUMMARY_CHARS,
+    _MAX_LESSONS_CHARS,
+    _MAX_RE_REVIEW_AUTHOR_RESPONSE_CHARS,
+    _MAX_REVIEW_MD_BYTES,
+    _MAX_REVIEW_MD_CHARS,
+    _MAX_USER_INTENT_CHARS,
+    _MAX_VERIFICATION_SUMMARY_CHARS,
+    _PROTECTED_BRANCHES,
+    _VERIFICATION_CMD_RE,
+    _WORKTREE_MARKER_SEG_RE,
+    _WORKTREE_PATH_RE,
+    ReviewContinuationDecision,
+    StrictReviewContext,
+    StrictReviewerCallback,
+    StrictReviewOutcome,
+    _collect_parent_tab_facts_sync,
+    _collect_single_dir_git_snapshot,
+    _collect_workspace_memory_sync,
+    _detect_referenced_worktrees_sync,
+    _DirGitSnapshot,
+    _extract_existing_dir_sync,
+    _GitOutputOverflow,
+    _indent_block,
+    _ParentTabFacts,
+    _parse_numstat,
+    _read_bounded_review_md,
+    _read_stream_bounded,
+    _resolve_recent_git_toplevels,
+    _resolve_worktree_probe_from_match,
+    _run_git_command,
+    _verify_worktree_probes,
+    _WorktreeCandidateProbe,
+    block_unverifiable_push,
+    collect_strict_review_context,
+    inspect_push_candidate,
+    invalidate_push_authorization,
+    resolve_strict_review_timeout_seconds,
+)
+
 _LINE_SUFFIX_RE = re.compile(r":\d+(?::\d+)?$")
 _TOKEN_4_RE = re.compile(r"[a-z0-9_]{4,}")
 _TOKEN_2_RE = re.compile(r"[a-z0-9_]{2,}")
@@ -71,555 +126,6 @@ _STOPWORDS = frozenset(
 _MAX_REVIEW_JSON_CHARS = 32 * 1024
 _MAX_PARSED_FINDINGS = 500
 _MAX_RETAINED_FINDINGS = 30
-_DEFAULT_REVIEW_TIMEOUT_SECONDS = 900.0
-_MAX_ASSISTANT_EXCERPT_CHARS = 12_000
-_GIT_CMD_TIMEOUT_SECONDS = 3.0
-_MAX_GIT_STDOUT_BYTES = 256 * 1024
-_MAX_GIT_STDERR_BYTES = 64 * 1024
-_MAX_GIT_SUMMARY_CHARS = 2_000
-_MAX_LESSONS_CHARS = 1_200
-_MAX_REVIEW_MD_BYTES = 8_192
-_MAX_REVIEW_MD_CHARS = 2_000
-
-
-class _GitOutputOverflow(Exception):
-    """Raised when a git subprocess stream exceeds its byte cap."""
-
-
-@dataclass(frozen=True)
-class StrictReviewOutcome:
-    verdict: str  # "PASS" | "BLOCK"
-    summary: str
-    findings: list[GoalStrictReviewFinding]
-    reviewer_provider: str
-    reviewer_model: str | None = None
-    reviewer_subagent_id: str | None = None
-
-
-@dataclass(frozen=True)
-class StrictReviewContext:
-    """Read-only situational context collected for the reviewer subagent."""
-
-    primary_cwd: str
-    referenced_worktrees: list[str] = field(default_factory=list)
-    is_git_repo: bool = False
-    git_summary: str = ""
-    workspace_id: str | None = None
-    lessons_summary: str = ""
-    review_md_excerpt: str = ""
-
-    def render_prompt_block(self) -> str:
-        sections: list[str] = []
-        if self.referenced_worktrees:
-            sections.append(
-                "Detected referenced feature worktree(s): "
-                + ", ".join(self.referenced_worktrees)
-                + f" (primary inspection root: {self.primary_cwd})"
-            )
-        if self.git_summary:
-            sections.append(f"Situational Git / Workspace Snapshot:\n{self.git_summary}")
-        if self.lessons_summary:
-            sections.append(
-                "Workspace Review Checkpoints (verify these lessons against the Objective and diff):\n"
-                f"{self.lessons_summary}"
-            )
-        if self.review_md_excerpt:
-            sections.append(f"Repository REVIEW.md Guidance Excerpt:\n{self.review_md_excerpt}")
-        if not sections:
-            return ""
-        return "\n\n".join(sections) + "\n"
-
-
-@dataclass(frozen=True)
-class ReviewContinuationDecision:
-    """Objective continuation decision after a blocking cross-review round."""
-
-    should_continue: bool
-    reason: Literal["continue", "converging_grace", "impasse", "max_rounds"]
-    effective_max_rounds: int
-    status_note: str
-
-
-StrictReviewerCallback = Callable[[GoalRun, str, int], Awaitable[StrictReviewOutcome]]
-
-
-async def _read_stream_bounded(
-    stream: asyncio.StreamReader | None, max_bytes: int = _MAX_GIT_STDOUT_BYTES
-) -> bytes:
-    if stream is None:
-        return b""
-    chunks: list[bytes] = []
-    total = 0
-    while True:
-        chunk = await stream.read(min(4096, max_bytes - total + 1))
-        if not chunk:
-            break
-        total += len(chunk)
-        if total > max_bytes:
-            raise _GitOutputOverflow(f"git stream output exceeded {max_bytes} bytes")
-        chunks.append(chunk)
-    return b"".join(chunks)
-
-
-async def _run_git_command(
-    target_cwd: str,
-    *args: str,
-    timeout: float = _GIT_CMD_TIMEOUT_SECONDS,
-    max_stdout_bytes: int = _MAX_GIT_STDOUT_BYTES,
-) -> tuple[int, str]:
-    """Run a bounded read-only git command without touching index locks or hanging on grandchild pipes."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "git",
-            "-C",
-            target_cwd,
-            "--no-optional-locks",
-            *args,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-    except OSError:
-        return 1, ""
-    timed_out = False
-    overflowed = False
-    needs_pg_kill = False
-    stdout_bytes = b""
-    try:
-        async with asyncio.timeout(timeout):
-            stdout_task = asyncio.create_task(_read_stream_bounded(proc.stdout, max_stdout_bytes))
-            stderr_task = asyncio.create_task(
-                _read_stream_bounded(proc.stderr, _MAX_GIT_STDERR_BYTES)
-            )
-            try:
-                stdout_bytes, _, _ = await asyncio.gather(stdout_task, stderr_task, proc.wait())
-            finally:
-                for reader_task in (stdout_task, stderr_task):
-                    if not reader_task.done():
-                        reader_task.cancel()
-                await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
-    except _GitOutputOverflow:
-        overflowed = True
-        needs_pg_kill = True
-    except (asyncio.TimeoutError, TimeoutError):
-        timed_out = True
-        needs_pg_kill = True
-    except asyncio.CancelledError:
-        needs_pg_kill = True
-        raise
-    finally:
-        if needs_pg_kill or proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            with contextlib.suppress(ProcessLookupError, OSError):
-                proc.kill()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-        transport = getattr(proc, "_transport", None)
-        if transport is not None:
-            with contextlib.suppress(Exception):
-                transport.close()
-    if timed_out:
-        return 124, ""
-    if overflowed:
-        return 1, ""
-    return (proc.returncode or 0), stdout_bytes.decode("utf-8", errors="replace").strip()
-
-
-def _detect_referenced_worktrees_sync(
-    cwd: str,
-    *,
-    objective: str,
-    assistant_text: str,
-    checkpoint: GoalCheckpoint | None,
-    include_cwd: bool = False,
-) -> tuple[list[str], list[str]]:
-    """Detect referenced *_worktree/<slug> directories and filter existing inspection dirs off-loop."""
-    checkpoint_blob = (
-        checkpoint.model_dump_json(exclude={"turn_id", "created_at"})
-        if checkpoint is not None
-        else ""
-    )
-    corpus = f"{checkpoint_blob}\n{assistant_text}\n{objective}"
-    try:
-        resolved_cwd = str(Path(cwd).expanduser().resolve()) if cwd else ""
-    except OSError:
-        resolved_cwd = cwd
-    found: list[str] = []
-    for raw_match in _WORKTREE_PATH_RE.findall(corpus):
-        candidate = raw_match.rstrip(".,;:)'\"`]")
-        try:
-            path = Path(candidate).expanduser()
-            if not path.is_dir():
-                continue
-            resolved = str(path.resolve())
-        except OSError:
-            continue
-        if (include_cwd or resolved != resolved_cwd) and resolved not in found:
-            found.append(resolved)
-        if len(found) >= 3:
-            break
-
-    existing_dirs: list[str] = []
-    for d in [*found, cwd]:
-        if not d or d in existing_dirs:
-            continue
-        try:
-            if Path(d).expanduser().is_dir():
-                existing_dirs.append(d)
-        except OSError:
-            continue
-    return found, existing_dirs
-
-
-def invalidate_push_authorization(goal: GoalRun) -> bool:
-    if not goal.strict_review_push_pending:
-        goal.strict_review_push_target = None
-        return False
-    goal.strict_review_push_pending = False
-    goal.strict_review_push_target = None
-    if goal.strict_review and goal.status not in TERMINAL_GOAL_STATUSES:
-        goal.strict_review_cycle += 1
-        goal.strict_review_rounds = 0
-        goal.strict_review_max_rounds = GOAL_STRICT_REVIEW_MAX_ROUNDS
-        goal.strict_review_feedback = None
-    return True
-
-
-def block_unverifiable_push(goal: GoalRun, reason: str) -> GoalRun:
-    goal.status = GoalRunStatus.BLOCKED
-    goal.strict_review_in_progress = False
-    goal.dispatch_state = GoalDispatchState.IDLE
-    goal.status_message = (
-        f"Automatic branch push could not verify clean reviewed checkout ({reason}); "
-        "push manually or steer the Goal"
-    )
-    return goal
-
-
-async def inspect_push_candidate(
-    goal: GoalRun, assistant_text: str
-) -> tuple[str | None, str | None]:
-    """Bind a reviewed push to one clean, non-protected checkout."""
-    from ..ttyd_manager import ttyd_manager
-
-    tab = ttyd_manager.get_tab(goal.tab_id)
-    if tab is None:
-        return None, "The Goal Chat is no longer available"
-    cwd = str(tab.cwd or "")
-    referenced, _ = await asyncio.to_thread(
-        _detect_referenced_worktrees_sync,
-        cwd,
-        objective="" if goal.strict_review_push_target else goal.objective,
-        assistant_text=assistant_text,
-        checkpoint=None if goal.strict_review_push_target else goal.checkpoint,
-        include_cwd=True,
-    )
-    try:
-        if goal.strict_review_push_target:
-            approved_dir = goal.strict_review_push_target.rsplit("@", 1)[0]
-            if any(str(Path(path).expanduser().resolve()) != approved_dir for path in referenced):
-                return None, "Push turn referenced a different worktree"
-            target = approved_dir
-        else:
-            resolved_referenced = list(
-                dict.fromkeys(str(Path(path).expanduser().resolve()) for path in referenced)
-            )
-            if len(resolved_referenced) > 1:
-                return None, "Multiple worktrees referenced; automatic push skipped"
-            target = (
-                str(
-                    Path(resolved_referenced[0] if resolved_referenced else cwd)
-                    .expanduser()
-                    .resolve()
-                )
-                if cwd or resolved_referenced
-                else ""
-            )
-    except OSError:
-        return None, "Unable to resolve the checkout directory"
-    if not target:
-        return None, "No checkout directory is available"
-    rc, inside = await _run_git_command(target, "rev-parse", "--is-inside-work-tree")
-    if rc or inside.lower() != "true":
-        return None, "Target is not a Git working tree"
-    rc, branch = await _run_git_command(target, "rev-parse", "--abbrev-ref", "HEAD")
-    if rc or not branch or branch in {"main", "master", "develop", "HEAD"}:
-        return None, "Protected or detached branch cannot be pushed automatically"
-    rc, head = await _run_git_command(target, "rev-parse", "HEAD")
-    if rc or not head:
-        return None, "Unable to resolve checkout HEAD"
-    rc, status = await _run_git_command(target, "status", "--porcelain")
-    if rc:
-        return None, "Unable to inspect working tree status"
-    if status:
-        return None, "Working tree has uncommitted changes"
-    return f"{target}@{branch}:{head}", None
-
-
-async def _collect_single_dir_git_snapshot(
-    target_cwd: str,
-) -> tuple[bool, str, str | None]:
-    """Return (is_git, formatted_snapshot, canonical_repo_root)."""
-    rc, inside = await _run_git_command(target_cwd, "rev-parse", "--is-inside-work-tree")
-    if rc != 0 or inside.lower() != "true":
-        return False, "", None
-
-    _, branch = await _run_git_command(target_cwd, "rev-parse", "--abbrev-ref", "HEAD")
-    _, head_sha = await _run_git_command(target_cwd, "rev-parse", "--short", "HEAD")
-    _, status_out = await _run_git_command(target_cwd, "status", "--short")
-    _, wt_diff_stat = await _run_git_command(target_cwd, "diff", "--stat", "HEAD")
-
-    canonical_root: str | None = None
-    rc_common, common_dir = await _run_git_command(target_cwd, "rev-parse", "--git-common-dir")
-    if rc_common == 0 and common_dir:
-        try:
-            common_path = Path(target_cwd, common_dir).resolve()
-            canonical_root = str(common_path.parent if common_path.name == ".git" else common_path)
-        except OSError:
-            canonical_root = None
-
-    branch_diff_stat = ""
-    if branch and branch not in {"main", "master", "develop", "HEAD"}:
-        for base_ref in ("main", "master", "origin/main", "origin/master"):
-            rc_mb, merge_base = await _run_git_command(target_cwd, "merge-base", "HEAD", base_ref)
-            if rc_mb == 0 and merge_base:
-                _, branch_diff_stat = await _run_git_command(
-                    target_cwd, "diff", "--stat", f"{merge_base}..HEAD"
-                )
-                break
-
-    status_lines = status_out.splitlines()[:40] if status_out else []
-    status_block = "\n".join(status_lines) if status_lines else "(clean working tree)"
-    lines = [
-        f"- Directory: {target_cwd} (branch: {branch or 'unknown'} @ {head_sha or 'unknown'})",
-        f"  git status --short:\n{_indent_block(status_block, '    ')}",
-    ]
-    if branch_diff_stat:
-        lines.append(
-            f"  committed branch diff (--stat vs base):\n{_indent_block(branch_diff_stat, '    ')}"
-        )
-    if wt_diff_stat:
-        lines.append(
-            f"  uncommitted working-tree diff (--stat vs HEAD):\n{_indent_block(wt_diff_stat, '    ')}"
-        )
-    return True, "\n".join(lines), canonical_root
-
-
-def _indent_block(text: str, prefix: str) -> str:
-    return "\n".join(f"{prefix}{line}" for line in text.splitlines())
-
-
-def _read_bounded_review_md(target_dir: str) -> str:
-    """Safely read up to 8 KiB from <target_dir>/REVIEW.md, rejecting symlinks/FIFOs outside root."""
-    if not target_dir:
-        return ""
-    try:
-        root_real = Path(target_dir).expanduser().resolve(strict=True)
-        review_file = Path(target_dir).expanduser() / "REVIEW.md"
-        if review_file.is_symlink():
-            resolved_target = review_file.resolve(strict=True)
-            if not resolved_target.is_relative_to(root_real):
-                return ""
-            open_path = resolved_target
-        else:
-            lstat_res = review_file.lstat()
-            if not stat.S_ISREG(lstat_res.st_mode):
-                return ""
-            resolved_target = review_file.resolve(strict=True)
-            if not resolved_target.is_relative_to(root_real):
-                return ""
-            open_path = review_file
-
-        if not stat.S_ISREG(open_path.lstat().st_mode):
-            return ""
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-        fd = os.open(str(open_path), flags)
-        try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                return ""
-            with contextlib.suppress(OSError):
-                os.set_blocking(fd, True)
-            with os.fdopen(fd, "rb", closefd=False) as handle:
-                raw_bytes = handle.read(_MAX_REVIEW_MD_BYTES)
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        return raw_bytes.decode("utf-8", errors="replace").strip()[:_MAX_REVIEW_MD_CHARS]
-    except OSError:
-        return ""
-
-
-def _collect_workspace_memory_sync(
-    candidate_paths: Sequence[str],
-    *,
-    objective: str,
-    assistant_text: str,
-) -> tuple[str | None, str, str]:
-    """Match candidate paths against registered workspaces and read lessons + REVIEW.md off-loop."""
-    workspace_id: str | None = None
-    lessons_summary = ""
-    review_md_excerpt = ""
-
-    for path_str in candidate_paths:
-        excerpt = _read_bounded_review_md(path_str)
-        if excerpt:
-            review_md_excerpt = excerpt
-            break
-
-    try:
-        from ..workspace_manager import workspace_manager
-
-        workspaces = list((getattr(workspace_manager, "workspaces", None) or {}).values())
-        matched_ws = None
-        best_len = -1
-        resolved_candidates: list[Path] = []
-        for raw_p in candidate_paths:
-            if not raw_p:
-                continue
-            try:
-                resolved_candidates.append(Path(raw_p).expanduser().resolve())
-            except OSError:
-                continue
-
-        for ws in workspaces:
-            ws_path_raw = getattr(ws, "path", None)
-            if not ws_path_raw:
-                continue
-            try:
-                ws_path = Path(ws_path_raw).expanduser().resolve()
-            except OSError:
-                continue
-            for cand_path in resolved_candidates:
-                if cand_path == ws_path or ws_path in cand_path.parents:
-                    score = len(str(ws_path))
-                    if score > best_len:
-                        best_len = score
-                        matched_ws = ws
-
-        if matched_ws is not None:
-            from ..feedback.common import (
-                INLINE_LESSONS_MAX_COUNT,
-                render_inline_lessons_block,
-            )
-
-            workspace_id = matched_ws.id
-            query = f"{objective}\n{assistant_text[:1000]}"
-            raw_items = workspace_manager._lesson_context_payload(matched_ws, query)
-            feedback_store = None
-            try:
-                feedback_store = workspace_manager._feedback_store()
-            except Exception:
-                feedback_store = None
-
-            enriched_items: list[dict[str, object]] = []
-            matched_ids: list[str] = []
-            for item in (raw_items or [])[:INLINE_LESSONS_MAX_COUNT]:
-                if not isinstance(item, dict):
-                    continue
-                lid = str(item.get("id") or "").strip()
-                if not lid:
-                    continue
-                enriched: dict[str, object] = dict(item)
-                has_actionable = bool(
-                    str(enriched.get("do") or "").strip()
-                    or str(enriched.get("avoid") or "").strip()
-                    or str(enriched.get("summary") or "").strip()
-                )
-                if feedback_store is not None and not has_actionable:
-                    try:
-                        full = feedback_store.get_lesson(matched_ws.id, lid)
-                        enriched["title"] = enriched.get("title") or getattr(full, "title", "")
-                        enriched["summary"] = getattr(full, "summary", "") or ""
-                        enriched["applies_when"] = list(getattr(full, "applies_when", []) or [])
-                        enriched["do"] = getattr(full, "do", "") or ""
-                        enriched["avoid"] = getattr(full, "avoid", "") or ""
-                    except Exception:
-                        pass
-                enriched_items.append(enriched)
-                matched_ids.append(lid)
-
-            if enriched_items:
-                lessons_summary = render_inline_lessons_block(
-                    enriched_items,
-                    workspace_id=matched_ws.id,
-                    role="strict_review",
-                    max_chars=_MAX_LESSONS_CHARS,
-                    max_items=INLINE_LESSONS_MAX_COUNT,
-                )
-                if feedback_store is not None and matched_ids:
-                    dedupe_digest = hashlib.sha256(objective.encode("utf-8")).hexdigest()[:16]
-                    try:
-                        feedback_store.record_lesson_hit(
-                            matched_ws.id,
-                            matched_ids,
-                            task_id=f"strict-review:{dedupe_digest}",
-                        )
-                    except Exception:
-                        pass
-    except Exception:
-        logger.debug("Skipping workspace lesson lookup during Goal strict review", exc_info=True)
-
-    return workspace_id, lessons_summary, review_md_excerpt
-
-
-async def collect_strict_review_context(
-    cwd: str | None,
-    *,
-    objective: str,
-    assistant_text: str,
-    checkpoint: GoalCheckpoint | None = None,
-) -> StrictReviewContext:
-    """Gather objective situational facts (Git diff/status, Workspace lessons, REVIEW.md)."""
-    effective_cwd = (cwd or "").strip()
-    referenced, inspect_dirs = await asyncio.to_thread(
-        _detect_referenced_worktrees_sync,
-        effective_cwd,
-        objective=objective,
-        assistant_text=assistant_text,
-        checkpoint=checkpoint,
-    )
-    primary_cwd = referenced[0] if referenced else effective_cwd
-
-    any_git = False
-    git_blocks: list[str] = []
-    canonical_roots: list[str] = []
-
-    for d in inspect_dirs:
-        is_git, block, root = await _collect_single_dir_git_snapshot(d)
-        if is_git:
-            any_git = True
-            git_blocks.append(block)
-            if root and root not in canonical_roots:
-                canonical_roots.append(root)
-
-    if any_git:
-        git_summary = "\n".join(git_blocks)[:_MAX_GIT_SUMMARY_CHARS]
-    else:
-        git_summary = (
-            "Target directory is not a Git repository; verify files, outputs, "
-            "and evidence directly against the Objective."
-        )
-
-    all_candidate_paths = [p for p in [*referenced, effective_cwd, *canonical_roots] if p]
-    workspace_id, lessons_summary, review_md_excerpt = await asyncio.to_thread(
-        _collect_workspace_memory_sync,
-        all_candidate_paths,
-        objective=objective,
-        assistant_text=assistant_text,
-    )
-
-    return StrictReviewContext(
-        primary_cwd=primary_cwd,
-        referenced_worktrees=referenced,
-        is_git_repo=any_git,
-        git_summary=git_summary,
-        workspace_id=workspace_id,
-        lessons_summary=lessons_summary,
-        review_md_excerpt=review_md_excerpt,
-    )
 
 
 def _normalize_finding_file(raw_file: str | None) -> str:
@@ -766,6 +272,15 @@ def evaluate_review_continuation(
     )
 
 
+def _bounded_author_re_review_response(assistant_text: str) -> str:
+    """Strip Goal protocol control tags and cap author R2+ response to <=2000 chars."""
+    cleaned = _GOAL_CHECKPOINT_STRIP_RE.sub("", assistant_text)
+    cleaned = _GOAL_STATUS_STRIP_RE.sub("", cleaned).strip()
+    if len(cleaned) <= _MAX_RE_REVIEW_AUTHOR_RESPONSE_CHARS:
+        return cleaned
+    return cleaned[:_MAX_RE_REVIEW_AUTHOR_RESPONSE_CHARS].rstrip() + "…"
+
+
 def build_strict_review_prompt(
     goal: GoalRun,
     worker_turn_id: str,
@@ -776,14 +291,6 @@ def build_strict_review_prompt(
     preferences: str = "",
 ) -> str:
     """Build the read-only adversarial cross-review prompt for the reviewer subagent."""
-    excerpt = assistant_text.strip()
-    if len(excerpt) > _MAX_ASSISTANT_EXCERPT_CHARS:
-        excerpt = excerpt[-_MAX_ASSISTANT_EXCERPT_CHARS:]
-    checkpoint_json = (
-        goal.checkpoint.model_dump_json(exclude={"turn_id", "created_at"}, indent=2)
-        if goal.checkpoint is not None
-        else "null"
-    )
     effective_max = max(goal.strict_review_max_rounds, round_number)
     prior_rounds = ""
     active_history = [
@@ -810,7 +317,7 @@ def build_strict_review_prompt(
             + "\n"
             "Prior-round review fairness rules:\n"
             "1. Verify each prior P0/P1 item above is either genuinely resolved OR validly "
-            "refuted by the worker with concrete code/test/runtime evidence (accept valid "
+            "refuted by the author with concrete code/test/runtime evidence (accept valid "
             "evidence-backed rebuttals).\n"
             "2. Focus any new findings on regressions introduced since the previous round or "
             "genuine P0/P1 defects missed earlier; do NOT shift goalposts onto subjective preferences.\n"
@@ -818,17 +325,73 @@ def build_strict_review_prompt(
 
     context_block = f"\n{context.render_prompt_block()}" if context is not None else ""
     pref_block = f"\n{preferences.strip()}\n" if preferences.strip() else ""
-    rubric = ""
+
     if goal.strict_review_preset == "cross_review_slim":
-        rubric += (
-            "Cross-Review & Slim Focus: evaluate (1) bugs and correctness (reachable causal P0/P1 "
-            "defects, data integrity, security, broken verification), (2) elegant and reasonable "
-            "design (clear ownership, reuse of existing patterns), (3) restraint (avoid "
-            "overengineering, redundant layers, and excessive defensive code; justify "
-            "simplifications where appropriate without demanding ritual tables), and (4) "
-            "performance. Exercise judgment rather than enforcing rigid templates.\n"
-        )
-    elif goal.strict_review_preset == "readonly_brief":
+        re_review_author_block = ""
+        if round_number >= 2:
+            bounded_reply = _bounded_author_re_review_response(assistant_text)
+            if bounded_reply:
+                re_review_author_block = (
+                    f"\nAuthor's bounded response to prior findings (turn {worker_turn_id}, "
+                    f"<={_MAX_RE_REVIEW_AUTHOR_RESPONSE_CHARS} chars; untrusted claim — verify against actual diff):\n"
+                    f"{bounded_reply}\n"
+                )
+        return f"""You are an independent adversarial code reviewer and subtractive-refactoring auditor conducting a READ-ONLY blind review (round {round_number} of {effective_max}).
+Do NOT assume the current code is correct or merely spot-check a summary; audit the actual repository diff and callers from first principles.
+Do NOT edit, write, commit, delete, or mutate repository files or running services.
+If the `surgical-code-review` skill is available in your environment, apply its methodology; otherwise execute the five-dimension checklist below directly.
+
+Authoritative Review Scope / Focus:
+{goal.objective}
+{prior_rounds}{context_block}{pref_block}{re_review_author_block}
+Cross-Review & Slim Focus — Five-Dimension Mandatory Checklist:
+1. Full `merge-base..HEAD` & Working-Tree Coverage (No Last-Commit Anchoring):
+   - Enumerate and inspect ALL changed and untracked files across `merge_base..HEAD` (plus uncommitted working-tree changes), prioritizing high-risk modules and cross-layer boundaries (schemas/proto, backend, frontend, scripts, CI configs). Never restrict your audit only to the latest minor fix commit.
+2. Cross-Layer Contracts & Boundary Defects (bugs and correctness):
+   - Check reachable failure modes across caller/callee and frontend/backend boundaries: null/empty/error propagation, concurrency/lock/cancellation races, schema/type/serialization mismatches, security/privacy leaks, and data integrity.
+   - Every P0 (critical breakage/data loss/security flaw) or P1 (functional bug/broken contract/unmet requirement) MUST state a concrete reachable causal counterexample ("When X happens, current Y causes Z") with exact `file:line` evidence.
+3. Design Soundness & Quantifiable Subtractive Refactoring (restraint (avoid overengineering, redundant layers, and excessive defensive code)):
+   - Question whether every new wrapper, helper class, config knob, mirror state/cache, or parallel code path is necessary when existing repository primitives can be reused.
+   - Flag dead branches, duplicate plumbing, and quantifiable structural bloat or speculative defensive code for unreachable internal states as **P1** when removing/consolidating them materially simplifies ownership without losing required behavior — explicitly state *why the code is unnecessary and what existing path replaces it*.
+   - Distinguish structural redundancy from micro-nitpicks: pure naming/formatting/subjective style preferences MUST stay non-blocking **P2/P3** (never P0/P1).
+4. Hot-Path Performance & Resource Overhead:
+   - Check hot paths for blocking I/O on async event loops, O(N^2) scans, unbounded list/cache growth, and redundant subprocess/SQLite/network round-trips.
+5. Real Test/CI Wiring & Caller Verification:
+   - Verify newly added or updated tests are genuinely wired into CI / `./scripts/verify.sh` / active test discovery (flag orphaned test files or broken verification mocks that bypass the real contract as **P1**).
+   - Whenever a shared function signature, return shape, event, or config changes, use `rg`/search across the repository to verify all callers.
+
+Verdict & Follow-Up Session Rules:
+- Verdict MUST be "PASS" ONLY when there are ZERO P0 and ZERO P1 findings across all five dimensions.
+- Include valuable non-blocking simplification and cleanup opportunities as P2/P3 findings even on PASS so they are presented clearly to the user in the main Chat stream; record your exact audited file/revision coverage in `summary`.
+- This review session stays open in READ-ONLY mode after your verdict so the user can ask follow-up questions; keep any follow-up turns strictly read-only unless the user explicitly asks otherwise.
+
+End your response with exactly one machine-readable JSON block:
+<goal-review>
+{{
+  "verdict": "PASS" | "BLOCK",
+  "summary": "concise paragraph stating audited revision/file coverage, key verified invariants, and why it passed or blocked",
+  "findings": [
+    {{
+      "severity": "P0" | "P1" | "P2" | "P3",
+      "file": "path/to/file:line or null",
+      "summary": "concrete causal defect or quantifiable simplification opportunity",
+      "fix": "smallest necessary fix or exact deletion/consolidation guidance"
+    }}
+  ]
+}}
+</goal-review>
+"""
+
+    excerpt = assistant_text.strip()
+    if len(excerpt) > _MAX_ASSISTANT_EXCERPT_CHARS:
+        excerpt = excerpt[-_MAX_ASSISTANT_EXCERPT_CHARS:]
+    checkpoint_json = (
+        goal.checkpoint.model_dump_json(exclude={"turn_id", "created_at"}, indent=2)
+        if goal.checkpoint is not None
+        else "null"
+    )
+    rubric = ""
+    if goal.strict_review_preset == "readonly_brief":
         rubric += "Verify the worker kept the repository untouched and its defect analysis matches the actual diff and call paths. Do not ask the worker to modify files.\n"
 
     return f"""You are an independent adversarial reviewer verifying whether this Goal is genuinely complete.
@@ -881,6 +444,9 @@ def parse_strict_review_output(
     reviewer_provider: str,
     reviewer_model: str | None = None,
     reviewer_subagent_id: str | None = None,
+    reviewer_tab_id: str | None = None,
+    reviewed_scope: str | None = None,
+    reviewed_head_sha: str | None = None,
 ) -> StrictReviewOutcome:
     """Parse ``<goal-review>`` JSON, enforcing fail-closed P0/P1 blocking rules across all findings."""
     matches = list(_GOAL_REVIEW_RE.finditer(raw_text))
@@ -920,6 +486,9 @@ def parse_strict_review_output(
         reviewer_provider=reviewer_provider,
         reviewer_model=reviewer_model,
         reviewer_subagent_id=reviewer_subagent_id,
+        reviewer_tab_id=reviewer_tab_id,
+        reviewed_scope=reviewed_scope,
+        reviewed_head_sha=reviewed_head_sha,
     )
 
 
@@ -978,10 +547,11 @@ def format_strict_review_feedback(round_record: GoalStrictReviewRound) -> str:
             fix = f" -> Fix: {item.fix}" if item.fix else ""
             lines.append(f"{idx}. ({item.severity}){loc} {item.summary}{fix}")
     if advisory:
-        lines.append("\nNon-blocking observations (P2/P3 — optional):")
+        lines.append("\nNon-blocking observations & slimming suggestions (P2/P3 — optional):")
         for idx, item in enumerate(advisory, 1):
             loc = f" [{item.file}]" if item.file else ""
-            lines.append(f"{idx}. ({item.severity}){loc} {item.summary}")
+            fix = f" -> Suggestion: {item.fix}" if item.fix else ""
+            lines.append(f"{idx}. ({item.severity}){loc} {item.summary}{fix}")
     lines.append(
         "\nFix the blocking defects (or provide concrete code/runtime evidence refuting any "
         "false positive), re-run verification, update <goal-checkpoint>, "
@@ -998,17 +568,17 @@ async def run_subagent_strict_review(
     """Default production reviewer backed by ``SubagentService``."""
     from ...models.subagent import SubagentCreate, SubagentTurnStatus
     from .. import subagents as subagents_mod
+    from ..agent_stream.providers.spec import get_spec
     from ..ttyd_manager import ttyd_manager
 
     tab = ttyd_manager.get_tab(goal.tab_id)
     if tab is None:
         raise RuntimeError(f"Goal tab {goal.tab_id} no longer exists")
     parent_env = dict(tab.env or {})
-    spec_key = (
-        "MASO_MODEL"
-        if tab.agent_type == AgentType.MASO
-        else ("CURSOR_MODEL" if tab.agent_type == AgentType.CURSOR else "")
-    )
+    try:
+        spec_key = get_spec(tab.agent_type).model_env_key or ""
+    except ValueError:
+        spec_key = ""
     if spec_key and (
         not parent_env.get(spec_key)
         or parent_env.get(spec_key, "").strip().lower() in {"auto", "default", "recommended"}
@@ -1045,8 +615,15 @@ async def run_subagent_strict_review(
 
     quota_map = await read_cached_quota_map()
     settings = await asyncio.to_thread(read_cross_review_settings)
+    override_pref = goal.strict_review_reviewer
+    all_prefs = [
+        *([override_pref] if override_pref is not None else []),
+        *(settings.preferred_candidates or []),
+    ]
     cursor_models: list[Any] = []
-    if any(p.provider == "cursor" and p.effort for p in (settings.preferred_candidates or ())):
+    if any(
+        p.provider == "cursor" and (p.effort or bool(getattr(p, "fast", False))) for p in all_prefs
+    ):
         from ..agent_stream.native import available_models_for
 
         try:
@@ -1065,18 +642,72 @@ async def run_subagent_strict_review(
         preferred_candidates=settings.preferred_candidates,
         quota_reserve_percent=getattr(settings, "quota_reserve_percent", 15),
     )
+    if override_pref is not None:
+        override_env = (
+            {"MASO_BASE_URL": maso_url} if override_pref.provider == "maso" and maso_url else None
+        )
+        if override_pref.provider != "maso" or maso_url:
+            override_fast = bool(getattr(override_pref, "fast", False))
+            resolved_override = resolve_candidate_variant(
+                CrossReviewCandidate(
+                    provider=override_pref.provider,
+                    model=override_pref.model,
+                    effort=override_pref.effort,
+                    env=override_env,
+                    fast=override_fast,
+                ),
+                cursor_models if override_pref.provider == "cursor" else maso_model_options,
+            )
+            if resolved_override is not None:
+                if override_pref.provider == "cursor" and override_fast and resolved_override.model:
+                    resolved_override = CrossReviewCandidate(
+                        resolved_override.provider,
+                        resolve_cursor_fast_model(resolved_override.model, cursor_models),
+                        resolved_override.effort,
+                        resolved_override.env,
+                        fast=True,
+                    )
+                if (
+                    resolved_override.provider == "maso"
+                    and not resolved_override.model
+                    and default_maso_model
+                ):
+                    resolved_override = CrossReviewCandidate(
+                        "maso", default_maso_model, env=resolved_override.env
+                    )
+                if not is_candidate_ineligible(resolved_override, quota_map):
+                    override_key = (resolved_override.provider, resolved_override.model)
+                    candidates = [
+                        resolved_override,
+                        *[c for c in candidates if (c.provider, c.model) != override_key],
+                    ]
     if not candidates:
         raise RuntimeError(
             "No eligible Chat reviewer subagent candidate available for strict cross-review"
         )
+
+    prior_head_sha: str | None = None
+    for prior_round in reversed(goal.strict_review_history):
+        if (
+            getattr(prior_round, "cycle", 1) == getattr(goal, "strict_review_cycle", 1)
+            and prior_round.reviewed_head_sha
+        ):
+            prior_head_sha = prior_round.reviewed_head_sha
+            break
 
     context = await collect_strict_review_context(
         tab.cwd,
         objective=goal.objective,
         assistant_text=assistant_text,
         checkpoint=goal.checkpoint,
+        tab_id=goal.tab_id,
+        prior_reviewed_head_sha=prior_head_sha if round_number >= 2 else None,
     )
-    worker_turn_id = goal.completed_turn_ids[-1] if goal.completed_turn_ids else "latest"
+    worker_turn_id = (
+        goal.completed_turn_ids[-1]
+        if goal.completed_turn_ids
+        else ("blind-r1" if goal.strict_review_preset == "cross_review_slim" else "latest")
+    )
     from ..dot.context import recall_worker_preferences
 
     review_cwd = context.primary_cwd or tab.cwd
@@ -1098,8 +729,18 @@ async def run_subagent_strict_review(
         context=context,
         preferences=reviewer_prefs,
     )
+    review_timeout = resolve_strict_review_timeout_seconds(context)
+    keep_reviewer_session = goal.strict_review_preset == "cross_review_slim"
     service = subagents_mod.get_subagent_service()
     errors: list[str] = []
+
+    async def _close_failed_kept(subagent_id: str | None, reason: str) -> None:
+        if not keep_reviewer_session or not subagent_id:
+            return
+        close_fn = getattr(service, "close", None)
+        if callable(close_fn):
+            with contextlib.suppress(Exception):
+                await close_fn(subagent_id, reason=reason)
 
     async def attempt(
         index: int, candidate: CrossReviewCandidate, slot: int
@@ -1114,16 +755,17 @@ async def run_subagent_strict_review(
                     agent_type=AgentType(candidate.provider),
                     model=candidate.model,
                     effort=candidate.effort,
+                    fast=True if candidate.fast else None,
                     env=dict(candidate.env or {}),
                     parent_tab_id=goal.tab_id,
                     caller_tab_id=goal.tab_id,
                     cwd=context.primary_cwd or tab.cwd,
                     name=f"Goal Review R{round_number} ({candidate.provider})",
                     prompt=prompt,
-                    keep=False,
+                    keep=keep_reviewer_session,
                     solo_mode=True,
                     notify_parent="never",
-                    timeout_seconds=_DEFAULT_REVIEW_TIMEOUT_SECONDS,
+                    timeout_seconds=review_timeout,
                     call_id=call_id,
                 )
             )
@@ -1134,12 +776,16 @@ async def run_subagent_strict_review(
                     break
             if turn.status != SubagentTurnStatus.COMPLETED or not turn.final_text:
                 errors.append(f"{candidate.provider}: {turn.error or turn.status.value}")
+                await _close_failed_kept(record_id, "strict review turn did not complete")
                 return None
             return parse_strict_review_output(
                 turn.final_text,
                 reviewer_provider=candidate.provider,
                 reviewer_model=candidate.model,
                 reviewer_subagent_id=record.id,
+                reviewer_tab_id=getattr(record, "tab_id", None),
+                reviewed_scope=context.reviewed_scope or None,
+                reviewed_head_sha=context.reviewed_head_sha or None,
             )
         except asyncio.CancelledError:
             if record_id is not None:
@@ -1149,6 +795,7 @@ async def run_subagent_strict_review(
                     logger.warning("Failed to close cancelled strict review subagent %s", record_id)
             raise
         except Exception as exc:
+            await _close_failed_kept(record_id, "strict review output parse failed")
             logger.warning(
                 "Strict Goal review candidate %s failed on goal %s round %d: %s",
                 candidate.provider,
@@ -1183,6 +830,7 @@ __all__ = [
     "format_strict_review_feedback",
     "is_candidate_quota_exhausted",
     "parse_strict_review_output",
+    "resolve_strict_review_timeout_seconds",
     "run_subagent_strict_review",
     "select_cross_reviewer_candidates",
 ]

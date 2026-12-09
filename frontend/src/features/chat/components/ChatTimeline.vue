@@ -23,7 +23,7 @@
         {{ isLoadingEarlier ? 'Loading earlier messages…' : 'Load earlier messages' }}
       </button>
       <div
-        v-if="turns.length === 0 && pendingDirectTurns.length === 0 && isHistoryVisible"
+        v-if="turns.length === 0 && pendingDirectTurns.length === 0 && isHistoryVisible && !hasCrossReviewCard"
         class="structured-empty"
       >
         <span
@@ -51,26 +51,31 @@
         :key="turn.key"
         :turn="turn"
       />
+      <GoalCrossReviewCard />
       <ChatSubagentWaitingFooter />
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue'
 import { requireChatOwner, chatTimelineKey, chatDeliveryKey, chatGoalKey, chatImagesKey, chatComposerKey, chatActionsKey, chatIdentityKey } from '../owners'
 import ChatTurn from './ChatTurn.vue'
 import ThemeChromeIcon from '@/features/app-shell/components/ThemeChromeIcon.vue'
 import { goalPlanSignature as goalPlanCardSignature } from '../goal-plan/planCard'
+import { isCrossReviewTimelineVisible } from '../presentation/crossReviewSession'
 import type { TimelineTurn } from '../timeline/types'
 import ChatPendingTurn from './ChatPendingTurn.vue'
+import GoalCrossReviewCard from './GoalCrossReviewCard.vue'
 import ChatSubagentWaitingFooter from './ChatSubagentWaitingFooter.vue'
 const { latestTurnKey, timelineEl, timelinePhase, timelineLoadingMessage, handleTimelineScroll, timelineContentEl, historyWindowStart, isLoadingEarlier, loadEarlierTurns, turns, visibleTurns, turnFoldSignature, expandedToolGroups } = requireChatOwner(chatTimelineKey)
 const { pendingDirectTurns, pendingTurns, turnInFlight } = requireChatOwner(chatDeliveryKey)
 const { erroredAttachments, erroredAgentImages } = requireChatOwner(chatImagesKey)
 const { turnApprovalSignature } = requireChatOwner(chatComposerKey)
 const { forkingOrdinal, implementingPlanKey, isEditingTurn, editError, isEditSending, copyFeedback } = requireChatOwner(chatActionsKey)
-const { isHistoryVisible, feishuBotPoolStore } = requireChatOwner(chatIdentityKey)
+const { isHistoryVisible, isManagedChat, feishuBotPoolStore } = requireChatOwner(chatIdentityKey)
 const { goal } = requireChatOwner(chatGoalKey)
+const hasCrossReviewCard = computed(() => isCrossReviewTimelineVisible(goal.value, isManagedChat.value))
 /** A Goal snapshot arrives after the turn completes, so the memo must watch it. */
 const goalPlanSignature = (turn: TimelineTurn) => goalPlanCardSignature(goal.value, turn.turnId)
 </script>

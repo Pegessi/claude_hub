@@ -96,6 +96,140 @@
               </button>
             </div>
 
+            <div class="cr-override-section">
+              <div class="cr-override-head">
+                <div class="cr-override-copy">
+                  <span class="cr-section-title">Reviewer for this run</span>
+                  <span class="cr-override-hint">
+                    {{ overrideEnabled ? 'One-time override (shared Settings stay unchanged).' : 'Follows shared priority.' }}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  class="cr-reset-btn"
+                  data-testid="cr-override-toggle"
+                  :disabled="loading"
+                  @click="toggleReviewerOverride"
+                >
+                  {{ overrideEnabled ? 'Use shared priority' : 'Override for this run' }}
+                </button>
+              </div>
+
+              <div
+                v-if="overrideEnabled"
+                class="cr-override-panel"
+                data-testid="cr-override-panel"
+              >
+                <div class="cr-override-grid">
+                  <div class="cr-override-field">
+                    <label
+                      class="cr-override-label"
+                      for="cr-override-provider"
+                    >Provider</label>
+                    <select
+                      id="cr-override-provider"
+                      v-model="overrideProvider"
+                      class="cr-control"
+                      data-testid="cr-override-provider"
+                    >
+                      <option
+                        v-for="item in providers"
+                        :key="item.provider"
+                        :value="item.provider"
+                      >
+                        {{ formatOverrideProviderOption(item) }}
+                      </option>
+                    </select>
+                  </div>
+
+                  <div class="cr-override-field">
+                    <label
+                      class="cr-override-label"
+                      for="cr-override-model"
+                    >Model</label>
+                    <select
+                      id="cr-override-model"
+                      v-model="overrideModelChoice"
+                      class="cr-control"
+                      data-testid="cr-override-model"
+                    >
+                      <option value="">
+                        Provider default
+                      </option>
+                      <option
+                        v-for="opt in overrideModelOptions"
+                        :key="opt.id"
+                        :value="opt.id"
+                      >
+                        {{ formatOverrideModelOption(opt) }}
+                      </option>
+                      <option value="__custom__">
+                        Custom model ID…
+                      </option>
+                    </select>
+                  </div>
+
+                  <div
+                    v-if="overrideEffortEnabled"
+                    class="cr-override-field"
+                  >
+                    <label
+                      class="cr-override-label"
+                      for="cr-override-effort"
+                    >Effort</label>
+                    <select
+                      id="cr-override-effort"
+                      v-model="overrideEffort"
+                      class="cr-control"
+                      data-testid="cr-override-effort"
+                    >
+                      <option value="">
+                        {{ overrideEffortDefaultLabel }}
+                      </option>
+                      <option
+                        v-for="item in overrideSupportedEfforts"
+                        :key="item.id"
+                        :value="item.id"
+                      >
+                        {{ item.label || effortLabel(item.id) }}
+                      </option>
+                    </select>
+                  </div>
+                </div>
+
+                <div
+                  v-if="overrideModelChoice === '__custom__'"
+                  class="cr-override-field"
+                >
+                  <label
+                    class="cr-override-label"
+                    for="cr-override-custom-model"
+                  >Custom model ID</label>
+                  <input
+                    id="cr-override-custom-model"
+                    v-model="overrideCustomModel"
+                    class="cr-control"
+                    maxlength="120"
+                    placeholder="Enter provider model ID…"
+                    data-testid="cr-override-custom-model"
+                  >
+                </div>
+
+                <label
+                  v-if="overrideFastSupported"
+                  class="cr-chip cr-override-fast"
+                  :data-checked="overrideFast ? 'true' : 'false'"
+                >
+                  <input
+                    v-model="overrideFast"
+                    type="checkbox"
+                    data-testid="cr-override-fast"
+                  >
+                  <span>Fast mode</span>
+                </label>
+              </div>
+            </div>
+
             <fieldset
               class="cr-wrapup-row"
               :disabled="loading || loadError || !settingsLoaded || settings.default_preset === 'readonly_brief'"
@@ -211,7 +345,7 @@
             <button
               type="submit"
               class="goal-dialog-button goal-dialog-button--primary"
-              :disabled="busy || loading || loadError || !settingsLoaded || !objective.trim()"
+              :disabled="busy || loading || loadError || !settingsLoaded || !objective.trim() || isOverrideIncomplete"
             >
               {{ busy ? 'Starting…' : 'Start Cross-Review' }}
             </button>
@@ -224,6 +358,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useModelCatalog } from '@/composables/useModelCatalog'
 import {
   SUBAGENT_SETTINGS_UPDATED_EVENT,
   commitSubagentSettings,
@@ -232,8 +367,25 @@ import {
   loadSubagentSettings,
 } from '@/composables/useSubagentSettings'
 import { useAppStore } from '@/stores/appStore'
-import type { SubagentPrioritySettings } from '@/types'
-import { normalizeSubagentPrioritySettings, providerLabel } from '@/utils/modelCatalog'
+import type {
+  ModelCatalogProviderId,
+  ProviderCatalogEntry,
+  StreamModelOption,
+  SubagentModelPreference,
+  SubagentPrioritySettings,
+} from '@/types'
+import {
+  CATALOG_PROVIDERS,
+  computeProviderQuotaBadge,
+  defaultProviderCatalogEntry,
+  effortLabel,
+  getModelSupportsFast,
+  getSupportedEffortsForModel,
+  normalizeSubagentPrioritySettings,
+  providerLabel,
+  resolveModelSelection,
+  serializeCandidatePreference,
+} from '@/utils/modelCatalog'
 
 const MAX_OBJECTIVE = 4000
 const DEFAULT_OBJECTIVE =
@@ -255,10 +407,10 @@ const PROVIDER_LABELS: Record<string, string> = {
 }
 
 const pillars = [
-  { title: 'Bugs & correctness', desc: 'Reachable defects, data integrity, security, and verification.' },
-  { title: 'Elegant design', desc: 'Clear ownership and reuse of existing patterns.' },
-  { title: 'Restraint & slim', desc: 'Cut overengineering, redundant wrappers, and defensive bloat.' },
-  { title: 'Performance', desc: 'Hot paths, unnecessary work, and resource efficiency.' },
+  { title: 'Full diff & contracts', desc: 'merge-base..HEAD coverage, cross-layer invariants, and callers.' },
+  { title: 'Bugs & correctness', desc: 'Reachable defects, edge cases, data integrity, and security.' },
+  { title: 'Restraint & slim', desc: 'Quantifiable subtractive refactoring, dead branches, and bloat removal.' },
+  { title: 'Performance & tests', desc: 'Hot-path efficiency and real CI/verify test wiring.' },
 ] as const
 
 const props = defineProps<{ open: boolean; busy: boolean; error: string | null }>()
@@ -269,22 +421,134 @@ const emit = defineEmits<{
     strictReview: boolean
     strict_review_preset: 'cross_review_slim' | 'readonly_brief'
     strict_review_push_branch: boolean
+    strict_review_reviewer?: SubagentModelPreference | null
   }]
 }>()
 
 const appStore = useAppStore()
+const modelCatalog = useModelCatalog()
 const dialog = ref<HTMLFormElement | null>(null)
 const bodyEl = ref<HTMLElement | null>(null)
 const initialCachedSettings = getCachedSubagentSettings()
+const initialCachedProviders = modelCatalog.providers.value
 const loading = ref(false)
 const revalidating = ref(false)
 const loadError = ref(false)
 const settingsLoaded = ref(initialCachedSettings !== null)
 const hasReserveConfig = ref(hasCachedReserveConfig())
 const settings = ref<Settings>(cloneSettings(initialCachedSettings))
+const providers = ref<ProviderCatalogEntry[]>(
+  initialCachedProviders.length > 0
+    ? [...initialCachedProviders]
+    : CATALOG_PROVIDERS.map(defaultProviderCatalogEntry),
+)
 const objective = ref(DEFAULT_OBJECTIVE)
+const overrideEnabled = ref(false)
+const overrideProvider = ref<ModelCatalogProviderId>('codex')
+const overrideModelChoice = ref('')
+const overrideCustomModel = ref('')
+const overrideEffort = ref('')
+const overrideFast = ref(false)
 let activeLoad: AbortController | null = null
 let activePersist: AbortController | null = null
+
+const currentOverrideProvider = computed<ProviderCatalogEntry>(
+  () => providers.value.find(item => item.provider === overrideProvider.value)
+    ?? defaultProviderCatalogEntry(overrideProvider.value),
+)
+const overrideModelOptions = computed<StreamModelOption[]>(
+  () => currentOverrideProvider.value.model_options,
+)
+const activeOverrideModelId = computed(() =>
+  overrideModelChoice.value === '__custom__'
+    ? overrideCustomModel.value.trim()
+    : overrideModelChoice.value.trim(),
+)
+const overrideSupportedEfforts = computed(() =>
+  getSupportedEffortsForModel(currentOverrideProvider.value, activeOverrideModelId.value),
+)
+const overrideEffortEnabled = computed(() => overrideSupportedEfforts.value.length > 0)
+const overrideFastSupported = computed(() =>
+  resolveModelSelection(
+    currentOverrideProvider.value,
+    activeOverrideModelId.value,
+    overrideEffortEnabled.value ? overrideEffort.value : '',
+    false,
+  ).supportsFast || getModelSupportsFast(currentOverrideProvider.value, activeOverrideModelId.value),
+)
+const selectedOverrideModelOption = computed(() =>
+  overrideModelChoice.value && overrideModelChoice.value !== '__custom__'
+    ? overrideModelOptions.value.find(opt => opt.id === overrideModelChoice.value) ?? null
+    : null,
+)
+const overrideEffortDefaultLabel = computed(() => {
+  const def = selectedOverrideModelOption.value?.default_reasoning_effort
+  return def ? `Default (${effortLabel(def)})` : 'Provider default'
+})
+const isOverrideIncomplete = computed(() =>
+  overrideEnabled.value && overrideModelChoice.value === '__custom__' && !overrideCustomModel.value.trim(),
+)
+const resolvedOverridePreference = computed<SubagentModelPreference | null>(() => {
+  if (!overrideEnabled.value || isOverrideIncomplete.value) return null
+  return serializeCandidatePreference(
+    currentOverrideProvider.value,
+    activeOverrideModelId.value,
+    overrideEffortEnabled.value ? overrideEffort.value : '',
+    overrideFastSupported.value ? overrideFast.value : false,
+  )
+})
+
+watch(overrideProvider, () => {
+  overrideModelChoice.value = ''
+  overrideCustomModel.value = ''
+  overrideEffort.value = ''
+  overrideFast.value = false
+})
+
+watch(overrideSupportedEfforts, nextEfforts => {
+  if (overrideEffort.value && !nextEfforts.some(item => item.id === overrideEffort.value)) {
+    overrideEffort.value = ''
+  }
+})
+
+watch(overrideFastSupported, supported => {
+  if (!supported && overrideFast.value) {
+    overrideFast.value = false
+  }
+})
+
+function resetReviewerOverride() {
+  overrideEnabled.value = false
+  overrideProvider.value = settings.value.preferred_candidates[0]?.provider ?? 'codex'
+  overrideModelChoice.value = ''
+  overrideCustomModel.value = ''
+  overrideEffort.value = ''
+  overrideFast.value = false
+}
+
+function toggleReviewerOverride() {
+  if (overrideEnabled.value) {
+    resetReviewerOverride()
+    return
+  }
+  overrideProvider.value = settings.value.preferred_candidates[0]?.provider ?? 'codex'
+  overrideModelChoice.value = ''
+  overrideCustomModel.value = ''
+  overrideEffort.value = ''
+  overrideFast.value = false
+  overrideEnabled.value = true
+}
+
+function formatOverrideProviderOption(item: ProviderCatalogEntry): string {
+  const badge = computeProviderQuotaBadge(item, settings.value.quota_reserve_percent)
+  if (badge.state === 'unknown') return item.label
+  return `${item.label} (${badge.label})`
+}
+
+function formatOverrideModelOption(opt: StreamModelOption): string {
+  if (opt.label && opt.label !== opt.id) return `${opt.label} (${opt.id})`
+  return opt.id
+}
 
 const isObjectiveCustomized = computed(() => objective.value.trim() !== DEFAULT_OBJECTIVE)
 
@@ -319,9 +583,23 @@ const runSummaryText = computed(() => {
   if (loading.value) return 'Loading saved defaults…'
   if (loadError.value || !settingsLoaded.value) return 'Saved defaults unavailable — retry load to start'
   const count = settings.value.preferred_candidates.length
-  const routing = count > 0
-    ? `${count} shared priority ${count === 1 ? 'subagent' : 'subagents'}`
-    : 'Auto heterogeneous routing'
+  let routing: string
+  if (overrideEnabled.value) {
+    const pref = resolvedOverridePreference.value
+    if (!pref) {
+      routing = 'Custom reviewer override (enter model ID)'
+    } else {
+      const prov = PROVIDER_LABELS[pref.provider] ?? providerLabel(pref.provider)
+      const model = pref.model ? `/${pref.model}` : ''
+      const eff = pref.effort ? ` (${pref.effort})` : ''
+      const fastTag = pref.fast ? ' · Fast' : ''
+      routing = `Override: ${prov}${model}${eff}${fastTag}`
+    }
+  } else {
+    routing = count > 0
+      ? `${count} shared priority ${count === 1 ? 'subagent' : 'subagents'}`
+      : 'Auto heterogeneous routing'
+  }
   const modeLabel = settings.value.default_preset === 'readonly_brief'
     ? 'Read-Only Audit'
     : 'Cross-Review & Slim'
@@ -458,6 +736,7 @@ watch(() => props.open, async open => {
   document.addEventListener('keydown', onDocumentKeydown, true)
   window.addEventListener(SUBAGENT_SETTINGS_UPDATED_EVENT, onGlobalSettingsUpdated)
   objective.value = DEFAULT_OBJECTIVE
+  resetReviewerOverride()
 
   const cached = getCachedSubagentSettings()
   if (cached) {
@@ -465,6 +744,9 @@ watch(() => props.open, async open => {
     hasReserveConfig.value = hasCachedReserveConfig()
     settingsLoaded.value = true
     loadError.value = false
+  }
+  if (modelCatalog.providers.value.length > 0) {
+    providers.value = [...modelCatalog.providers.value]
   }
 
   void nextTick(() => {
@@ -505,6 +787,9 @@ async function load(options?: { silent?: boolean }) {
     if (controller.signal.aborted || result.aborted) return
     if (result.ok) {
       settings.value = cloneSettings(result.settings)
+      if (result.providers.length > 0) {
+        providers.value = [...result.providers]
+      }
       hasReserveConfig.value = result.hasReserveConfig
       settingsLoaded.value = true
       loadError.value = false
@@ -525,15 +810,26 @@ function close() {
 }
 
 function submit() {
-  if (props.busy || loading.value || loadError.value || !settingsLoaded.value || !objective.value.trim()) return
+  if (
+    props.busy ||
+    loading.value ||
+    loadError.value ||
+    !settingsLoaded.value ||
+    !objective.value.trim() ||
+    isOverrideIncomplete.value
+  ) {
+    return
+  }
   const preset = settings.value.default_preset === 'readonly_brief'
     ? 'readonly_brief'
     : 'cross_review_slim'
+  const overridePref = resolvedOverridePreference.value
   emit('submit', {
     objective: objective.value.trim(),
     strictReview: true,
     strict_review_preset: preset,
     strict_review_push_branch: preset === 'readonly_brief' ? false : settings.value.push_remote_branch,
+    ...(overridePref ? { strict_review_reviewer: overridePref } : {}),
   })
 }
 </script>
@@ -560,6 +856,17 @@ function submit() {
 .cr-priority-summary { margin: 0; font-size: 12px; line-height: 1.4; color: var(--ch-color-text-muted); min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
 .cr-priority-meta { margin: 0; font-size: 11px; line-height: 1.35; color: var(--ch-color-text-subtle, var(--ch-color-text-muted)); }
 .cr-readonly-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface); font-size: 12px; color: var(--ch-color-text-strong); min-width: 0; }
+.cr-override-section { display: grid; gap: 8px; padding-top: 8px; border-top: 1px solid var(--ch-color-border-muted); min-width: 0; }
+.cr-override-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.cr-override-copy { display: grid; gap: 2px; min-width: 0; flex: 1 1 180px; }
+.cr-override-copy .cr-section-title { float: none; width: auto; }
+.cr-override-hint { font-size: 11.5px; line-height: 1.35; color: var(--ch-color-text-muted); }
+.cr-override-panel { display: grid; gap: 8px; padding: 8px 10px; border: 1px solid var(--ch-color-border-muted); border-radius: var(--ch-radius-md, 8px); background: var(--ch-color-surface); min-width: 0; }
+.cr-override-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; min-width: 0; }
+.cr-override-field { display: grid; gap: 4px; min-width: 0; }
+.cr-override-label { font-size: 11.5px; font-weight: 600; color: var(--ch-color-text-strong); }
+.cr-control { width: 100%; min-height: 34px; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--ch-color-border-strong); border-radius: var(--ch-radius-sm, 6px); background: var(--ch-color-surface-sunken); color: var(--ch-color-text); font: inherit; font-size: 12px; min-width: 0; }
+.cr-override-fast { justify-self: start; }
 .cr-wrapup-row { margin: 0; padding: 8px 0 0; border: 0; border-top: 1px solid var(--ch-color-border-muted); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .cr-wrapup-row .cr-section-title { float: none; width: auto; }
 .cr-chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px; min-height: 32px; box-sizing: border-box; border: 1px solid var(--ch-color-border); border-radius: 999px; background: var(--ch-color-surface); color: var(--ch-color-text); font-size: 12px; font-weight: 550; cursor: pointer; }
@@ -605,7 +912,8 @@ function submit() {
   .cr-footer { padding: 10px 16px calc(10px + env(safe-area-inset-bottom, 0px)); gap: 8px; flex-direction: column; align-items: stretch; }
   .cr-footer-actions { width: 100%; justify-content: flex-end; }
   .cr-footer-actions .goal-dialog-button { flex: 1; }
-  .goal-dialog-button, .cr-btn, .cr-chip, .cr-reset-btn { min-height: 44px; min-width: 44px; }
+  .goal-dialog-button, .cr-btn, .cr-chip, .cr-reset-btn, .cr-control { min-height: 44px; min-width: 44px; }
+  .cr-override-grid { grid-template-columns: minmax(0, 1fr); }
   .cr-reset-btn { padding: 8px 12px; }
 }
 </style>

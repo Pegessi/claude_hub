@@ -1199,3 +1199,132 @@ async def test_antigravity_default_family_and_priority_ranked_idle_reviewer_reus
     assert len(bridged_reviewers) == 1
     assert bridged_reviewers[0].env.get("ANTHROPIC_MODEL") == "claude-sonnet-4-6"
     assert "CLAUDE_MODEL" not in bridged_reviewers[0].env
+
+
+def test_cross_architecture_priority_avoids_same_vendor_argon_for_gemini_worker() -> None:
+    from claude_hub.services import cross_reviewer
+
+    catalog = _maso_catalog(include_argon=True, include_astra=True, include_deepseek=True)
+    for worker_type, worker_env in (
+        (AgentType.ANTIGRAVITY, {"ANTIGRAVITY_MODEL": "gemini-4-carbon"}),
+        (AgentType.MASO, {"MASO_MODEL": "gemini-4-carbon_reasoning_high"}),
+        (AgentType.CURSOR, {"CURSOR_MODEL": "gemini-4-neon-xhigh"}),
+    ):
+        candidates = cross_reviewer.select_cross_reviewer_candidates(
+            worker_type,
+            worker_env,
+            maso_base_url="http://127.0.0.1:11004",
+            maso_models=catalog,
+        )
+        # Cross-architecture (gpt/astra, codex, claude, deepseek) must rank ahead of same-vendor gemini-4-argon.
+        first_argon_idx = next(
+            (i for i, c in enumerate(candidates) if "argon" in (c.model or "")),
+            len(candidates),
+        )
+        first_astra_idx = next(
+            (i for i, c in enumerate(candidates) if "astra" in (c.model or "")),
+            -1,
+        )
+        assert 0 <= first_astra_idx < first_argon_idx
+
+
+def test_lightweight_and_fast_models_excluded_from_auto_fallback_pool() -> None:
+    from claude_hub.models.goal_run import SubagentModelPreference
+    from claude_hub.services import cross_reviewer
+
+    noisy_maso_catalog = [
+        StreamModelOption(
+            id="qwen-example-27b-superfast",
+            label="qwen-example-27b-superfast",
+            provider_model_id="qwen-example-27b-superfast",
+        ),
+        StreamModelOption(
+            id="deepseek-example-flash",
+            label="deepseek-example-flash",
+            provider_model_id="deepseek-example-flash",
+        ),
+        StreamModelOption(
+            id="gpt-5-mini",
+            label="gpt-5-mini",
+            provider_model_id="gpt-5-mini",
+        ),
+        *_maso_catalog(include_argon=False, include_astra=True),
+    ]
+    candidates = cross_reviewer.select_cross_reviewer_candidates(
+        AgentType.CLAUDE,
+        {"ANTHROPIC_MODEL": "claude-opus-4-6"},
+        maso_base_url="http://127.0.0.1:11004",
+        maso_models=noisy_maso_catalog,
+    )
+    auto_models = [c.model or "" for c in candidates]
+    assert not any("superfast" in m for m in auto_models)
+    assert not any("flash" in m for m in auto_models)
+    assert not any("mini" in m for m in auto_models)
+
+    # An explicit user-configured preference is still respected in Tier 1.
+    explicit = cross_reviewer.select_cross_reviewer_candidates(
+        AgentType.CLAUDE,
+        {"ANTHROPIC_MODEL": "claude-opus-4-6"},
+        maso_base_url="http://127.0.0.1:11004",
+        maso_models=noisy_maso_catalog,
+        preferred_candidates=[
+            SubagentModelPreference(provider="maso", model="deepseek-example-flash"),
+        ],
+    )
+    assert explicit[0].model == "deepseek-example-flash"
+
+
+def test_configured_unexhausted_preferences_never_jumped_by_unconfigured_fallbacks() -> None:
+    from claude_hub.models import ProviderQuota, QuotaLimit
+    from claude_hub.models.goal_run import SubagentModelPreference
+    from claude_hub.services import cross_reviewer
+
+    low_codex_quota = ProviderQuota(
+        provider="codex",
+        available=True,
+        state="below_reserve",
+        enforcing=True,
+        limits=[
+            QuotaLimit(
+                scope="five_hour",
+                label="5h",
+                state="below_reserve",
+                remaining_percent=10,
+                used_percent=90,
+            )
+        ],
+    )
+    exhausted_claude_quota = ProviderQuota(
+        provider="claude",
+        available=True,
+        state="over",
+        enforcing=True,
+        limits=[
+            QuotaLimit(
+                scope="five_hour",
+                label="5h",
+                state="over",
+                remaining_percent=0,
+                used_percent=100,
+            )
+        ],
+    )
+    candidates = cross_reviewer.select_cross_reviewer_candidates(
+        AgentType.ANTIGRAVITY,
+        {"ANTIGRAVITY_MODEL": "gemini-4-carbon"},
+        maso_base_url="http://127.0.0.1:11004",
+        maso_models=_maso_catalog(include_argon=True, include_astra=True),
+        preferred_candidates=[
+            SubagentModelPreference(provider="claude", model="claude-opus-4-6"),
+            SubagentModelPreference(provider="codex", model="gpt-5.4", effort="high"),
+        ],
+        quota_by_provider={
+            "codex": low_codex_quota,
+            "claude": exhausted_claude_quota,
+        },
+        quota_reserve_percent=25,
+    )
+    # Exhausted claude (0%) is skipped; below-reserve codex (10% > 0%) STILL ranks #1 ahead of unconfigured MASO/Cursor fallbacks.
+    assert candidates[0].provider == "codex"
+    assert candidates[0].model == "gpt-5.4"
+    assert all(c.provider != "claude" for c in candidates)

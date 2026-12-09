@@ -2277,3 +2277,650 @@ async def test_recoverable_push_failure_pauses_and_requires_fresh_review(
     assert result.strict_review_push_target is None
     assert result.strict_review_cycle == 2
     assert result.strict_review_push_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_cross_review_slim_blind_review_first_r1_pass_skips_worker_turn(tmp_path):
+    from claude_hub.models.goal_run import GoalStrictReviewFinding
+
+    dispatched: list[str] = []
+    reviewer_calls: list[tuple[int, str]] = []
+
+    async def dispatch(goal, prompt):
+        dispatched.append(prompt)
+        return goal.pending_step_id
+
+    async def reviewer(goal, assistant_text, round_number):
+        reviewer_calls.append((round_number, assistant_text))
+        return StrictReviewOutcome(
+            verdict="PASS",
+            summary="Full merge-base..HEAD diff audited across all five dimensions.",
+            findings=[
+                GoalStrictReviewFinding(
+                    severity="P2",
+                    file="backend/app.py:42",
+                    summary="Inline one-caller helper _wrap_payload to save 14 lines.",
+                    fix="Call serialize_payload directly at line 88.",
+                )
+            ],
+            reviewer_provider="codex",
+            reviewer_model="gpt-5.4",
+            reviewer_subagent_id="sub-r1",
+            reviewer_tab_id="tab-reviewer-r1",
+            reviewed_scope="repo @ feat/demo · 1111111..2222222 · 4 files, +60/-18",
+            reviewed_head_sha="2222222222222222222222222222222222222222",
+        )
+
+    ctrl = GoalRunController(
+        GoalRunStore(tmp_path / "goals.json"), dispatch, strict_reviewer=reviewer
+    )
+    started = await ctrl.create_and_start(
+        "tab-slim",
+        GoalRunCreate(
+            objective="Cross-review and slim the branch",
+            client_request_id="slim-r1-pass",
+            strict_review=True,
+            strict_review_preset="cross_review_slim",
+        ),
+    )
+    assert started.status == GoalRunStatus.ACTIVE
+    assert started.turns_completed == 0
+    assert dispatched == []
+
+    finished = await ctrl.wait_for_strict_review(started.id)
+    assert finished.status == GoalRunStatus.COMPLETE
+    assert finished.turns_completed == 0
+    assert dispatched == []
+    assert reviewer_calls == [(1, "")]
+    assert len(finished.strict_review_history) == 1
+    round_one = finished.strict_review_history[0]
+    assert round_one.verdict == "PASS"
+    assert round_one.reviewer_tab_id == "tab-reviewer-r1"
+    assert round_one.reviewed_scope == "repo @ feat/demo · 1111111..2222222 · 4 files, +60/-18"
+    assert round_one.reviewed_head_sha == "2222222222222222222222222222222222222222"
+    assert len(round_one.findings) == 1
+    assert round_one.findings[0].severity == "P2"
+    assert "codex/gpt-5.4" in (finished.status_message or "")
+    assert "1 P2/P3 suggestion" in (finished.status_message or "")
+
+    # Standard strict_review still runs Author Worker Turn 1 before review.
+    std_goal = await ctrl.create_and_start(
+        "tab-standard",
+        GoalRunCreate(
+            objective="Implement feature and verify",
+            client_request_id="std-turn1",
+            strict_review=True,
+            strict_review_preset="standard",
+        ),
+    )
+    assert std_goal.current_turn_id is not None
+    assert len(dispatched) == 1
+
+
+@pytest.mark.asyncio
+async def test_cross_review_slim_blind_r1_pass_with_push_branch_dispatches_push_only_turn(
+    tmp_path, push_checkout
+):
+    dispatched: list[str] = []
+
+    async def dispatch(goal, prompt):
+        dispatched.append(prompt)
+        return goal.pending_step_id
+
+    async def reviewer(goal, assistant_text, round_number):
+        assert round_number == 1 and assistant_text == ""
+        return StrictReviewOutcome("PASS", "Clean branch diff.", [], "codex", "gpt-5.4")
+
+    ctrl = GoalRunController(
+        GoalRunStore(tmp_path / "goals.json"), dispatch, strict_reviewer=reviewer
+    )
+    started = await ctrl.create_and_start(
+        "tab",
+        GoalRunCreate(
+            objective="Cross-review and push on PASS",
+            client_request_id="slim-push",
+            strict_review=True,
+            strict_review_preset="cross_review_slim",
+            strict_review_push_branch=True,
+        ),
+    )
+    after_r1 = await ctrl.wait_for_strict_review(started.id)
+    assert after_r1.status == GoalRunStatus.ACTIVE
+    assert after_r1.strict_review_push_pending is True
+    assert len(dispatched) == 1
+    assert "The independent strict review passed. Do not modify repository files." in dispatched[0]
+    assert "push it to origin" in dispatched[0]
+
+    completed = await ctrl.on_turn_completed(
+        "tab", after_r1.current_turn_id, "completed", complete_envelope()
+    )
+    assert completed.status == GoalRunStatus.COMPLETE
+    assert not completed.strict_review_push_pending
+
+
+@pytest.mark.asyncio
+async def test_cross_review_slim_blind_r1_block_dispatches_author_pause_resume_and_r2(tmp_path):
+    from claude_hub.models.goal_run import GoalStrictReviewFinding
+
+    dispatched: list[str] = []
+    gate = asyncio.Event()
+    entered_r1 = asyncio.Event()
+    calls: list[tuple[int, str]] = []
+
+    async def dispatch(goal, prompt):
+        dispatched.append(prompt)
+        return goal.pending_step_id
+
+    async def reviewer(goal, assistant_text, round_number):
+        calls.append((round_number, assistant_text))
+        if len(calls) == 1:
+            entered_r1.set()
+            await gate.wait()
+        if round_number == 1:
+            return StrictReviewOutcome(
+                verdict="BLOCK",
+                summary="Found race condition in token refresh.",
+                findings=[
+                    GoalStrictReviewFinding(
+                        severity="P1",
+                        file="auth.py:77",
+                        summary="Refresh lock not acquired before reading token cache.",
+                        fix="Acquire self._refresh_lock around token read + refresh.",
+                    )
+                ],
+                reviewer_provider="claude",
+                reviewer_model="claude-opus-4-6",
+                reviewer_tab_id="tab-rev-1",
+            )
+        return StrictReviewOutcome(
+            verdict="PASS",
+            summary="Locking fix verified cleanly.",
+            findings=[],
+            reviewer_provider="claude",
+            reviewer_model="claude-opus-4-6",
+            reviewer_tab_id="tab-rev-2",
+        )
+
+    ctrl = GoalRunController(
+        GoalRunStore(tmp_path / "goals.json"), dispatch, strict_reviewer=reviewer
+    )
+    started = await ctrl.create_and_start(
+        "tab-block",
+        GoalRunCreate(
+            objective="Audit auth refresh",
+            client_request_id="slim-block",
+            strict_review=True,
+            strict_review_preset="cross_review_slim",
+        ),
+    )
+    await entered_r1.wait()
+    # Pausing while blind R1 is running cancels the review without dispatching an author turn.
+    paused = await ctrl.pause(started.id, "pause-r1")
+    assert paused.status == GoalRunStatus.PAUSED
+    assert not paused.strict_review_in_progress
+    assert dispatched == []
+
+    # Resuming re-enters R1 blind review (since 0 turns and 0 rounds have completed).
+    gate.set()
+    resumed = await ctrl.resume(started.id, "resume-r1")
+    after_block = await ctrl.wait_for_strict_review(resumed.id)
+    assert after_block.status == GoalRunStatus.ACTIVE
+    assert after_block.strict_review_rounds == 1
+    assert len(dispatched) == 1
+    assert "auth.py:77" in dispatched[0]
+
+    # Author fixes the blocker and completes Turn 1 -> triggers R2 re-review -> PASS!
+    author_reply = (
+        "Acquired self._refresh_lock around cache read and added regression test.\n"
+        + complete_envelope()
+    )
+    done = await ctrl.on_turn_completed(
+        "tab-block", after_block.current_turn_id, "completed", author_reply
+    )
+    assert done.status == GoalRunStatus.COMPLETE
+    assert done.strict_review_rounds == 2
+    assert calls[-1][0] == 2
+    assert "Acquired self._refresh_lock" in calls[-1][1]
+
+
+@pytest.mark.asyncio
+async def test_cross_review_slim_prompt_isolation_five_dimensions_and_r2_delta(
+    tmp_path, monkeypatch
+):
+    from claude_hub.models import AgentType
+    from claude_hub.models.agent_stream import AgentStreamEvent, AgentStreamEventType
+    from claude_hub.models.goal_run import (
+        GoalCheckpoint,
+        GoalRun,
+        GoalStrictReviewFinding,
+        GoalStrictReviewRound,
+        utc_now,
+    )
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.goal_run.strict_review import (
+        build_strict_review_prompt,
+        collect_strict_review_context,
+    )
+    from claude_hub.services.ttyd_manager import ttyd_manager
+
+    # Seed isolated runtime home for parent Tab stream facts.
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path / "hub_home"))
+    stream = AgentStreamStore("terminal-tabs", "terminal-tab-tab-facts")
+    await stream.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-facts",
+            tab_id="tab-facts",
+            agent_type=AgentType.CODEX,
+            turn_id="u1",
+            type=AgentStreamEventType.TURN_STARTED,
+            created_at=utc_now(),
+            payload={"summary": "Refactor token cache and remove legacy v1 fallback"},
+        )
+    )
+    await stream.append(
+        AgentStreamEvent(
+            stream_sequence=1,
+            session_id="terminal-tab-tab-facts",
+            tab_id="tab-facts",
+            agent_type=AgentType.CODEX,
+            turn_id="u1",
+            call_id="c1",
+            type=AgentStreamEventType.TOOL_CALL_COMPLETED,
+            created_at=utc_now(),
+            payload={
+                "tool": "Bash",
+                "status": "completed",
+                "args": {"command": "./scripts/verify.sh backend-tests"},
+                "result": {"exit_code": 0, "output": "42 passed"},
+            },
+        )
+    )
+
+    # Set up origin + feature worktree with 35 changed files to verify 6000-char non-truncated summary.
+    origin = tmp_path / "origin_repo"
+    origin.mkdir()
+
+    def git_in(cwd: Path, *args: str) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return res.stdout.strip()
+
+    git_in(origin, "init", "-b", "main")
+    git_in(origin, "config", "user.name", "Test")
+    git_in(origin, "config", "user.email", "test@example.test")
+    (origin / "base.py").write_text("BASE = 1\n")
+    git_in(origin, "add", "base.py")
+    git_in(origin, "commit", "-m", "base")
+    base_sha = git_in(origin, "rev-parse", "HEAD")
+
+    wt = tmp_path / "worktrees" / "demo_repo" / "slim-feature"
+    wt.parent.mkdir(parents=True)
+    git_in(origin, "worktree", "add", "-b", "feat/slim", str(wt), "main")
+    for idx in range(35):
+        f = wt / f"module_long_filename_for_audit_coverage_{idx:02d}.py"
+        f.write_text(f"VALUE_{idx} = {idx}\n")
+    git_in(wt, "add", ".")
+    git_in(wt, "commit", "-m", "r1 feature changes")
+    r1_sha = git_in(wt, "rev-parse", "HEAD")
+
+    monkeypatch.setattr(ttyd_manager, "get_tab", lambda _: SimpleNamespace(cwd=str(wt)))
+
+    goal = GoalRun(
+        tab_id="tab-facts",
+        objective="Cross-review token cache refactor",
+        strict_review=True,
+        strict_review_preset="cross_review_slim",
+        checkpoint=GoalCheckpoint(
+            turn_id="t0",
+            decisions=["SELF-PRAISE CHECKPOINT THAT MUST NOT LEAK INTO R1 BLIND REVIEW"],
+            next_step="done",
+        ),
+    )
+    long_self_report = "AUTHOR_DEFENSE_CLAIM " * 600  # >12,000 chars
+
+    ctx_r1 = await collect_strict_review_context(
+        str(wt),
+        objective=goal.objective,
+        assistant_text=long_self_report,
+        checkpoint=goal.checkpoint,
+        tab_id="tab-facts",
+    )
+    assert ctx_r1.primary_cwd == str(wt.resolve())
+    assert ctx_r1.reviewed_head_sha == r1_sha
+    assert base_sha in ctx_r1.git_summary and r1_sha in ctx_r1.git_summary
+    assert "module_long_filename_for_audit_coverage_34.py" in ctx_r1.git_summary
+
+    prompt_r1 = build_strict_review_prompt(
+        goal,
+        "blind-r1",
+        long_self_report,
+        1,
+        context=ctx_r1,
+    )
+    assert "AUTHOR_DEFENSE_CLAIM" not in prompt_r1
+    assert "SELF-PRAISE CHECKPOINT" not in prompt_r1
+    assert "Worker's completion claim" not in prompt_r1
+    assert "Worker's latest checkpoint" not in prompt_r1
+    assert "Refactor token cache and remove legacy v1 fallback" in prompt_r1
+    assert "./scripts/verify.sh backend-tests" in prompt_r1
+    for dim in (
+        "1. Full `merge-base..HEAD` & Working-Tree Coverage",
+        "2. Cross-Layer Contracts & Boundary Defects (bugs and correctness):",
+        "3. Design Soundness & Quantifiable Subtractive Refactoring",
+        "4. Hot-Path Performance & Resource Overhead:",
+        "5. Real Test/CI Wiring & Caller Verification:",
+    ):
+        assert dim in prompt_r1
+
+    # Add an incremental R2 commit and verify R2 prompt includes prior blocker, incremental diff, and <=2000 char author response.
+    (wt / "r2_fix.py").write_text("FIXED = True\n")
+    git_in(wt, "add", "r2_fix.py")
+    git_in(wt, "commit", "-m", "fix blocker")
+    r2_sha = git_in(wt, "rev-parse", "HEAD")
+
+    ctx_r2 = await collect_strict_review_context(
+        str(wt),
+        objective=goal.objective,
+        assistant_text="Fixed auth lock",
+        tab_id="tab-facts",
+        prior_reviewed_head_sha=r1_sha,
+    )
+    assert r2_sha in (ctx_r2.reviewed_head_sha or "")
+    assert "r2_fix.py" in ctx_r2.incremental_diff_summary
+
+    r1_record = GoalStrictReviewRound(
+        round_number=1,
+        worker_turn_id="blind-r1",
+        reviewer_provider="codex",
+        reviewer_model="gpt-5.4",
+        reviewed_head_sha=r1_sha,
+        verdict="BLOCK",
+        summary="Missing lock.",
+        findings=[
+            GoalStrictReviewFinding(
+                severity="P1", file="auth.py:10", summary="Lock missing", fix="Add lock"
+            )
+        ],
+    )
+    goal.strict_review_history = [r1_record]
+    oversized_rebuttal = "REBUTTAL_TOKEN_" + ("x" * 5000) + "_TAIL_MARKER"
+    prompt_r2 = build_strict_review_prompt(
+        goal,
+        "turn-fix-1",
+        oversized_rebuttal,
+        2,
+        context=ctx_r2,
+    )
+    assert "Author's bounded response to prior findings" in prompt_r2
+    assert "REBUTTAL_TOKEN_" in prompt_r2
+    assert "_TAIL_MARKER" not in prompt_r2
+    assert "Previous strict review rounds & prior P0/P1 blocker ledger:" in prompt_r2
+    assert "Incremental Commits & Diff Since Previous Review Round:" in prompt_r2
+    assert "r2_fix.py" in prompt_r2
+
+
+@pytest.mark.asyncio
+async def test_worktree_detection_nested_layout_origin_merge_base_and_parent_tool_dirs(
+    tmp_path, monkeypatch
+):
+    from claude_hub.models import AgentType
+    from claude_hub.models.agent_stream import AgentStreamEvent, AgentStreamEventType
+    from claude_hub.models.goal_run import utc_now
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.goal_run.strict_review import collect_strict_review_context
+    from claude_hub.services.ttyd_manager import ttyd_manager
+
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path / "hub_home"))
+
+    # Create remote bare repo + primary clone where local main diverges from origin/main.
+    remote = tmp_path / "remote.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True
+    )
+
+    primary = tmp_path / "primary"
+    subprocess.run(["git", "clone", str(remote), str(primary)], check=True, capture_output=True)
+
+    def git_in(cwd: Path, *args: str) -> str:
+        res = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return res.stdout.strip()
+
+    git_in(primary, "config", "user.name", "Test")
+    git_in(primary, "config", "user.email", "test@example.test")
+    (primary / "init.txt").write_text("origin-main\n")
+    git_in(primary, "add", "init.txt")
+    git_in(primary, "commit", "-m", "origin base")
+    git_in(primary, "push", "-u", "origin", "main")
+    origin_main_sha = git_in(primary, "rev-parse", "HEAD")
+
+    # Create linked worktree under worktrees/<repo>/<slug> from origin/main.
+    nested_wt = tmp_path / "worktrees" / "service_repo" / "fix-worktree-probe"
+    nested_wt.parent.mkdir(parents=True)
+    git_in(primary, "worktree", "add", "-b", "feat/probe", str(nested_wt), "origin/main")
+    (nested_wt / "src").mkdir()
+    (nested_wt / "src" / "handler.py").write_text("def handle():\n    return True\n")
+    git_in(nested_wt, "add", ".")
+    git_in(nested_wt, "commit", "-m", "add handler")
+    feature_sha = git_in(nested_wt, "rev-parse", "HEAD")
+
+    # Advance local main WITHOUT pushing so origin/main and local main differ.
+    (primary / "unpushed_local_main.txt").write_text("local-only\n")
+    git_in(primary, "add", "unpushed_local_main.txt")
+    git_in(primary, "commit", "-m", "local unpushed main")
+
+    # Also create a fake non-Git directory matching worktrees/<repo>/<slug> to verify git toplevel filtering.
+    fake_wt = tmp_path / "worktrees" / "service_repo" / "not-a-git-repo"
+    fake_wt.mkdir(parents=True)
+
+    # Parent Tab cwd is a non-Git workspace container, while recent tool call edited a file inside nested_wt.
+    non_git_container = tmp_path / "container_cwd"
+    non_git_container.mkdir()
+    monkeypatch.setattr(
+        ttyd_manager, "get_tab", lambda _: SimpleNamespace(cwd=str(non_git_container))
+    )
+
+    stream = AgentStreamStore("terminal-tabs", "terminal-tab-tab-wt")
+    await stream.append(
+        AgentStreamEvent(
+            stream_sequence=0,
+            session_id="terminal-tab-tab-wt",
+            tab_id="tab-wt",
+            agent_type=AgentType.CODEX,
+            turn_id="t1",
+            call_id="tool-edit",
+            type=AgentStreamEventType.TOOL_CALL_COMPLETED,
+            created_at=utc_now(),
+            payload={
+                "tool": "Edit",
+                "status": "completed",
+                "args": {"file_path": str(nested_wt / "src" / "handler.py")},
+            },
+        )
+    )
+
+    ctx = await collect_strict_review_context(
+        str(non_git_container),
+        objective=f"Audit changes (ignore scratch dir {fake_wt})",
+        assistant_text="",
+        tab_id="tab-wt",
+    )
+    assert ctx.primary_cwd == str(nested_wt.resolve())
+    assert (
+        f"merge_base (origin/main): {origin_main_sha} -> HEAD: {feature_sha} (range: {origin_main_sha}..{feature_sha})"
+        in ctx.git_summary
+    )
+    assert "src/handler.py" in ctx.git_summary
+
+
+@pytest.mark.asyncio
+async def test_run_subagent_strict_review_spec_keys_override_fast_keep_and_dynamic_timeout(
+    monkeypatch,
+):
+    from claude_hub.models import AgentType, StreamModelOption
+    from claude_hub.models.goal_run import GoalRun, SubagentModelPreference
+    from claude_hub.services import cross_review_settings, subagents
+    from claude_hub.services.agent_stream import native
+    from claude_hub.services.goal_run import strict_review
+    from claude_hub.services.goal_run.strict_review import (
+        StrictReviewContext,
+        resolve_strict_review_timeout_seconds,
+        run_subagent_strict_review,
+    )
+    from claude_hub.services.ttyd_manager import ttyd_manager
+
+    # 1. Dynamic timeout scales to 1800s for >20 files or >1000 changed lines, 900s for small diffs.
+    small_ctx = StrictReviewContext(
+        primary_cwd="/tmp/demo", diff_files_count=5, diff_lines_count=120
+    )
+    large_files_ctx = StrictReviewContext(
+        primary_cwd="/tmp/demo", diff_files_count=24, diff_lines_count=300
+    )
+    large_lines_ctx = StrictReviewContext(
+        primary_cwd="/tmp/demo", diff_files_count=4, diff_lines_count=1450
+    )
+    assert resolve_strict_review_timeout_seconds(small_ctx) == 900.0
+    assert resolve_strict_review_timeout_seconds(large_files_ctx) == 1800.0
+    assert resolve_strict_review_timeout_seconds(large_lines_ctx) == 1800.0
+
+    # 2. Active worker model spec_key honors ANTIGRAVITY_MODEL, single-run override loads cursor_models on fast=True,
+    #    passes fast=True and keep=True into SubagentCreate, closes failed first attempt, and uses 1800s timeout.
+    worker_tab = SimpleNamespace(
+        id="tab-ag",
+        cwd="/tmp/demo",
+        agent_type=AgentType.ANTIGRAVITY,
+        env={"ANTIGRAVITY_MODEL": "gemini-4-carbon"},
+        env_preset_id=None,
+    )
+    monkeypatch.setattr(
+        ttyd_manager, "get_tab", lambda tid: worker_tab if tid == "tab-ag" else None
+    )
+    monkeypatch.setattr(
+        strict_review,
+        "read_cross_review_settings",
+        lambda: cross_review_settings.SubagentPrioritySettings(
+            preferred_candidates=[
+                SubagentModelPreference(provider="codex", model="gpt-5.4", effort="high", fast=True)
+            ]
+        ),
+    )
+    monkeypatch.setattr(native, "native_provider_binary_available", lambda _p: True)
+
+    cursor_catalog_loaded = []
+
+    async def fake_available_models(provider: str):
+        cursor_catalog_loaded.append(provider)
+        return [
+            StreamModelOption(
+                id="gpt-5.4",
+                label="GPT-5.4",
+                provider_model_id="gpt-5.4",
+                fast_provider_model_id="gpt-5.4-fast",
+            )
+        ]
+
+    monkeypatch.setattr(native, "available_models_for", fake_available_models)
+
+    async def fake_collect_ctx(*_args, **_kwargs):
+        return StrictReviewContext(
+            primary_cwd="/tmp/demo",
+            reviewed_scope="demo @ feat/x · aaa..bbb · 25 files, +800/-400",
+            reviewed_head_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            diff_files_count=25,
+            diff_lines_count=1200,
+        )
+
+    monkeypatch.setattr(strict_review, "collect_strict_review_context", fake_collect_ctx)
+
+    from claude_hub.models.subagent import SubagentTurnStatus
+
+    created_requests = []
+    closed_calls = []
+    attempt_num = 0
+
+    class FakeSubagentService:
+        async def create(self, request):
+            nonlocal attempt_num
+            attempt_num += 1
+            created_requests.append(request)
+            rec = SimpleNamespace(
+                id=f"sub-attempt-{attempt_num}",
+                tab_id=f"tab-attempt-{attempt_num}",
+            )
+            turn = SimpleNamespace(
+                turn_id=f"turn-{attempt_num}",
+                status=SubagentTurnStatus.RUNNING,
+                final_text=None,
+                error=None,
+            )
+            return rec, turn
+
+        async def wait_turn(self, subagent_id: str, turn_id: str, wait_seconds: float = 30.0):
+            if subagent_id == "sub-attempt-1":
+                return (
+                    SimpleNamespace(id="sub-attempt-1", tab_id="tab-attempt-1"),
+                    SimpleNamespace(
+                        turn_id=turn_id,
+                        status=SubagentTurnStatus.FAILED,
+                        final_text=None,
+                        error="rate limited",
+                    ),
+                )
+            return (
+                SimpleNamespace(id="sub-attempt-2", tab_id="tab-attempt-2"),
+                SimpleNamespace(
+                    turn_id=turn_id,
+                    status=SubagentTurnStatus.COMPLETED,
+                    final_text=(
+                        '<goal-review>{"verdict": "PASS", '
+                        '"summary": "Verified across 25 files.", '
+                        '"findings": []}</goal-review>'
+                    ),
+                    error=None,
+                ),
+            )
+
+        async def close(self, subagent_id: str, reason: str = ""):
+            closed_calls.append((subagent_id, reason))
+
+    fake_service = FakeSubagentService()
+    monkeypatch.setattr(subagents, "get_subagent_service", lambda: fake_service)
+
+    goal = GoalRun(
+        tab_id="tab-ag",
+        objective="Cross-review large refactor",
+        strict_review=True,
+        strict_review_preset="cross_review_slim",
+        strict_review_reviewer=SubagentModelPreference(
+            provider="cursor",
+            model="gpt-5.4",
+            fast=True,
+        ),
+    )
+    outcome = await run_subagent_strict_review(goal, "", 1)
+    assert cursor_catalog_loaded == ["cursor"]
+    assert len(created_requests) == 2
+    # Attempt 1 used single-run override (cursor + fast=True + keep=True + 1800s timeout) and was closed on failure.
+    assert created_requests[0].agent_type == AgentType.CURSOR
+    assert created_requests[0].fast is True
+    assert created_requests[0].keep is True
+    assert created_requests[0].timeout_seconds == 1800.0
+    assert [cid for cid, _ in closed_calls] == ["sub-attempt-1"]
+    # Attempt 2 fell back to configured preferred_candidates (codex/gpt-5.4 + fast=True + keep=True) and stayed open!
+    assert created_requests[1].agent_type == AgentType.CODEX
+    assert created_requests[1].model == "gpt-5.4"
+    assert created_requests[1].fast is True
+    assert created_requests[1].keep is True
+    assert outcome.verdict == "PASS"
+    assert outcome.reviewer_provider == "codex"
+    assert outcome.reviewer_tab_id == "tab-attempt-2"
+    assert outcome.reviewed_scope == "demo @ feat/x · aaa..bbb · 25 files, +800/-400"

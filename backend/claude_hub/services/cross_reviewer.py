@@ -46,318 +46,40 @@ DEFAULT_ARGON_REVIEW_MODEL = local_setting("CLAUDE_HUB_REVIEW_MODEL_ARGON", "")
 DEFAULT_ASTRA_REVIEW_MODEL = local_setting("CLAUDE_HUB_REVIEW_MODEL_ASTRA", "")
 _ORIGINAL_DISCOVER_MASO_SERVICE = maso_discovery.discover_maso_service
 _QUOTA_READ_TIMEOUT_SECONDS = 1.5
-_EFFORT_PATTERN = "|".join(sorted(REASONING_EFFORTS))
-_INTERNAL_TAB_ENV_KEYS = frozenset(
-    {
-        "CLAUDE_HUB_TAB_ID",
-        "CLAUDE_HUB_SUBAGENT_ID",
-        "CLAUDE_HUB_SESSION_ID",
-    }
+from claude_hub.services.cross_reviewer_models import (
+    _DYNAMIC_MODEL_TOKENS,
+    _EFFORT_PATTERN,
+    _INTERNAL_TAB_ENV_KEYS,
+    _LIGHTWEIGHT_REVIEW_MODEL_RE,
+    _MODEL_VARIANT_SUFFIX_RE,
+    _PROVIDER_MODEL_ENV_KEYS,
+    _PROVIDER_PREFIX_RE,
+    CrossReviewCandidate,
+    CrossReviewerTarget,
+    StrictReviewerTarget,
+    _advertised_model_ids,
+    _are_model_codes_distinct,
+    _candidate_review_env,
+    _explicit_agent_model,
+    _model_vendor_architecture,
+    _unpinned_default_matches_model,
+    canonical_model_family,
+    is_heterogeneous_reviewer,
+    is_lightweight_review_model,
+    maso_model_family,
+    resolve_active_maso_tab_model,
+    resolve_active_tab_model,
+    resolve_agent_model_family,
+    resolve_candidate_variant,
+    resolve_cursor_fast_model,
+    resolve_vendor_architecture_family,
+    sanitize_reviewer_env,
 )
 
 MasoProbeFn = Callable[
     [dict[str, str]],
     Awaitable[tuple[str, list[StreamModelOption], str | None]],
 ]
-
-
-@dataclass(frozen=True)
-class CrossReviewerTarget:
-    """Resolved heterogeneous reviewer launch configuration for Workspace tasks."""
-
-    agent_type: AgentType
-    session_kind: SessionKind
-    env: dict[str, str]
-    default_maso_model: str | None = None
-
-
-@dataclass(frozen=True)
-class CrossReviewCandidate:
-    """One heterogeneous cross-review candidate in priority order."""
-
-    provider: str
-    model: str | None = None
-    effort: str | None = None
-    env: dict[str, str] | None = None
-    fast: bool = False
-
-
-StrictReviewerTarget = CrossReviewCandidate
-
-
-_PROVIDER_MODEL_ENV_KEYS: Mapping[AgentType, tuple[str, ...]] = {
-    AgentType.CLAUDE: (
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-    ),
-    AgentType.CODEX: ("CODEX_MODEL", "OPENAI_MODEL"),
-    AgentType.TRAEX: ("CODEX_MODEL", "TRAEX_MODEL", "OPENAI_MODEL"),
-    AgentType.CURSOR: ("CURSOR_MODEL",),
-    AgentType.ANTIGRAVITY: ("ANTIGRAVITY_MODEL",),
-    AgentType.MASO: ("MASO_MODEL",),
-}
-
-
-_DYNAMIC_MODEL_TOKENS = frozenset({"auto", "default", "recommended"})
-_PROVIDER_PREFIX_RE = re.compile(
-    r"^(?:maso|cursor|claude|codex|traex|antigravity)[:/]\s*",
-    re.IGNORECASE,
-)
-_MODEL_VARIANT_SUFFIX_RE = re.compile(
-    rf"(?:\s*\((?:{_EFFORT_PATTERN})\)"
-    rf"|[_-](?:reasoning|thinking)(?:[_-](?:{_EFFORT_PATTERN}|extra[_-]high))?"
-    rf"|[_-](?:{_EFFORT_PATTERN}|extra[_-]high))+$",
-    re.IGNORECASE,
-)
-
-
-def canonical_model_family(raw_model: str | None) -> str:
-    """Normalize any provider's model ID to its concrete base model code without effort/fast suffixes."""
-    raw = str(raw_model or "").strip().lower()
-    if not raw or raw in _DYNAMIC_MODEL_TOKENS:
-        return ""
-    raw = _PROVIDER_PREFIX_RE.sub("", raw).strip()
-    if raw.endswith("-fast"):
-        raw = raw[:-5].strip(" _-")
-    if not raw or raw in _DYNAMIC_MODEL_TOKENS:
-        return ""
-    normalized = _MODEL_VARIANT_SUFFIX_RE.sub("", raw).strip(" _-")
-    if not normalized or normalized in _DYNAMIC_MODEL_TOKENS:
-        return ""
-    return normalized
-
-
-def maso_model_family(
-    env: Mapping[str, str] | None,
-    *,
-    default_model: str | None = None,
-) -> str:
-    """Classify a MASO_MODEL string (or service default_model fallback) into a MASO catalog bucket."""
-    raw = canonical_model_family(str((env or {}).get("MASO_MODEL") or default_model or "").strip())
-    if not raw:
-        return ""
-    if "neon" in raw:
-        return "neon"
-    if "carbon" in raw:
-        return "carbon"
-    if "argon" in raw or "gemini" in raw:
-        return "argon"
-    if "claude" in raw or any(tok in raw for tok in ("anthropic", "opus", "sonnet", "haiku")):
-        return "claude"
-    if "astra" in raw:
-        return "astra"
-    if "seed" in raw:
-        return "seed"
-    if "deepseek" in raw:
-        return "deepseek"
-    if "qwen" in raw:
-        return "qwen"
-    if "orange" in raw or "grape" in raw:
-        return "orange"
-    if "grok" in raw:
-        return "grok"
-    if "gpt" in raw or re.match(r"^o[134](?:[-_]|$)", raw):
-        return "gpt"
-    return raw.split("_", 1)[0].split("-", 1)[0]
-
-
-def _explicit_agent_model(
-    agent_type: AgentType,
-    env: Mapping[str, str] | None = None,
-    *,
-    model: str | None = None,
-    default_maso_model: str | None = None,
-) -> str:
-    explicit = str(model or "").strip()
-    if not explicit and env:
-        for key in _PROVIDER_MODEL_ENV_KEYS.get(agent_type, ()):
-            candidate = str(env.get(key) or "").strip()
-            if candidate:
-                explicit = candidate
-                break
-    if not explicit and agent_type == AgentType.MASO and default_maso_model:
-        explicit = default_maso_model.strip()
-    return explicit
-
-
-def _default_antigravity_model() -> str:
-    """Return the top/default model ID from the cached or static Antigravity catalog."""
-    try:
-        from .agent_stream.native import cached_model_catalog_for
-
-        options = cached_model_catalog_for("antigravity", trigger_refresh=False).options
-        if options:
-            first_id = str(options[0].id or "").strip()
-            if first_id:
-                return first_id
-    except Exception:
-        logger.debug("Could not read default Antigravity catalog model", exc_info=True)
-    return ""
-
-
-def resolve_agent_model_family(
-    agent_type: AgentType,
-    env: Mapping[str, str] | None = None,
-    *,
-    model: str | None = None,
-    default_maso_model: str | None = None,
-) -> str:
-    """Resolve a provider-agnostic canonical model code from explicit model, env, or single-vendor defaults."""
-    explicit = _explicit_agent_model(
-        agent_type,
-        env,
-        model=model,
-        default_maso_model=default_maso_model,
-    )
-    if explicit:
-        return canonical_model_family(explicit)
-    if agent_type == AgentType.CLAUDE:
-        return "claude"
-    if agent_type in {AgentType.CODEX, AgentType.TRAEX}:
-        return "gpt"
-    if agent_type == AgentType.ANTIGRAVITY:
-        return canonical_model_family(_default_antigravity_model())
-    return ""
-
-
-def _unpinned_default_matches_model(default_family: str, model_code: str) -> bool:
-    if default_family == "claude":
-        return "claude" in model_code or any(
-            tok in model_code for tok in ("anthropic", "opus", "sonnet", "haiku")
-        )
-    if default_family == "gpt":
-        return "astra" not in model_code and (
-            "gpt" in model_code or bool(re.match(r"^o[134](?:[-_]|$)", model_code))
-        )
-    return False
-
-
-def _are_model_codes_distinct(
-    fam_a: str,
-    *,
-    explicit_a: bool,
-    fam_b: str,
-    explicit_b: bool,
-) -> bool:
-    if not fam_a or not fam_b or fam_a == fam_b:
-        return False
-    if not explicit_a and _unpinned_default_matches_model(fam_a, fam_b):
-        return False
-    if not explicit_b and _unpinned_default_matches_model(fam_b, fam_a):
-        return False
-    return True
-
-
-def _candidate_review_env(candidate: CrossReviewCandidate) -> dict[str, str]:
-    from .agent_stream.providers.spec import get_spec
-
-    review_env = dict(candidate.env or {})
-    if candidate.model:
-        try:
-            spec = get_spec(AgentType(candidate.provider))
-        except ValueError:
-            spec = None
-        if spec is not None and spec.model_env_key:
-            review_env[spec.model_env_key] = candidate.model
-        elif candidate.provider == "maso":
-            review_env["MASO_MODEL"] = candidate.model
-    return review_env
-
-
-def is_heterogeneous_reviewer(
-    worker_agent_type: AgentType,
-    worker_env: Mapping[str, str] | None,
-    reviewer_agent_type: AgentType,
-    reviewer_env: Mapping[str, str] | None,
-    *,
-    default_maso_model: str | None = None,
-    worker_model: str | None = None,
-    reviewer_model: str | None = None,
-) -> bool:
-    """Return True iff the reviewer uses a demonstrably distinct normalized model code from the worker."""
-    worker_explicit = bool(
-        _explicit_agent_model(
-            worker_agent_type,
-            worker_env,
-            model=worker_model,
-            default_maso_model=default_maso_model,
-        )
-    )
-    reviewer_explicit = bool(
-        _explicit_agent_model(
-            reviewer_agent_type,
-            reviewer_env,
-            model=reviewer_model,
-            default_maso_model=default_maso_model,
-        )
-    )
-    worker_family = resolve_agent_model_family(
-        worker_agent_type,
-        worker_env,
-        model=worker_model,
-        default_maso_model=default_maso_model,
-    )
-    reviewer_family = resolve_agent_model_family(
-        reviewer_agent_type,
-        reviewer_env,
-        model=reviewer_model,
-        default_maso_model=default_maso_model,
-    )
-    return _are_model_codes_distinct(
-        worker_family,
-        explicit_a=worker_explicit,
-        fam_b=reviewer_family,
-        explicit_b=reviewer_explicit,
-    )
-
-
-def sanitize_reviewer_env(env: Mapping[str, str] | None) -> dict[str, str]:
-    """Copy provider environment without parent tab/subagent identity markers."""
-    if not env:
-        return {}
-    return {k: v for k, v in env.items() if k not in _INTERNAL_TAB_ENV_KEYS}
-
-
-def resolve_active_maso_tab_model(tab_id: str | None) -> str | None:
-    """Inspect active native provider transport for ``tab_id`` to read its live ``current_model()``."""
-    return resolve_active_tab_model(tab_id)
-
-
-def resolve_active_tab_model(tab_id: str | None) -> str | None:
-    """Inspect active native provider transport for ``tab_id`` to read its live concrete model ID."""
-    if not tab_id:
-        return None
-    try:
-        from .agent_stream.tailer import _TAILER_MANAGERS
-
-        for manager in list(_TAILER_MANAGERS):
-            direct = manager.get_tailer(tab_id)
-            if direct is not None and getattr(direct, "native_transport", None) is not None:
-                model_fn = getattr(direct.native_transport, "current_model", None)
-                if callable(model_fn):
-                    model = model_fn()
-                    if isinstance(model, str) and model.strip():
-                        return model.strip()
-            tailers_fn = getattr(manager, "tailers", None)
-            if not callable(tailers_fn):
-                continue
-            for tailer in tailers_fn():
-                transport = getattr(tailer, "native_transport", None)
-                if (
-                    transport is None
-                    or getattr(getattr(transport, "session", None), "tab_id", None) != tab_id
-                ):
-                    continue
-                model_fn = getattr(transport, "current_model", None)
-                if callable(model_fn):
-                    model = model_fn()
-                    if isinstance(model, str) and model.strip():
-                        return model.strip()
-    except Exception:
-        logger.debug("Could not inspect active provider model for tab %s", tab_id, exc_info=True)
-    return None
 
 
 async def read_cached_quota_map() -> dict[str, ProviderQuota]:
@@ -374,113 +96,6 @@ async def read_cached_quota_map() -> dict[str, ProviderQuota]:
     except Exception:
         logger.debug("Quota snapshot unavailable during cross-reviewer selection", exc_info=True)
         return {}
-
-
-def _advertised_model_ids(models: Sequence[str | StreamModelOption]) -> set[str]:
-    ids: set[str] = set()
-    for option in models:
-        if isinstance(option, str):
-            if option.strip():
-                ids.add(option.strip())
-            continue
-        if option.id:
-            ids.add(option.id)
-        if option.provider_model_id:
-            ids.add(option.provider_model_id)
-        if getattr(option, "fast_provider_model_id", None):
-            ids.add(option.fast_provider_model_id)  # type: ignore[arg-type]
-        for effort in option.supported_reasoning_efforts or []:
-            if effort.provider_model_id:
-                ids.add(effort.provider_model_id)
-            if getattr(effort, "fast_provider_model_id", None):
-                ids.add(effort.fast_provider_model_id)  # type: ignore[arg-type]
-    return ids
-
-
-def resolve_cursor_fast_model(
-    model_id: str | None, models: Sequence[str | StreamModelOption]
-) -> str | None:
-    """Resolve a Cursor model ID to its advertised ``-fast`` variant without inventing slugs."""
-    if not model_id or not model_id.strip():
-        return model_id
-    cleaned = model_id.strip()
-    if cleaned.endswith("-fast"):
-        return cleaned
-    for option in models:
-        if isinstance(option, str):
-            continue
-        if not getattr(option, "supports_fast", False):
-            continue
-        for effort in option.supported_reasoning_efforts or []:
-            if cleaned in {
-                effort.provider_model_id,
-                effort.fast_provider_model_id,
-                f"{option.id}-{effort.id}",
-            }:
-                return effort.fast_provider_model_id or cleaned
-        if cleaned in {option.id, option.provider_model_id, option.fast_provider_model_id}:
-            return option.fast_provider_model_id or cleaned
-    advertised = _advertised_model_ids(models)
-    if f"{cleaned}-fast" in advertised:
-        return f"{cleaned}-fast"
-    return cleaned
-
-
-def resolve_candidate_variant(
-    candidate: CrossReviewCandidate, models: Sequence[str | StreamModelOption]
-) -> CrossReviewCandidate | None:
-    """Translate a base model plus effort to its advertised transport model ID."""
-    if candidate.provider not in {"maso", "cursor"} or not candidate.effort:
-        return candidate
-    if not candidate.model:
-        return None
-    suffix = (
-        f"_reasoning_{candidate.effort}" if candidate.provider == "maso" else f"-{candidate.effort}"
-    )
-    variant = candidate.model + suffix
-    for option in models:
-        if isinstance(option, str):
-            continue
-        option_ids = {
-            option.id,
-            option.provider_model_id,
-            getattr(option, "fast_provider_model_id", None),
-        }
-        for advertised_effort in option.supported_reasoning_efforts or []:
-            option_ids.add(
-                advertised_effort.provider_model_id
-                or (option.provider_model_id or option.id)
-                + (
-                    f"_reasoning_{advertised_effort.id}"
-                    if candidate.provider == "maso"
-                    else f"-{advertised_effort.id}"
-                )
-            )
-            if getattr(advertised_effort, "fast_provider_model_id", None):
-                option_ids.add(advertised_effort.fast_provider_model_id)
-        if candidate.model not in option_ids:
-            continue
-        for effort in option.supported_reasoning_efforts or []:
-            if effort.id == candidate.effort:
-                variant = (
-                    effort.provider_model_id or (option.provider_model_id or option.id) + suffix
-                )
-                return CrossReviewCandidate(
-                    candidate.provider, variant, None, candidate.env, fast=candidate.fast
-                )
-    advertised = _advertised_model_ids(models)
-    if variant not in advertised and candidate.model in advertised:
-        base = (
-            _MASO_VARIANT_SUFFIX_RE.sub("", candidate.model)
-            if candidate.provider == "maso"
-            else re.sub(rf"-(?:{_EFFORT_PATTERN})$", "", candidate.model)
-        )
-        variant = base + suffix
-    if variant in advertised:
-        return CrossReviewCandidate(
-            candidate.provider, variant, None, candidate.env, fast=candidate.fast
-        )
-    return None
 
 
 async def discover_priority_maso(
@@ -513,6 +128,7 @@ def _live_maso_candidates(
     base_url: str | None,
     *,
     lightweight: bool = False,
+    exclude_lightweight: bool = False,
 ) -> list[CrossReviewCandidate]:
     if not base_url:
         return []
@@ -522,6 +138,7 @@ def _live_maso_candidates(
         model
         for model in ids
         if any(tag in model.lower() for tag in ("flash", "fast", "mini", "lite"))
+        or is_lightweight_review_model(model)
     }
     # Effort metadata can advertise a supported conventional variant without
     # spelling out its transport ID.
@@ -534,10 +151,16 @@ def _live_maso_candidates(
         if resolved and resolved.model:
             ids.add(resolved.model)
             high_ids.add(resolved.model)
-            if option.id in lightweight_ids or option.provider_model_id in lightweight_ids:
+            if (
+                option.id in lightweight_ids
+                or option.provider_model_id in lightweight_ids
+                or is_lightweight_review_model(resolved.model)
+            ):
                 lightweight_ids.add(resolved.model)
     if lightweight:
         ids &= lightweight_ids
+    elif exclude_lightweight:
+        ids -= lightweight_ids
     ordered = sorted(
         ids,
         key=lambda model: (
@@ -777,10 +400,19 @@ def _pick_family_model(
 
 
 def _pick_alternate_non_family_model(
-    models: Sequence[str | StreamModelOption], excluded_family: str
+    models: Sequence[str | StreamModelOption],
+    excluded_family: str,
+    *,
+    excluded_arch: str = "",
+    exclude_lightweight: bool = False,
 ) -> str | None:
-    candidates = sorted(_advertised_model_ids(models))
-    for preferred_tag in (
+    raw_candidates = sorted(_advertised_model_ids(models))
+    if exclude_lightweight:
+        non_light = [m for m in raw_candidates if not is_lightweight_review_model(m)]
+        candidates = non_light if non_light else []
+    else:
+        candidates = raw_candidates
+    preferred_tags = (
         "_reasoning_high",
         "-reasoning-high",
         "_reasoning",
@@ -788,7 +420,18 @@ def _pick_alternate_non_family_model(
         "_thinking",
         "-thinking",
         "",
-    ):
+    )
+    if excluded_arch:
+        for preferred_tag in preferred_tags:
+            for model_id in candidates:
+                if preferred_tag and preferred_tag not in model_id:
+                    continue
+                if (
+                    maso_model_family({"MASO_MODEL": model_id}) != excluded_family
+                    and _model_vendor_architecture(model_id) != excluded_arch
+                ):
+                    return model_id
+    for preferred_tag in preferred_tags:
         for model_id in candidates:
             if preferred_tag and preferred_tag not in model_id:
                 continue
@@ -824,6 +467,11 @@ def select_cross_reviewer_candidates(
     candidates: list[CrossReviewCandidate] = []
     model_seq: Sequence[str | StreamModelOption] = list(maso_models or [])
     parent_family = maso_model_family(env, default_model=default_maso_model)
+    worker_arch = resolve_vendor_architecture_family(
+        parent_agent_type,
+        env,
+        default_maso_model=default_maso_model,
+    )
 
     def add_maso(preferred_base: str, preferred_variant: str, target_family: str) -> None:
         if not maso_base_url:
@@ -836,7 +484,7 @@ def select_cross_reviewer_candidates(
         )
         if not picked:
             return
-        if parent_agent_type == AgentType.MASO and not is_heterogeneous_reviewer(
+        if not is_heterogeneous_reviewer(
             parent_agent_type,
             env,
             AgentType.MASO,
@@ -855,37 +503,50 @@ def select_cross_reviewer_candidates(
             )
         )
 
-    if parent_agent_type == AgentType.MASO:
-        if parent_family == "argon":
+    if worker_arch == "gemini":
+        # Prefer cross-vendor / cross-architecture reviewers (GPT/Astra, Codex, Claude)
+        # ahead of same-vendor Gemini variants so carbon/neon workers do not default to mild argon.
+        add_maso("astra", DEFAULT_ASTRA_REVIEW_MODEL, "astra")
+        if maso_base_url and model_seq and not candidates:
+            alt = _pick_alternate_non_family_model(
+                model_seq,
+                parent_family or "argon",
+                excluded_arch="gemini",
+                exclude_lightweight=True,
+            )
+            if alt:
+                candidates.append(
+                    CrossReviewCandidate(
+                        provider=AgentType.MASO.value,
+                        model=alt,
+                        env={"MASO_BASE_URL": maso_base_url},
+                    )
+                )
+        if parent_agent_type not in {AgentType.CODEX, AgentType.TRAEX}:
+            candidates.append(CrossReviewCandidate(provider=AgentType.CODEX.value, effort="high"))
+        if parent_agent_type != AgentType.CLAUDE:
+            candidates.append(CrossReviewCandidate(provider=AgentType.CLAUDE.value))
+    elif parent_agent_type == AgentType.MASO:
+        add_maso("gemini", DEFAULT_ARGON_REVIEW_MODEL, "argon")
+        if parent_family not in {"astra", ""}:
             add_maso("astra", DEFAULT_ASTRA_REVIEW_MODEL, "astra")
-            if maso_base_url and model_seq and not candidates:
-                alt = _pick_alternate_non_family_model(model_seq, "argon")
-                if alt:
-                    candidates.append(
-                        CrossReviewCandidate(
-                            provider=AgentType.MASO.value,
-                            model=alt,
-                            env={"MASO_BASE_URL": maso_base_url},
-                        )
+        if maso_base_url and model_seq and not candidates:
+            alt = _pick_alternate_non_family_model(
+                model_seq,
+                parent_family or "other",
+                excluded_arch=worker_arch,
+                exclude_lightweight=True,
+            )
+            if alt:
+                candidates.append(
+                    CrossReviewCandidate(
+                        provider=AgentType.MASO.value,
+                        model=alt,
+                        env={"MASO_BASE_URL": maso_base_url},
                     )
-            candidates.append(CrossReviewCandidate(provider=AgentType.CODEX.value, effort="high"))
-            candidates.append(CrossReviewCandidate(provider=AgentType.CLAUDE.value))
-        else:
-            add_maso("gemini", DEFAULT_ARGON_REVIEW_MODEL, "argon")
-            if parent_family not in {"astra", ""}:
-                add_maso("astra", DEFAULT_ASTRA_REVIEW_MODEL, "astra")
-            if maso_base_url and model_seq and not candidates:
-                alt = _pick_alternate_non_family_model(model_seq, parent_family or "other")
-                if alt:
-                    candidates.append(
-                        CrossReviewCandidate(
-                            provider=AgentType.MASO.value,
-                            model=alt,
-                            env={"MASO_BASE_URL": maso_base_url},
-                        )
-                    )
-            candidates.append(CrossReviewCandidate(provider=AgentType.CODEX.value, effort="high"))
-            candidates.append(CrossReviewCandidate(provider=AgentType.CLAUDE.value))
+                )
+        candidates.append(CrossReviewCandidate(provider=AgentType.CODEX.value, effort="high"))
+        candidates.append(CrossReviewCandidate(provider=AgentType.CLAUDE.value))
     elif parent_agent_type in {AgentType.CODEX, AgentType.TRAEX}:
         add_maso("gemini", DEFAULT_ARGON_REVIEW_MODEL, "argon")
         add_maso("astra", DEFAULT_ASTRA_REVIEW_MODEL, "astra")
@@ -995,18 +656,20 @@ def select_cross_reviewer_candidates(
             preferred_heterogeneous.append(candidate)
         elif allow_same_model_fallback:
             preferred_same.append(candidate)
-    # Include all live endpoints, not only the historical family pair: another
-    # endpoint may retain quota after both preferred review families run low.
+    # Include non-lightweight live endpoints in a separate fallback tier so unconfigured
+    # auto-discovered models never jump ahead of unexhausted user-configured preferences
+    # or curated cross-vendor defaults.
     known_bases = {
-        canonical_maso_base_model(c.model or "") for c in candidates if c.provider == "maso"
+        canonical_maso_base_model(c.model or "")
+        for c in [*preferred_heterogeneous, *candidates]
+        if c.provider == "maso"
     }
-    candidates.extend(
+    discovered_maso = [
         c
-        for c in _live_maso_candidates(model_seq, maso_base_url)
+        for c in _live_maso_candidates(model_seq, maso_base_url, exclude_lightweight=True)
         if canonical_maso_base_model(c.model or "") not in known_bases
-    )
-    candidates.sort(key=lambda candidate: candidate.provider != "maso")
-    heterogeneous = [
+    ]
+    builtin_heterogeneous = [
         c
         for c in candidates
         if is_heterogeneous_reviewer(
@@ -1018,11 +681,42 @@ def select_cross_reviewer_candidates(
             reviewer_model=c.model,
         )
     ]
-    same = [c for c in candidates if c not in heterogeneous] if allow_same_model_fallback else []
+    discovered_heterogeneous = [
+        c
+        for c in discovered_maso
+        if is_heterogeneous_reviewer(
+            parent_agent_type,
+            env,
+            AgentType(c.provider),
+            _candidate_review_env(c),
+            default_maso_model=default_maso_model,
+            reviewer_model=c.model,
+        )
+    ]
+    same = (
+        [c for c in candidates if c not in builtin_heterogeneous]
+        if allow_same_model_fallback
+        else []
+    )
 
-    def _dedupe_and_rank_reserve(
+    def _arch_penalty(c: CrossReviewCandidate) -> tuple[int, int]:
+        cand_arch = resolve_vendor_architecture_family(
+            AgentType(c.provider),
+            _candidate_review_env(c),
+            model=c.model,
+            default_maso_model=default_maso_model,
+        )
+        same_arch = 1 if (worker_arch and cand_arch and cand_arch == worker_arch) else 0
+        mild_same_arch = (
+            1 if (same_arch and maso_model_family({"MASO_MODEL": c.model or ""}) == "argon") else 0
+        )
+        return same_arch, mild_same_arch
+
+    def _dedupe_and_rank_tier(
         items: Sequence[CrossReviewCandidate],
         seen_keys: set[tuple[str, str | None]],
+        *,
+        prefer_cross_arch: bool = False,
     ) -> list[CrossReviewCandidate]:
         filtered: list[CrossReviewCandidate] = []
         for candidate in items:
@@ -1030,21 +724,35 @@ def select_cross_reviewer_candidates(
             if key not in seen_keys and not is_candidate_ineligible(candidate, quota_by_provider):
                 filtered.append(candidate)
                 seen_keys.add(key)
+        if prefer_cross_arch:
+            return sorted(
+                filtered,
+                key=lambda c: (
+                    is_candidate_below_reserve(c, quota_by_provider, quota_reserve_percent),
+                    *_arch_penalty(c),
+                ),
+            )
         return sorted(
             filtered,
             key=lambda c: is_candidate_below_reserve(c, quota_by_provider, quota_reserve_percent),
         )
 
     seen: set[tuple[str, str | None]] = set()
-    ranked_heterogeneous = _dedupe_and_rank_reserve(
-        [*preferred_heterogeneous, *heterogeneous], seen
+    ranked_preferred = _dedupe_and_rank_tier(preferred_heterogeneous, seen)
+    ranked_unconfigured = _dedupe_and_rank_tier(
+        [*builtin_heterogeneous, *discovered_heterogeneous],
+        seen,
+        prefer_cross_arch=True,
     )
     ranked_same = (
-        _dedupe_and_rank_reserve([*preferred_same, *same], seen)
+        [
+            *_dedupe_and_rank_tier(preferred_same, seen),
+            *_dedupe_and_rank_tier(same, seen),
+        ]
         if allow_same_model_fallback
         else []
     )
-    return [*ranked_heterogeneous, *ranked_same]
+    return [*ranked_preferred, *ranked_unconfigured, *ranked_same]
 
 
 def are_candidates_distinct_families(a: CrossReviewCandidate, b: CrossReviewCandidate) -> bool:
@@ -1129,14 +837,21 @@ async def resolve_cross_reviewer_targets(
         except Exception:
             cursor_models = []
 
+    worker_arch = resolve_vendor_architecture_family(
+        worker_agent_type, env, default_maso_model=default_model
+    )
+
     def _pin_cursor_fallback_model() -> str | None:
         worker_fam = resolve_agent_model_family(
             worker_agent_type, env, default_maso_model=default_model
         )
         if not worker_fam:
             return None
+        hetero_opts: list[str] = []
         for opt in cursor_models:
             opt_id = str(getattr(opt, "id", opt) or "").strip()
+            if not opt_id or is_lightweight_review_model(opt_id):
+                continue
             if is_heterogeneous_reviewer(
                 worker_agent_type,
                 env,
@@ -1145,12 +860,32 @@ async def resolve_cross_reviewer_targets(
                 default_maso_model=default_model,
                 reviewer_model=opt_id,
             ):
+                hetero_opts.append(opt_id)
+        for opt_id in hetero_opts:
+            if not worker_arch or _model_vendor_architecture(opt_id) != worker_arch:
                 return opt_id
+        if hetero_opts:
+            return hetero_opts[0]
         for fallback_id in (
             "sonnet-4.6",
             "claude-4.6-sonnet",
-            "gemini-2.5-pro",
             "gpt-5.4",
+            "gemini-2.5-pro",
+        ):
+            if is_heterogeneous_reviewer(
+                worker_agent_type,
+                env,
+                AgentType.CURSOR,
+                {"CURSOR_MODEL": fallback_id},
+                default_maso_model=default_model,
+                reviewer_model=fallback_id,
+            ) and (not worker_arch or _model_vendor_architecture(fallback_id) != worker_arch):
+                return fallback_id
+        for fallback_id in (
+            "sonnet-4.6",
+            "claude-4.6-sonnet",
+            "gpt-5.4",
+            "gemini-2.5-pro",
         ):
             if is_heterogeneous_reviewer(
                 worker_agent_type,
@@ -1163,7 +898,7 @@ async def resolve_cross_reviewer_targets(
                 return fallback_id
         return None
 
-    candidates = select_cross_reviewer_candidates(
+    configured_only = select_cross_reviewer_candidates(
         worker_agent_type,
         env,
         maso_base_url=base_url,
@@ -1175,12 +910,49 @@ async def resolve_cross_reviewer_targets(
         quota_reserve_percent=settings.quota_reserve_percent,
         cursor_models=cursor_models,
     )
+    unconfigured_base = select_cross_reviewer_candidates(
+        worker_agent_type,
+        env,
+        maso_base_url=base_url,
+        maso_models=models,
+        default_maso_model=default_model,
+        quota_by_provider=effective_quota,
+        allow_same_model_fallback=False,
+        preferred_candidates=[],
+        quota_reserve_percent=settings.quota_reserve_percent,
+        cursor_models=cursor_models,
+    )
+    unconfigured_keys = {(c.provider, c.model) for c in unconfigured_base}
     preferred_providers = {pref.provider for pref in settings.preferred_candidates}
-    candidates = [
-        c for c in candidates if c.provider == "maso" or c.provider in preferred_providers
-    ]
-    seen_targets: set[tuple[str, str | None]] = {(c.provider, c.model) for c in candidates}
-    cli_fallbacks: list[CrossReviewCandidate] = []
+    # Candidates produced solely by user preferred_candidates (or matching configured preferences)
+    # stay strictly in Tier 1 ahead of unconfigured MASO/CLI fallbacks.
+    configured_maso_families = {
+        canonical_model_family(pref.model)
+        for pref in settings.preferred_candidates
+        if pref.provider == "maso" and pref.model
+    }
+    has_default_maso_pref = any(
+        pref.provider == "maso" and not pref.model for pref in settings.preferred_candidates
+    )
+    tier1_configured: list[CrossReviewCandidate] = []
+    tier2_unconfigured: list[CrossReviewCandidate] = []
+    for c in configured_only:
+        if c.provider != "maso" and c.provider not in preferred_providers:
+            continue
+        is_configured_item = c.provider in preferred_providers and (
+            c.provider != "maso"
+            or has_default_maso_pref
+            or canonical_model_family(c.model) in configured_maso_families
+            or (c.provider, c.model) not in unconfigured_keys
+        )
+        if is_configured_item:
+            tier1_configured.append(c)
+        else:
+            tier2_unconfigured.append(c)
+
+    seen_targets: set[tuple[str, str | None]] = {
+        (c.provider, c.model) for c in [*tier1_configured, *tier2_unconfigured]
+    }
     for raw_cli in _available_cli_candidates(effective_quota):
         cli_cand = raw_cli
         if cli_cand.provider == AgentType.CURSOR.value and not canonical_model_family(
@@ -1195,11 +967,24 @@ async def resolve_cross_reviewer_targets(
         if is_candidate_ineligible(cli_cand, effective_quota):
             continue
         seen_targets.add((cli_cand.provider, cli_cand.model))
-        cli_fallbacks.append(cli_cand)
-    candidates.extend(cli_fallbacks)
-    candidates.sort(
-        key=lambda c: is_candidate_below_reserve(c, effective_quota, settings.quota_reserve_percent)
+        tier2_unconfigured.append(cli_cand)
+
+    tier2_unconfigured.sort(
+        key=lambda c: (
+            is_candidate_below_reserve(c, effective_quota, settings.quota_reserve_percent),
+            bool(
+                worker_arch
+                and resolve_vendor_architecture_family(
+                    AgentType(c.provider),
+                    _candidate_review_env(c),
+                    model=c.model,
+                    default_maso_model=default_model,
+                )
+                == worker_arch
+            ),
+        )
     )
+    candidates = [*tier1_configured, *tier2_unconfigured]
 
     targets: list[CrossReviewerTarget] = []
     for cand in candidates:

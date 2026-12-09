@@ -57,6 +57,8 @@ test('observation version includes provider owner, generation and state', () => 
     { execution_owner: 'hub_managed' }, { provider_thread_id: 'thread-2' },
     { provider_goal_created_at: 101 }, { provider_updated_at: 201 },
     { provider_status: 'paused' }, { current_turn_id: 'new-turn' },
+    { status_message: 'Cross-review passed' },
+    { strict_review_history: [{ round_number: 1, verdict: 'PASS', summary: 'ok', reviewer_provider: 'codex', worker_turn_id: 'blind-r1', findings: [], created_at: '2026-12-09T00:00:00Z' }] },
   ]) assert.notEqual(goalObservationVersion(goal(field)), initial)
   assert.equal(goalObservationVersion(null), 'none')
 })
