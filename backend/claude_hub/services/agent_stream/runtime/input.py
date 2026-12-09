@@ -448,6 +448,18 @@ class InputMixin(SessionState):
                     raise RuntimeError("session no longer exists")
                 if before_send is not None:
                     await before_send()
+                if delivery == "inject" and use_active_steering:
+                    # Re-check immediately before any write: the caller's
+                    # admission and this transport read are separated by awaits.
+                    if not transport.turn_in_flight:
+                        # The turn ended while preparing; deliver as the next
+                        # turn instead of publishing an empty boundary.
+                        use_active_steering = False
+                    elif not self.can_inject_active_turn_in_place():
+                        raise NativeSteerUnavailable(
+                            "the active turn can no longer accept a lossless injection",
+                            authoritative_unaccepted=True,
+                        )
                 # 3. Preview count validation. When the frontend supplies previews,
                 #    there must be exactly one per image. When previews is None,
                 #    originals are sent but NOT cached (placeholder metadata only).
@@ -556,6 +568,7 @@ class InputMixin(SessionState):
                 # leaves the superseded turn, its epoch and the adapter state
                 # exactly as they were. Nothing on this path may cancel.
                 inject_accepted = False
+                prior_quarantined_turn = getattr(transport, "_quarantined_turn_id", None)
                 if delivery == "inject" and transport.turn_in_flight:
 
                     def inject_admission() -> None:
@@ -563,15 +576,42 @@ class InputMixin(SessionState):
                             delivery_guard()
                         mark_before_delivery()
 
-                    if hasattr(transport, "delivery_admission"):
-                        with transport.delivery_admission(inject_admission):
-                            if delivery_guard is not None:
-                                delivery_guard()
+                    try:
+                        if hasattr(transport, "delivery_admission"):
+                            with transport.delivery_admission(inject_admission):
+                                if delivery_guard is not None:
+                                    delivery_guard()
+                                inject_accepted = await transport.steer_active_turn(text, [])
+                        else:
+                            inject_admission()
                             inject_accepted = await transport.steer_active_turn(text, [])
-                    else:
-                        inject_admission()
-                        inject_accepted = await transport.steer_active_turn(text, [])
+                    except NativeSteerUnavailable:
+                        raise
+                    except Exception as exc:
+                        # A pre-write provider failure (for example the turn
+                        # ending before the POST) is authoritative non-execution:
+                        # nothing reached the provider, so the caller may retry at
+                        # the next boundary. A genuinely uncertain write keeps the
+                        # at-most-once fence and re-raises.
+                        uncertain = bool(
+                            getattr(transport, "_submission_delivery_uncertain", False)
+                            or getattr(transport, "_submission_outcome_uncertain", False)
+                            or (
+                                not prior_delivery_uncertain
+                                and bool(getattr(transport, "_delivery_uncertain", False))
+                            )
+                        )
+                        if uncertain:
+                            raise
+                        if hasattr(transport, "_quarantined_turn_id"):
+                            transport._quarantined_turn_id = prior_quarantined_turn
+                        raise NativeSteerUnavailable(
+                            "the active turn could not accept in-place injection",
+                            authoritative_unaccepted=True,
+                        ) from exc
                     if not inject_accepted:
+                        if hasattr(transport, "_quarantined_turn_id"):
+                            transport._quarantined_turn_id = prior_quarantined_turn
                         raise NativeSteerUnavailable(
                             "the active turn rejected in-place injection; "
                             "wait for its next turn boundary",
@@ -616,7 +656,18 @@ class InputMixin(SessionState):
                 self._active_turn_summary = text if visible_text is None else visible_text
                 self._active_turn_provider_text = clean_user_prompt_text(text)
                 self._active_turn_images = list(images)
-                self._active_turn_carried_interrupted_turns = []
+                if inject_accepted and getattr(transport, "adapter_id", None) == "claude-native":
+                    # Claude may have to replay the same envelope after an
+                    # unexpected EOF, so the superseded turn's un-retained user
+                    # context must keep travelling with the injected turn.
+                    carried_in_place = [*superseded_carried]
+                    if superseded_snapshot is not None and superseded_snapshot.has_content():
+                        carried_in_place.append(superseded_snapshot)
+                    self._active_turn_carried_interrupted_turns = carried_in_place[
+                        -_MAX_INTERRUPTED_TURNS:
+                    ]
+                else:
+                    self._active_turn_carried_interrupted_turns = []
                 if use_active_steering:
                     self._last_event_at = asyncio.get_running_loop().time()
                     self._assistant_text = ""
@@ -626,12 +677,19 @@ class InputMixin(SessionState):
                     self._goal_terminal_at = None
                 else:
                     self._reset_turn_watchdog_state()
+                prior_goal_protocol_turn = self._goal_protocol_turn
+                prior_goal_protocol_sanitizer = self._goal_protocol_sanitizer
                 self._goal_protocol_turn = bool(
                     turn_metadata and turn_metadata.get("protocol") == "goal-continuation-v1"
                 )
                 self._goal_protocol_sanitizer = (
                     self._deps._GoalProtocolSanitizer() if self._goal_protocol_turn else None
                 )
+                if inject_accepted and prior_goal_protocol_turn:
+                    # The injected result continues the same provider turn, so
+                    # the Goal protocol quarantine must keep hiding its tags.
+                    self._goal_protocol_turn = True
+                    self._goal_protocol_sanitizer = prior_goal_protocol_sanitizer
                 self._run_epoch += 1
                 if use_active_steering:
                     migrate = getattr(self.adapter, "migrate_turn_state", None)

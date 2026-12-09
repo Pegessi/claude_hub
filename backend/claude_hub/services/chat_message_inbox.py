@@ -1096,8 +1096,20 @@ class ChatMessageInbox:
                     )
                     if not active:
                         return
-                    item = active[0]
-                    if any(m.state in {"dispatching", "accepted", "uncertain"} for m in active):
+                    # A submission in flight (or one whose outcome is unknown)
+                    # owns the tab for everyone. An accepted turn owns it only
+                    # for ordinary messages: a finished background child may
+                    # still join that live turn in place.
+                    if any(m.state in {"dispatching", "uncertain"} for m in active):
+                        return
+                    pending = [m for m in active if m.state in {"queued", "waiting"}]
+                    if not pending:
+                        return
+                    item = pending[0]
+                    if (
+                        any(m.state == "accepted" for m in active)
+                        and item.kind != "subagent_result"
+                    ):
                         return
                     if item.scheduled_run_id and self.scheduled_prepare:
                         reason = await self.scheduled_prepare(item)

@@ -710,3 +710,61 @@ async def test_on_terminal_observer_exception_does_not_abort_inbox_transition(se
     await inbox.completed("t", receipt.turn_id, "completed")
     assert inbox.messages[receipt.message_id].state == "completed"
     assert scheduled_seen == ["completed"]
+
+
+async def test_active_goal_continuation_accepts_an_injected_child_result(setup, monkeypatch):
+    _, inbox = setup
+    row = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sub-1",
+        subagent_name="child",
+        turn_id="turn-child",
+        source_tab_id="parent",
+        call_id="child-call",
+        message="[Hub Sub-agent Result]\nanswer",
+        label="child result",
+    )
+    item = inbox.messages[row.message_id]
+    tailer = SimpleNamespace(
+        _active_turn_id="turn-goal",
+        _active_turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
+        can_inject_active_turn_in_place=lambda: True,
+        native_transport=None,
+    )
+    send = AsyncMock()
+    manager = SimpleNamespace(
+        send_message=send,
+        get_tailer=lambda sid: tailer,
+        turn_in_flight=AsyncMock(return_value=True),
+    )
+    monkeypatch.setattr(stream, "_terminal_tab_stream_session", lambda tab: None)
+    monkeypatch.setattr(messages, "_target", lambda tab: InboxTarget("inc"))
+    monkeypatch.setattr(
+        stream,
+        "_terminal_tab_session_or_404",
+        lambda tab: SimpleNamespace(id="sess-goal"),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    goal = SimpleNamespace(
+        status=SimpleNamespace(value="active"),
+        dispatch_state=SimpleNamespace(value="dispatched"),
+        current_turn_id="turn-goal",
+        strict_review_in_progress=False,
+    )
+    monkeypatch.setattr(
+        goal_run,
+        "get_goal_manager",
+        lambda: SimpleNamespace(refresh_current=AsyncMock(return_value=goal)),
+    )
+
+    await messages._submit(item, lambda: None)
+    send.assert_awaited_once()
+    assert send.await_args.kwargs["delivery"] == "inject"
+
+    # Strict review owns the Goal turn's protocol: it keeps the handoff.
+    goal.strict_review_in_progress = True
+    with pytest.raises(InboxError) as exc:
+        await messages._submit(item, lambda: None)
+    assert exc.value.status == 409
+    send.assert_awaited_once()

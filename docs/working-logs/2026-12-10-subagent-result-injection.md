@@ -108,11 +108,57 @@ Frontend
   stripping, delivery wording, inbox pill rendering/interaction, and the
   ChatTurn card wiring.
 
+## Review cycle 2: the three P1 corrections
+
+The first round shipped the injection path but left three defects. All three
+were confirmed against the code and fixed here.
+
+1. **Inbox admission stopped at an accepted turn.** `pump()` aborted whenever
+   any active item was in state `accepted`, so a second finished child could
+   only sit in `queued` even though the live turn could still absorb it. Now
+   only `dispatching`/`uncertain` block the whole tab, the head is the first
+   `queued`/`waiting` item, and an `accepted` item blocks ordinary `message`
+   items only. A `subagent_result` attempts the in-place join and parks as
+   `waiting` when the live turn is not injectable.
+2. **Goal turns refused every child result.** `_submit` rejected any
+   `subagent_result` while a Goal was active, so an active Goal continuation
+   never received one mid-turn. The gate now admits an injectable result only
+   for `active`, non-strict-review, non-read-only Goal turns whose live turn is
+   the Goal's own tracked continuation (`origin=goal`,
+   `protocol=goal-continuation-v1`, no `skip_subagent_results`). Because such a
+   turn carries the Goal protocol, an accepted injection keeps
+   `_goal_protocol_turn`/`_goal_protocol_sanitizer` so `<goal-checkpoint>` and
+   `<goal-status>` tags stay hidden. `GoalRunController.on_turn_completed` now
+   follows `superseded_by_turn_id` for the injected boundary instead of
+   returning early on `steered=True`: for Hub-managed Goals it advances
+   `current_turn_id`, `pending_step_id` and `plan_turn_id`, for provider-native
+   Goals it rewrites `provider_owned_turn_ids`, and the in-flight
+   `_dispatch_prepared` re-lock accepts the same step when the continuation
+   arrived while it was awaiting provider acceptance.
+3. **An injection could arm the fence before writing.** `ProviderSession.
+   steer_active_turn()` calls `check_delivery_admission()` before building and
+   writing the prompt, so a provider turn that ended in between left
+   `submission_started` armed with nothing written and stranded the result in
+   `uncertain`. The inject path now:
+   - re-reads `turn_in_flight` and `can_inject_active_turn_in_place()` right
+     after `before_send()` (the turn ended meanwhile means a normal next-turn
+     delivery; a turn that lost injectability raises before anything is armed),
+   - restores the previous `_quarantined_turn_id` when the steer is rejected or
+     fails before the write,
+   - converts a pre-write provider exception (no uncertainty flag raised) into
+     `NativeSteerUnavailable(authoritative_unaccepted=True)` so the inbox
+     reopens the fence and retries once, while a genuinely uncertain write
+     keeps it and never replays,
+   - carries the superseded claude-native interrupted-turn context on
+     `inject_accepted`, mirroring the in-place user-steer branch.
+
 ## Risks
 
 - The accepted-but-provider-turn-already-finished window is closed by each
-  provider's own re-check (`_turn_in_flight`, `expectedTurnId`, MASO generation)
-  rather than by a Hub-side valve; a hypothetical hollow turn would fall to the
-  existing 60 s accepted-turn reconciliation.
-- Goal turns keep the pre-existing ownership gate: their child results arrive at
-  the Goal continuation boundary, not mid-turn.
+  provider's own re-check (`_turn_in_flight`, `expectedTurnId`, MASO generation),
+  the post-`before_send` readiness re-check, and the pre-write exception
+  conversion; a hypothetical hollow turn would still fall to the existing 60 s
+  accepted-turn reconciliation.
+- Goal turns outside the admitted shape (strict review, plan-only, signal
+  recovery, blocked or uncertain) keep the ownership gate, so their child
+  results still arrive at the Goal continuation boundary rather than mid-turn.
