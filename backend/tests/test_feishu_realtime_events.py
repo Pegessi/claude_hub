@@ -1355,3 +1355,278 @@ async def test_c4_r1_ordinary_messages_do_not_stall_fifo_queue_or_rebuild_client
     await asyncio.wait_for(done.wait(), timeout=0.5)
     assert len(emitted) == 1
     assert build_calls == 1
+
+
+def test_has_owner_replied_and_owner_active_in_p2p_skip_describe_on_non_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    import claude_hub.services.feishu_realtime_events as events_mod
+    from claude_hub.services.feishu_ai_command_models import DEFAULT_AI_COMMAND_FOOTER
+    from claude_hub.services.feishu_web_session.adapter import FeishuWebUserTransport
+    from claude_hub.services.feishu_web_session.client import FeishuWebClient
+    from claude_hub.services.feishu_web_session.codec import encode
+    from claude_hub.services.feishu_web_session.rich import (
+        CHAT_GROUP,
+        CHAT_P2P,
+        TYPE_POST,
+        WebChat,
+        WebMessage,
+        rich_text,
+    )
+    from claude_hub.services.feishu_web_session.store import FeishuWebSessionStore
+
+    now_s = 1_760_050_000
+    monkeypatch.setattr(
+        events_mod, "time", SimpleNamespace(time=lambda: float(now_s), monotonic=time.monotonic)
+    )
+
+    store = FeishuWebSessionStore(path=tmp_path / "web.json", key_path=tmp_path / "web.key")
+    wt = FeishuWebUserTransport(FeishuWebClient(store=store), owner_open_id=OWNER_OPEN_ID)
+    other_chat_id = "7641796681683999999"
+    wt._remember_chat(WebChat(id=P2P_CHAT_WEB_ID, open_chat_id="oc_p2p_target", type=CHAT_P2P))
+    wt._remember_chat(WebChat(id=other_chat_id, open_chat_id="oc_other_group", type=CHAT_GROUP))
+    wt.bind_sender_alias(OWNER_OPEN_ID, OWNER_WEB_UID)
+
+    def post_msg(
+        msg_id: str,
+        *,
+        from_id: str,
+        chat_id: str,
+        text: str,
+        created_s: int,
+        pos: int,
+        recalled: bool = False,
+        parent_id: str = "",
+        root_id: str = "",
+        thread_id: str = "",
+        topic_pos: int | None = None,
+    ) -> WebMessage:
+        rich, _ = rich_text([[T(text)]], True)
+        payload = encode("lark_entities_PostContent", {"title": "", "richText": rich})
+        return WebMessage(
+            id=msg_id,
+            from_id=from_id,
+            chat_id=chat_id,
+            parent_id=parent_id,
+            root_id=root_id,
+            thread_id=thread_id,
+            type=TYPE_POST,
+            position=pos,
+            topic_position=topic_pos,
+            create_time_s=created_s,
+            content=payload,
+            recalled=recalled,
+        )
+
+    # Non-owner, recalled owner, older owner, other-chat owner, and other-topic owner messages:
+    # none of these may invoke describe().
+    wt._remember_msg(
+        post_msg(
+            "7500000000000000001",
+            from_id=COLLEAGUE_WEB_UID,
+            chat_id=P2P_CHAT_WEB_ID,
+            text="Colleague newer message",
+            created_s=now_s - 5,
+            pos=10,
+        )
+    )
+    wt._remember_msg(
+        post_msg(
+            "7500000000000000002",
+            from_id=OWNER_WEB_UID,
+            chat_id=P2P_CHAT_WEB_ID,
+            text="Recalled owner reply",
+            created_s=now_s - 4,
+            pos=11,
+            recalled=True,
+        )
+    )
+    wt._remember_msg(
+        post_msg(
+            "7500000000000000003",
+            from_id=OWNER_WEB_UID,
+            chat_id=P2P_CHAT_WEB_ID,
+            text="Stale owner message before window and target",
+            created_s=now_s - 3600,
+            pos=2,
+        )
+    )
+    wt._remember_msg(
+        post_msg(
+            "7500000000000000004",
+            from_id=OWNER_WEB_UID,
+            chat_id=other_chat_id,
+            text="Owner message in another chat",
+            created_s=now_s - 2,
+            pos=50,
+        )
+    )
+    real_describe = events_mod.describe
+    described_payloads: list[bytes] = []
+
+    def spy_describe(typ: int, content: bytes | None, user: str = "") -> str:
+        described_payloads.append(content or b"")
+        return real_describe(typ, content, user)
+
+    monkeypatch.setattr(events_mod, "describe", spy_describe)
+
+    router = FeishuRealtimeEventRouter()
+    sync_calls = 0
+    real_sync = router._sync_transport_chats
+
+    def spy_sync(web_transport: Any = None) -> None:
+        nonlocal sync_calls
+        sync_calls += 1
+        real_sync(web_transport)
+
+    monkeypatch.setattr(router, "_sync_transport_chats", spy_sync)
+
+    target_mid = "7500000000000000010"
+    target_ms = (now_s - 60) * 1000
+    owner_ids = {OWNER_WEB_UID, OWNER_OPEN_ID}
+
+    assert not router.has_owner_replied(
+        chat_id="oc_p2p_target",
+        message_id=target_mid,
+        created_at_ms=target_ms,
+        position=5,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+    assert sync_calls == 1
+    assert described_payloads == []
+
+    assert not router.owner_active_in_p2p(
+        "oc_p2p_target",
+        900.0,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+    assert sync_calls == 2
+    assert described_payloads == []
+
+    # In a group chat, an owner reply inside an unrelated topic also skips describe()
+    # when checking a main-chat message.
+    wt._remember_chat(
+        WebChat(id=ORDINARY_CHAT_WEB_ID, open_chat_id="oc_group_target", type=CHAT_GROUP)
+    )
+    wt._remember_msg(
+        post_msg(
+            "7500000000000000005",
+            from_id=OWNER_WEB_UID,
+            chat_id=ORDINARY_CHAT_WEB_ID,
+            text="Owner message in unrelated topic",
+            created_s=now_s - 2,
+            pos=12,
+            root_id="7500000000000000099",
+            parent_id="7500000000000000099",
+            thread_id="7500000000000000099",
+            topic_pos=1,
+        )
+    )
+    assert not router.has_owner_replied(
+        chat_id="oc_group_target",
+        message_id=target_mid,
+        created_at_ms=target_ms,
+        position=5,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+    assert sync_calls == 3
+    assert described_payloads == []
+
+    # Candidate checks preserve /ai parent scoping and AI footer exclusion:
+    # 1) /ai command on a different parent does not suppress target_mid or trigger p2p silence.
+    ai_other = post_msg(
+        "7500000000000000020",
+        from_id=OWNER_WEB_UID,
+        chat_id=P2P_CHAT_WEB_ID,
+        text="/ai summarize another message",
+        created_s=now_s - 10,
+        pos=20,
+        parent_id="7500000000000000019",
+    )
+    # 2) Automated AI reply footer sent under owner identity never counts as human activity.
+    ai_footer = post_msg(
+        "7500000000000000021",
+        from_id=OWNER_WEB_UID,
+        chat_id=P2P_CHAT_WEB_ID,
+        text=f"Automated answer\n\n{DEFAULT_AI_COMMAND_FOOTER}",
+        created_s=now_s - 9,
+        pos=21,
+    )
+    wt._remember_msg(ai_other)
+    wt._remember_msg(ai_footer)
+
+    described_payloads.clear()
+    assert not router.has_owner_replied(
+        chat_id="oc_p2p_target",
+        message_id=target_mid,
+        created_at_ms=target_ms,
+        position=5,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+    assert len(described_payloads) == 2
+    assert not router.owner_active_in_p2p(
+        "oc_p2p_target",
+        900.0,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+
+    # 3) /ai command directly quoting target_mid suppresses target_mid, but still does not start p2p silence.
+    ai_direct = post_msg(
+        "7500000000000000022",
+        from_id=OWNER_WEB_UID,
+        chat_id=P2P_CHAT_WEB_ID,
+        text="/ai handle this",
+        created_s=now_s - 8,
+        pos=22,
+        parent_id=target_mid,
+    )
+    wt._remember_msg(ai_direct)
+    assert router.has_owner_replied(
+        chat_id="oc_p2p_target",
+        message_id=target_mid,
+        created_at_ms=target_ms,
+        position=5,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+    assert not router.owner_active_in_p2p(
+        "oc_p2p_target",
+        900.0,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+
+    # 4) Genuine human owner reply in the chat satisfies both has_owner_replied and owner_active_in_p2p.
+    human_reply = post_msg(
+        "7500000000000000023",
+        from_id=OWNER_WEB_UID,
+        chat_id=P2P_CHAT_WEB_ID,
+        text="Looking into it right now.",
+        created_s=now_s - 7,
+        pos=23,
+    )
+    wt._remember_msg(human_reply)
+    described_payloads.clear()
+    assert router.has_owner_replied(
+        chat_id="oc_p2p_target",
+        message_id="7500000000000000011",
+        created_at_ms=target_ms,
+        position=6,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+    assert router.owner_active_in_p2p(
+        "oc_p2p_target",
+        900.0,
+        web_transport=wt,
+        owner_ids=owner_ids,
+    )
+    # Only the 4 in-chat recent owner candidates (never the 5 non-candidates) were described.
+    assert len(described_payloads) == 8

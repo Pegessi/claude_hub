@@ -437,3 +437,14 @@ def _isolate_maso_archive_http(monkeypatch: pytest.MonkeyPatch) -> None:
         )
 
     monkeypatch.setattr(maso_session_archive, "AsyncClient", client)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_pooled_feishu_http_clients() -> Generator[None, None, None]:
+    """Close any module-pooled FeishuWebClient HTTP clients created during a test."""
+    yield
+    from claude_hub.services.feishu_web_session.client import (
+        reset_pooled_feishu_http_clients_sync,
+    )
+
+    reset_pooled_feishu_http_clients_sync()
