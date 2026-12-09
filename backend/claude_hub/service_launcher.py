@@ -25,6 +25,9 @@ from .services.listen_guard import InsecureListenError, enforce_listen_policy
 from .services.runtime_isolation import resolve_runtime_home
 from .services.service_restart import ACTIVE_STATUSES, RestartStore
 
+# Includes Uvicorn's 3s connection drain, bounded lifespan cleanup and
+# final runtime lock release. A wedged backend must still be replaceable.
+BACKEND_STOP_TIMEOUT = 60
 FRONTEND_BUILD_TERMINATE_TIMEOUT = 1.0
 FRONTEND_BUILD_KILL_TIMEOUT = 5.0
 
@@ -70,7 +73,7 @@ class ServiceLauncher:
             "CLAUDE_HUB_LAUNCHER_ID": self.launcher_id,
             "CLAUDE_HUB_INSTANCE_ID": self.instance_id,
             # Uvicorn otherwise waits forever for SSE responses before it
-            # enters lifespan shutdown. Leave the rest of the 30s outer
+            # enters lifespan shutdown. Leave the rest of the outer
             # budget for flushing streams and releasing owned ttyd children.
             "UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN": "3",
         }
@@ -108,7 +111,7 @@ class ServiceLauncher:
             return
         self.child.terminate()
         try:
-            self.child.wait(timeout=30)
+            self.child.wait(timeout=BACKEND_STOP_TIMEOUT)
         except subprocess.TimeoutExpired:
             self.child.kill()
             self.child.wait()

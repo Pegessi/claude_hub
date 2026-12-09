@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -108,6 +108,20 @@ async def _backend_runtime_ownership() -> AsyncIterator[None]:
                     await shutdown_analytics_workers()
         finally:
             await close_pooled_feishu_http_clients()
+
+
+# Keep producer drains short so stream owners can persist terminal events.
+_PRODUCER_STOP_SECONDS = 2.0
+
+
+async def _shutdown_step(name: str, work: Awaitable[Any], seconds: float | None = None) -> None:
+    try:
+        async with asyncio.timeout(_PRODUCER_STOP_SECONDS if seconds is None else seconds):
+            await work
+    except TimeoutError:
+        logger.warning("Timed out stopping %s", name)
+    except Exception:
+        logger.exception("Failed to stop %s", name)
 
 
 @asynccontextmanager
@@ -248,77 +262,44 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             from .api.goal_runs import cancel_provider_catalog_tasks
             from .services.mr_status_cache import mr_status_cache
 
-            await cancel_provider_catalog_tasks()
-            await mr_status_cache.stop()
             if not safe_preview:
-                from .services.demand_patrol.service import demand_patrol_service
-                from .services.restart_continuation import capture_interrupted_chats
-
-                # Stop new patrol work before draining its Subagent/Dot transports.
-                await demand_patrol_service.stop()
-                # Shutdown
-                logger.info("Shutting down Claude Hub Backend")
-                from .api.agent_stream import _quiesce_tailer_managers
-
-                _quiesce_tailer_managers()
+                from .api.agent_stream import _quiesce_tailer_managers, _stop_all_tailer_managers
+                from .api.feishu_bot import quiesce_feishu_websockets, stop_feishu_websockets
                 from .api.routes.agent_stream.messages import stop_inbox
+                from .services.demand_patrol.service import demand_patrol_service
+                from .services.dot import get_dot_service
+                from .services.restart_continuation import capture_interrupted_chats
+                from .services.subagents import get_subagent_service
 
-                try:
-                    await stop_inbox()
-                except Exception:
-                    logger.exception("Chat inbox shutdown failed")
-                try:
-                    from .services.subagents import get_subagent_service
-
-                    await get_subagent_service().stop()
-                except Exception:
-                    logger.exception("Subagent shutdown failed")
+                logger.info("Shutting down Claude Hub Backend")
+                # Capture while the original turn and assignment still own their
+                # transports. Even a slow producer drain must come after this.
+                _quiesce_tailer_managers()
+                await _shutdown_step("restart capture", capture_interrupted_chats(), 5)
+                await _shutdown_step(
+                    "workspace monitor", workspace_manager.stop_background_monitor()
+                )
+                await _shutdown_step("demand patrol", demand_patrol_service.stop())
+                await _shutdown_step("Chat inbox", stop_inbox())
+                await _shutdown_step("WebSocket admission", quiesce_feishu_websockets())
+                await _shutdown_step("Dot watcher", get_dot_service().stop())
+                await _shutdown_step("subagents", get_subagent_service().stop())
                 if continuation_task is not None:
                     continuation_task.cancel()
-                    await asyncio.gather(continuation_task, return_exceptions=True)
+                    await _shutdown_step(
+                        "restart continuations",
+                        asyncio.gather(continuation_task, return_exceptions=True),
+                    )
                 try:
-                    try:
-                        from .api.feishu_bot import quiesce_feishu_websockets
-
-                        await quiesce_feishu_websockets()
-                    except Exception:
-                        logger.exception("Failed to quiesce Feishu Bot WebSockets")
-                    try:
-                        from .services.dot import get_dot_service
-
-                        await get_dot_service().stop()
-                    except Exception:
-                        logger.exception("Failed to stop the Dot work watcher")
-                    # Stop new scheduled dispatch before draining its transports.
-                    try:
-                        await workspace_manager.stop_background_monitor()
-                    except Exception:
-                        logger.exception("Failed to stop the workspace background monitor")
-                    try:
-                        await capture_interrupted_chats()
-                    except Exception:
-                        logger.exception("Could not capture restart Chat continuations")
+                    await _shutdown_step("agent streams", _stop_all_tailer_managers(), 10)
+                    await _shutdown_step("terminal processes", ttyd_manager.cleanup(), 5)
+                    await _shutdown_step(
+                        "WebSockets", stop_feishu_websockets(drain_timeout_seconds=0)
+                    )
                 finally:
-                    try:
-                        from .api.agent_stream import _stop_all_tailer_managers
-
-                        await _stop_all_tailer_managers()
-                    except Exception:
-                        logger.exception("Failed to stop agent-stream tailers")
-                    finally:
-                        try:
-                            await ttyd_manager.cleanup()
-                        finally:
-                            try:
-                                from .api.feishu_bot import stop_feishu_websockets
-
-                                await stop_feishu_websockets(drain_timeout_seconds=0)
-                            except Exception:
-                                logger.exception("Failed to stop Feishu Bot WebSockets")
-                            finally:
-                                _reset_tailer_manager()
-            else:
-                logger.info("Shutting down Claude Hub SAFE_PREVIEW Backend")
+                    _reset_tailer_manager()
+            await _shutdown_step("provider catalog", cancel_provider_catalog_tasks())
+            await _shutdown_step("merge request cache", mr_status_cache.stop())
 
 
 app = FastAPI(
