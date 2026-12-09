@@ -2770,3 +2770,255 @@ def test_parse_frontier_frame_ignores_non_packet_wire_type_3_payloads() -> None:
     assert ack is not None
     assert cmd == 6
     assert pushed == []
+
+
+@pytest.mark.asyncio
+async def test_web_client_reuses_http_client_across_instances_per_loop_and_proxy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_proxy_rules import PROXY_URL, apply_poisoned_proxy_environment, resolved_proxy
+
+    apply_poisoned_proxy_environment(monkeypatch)
+    seen: list[tuple[httpx.AsyncClient, dict[str, str]]] = []
+
+    async def fake_request(
+        self: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        req = self.build_request(
+            method,
+            url,
+            headers=kwargs.get("headers"),
+            content=kwargs.get("content"),
+            json=kwargs.get("json"),
+        )
+        seen.append((self, dict(req.headers)))
+        resp_headers = {"set-cookie": "transient_login=leak; Path=/"} if len(seen) == 1 else {}
+        return httpx.Response(200, text="ok", headers=resp_headers, request=req)
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)
+
+    store = FeishuWebSessionStore(path=tmp_path / "web.json", key_path=tmp_path / "web.key")
+    # Fresh ephemeral FeishuWebClient instances (as created by poll_once / poll_login)
+    # share the same event-loop HTTP pool rather than leaking one pool per instance.
+    web_client_a = FeishuWebClient(store=store)
+    web_client_b = FeishuWebClient(store=store)
+    web_client_c = FeishuWebClient(store=store)
+
+    await web_client_a._do_request(
+        "POST",
+        "https://internal-api-lark-api.feishu.cn/im/gateway/?trace=1",
+        content=b"p1",
+    )
+    await web_client_b._do_request(
+        "GET", "https://login.feishu.cn/suite/passport/frontier_ticket/?local_device_id=d1"
+    )
+    await web_client_c._do_request(
+        "POST", "https://accounts.feishu.cn/accounts/qrlogin/polling", json_body={}
+    )
+    assert len(seen) == 3
+    first_pooled = seen[0][0]
+    assert seen[1][0] is first_pooled
+    assert seen[2][0] is first_pooled
+    assert first_pooled.base_url == httpx.URL("")
+    assert "transient_login" not in seen[1][1].get("cookie", "")
+    assert "transient_login" not in seen[2][1].get("cookie", "")
+    assert not first_pooled.cookies
+    assert resolved_proxy(first_pooled, "https://login.feishu.cn/x") == PROXY_URL
+
+    # follow_redirects=True uses an isolated one-shot client and closes immediately.
+    await web_client_a._do_request("GET", "https://www.feishu.cn/messenger/", follow_redirects=True)
+    redirect_client = seen[3][0]
+    assert redirect_client is not first_pooled
+    assert redirect_client.follow_redirects is True
+    assert redirect_client.is_closed
+    assert not first_pooled.is_closed
+
+    # Proxy configuration changes select a distinct pooled client without breaking the old one.
+    alt_proxy = "http://alt-proxy.example.test:9090"
+    monkeypatch.setenv("https_proxy", alt_proxy)
+    await web_client_b._do_request(
+        "POST", "https://internal-api-lark-api.feishu.cn/im/gateway/", content=b"p2"
+    )
+    second_pooled = seen[4][0]
+    assert second_pooled is not first_pooled
+    assert second_pooled.base_url == httpx.URL("")
+    assert resolved_proxy(second_pooled, "https://internal-api-lark-api.feishu.cn/x") == alt_proxy
+
+    await web_client_a.aclose()
+    assert first_pooled.is_closed
+    assert second_pooled.is_closed
+
+    # Requests after aclose() lazily initialize a fresh pooled client.
+    await web_client_c._do_request(
+        "POST", "https://internal-api-lark-api.feishu.cn/im/gateway/", content=b"p3"
+    )
+    third_pooled = seen[5][0]
+    assert third_pooled is not second_pooled
+    assert not third_pooled.is_closed
+    await web_client_c.aclose()
+    assert third_pooled.is_closed
+
+
+@pytest.mark.asyncio
+async def test_web_client_concurrent_requests_never_leak_set_cookie_across_shared_pool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
+    observed_requests: list[tuple[str, dict[str, str]]] = []
+
+    class PausingBodyStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"chunk-1"
+            stream_started.set()
+            await release_stream.wait()
+            yield b"chunk-2"
+
+    async def fake_handle_async_request(
+        self: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        observed_requests.append((str(request.url), dict(request.headers)))
+        if request.url.path.endswith("/slow-set-cookie"):
+            return httpx.Response(
+                200,
+                headers={"set-cookie": "leaked=1; Path=/"},
+                stream=PausingBodyStream(),
+            )
+        return httpx.Response(200, content=b"fast-ok")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", fake_handle_async_request)
+
+    store = FeishuWebSessionStore(path=tmp_path / "web.json", key_path=tmp_path / "web.key")
+    client_a = FeishuWebClient(store=store)
+    client_b = FeishuWebClient(store=store)
+
+    task_a = asyncio.create_task(
+        client_a._do_request("POST", "https://accounts.feishu.cn/accounts/qrlogin/slow-set-cookie")
+    )
+    await stream_started.wait()
+    # Request A has already passed response header extraction and is suspended inside response.aread().
+    resp_b = await client_b._do_request(
+        "POST", "https://accounts.feishu.cn/accounts/qrlogin/concurrent-no-cookie"
+    )
+    release_stream.set()
+    resp_a = await task_a
+
+    assert resp_b.content == b"fast-ok"
+    assert resp_a.content == b"chunk-1chunk-2"
+    assert resp_a.cookies.get("leaked") == "1"
+    assert len(observed_requests) == 2
+    assert "cookie" not in observed_requests[1][1]
+    await client_a.aclose()
+
+
+@pytest.mark.asyncio
+async def test_backend_runtime_ownership_closes_pooled_feishu_http_clients(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import claude_hub.main as main_mod
+
+    pooled_seen: list[httpx.AsyncClient] = []
+
+    async def fake_request(
+        self: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        pooled_seen.append(self)
+        return httpx.Response(200, text="ok", request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)
+    monkeypatch.setattr(main_mod, "backend_lock_file", tmp_path / "backend.lock")
+    monkeypatch.setattr(main_mod, "log_file", tmp_path / "logs" / "backend.log")
+
+    store = FeishuWebSessionStore(path=tmp_path / "web.json", key_path=tmp_path / "web.key")
+    async with main_mod._backend_runtime_ownership():
+        ephemeral = FeishuWebClient(store=store)
+        await ephemeral._do_request(
+            "POST", "https://internal-api-lark-api.feishu.cn/im/gateway/", content=b"pkt"
+        )
+        assert len(pooled_seen) == 1
+        assert not pooled_seen[0].is_closed
+
+    assert pooled_seen[0].is_closed
+
+
+def test_web_client_recreates_pooled_client_across_event_loops_and_respects_monkeypatched_factory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.services import proxy_rules
+    from claude_hub.services.feishu_web_session import client as web_client_mod
+
+    seen_clients: list[httpx.AsyncClient] = []
+
+    async def fake_request(
+        self: httpx.AsyncClient, method: str, url: str, **kwargs: Any
+    ) -> httpx.Response:
+        seen_clients.append(self)
+        return httpx.Response(200, text="ok", request=httpx.Request(method, url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", fake_request)
+
+    store = FeishuWebSessionStore(path=tmp_path / "web.json", key_path=tmp_path / "web.key")
+    web_client = FeishuWebClient(store=store)
+
+    loop1 = asyncio.new_event_loop()
+    try:
+        loop1.run_until_complete(
+            web_client._do_request("GET", "https://login.feishu.cn/suite/passport/frontier_ticket/")
+        )
+        loop1.run_until_complete(
+            web_client._do_request("GET", "https://login.feishu.cn/suite/passport/frontier_ticket/")
+        )
+    finally:
+        loop1.close()
+
+    assert len(seen_clients) == 2
+    assert seen_clients[0] is seen_clients[1]
+    loop1_client = seen_clients[0]
+
+    loop2 = asyncio.new_event_loop()
+    try:
+        loop2.run_until_complete(
+            web_client._do_request("GET", "https://login.feishu.cn/suite/passport/frontier_ticket/")
+        )
+        assert len(seen_clients) == 3
+        loop2_client = seen_clients[2]
+        assert loop2_client is not loop1_client
+
+        # Monkeypatching create_async_client on either client or proxy_rules falls back
+        # to per-request context-managed clients that close immediately after _do_request.
+        monkeypatch_clients: list[httpx.AsyncClient] = []
+        real_async_client = httpx.AsyncClient
+
+        def fake_factory(_url: str, **kwargs: Any) -> httpx.AsyncClient:
+            c = real_async_client(
+                transport=httpx.MockTransport(lambda req: httpx.Response(200, text="patched")),
+                **kwargs,
+            )
+            monkeypatch_clients.append(c)
+            return c
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(web_client_mod, "create_async_client", fake_factory)
+            loop2.run_until_complete(
+                web_client._do_request(
+                    "GET", "https://login.feishu.cn/suite/passport/frontier_ticket/"
+                )
+            )
+        assert len(monkeypatch_clients) == 1
+        assert monkeypatch_clients[0].is_closed
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(proxy_rules, "create_async_client", fake_factory)
+            mp.setattr(web_client_mod, "create_async_client", fake_factory)
+            loop2.run_until_complete(
+                web_client._do_request(
+                    "GET", "https://login.feishu.cn/suite/passport/frontier_ticket/"
+                )
+            )
+        assert len(monkeypatch_clients) == 2
+        assert monkeypatch_clients[1].is_closed
+
+        loop2.run_until_complete(web_client.aclose())
+        assert loop2_client.is_closed
+    finally:
+        loop2.close()

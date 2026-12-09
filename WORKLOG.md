@@ -142,6 +142,29 @@
 
 ---
 
+## Bug #9: Feishu Poller / Realtime Router ~85% MainThread CPU Burn and CA Bundle Re-Reads
+
+**Symptom**: Live `uvicorn` sustained ~85% `MainThread` CPU and accumulated 23+ GB of `/proc/<pid>/io` `rchar` within minutes while Feishu web-session polling and real-time event routing were active.
+
+**Root Cause**:
+1. `FeishuWebClient._do_request` (`feishu_web_session/client.py`) constructed and closed a fresh `create_async_client(...)` on every HTTP poll request, and `create_async_client` (`proxy_rules.py`) left `verify=True`, causing `httpx` to call `ssl.create_default_context()` and re-parse CA PEM bundles from disk on `MainThread` every request while discarding TCP/TLS keep-alive pools.
+2. `FeishuRealtimeEventRouter.has_owner_replied` and `owner_active_in_p2p` (`feishu_realtime_events.py`) walked `wt._msg_cache` on `MainThread`, calling `describe(c.type, c.content, "")` (protobuf decode + rich-text AST walk) and `self._chat_keys(..., wt)` (re-running `_sync_transport_chats(wt)` inside the inner loop) before cheap sender, timestamp/position, scope, and chat-key filters.
+
+**Fix**:
+- Cache thread-local default `ssl.SSLContext` instances in `proxy_rules.py` keyed by `(threading.get_ident(), cert_file, _stat_sig(cert_file), cert_dir, _stat_sig(cert_dir))` and pass `verify=default_ssl_context()` when `verify is True`.
+- Pool `httpx.AsyncClient` instances across `FeishuWebClient` instances in a module-level `WeakKeyDictionary[AbstractEventLoop, ...]` keyed by `(proxy_url, ssl_context_cache_key(), timeout)` for `follow_redirects=False`, with a stateless `_NullCookieJar` (preventing concurrent `Set-Cookie` races during `response.aread()`), neutral `base_url`, lifespan teardown (`close_pooled_feishu_http_clients` in `main.py`), and one-shot fallback when `follow_redirects=True` or `create_async_client` is monkeypatched.
+- Call `_sync_transport_chats` once before scanning `_msg_cache`, skip redundant `_link_pair`/`_link_chat_pair` set rebuilds, and evaluate cheap sender/scope/time/chat predicates before calling `describe()` in `has_owner_replied` and `owner_active_in_p2p`.
+
+**Files Changed**:
+- `backend/claude_hub/main.py`
+- `backend/claude_hub/services/proxy_rules.py`
+- `backend/claude_hub/services/feishu_web_session/client.py`
+- `backend/claude_hub/services/feishu_realtime_events.py`
+
+**Key Lesson**: Never leave `httpx` client construction (`verify=True` -> `ssl.create_default_context()`) or protobuf/AST message decoding inside high-frequency MainThread polling or cache-scan loops; cache immutable TLS contexts by cert env keys, bind pooled async clients to `(running_loop, proxy_signature)`, and evaluate O(1) identity/timestamp predicates before decoding rich message payloads.
+
+---
+
 ## Environment Notes
 
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.

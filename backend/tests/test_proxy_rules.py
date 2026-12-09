@@ -162,3 +162,121 @@ def test_with_proxy_env_aliases_strips_empty_and_trailing_no_proxy_entries() -> 
     aliased = with_proxy_env_aliases({"no_proxy": dirty})
     assert aliased["no_proxy"] == "localhost,127.0.0.1,::1"
     assert aliased["NO_PROXY"] == "localhost,127.0.0.1,::1"
+
+
+@pytest.mark.asyncio
+async def test_create_async_client_reuses_ssl_context_and_invalidates_on_cert_env(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import shutil
+    import ssl
+    from collections import OrderedDict
+    from pathlib import Path
+
+    import certifi
+
+    from claude_hub.services import proxy_rules
+
+    apply_poisoned_proxy_environment(monkeypatch)
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(proxy_rules, "_SSL_CONTEXT_CACHE", OrderedDict())
+
+    real_create_default_context = ssl.create_default_context
+    calls: list[tuple[str | None, str | None]] = []
+
+    def spy_create_default_context(
+        purpose: ssl.Purpose = ssl.Purpose.SERVER_AUTH,
+        *,
+        cafile: str | None = None,
+        capath: str | None = None,
+        cadata: str | bytes | None = None,
+    ) -> ssl.SSLContext:
+        calls.append((cafile, capath))
+        return real_create_default_context(purpose, cafile=cafile, capath=capath, cadata=cadata)
+
+    monkeypatch.setattr(ssl, "create_default_context", spy_create_default_context)
+
+    proxied_1 = create_async_client("https://open.feishu.cn", timeout=15.0)
+    proxied_2 = create_async_client("https://open.feishu.cn", timeout=15.0)
+    direct_1 = create_async_client("https://internal.example.invalid", timeout=1.0)
+    assert len(calls) == 1
+    default_ctx = proxy_rules.default_ssl_context()
+    assert len(calls) == 1
+
+    def pool_ssl_ctx(client: httpx.AsyncClient, url: str) -> ssl.SSLContext:
+        pool = getattr(client._transport_for_url(httpx.URL(url)), "_pool")
+        ctx = getattr(pool, "_ssl_context")
+        assert isinstance(ctx, ssl.SSLContext)
+        return ctx
+
+    assert pool_ssl_ctx(proxied_1, "https://open.feishu.cn/x") is default_ctx
+    assert pool_ssl_ctx(proxied_2, "https://open.feishu.cn/x") is default_ctx
+    assert pool_ssl_ctx(direct_1, "https://internal.example.invalid/x") is default_ctx
+
+    custom_ca = Path(tmp_path) / "custom-ca.pem"
+    shutil.copyfile(certifi.where(), custom_ca)
+    monkeypatch.setenv("SSL_CERT_FILE", str(custom_ca))
+
+    proxied_custom_1 = create_async_client("https://open.feishu.cn", timeout=15.0)
+    direct_custom_1 = create_async_client("https://internal.example.invalid", timeout=1.0)
+    assert len(calls) == 2
+    assert calls[-1] == (str(custom_ca), None)
+    custom_ctx = pool_ssl_ctx(proxied_custom_1, "https://open.feishu.cn/x")
+    assert custom_ctx is not default_ctx
+    assert pool_ssl_ctx(direct_custom_1, "https://internal.example.invalid/x") is custom_ctx
+
+    # Rotating SSL_CERT_FILE in place on disk (same env path, updated stat) invalidates the cache.
+    import os
+    import threading
+
+    custom_ca.write_bytes(custom_ca.read_bytes() + b"\n")
+    os.utime(
+        custom_ca,
+        ns=(custom_ca.stat().st_atime_ns, custom_ca.stat().st_mtime_ns + 1_000_000),
+    )
+    rotated_ca_client = create_async_client("https://open.feishu.cn", timeout=15.0)
+    assert len(calls) == 3
+    assert calls[-1] == (str(custom_ca), None)
+    rotated_ctx = pool_ssl_ctx(rotated_ca_client, "https://open.feishu.cn/x")
+    assert rotated_ctx is not custom_ctx
+
+    # Distinct threads receive thread-local SSLContext instances (safe against set_alpn_protocols).
+    worker_contexts: list[ssl.SSLContext] = []
+
+    def load_in_worker() -> None:
+        worker_contexts.append(proxy_rules.default_ssl_context())
+        worker_contexts.append(proxy_rules.default_ssl_context())
+
+    worker = threading.Thread(target=load_in_worker)
+    worker.start()
+    worker.join()
+    assert len(worker_contexts) == 2
+    assert worker_contexts[0] is worker_contexts[1]
+    assert worker_contexts[0] is not rotated_ctx
+
+    # Switching SSL_CERT_DIR after clearing SSL_CERT_FILE invalidates the cache key too.
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.setenv("SSL_CERT_DIR", str(tmp_path))
+    cert_dir_client = create_async_client("https://open.feishu.cn", timeout=15.0)
+    assert len(calls) == 5
+    assert calls[-1] == (None, str(tmp_path))
+    assert pool_ssl_ctx(cert_dir_client, "https://open.feishu.cn/x") is not rotated_ctx
+
+    # Explicit verify=False bypasses the cached verified SSLContext cleanly.
+    unverified = create_async_client("https://internal.example.invalid", timeout=1.0, verify=False)
+    assert pool_ssl_ctx(unverified, "https://internal.example.invalid/x").verify_mode == (
+        ssl.CERT_NONE
+    )
+
+    for c in (
+        proxied_1,
+        proxied_2,
+        direct_1,
+        proxied_custom_1,
+        direct_custom_1,
+        rotated_ca_client,
+        cert_dir_client,
+        unverified,
+    ):
+        await c.aclose()

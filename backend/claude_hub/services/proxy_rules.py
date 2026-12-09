@@ -16,7 +16,12 @@ handing HTTPX an explicit answer keeps that parser out of the path.
 
 from __future__ import annotations
 
+import inspect
 import ipaddress
+import os
+import ssl
+import threading
+from collections import OrderedDict
 from typing import Any, Mapping, Optional, Tuple, TypeVar
 from urllib.parse import SplitResult, urlsplit
 from urllib.request import getproxies
@@ -25,6 +30,67 @@ import httpx
 
 PROXY_ENV_KEYS = frozenset({"http_proxy", "https_proxy", "all_proxy", "no_proxy"})
 _EnvValue = TypeVar("_EnvValue")
+SslStatSig = tuple[int, int, int] | None
+SslContextCacheKey = tuple[int, str, SslStatSig, str, SslStatSig]
+
+_MAX_CACHED_SSL_CONTEXTS = 32
+_SSL_CONTEXT_CACHE: OrderedDict[SslContextCacheKey, ssl.SSLContext] = OrderedDict()
+_SSL_CONTEXT_LOCK = threading.Lock()
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_REAL_ASYNC_HTTP_TRANSPORT = httpx.AsyncHTTPTransport
+
+
+def _stat_sig(path: str) -> SslStatSig:
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
+def ssl_context_cache_key() -> SslContextCacheKey:
+    """Return the thread- and cert-stat-scoped cache key for default TLS verification."""
+    cert_file = os.environ.get("SSL_CERT_FILE", "")
+    cert_dir = os.environ.get("SSL_CERT_DIR", "")
+    return (
+        threading.get_ident(),
+        cert_file,
+        _stat_sig(cert_file),
+        cert_dir,
+        _stat_sig(cert_dir),
+    )
+
+
+def default_ssl_context() -> ssl.SSLContext:
+    """Return a cached default TLS verification context keyed by thread and SSL cert state."""
+    key = ssl_context_cache_key()
+    with _SSL_CONTEXT_LOCK:
+        cached = _SSL_CONTEXT_CACHE.get(key)
+        if cached is not None:
+            _SSL_CONTEXT_CACHE.move_to_end(key)
+            return cached
+    created = httpx.create_ssl_context(verify=True, trust_env=True)
+    with _SSL_CONTEXT_LOCK:
+        existing = _SSL_CONTEXT_CACHE.get(key)
+        if existing is not None:
+            _SSL_CONTEXT_CACHE.move_to_end(key)
+            return existing
+        _SSL_CONTEXT_CACHE[key] = created
+        while len(_SSL_CONTEXT_CACHE) > _MAX_CACHED_SSL_CONTEXTS:
+            _SSL_CONTEXT_CACHE.popitem(last=False)
+        return created
+
+
+def _callable_accepts_kwarg(target: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return True
+    return name in params or any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
 
 
 def normalize_no_proxy(value: str) -> str:
@@ -137,6 +203,7 @@ def create_async_client(
     timeout: float | httpx.Timeout,
     follow_redirects: bool = False,
     proxies: Optional[Mapping[str, str]] = None,
+    verify: ssl.SSLContext | str | bool = True,
 ) -> httpx.AsyncClient:
     """Create an async client for ``api_base_url`` without HTTPX reading ``NO_PROXY``.
 
@@ -144,18 +211,34 @@ def create_async_client(
     HTTPS URL, because the proxy decision has no host to match otherwise.
     """
     proxy = environment_proxy_for_url(api_base_url, proxies=proxies)
+    effective_verify: ssl.SSLContext | str | bool = (
+        default_ssl_context() if verify is True else verify
+    )
     options: dict[str, Any] = {
         "base_url": api_base_url,
         "timeout": timeout,
         "trust_env": True,
         "follow_redirects": follow_redirects,
     }
+    if (
+        httpx.AsyncClient is _REAL_ASYNC_CLIENT
+        or verify is not True
+        or _callable_accepts_kwarg(httpx.AsyncClient, "verify")
+    ):
+        options["verify"] = effective_verify
     if proxy is not None:
         # An explicit proxy replaces HTTPX's environment mounts entirely. Every
         # request from this client targets the origin the decision was made for.
         options["proxy"] = proxy
     else:
         # Without a proxy argument only an explicit transport suppresses those
-        # mounts; its own trust_env keeps SSL_CERT_FILE and SSL_CERT_DIR working.
-        options["transport"] = httpx.AsyncHTTPTransport(trust_env=True)
+        # mounts; effective_verify reuses the cached SSL_CERT_FILE/SSL_CERT_DIR context.
+        transport_kwargs: dict[str, Any] = {"trust_env": True}
+        if (
+            httpx.AsyncHTTPTransport is _REAL_ASYNC_HTTP_TRANSPORT
+            or verify is not True
+            or _callable_accepts_kwarg(httpx.AsyncHTTPTransport, "verify")
+        ):
+            transport_kwargs["verify"] = effective_verify
+        options["transport"] = httpx.AsyncHTTPTransport(**transport_kwargs)
     return httpx.AsyncClient(**options)

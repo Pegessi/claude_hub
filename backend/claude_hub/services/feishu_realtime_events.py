@@ -173,7 +173,10 @@ class FeishuRealtimeEventRouter:
         sec = target.created_at_ms // 1000
         if sec <= 0 or not target.content_hashes:
             return
-        t_ck = {x for k in target.chat_keys for x in self._chat_keys(k)} | set(target.chat_keys)
+        self._sync_transport_chats()
+        t_ck = {x for k in target.chat_keys for x in self._chat_keys_synced(k)} | set(
+            target.chat_keys
+        )
         if any(
             getattr(target, a, "").startswith("om_")
             for a in ("web_msg_id", "canonical_msg_id", "alias_id", "item_id")
@@ -241,7 +244,17 @@ class FeishuRealtimeEventRouter:
     def _link_pair(self, table: dict[str, set[str]], a: str, b: str) -> None:
         ca, cb = (a or "").strip().casefold(), (b or "").strip().casefold()
         if ca and cb and ca != cb:
-            merged = {ca, cb} | table.get(ca, set()) | table.get(cb, set())
+            existing_a = table.get(ca)
+            existing_b = table.get(cb)
+            if (
+                existing_a is not None
+                and existing_b is not None
+                and cb in existing_a
+                and ca in existing_b
+                and len(existing_a) == len(existing_b)
+            ):
+                return
+            merged = {ca, cb} | (existing_a or set()) | (existing_b or set())
             for k in merged:
                 table[k] = set(merged)
 
@@ -274,12 +287,14 @@ class FeishuRealtimeEventRouter:
             for k in keys:
                 self._known_open_chat_ids[k] = o_raw
         if (norm_name := " ".join(cname.split()).casefold()) and keys:
-            for old_n, old_s in list(self._known_chat_names.items()):
-                if old_n != norm_name:
-                    old_s.difference_update(keys)
-                    if not old_s:
-                        self._known_chat_names.pop(old_n, None)
-            self._known_chat_names.setdefault(norm_name, set()).update(keys)
+            cur_names = self._known_chat_names.get(norm_name)
+            if cur_names is None or not keys.issubset(cur_names):
+                for old_n, old_s in list(self._known_chat_names.items()):
+                    if old_n != norm_name:
+                        old_s.difference_update(keys)
+                        if not old_s:
+                            self._known_chat_names.pop(old_n, None)
+                self._known_chat_names.setdefault(norm_name, set()).update(keys)
 
     def _sync_transport_chats(self, web_transport: Any = None) -> None:
         wt = web_transport or self._last_web_transport
@@ -314,9 +329,16 @@ class FeishuRealtimeEventRouter:
                     self._known_sender_names[cid] = cnm
 
     def _expand_alias(
-        self, raw: str, table: dict[str, set[str]], fn_names: tuple[str, ...], wt: Any = None
+        self,
+        raw: str,
+        table: dict[str, set[str]],
+        fn_names: tuple[str, ...],
+        wt: Any = None,
+        *,
+        sync: bool = True,
     ) -> set[str]:
-        self._sync_transport_chats(wt)
+        if sync:
+            self._sync_transport_chats(wt)
         val, clean = (raw or "").strip(), (raw or "").strip().casefold()
         if not clean:
             return set()
@@ -328,9 +350,9 @@ class FeishuRealtimeEventRouter:
         with self._lock:
             return ({clean} | set(table.get(clean, ()))) - {""}
 
-    def _msg_keys(self, mid: str, web_transport: Any = None) -> set[str]:
+    def _msg_keys(self, mid: str, web_transport: Any = None, *, sync: bool = True) -> set[str]:
         return self._expand_alias(
-            mid, self._known_msg_aliases, ("get_message_alias",), web_transport
+            mid, self._known_msg_aliases, ("get_message_alias",), web_transport, sync=sync
         )
 
     def _sender_keys(self, sid: str, web_transport: Any = None) -> set[str]:
@@ -373,7 +395,9 @@ class FeishuRealtimeEventRouter:
                 ck for n in eff_cfg.watch_chat_names for ck in self._known_chat_names.get(n, ())
             }
             keys = {
-                x for s in (set(eff_cfg.watch_chat_ids) | nm_ck | fb_ck) for x in self._chat_keys(s)
+                x
+                for s in (set(eff_cfg.watch_chat_ids) | nm_ck | fb_ck)
+                for x in self._chat_keys_synced(s)
             }
             oc_ids = {self._known_open_chat_ids.get(ck, ck) for ck in keys if ck.startswith("oc_")}
             return tuple(sorted(oc_ids))
@@ -381,7 +405,8 @@ class FeishuRealtimeEventRouter:
     def _chat_compat(
         self, cand_ck: set[str], cand_name: str, rec: _CrossTransportRecord | _FallbackRecord
     ) -> bool:
-        rec_ck = {x for k in rec.chat_keys for x in self._chat_keys(k)} | set(rec.chat_keys)
+        self._sync_transport_chats()
+        rec_ck = {x for k in rec.chat_keys for x in self._chat_keys_synced(k)} | set(rec.chat_keys)
         if cand_ck & rec_ck:
             return True
         if (
@@ -430,11 +455,12 @@ class FeishuRealtimeEventRouter:
         return bool(message_id and self._msg_keys(message_id) & self._rec_mkeys(rec))
 
     def _rec_mkeys(self, r: _CrossTransportRecord | _FallbackRecord) -> set[str]:
+        self._sync_transport_chats()
         return {
             x
             for a in ("web_msg_id", "canonical_msg_id", "alias_id", "item_id")
             if (m := getattr(r, a, ""))
-            for x in self._msg_keys(m)
+            for x in self._msg_keys(m, sync=False)
         }
 
     def is_pending_failed_watch_candidate(self, candidate: Any) -> bool:
@@ -539,8 +565,7 @@ class FeishuRealtimeEventRouter:
     def resolve_config(self) -> FeishuRealtimeEventConfig:
         return self._explicit_config or FeishuRealtimeEventConfig.from_runtime()
 
-    def _chat_keys(self, chat_id: str, web_transport: Any = None) -> set[str]:
-        self._sync_transport_chats(web_transport)
+    def _chat_keys_synced(self, chat_id: str) -> set[str]:
         raw = (chat_id or "").strip()
         clean = raw.casefold()
         if not clean:
@@ -549,6 +574,10 @@ class FeishuRealtimeEventRouter:
             if raw.startswith("oc_"):
                 self._known_open_chat_ids.setdefault(clean, raw)
             return ({clean} | set(self._known_msg_aliases.get(clean, ()))) - {""}
+
+    def _chat_keys(self, chat_id: str, web_transport: Any = None) -> set[str]:
+        self._sync_transport_chats(web_transport)
+        return self._chat_keys_synced(chat_id)
 
     def _record_handled(
         self, message_id: str, alias_id: str | None = None, *args: Any, **kw: Any
@@ -685,8 +714,9 @@ class FeishuRealtimeEventRouter:
                     _put_mark(self._owner_parent_replies, pk)
 
     def has_owner_replied(self, *, chat_id: str, **kw: Any) -> bool:
-        chat_keys = self._chat_keys(chat_id, kw.get("web_transport"))
         owner_ids, wt = set(kw.get("owner_ids") or ()), kw.get("web_transport")
+        self._sync_transport_chats(wt)
+        chat_keys = self._chat_keys_synced(chat_id)
         clean_tid = str(kw.get("thread_id") or "").strip()
         clean_mid, clean_rto = (
             str(kw.get("message_id") or "").strip(),
@@ -697,7 +727,9 @@ class FeishuRealtimeEventRouter:
             int(kw.get("position") or 0),
             int(kw.get("topic_position") or 0),
         )
-        kset = lambda s: ({s, s.casefold()} | self._msg_keys(s, wt)) - {""}  # noqa: E731
+        kset = lambda s: (  # noqa: E731
+            ({s, s.casefold()} | self._msg_keys(s, wt, sync=False)) - {""} if s else set()
+        )
         mid_keys, rto_keys, tid_keys = kset(clean_mid), kset(clean_rto), kset(clean_tid)
 
         def _m_newer(mark: _OwnerReplyMark, da: bool = False) -> bool:
@@ -727,35 +759,38 @@ class FeishuRealtimeEventRouter:
                 )
                 if any(m is not None and _m_newer(m) for m in marks):
                     return True
-        msg_cache = getattr(wt, "_msg_cache", None) if owner_ids else None
-        for c in msg_cache.values() if isinstance(msg_cache, Mapping) and owner_ids else ():
-            cached_text = describe(c.type, c.content, "") if isinstance(c, WebMessage) else ""
-            is_ai = cached_text.strip().lower().startswith("/ai")
+        msg_cache = getattr(wt, "_msg_cache", None) if owner_ids and chat_keys else None
+        for c in msg_cache.values() if isinstance(msg_cache, Mapping) else ():
             if (
                 not isinstance(c, WebMessage)
                 or c.recalled
                 or not c.id
                 or c.id == clean_mid
+                or not c.from_id
                 or c.from_id not in owner_ids
-                or has_ai_reply_footer(cached_text)
-                or (is_ai and c.parent_id != clean_mid)
-                or not (chat_keys & self._chat_keys(c.chat_id, wt))
             ):
                 continue
             direct = c.parent_id == clean_mid or c.root_id == clean_mid
             same_p = bool(clean_rto) and c.parent_id == clean_rto
             ctopic = (c.thread_id or c.root_id if is_in_topic(c) else "").strip()
-            ctpos = int(getattr(c, "topic_position", None) or 0)
             in_scope = (
                 direct
                 or same_p
                 or (bool(clean_tid) and ctopic == clean_tid)
                 or (not clean_tid and not ctopic)
             )
-            if in_scope and _is_newer_reply(
-                c.create_time_ms, c.position, ctpos, ms, pos, tpos, direct
-            ):
-                return True
+            if not in_scope:
+                continue
+            ctpos = int(getattr(c, "topic_position", None) or 0)
+            if not _is_newer_reply(c.create_time_ms, c.position, ctpos, ms, pos, tpos, direct):
+                continue
+            if not (chat_keys & self._chat_keys_synced(c.chat_id)):
+                continue
+            cached_text = describe(c.type, c.content, "")
+            is_ai = cached_text.strip().lower().startswith("/ai")
+            if has_ai_reply_footer(cached_text) or (is_ai and c.parent_id != clean_mid):
+                continue
+            return True
         return False
 
     def owner_active_in_p2p(
@@ -768,29 +803,41 @@ class FeishuRealtimeEventRouter:
     ) -> bool:
         if window_seconds <= 0:
             return False
-        keys = self._chat_keys(chat_id, web_transport)
+        window_ms = window_seconds * 1000
+        self._sync_transport_chats(web_transport)
+        keys = self._chat_keys_synced(chat_id)
+        if not keys:
+            return False
         now_ms = time.time() * 1000
         with self._lock:
-            times = [
-                mark.create_time_ms for key, mark in self._owner_chat_replies.items() if key in keys
-            ]
-            times.extend(
-                mark.create_time_ms
+            if any(
+                key in keys and 0 <= now_ms - mark.create_time_ms < window_ms
+                for key, mark in self._owner_chat_replies.items()
+            ) or any(
+                key in keys and 0 <= now_ms - mark.create_time_ms < window_ms
                 for (key, _), mark in self._owner_topic_replies.items()
-                if key in keys
-            )
-        # Warm Web cache covers owner messages from before process startup.
-        for msg in getattr(web_transport, "_msg_cache", {}).values():
-            if (
-                isinstance(msg, WebMessage)
-                and not msg.recalled
-                and msg.from_id in (owner_ids or set())
-                and self._chat_keys(msg.chat_id, web_transport) & keys
-                and not describe(msg.type, msg.content, "").strip().lower().startswith("/ai")
-                and not has_ai_reply_footer(describe(msg.type, msg.content, ""))
             ):
-                times.append(msg.create_time_ms)
-        return any(0 <= now_ms - stamp < window_seconds * 1000 for stamp in times)
+                return True
+        if not owner_ids:
+            return False
+        msg_cache = getattr(web_transport, "_msg_cache", None)
+        # Warm Web cache covers owner messages from before process startup.
+        for msg in msg_cache.values() if isinstance(msg_cache, Mapping) else ():
+            if (
+                not isinstance(msg, WebMessage)
+                or msg.recalled
+                or not msg.from_id
+                or msg.from_id not in owner_ids
+                or not (0 <= now_ms - msg.create_time_ms < window_ms)
+                or not (self._chat_keys_synced(msg.chat_id) & keys)
+            ):
+                continue
+            cached_text = describe(msg.type, msg.content, "")
+            if not cached_text.strip().lower().startswith("/ai") and not has_ai_reply_footer(
+                cached_text
+            ):
+                return True
+        return False
 
     async def _verify_unanswered_via_client(
         self, *, user_client: Any, chat_id: str, **kw: Any

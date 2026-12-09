@@ -7,6 +7,12 @@
 
 ## Released
 
+### fix(feishu): eliminate MainThread CPU burn from per-request SSLContext reloads and realtime cache scans
+
+- Cache thread-local default `ssl.SSLContext` instances in `backend/claude_hub/services/proxy_rules.py` (`default_ssl_context` / `ssl_context_cache_key`, keyed by thread ID plus `(SSL_CERT_FILE, stat, SSL_CERT_DIR, stat)`) and pass them via `verify` in `create_async_client` so outbound HTTPX transports stop re-parsing CA bundles from disk on every client creation while remaining thread-safe and rotation-aware.
+- Share a module-level, event-loop-scoped `WeakKeyDictionary` pool of `httpx.AsyncClient` instances across `FeishuWebClient._do_request` calls (`follow_redirects=False`) in `backend/claude_hub/services/feishu_web_session/client.py` with a stateless `_NullCookieJar`, neutral `base_url`, FastAPI lifespan shutdown (`close_pooled_feishu_http_clients` in `main.py`), and transparent per-request fallback for `follow_redirects=True` or monkeypatched `create_async_client`.
+- Sync transport chat/alias tables once per call and filter cached messages by `from_id in owner_ids`, scope, `_is_newer_reply` / active window, and chat-key membership before invoking `describe()` in `FeishuRealtimeEventRouter.has_owner_replied` and `owner_active_in_p2p` (`backend/claude_hub/services/feishu_realtime_events.py`).
+
 ### fix(subagents): prevent Hub subagent tabs from leaking into manual Terminal/Chat session lists
 
 - Stop stripping `subagent_id`/`parent_tab_id` on viewed subagents (`SubagentService._close_after_grace`), archived restore (`RetirementMixin.unarchive_tab`, now rejecting manual restoration with HTTP `409`), or web-origin turns (`dispatch.py`), backfill legacy `subagent_id` from `CLAUDE_HUB_SUBAGENT_ID` during state load (`state.py`), reconcile `parent_tab_id`-only orphans at startup, reject/drop subagent IDs from sidebar pins (`api/tabs.py`), and exclude Hub subagents by default from `claude-hub tab list`, `claude-hub tab status` (`--include-subagents` to opt in), and Feishu tab cards.

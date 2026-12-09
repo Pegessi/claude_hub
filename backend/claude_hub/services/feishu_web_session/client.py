@@ -7,9 +7,11 @@ Web-session protocol client
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import gzip
 import hashlib
+import http.cookiejar
 import json
 import logging
 import random
@@ -17,13 +19,16 @@ import re
 import string
 import time
 import uuid
+import weakref
 import zlib
+from collections import OrderedDict
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Mapping, Sequence
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, urlencode, urlparse, urlsplit
 
 import httpx
 
+from claude_hub.services import proxy_rules as _proxy_rules
 from claude_hub.services.feishu_bot import (
     FeishuBotConfigurationError,
     FeishuBotError,
@@ -61,7 +66,98 @@ from claude_hub.services.feishu_web_session.store import (
     get_feishu_web_session_store,
     normalize_web_region,
 )
-from claude_hub.services.proxy_rules import create_async_client
+from claude_hub.services.proxy_rules import (
+    SslContextCacheKey,
+    create_async_client,
+    environment_proxy_for_url,
+    ssl_context_cache_key,
+)
+
+_DEFAULT_CREATE_ASYNC_CLIENT = create_async_client
+_MAX_POOLED_HTTP_CLIENTS_PER_LOOP = 8
+_TimeoutCacheKey = float | tuple[float | None, float | None, float | None, float | None]
+_LoopPoolKey = tuple[str | None, SslContextCacheKey, _TimeoutCacheKey]
+_LOOP_POOLED_HTTP_CLIENTS: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, OrderedDict[_LoopPoolKey, httpx.AsyncClient]
+] = weakref.WeakKeyDictionary()
+_IN_FLIGHT_POOLED_CLIENTS: weakref.WeakKeyDictionary[httpx.AsyncClient, int] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+class _NullCookieJar(http.cookiejar.CookieJar):
+    """Stateless cookie jar so shared HTTPX clients never retain or inject cookies."""
+
+    def extract_cookies(self, response: Any, request: Any) -> None:
+        return None
+
+    def add_cookie_header(self, request: Any) -> None:
+        return None
+
+    def set_cookie(self, cookie: Any) -> None:
+        return None
+
+
+def _timeout_cache_key(timeout: float | httpx.Timeout) -> _TimeoutCacheKey:
+    if isinstance(timeout, httpx.Timeout):
+        return (timeout.connect, timeout.read, timeout.write, timeout.pool)
+    return float(timeout)
+
+
+async def close_pooled_feishu_http_clients(
+    loop: asyncio.AbstractEventLoop | None = None,
+) -> None:
+    """Close and clear pooled Feishu web HTTP clients bound to ``loop``."""
+    target_loop = loop
+    if target_loop is None:
+        try:
+            target_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+    pool = _LOOP_POOLED_HTTP_CLIENTS.pop(target_loop, None)
+    if not pool:
+        return
+    clients = [client for client in pool.values() if not client.is_closed]
+    pool.clear()
+    if clients:
+        await asyncio.gather(*(client.aclose() for client in clients), return_exceptions=True)
+
+
+async def _aclose_clients(clients: Sequence[httpx.AsyncClient]) -> None:
+    await asyncio.gather(
+        *(client.aclose() for client in clients if not client.is_closed),
+        return_exceptions=True,
+    )
+
+
+def reset_pooled_feishu_http_clients_sync() -> None:
+    """Synchronously close any idle pooled Feishu web HTTP clients on teardown."""
+    if not _LOOP_POOLED_HTTP_CLIENTS:
+        return
+    items = list(_LOOP_POOLED_HTTP_CLIENTS.items())
+    _LOOP_POOLED_HTTP_CLIENTS.clear()
+    closed_loop_clients: list[httpx.AsyncClient] = []
+    for loop, pool in items:
+        clients = [client for client in pool.values() if not client.is_closed]
+        pool.clear()
+        if not clients:
+            continue
+        if not loop.is_closed() and not loop.is_running():
+            try:
+                loop.run_until_complete(_aclose_clients(clients))
+                continue
+            except Exception:
+                pass
+        if loop.is_closed():
+            closed_loop_clients.extend(c for c in clients if not c.is_closed)
+    if closed_loop_clients:
+        try:
+            asyncio.run(_aclose_clients(closed_loop_clients))
+        except Exception:
+            pass
+
+
+atexit.register(reset_pooled_feishu_http_clients_sync)
 
 logger = logging.getLogger(__name__)
 
@@ -415,6 +511,64 @@ class FeishuWebClient:
         self._tenant_host: str = ""
         self._tenant_of_session_uid: str = ""
 
+    async def __aenter__(self) -> FeishuWebClient:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Close pooled internal HTTP clients bound to the active event loop."""
+        await close_pooled_feishu_http_clients()
+
+    @staticmethod
+    def _is_client_factory_monkeypatched() -> bool:
+        return (
+            create_async_client is not _DEFAULT_CREATE_ASYNC_CLIENT
+            or _proxy_rules.create_async_client is not _DEFAULT_CREATE_ASYNC_CLIENT
+        )
+
+    async def _get_pooled_http_client(self, url: str) -> httpx.AsyncClient:
+        running_loop = asyncio.get_running_loop()
+        proxy_url = environment_proxy_for_url(url)
+        key: _LoopPoolKey = (
+            proxy_url,
+            ssl_context_cache_key(),
+            _timeout_cache_key(self._timeout),
+        )
+        loop_pool = _LOOP_POOLED_HTTP_CLIENTS.get(running_loop)
+        if loop_pool is None:
+            loop_pool = OrderedDict()
+            _LOOP_POOLED_HTTP_CLIENTS[running_loop] = loop_pool
+        else:
+            for stale_key, stale_client in list(loop_pool.items()):
+                if stale_client.is_closed:
+                    loop_pool.pop(stale_key, None)
+        existing = loop_pool.get(key)
+        if existing is not None and not existing.is_closed:
+            loop_pool.move_to_end(key)
+            return existing
+        parsed = urlsplit(url)
+        origin_url = f"{parsed.scheme}://{parsed.netloc}"
+        created = create_async_client(
+            origin_url,
+            timeout=self._timeout,
+            follow_redirects=False,
+        )
+        created.base_url = httpx.URL("")
+        created.cookies = _NullCookieJar()
+        loop_pool[key] = created
+        if len(loop_pool) > _MAX_POOLED_HTTP_CLIENTS_PER_LOOP:
+            for cand_key, cand_client in list(loop_pool.items()):
+                if len(loop_pool) <= _MAX_POOLED_HTTP_CLIENTS_PER_LOOP:
+                    break
+                if cand_key == key or _IN_FLIGHT_POOLED_CLIENTS.get(cand_client, 0) > 0:
+                    continue
+                loop_pool.pop(cand_key, None)
+                if not cand_client.is_closed:
+                    await cand_client.aclose()
+        return created
+
     @property
     def store(self) -> FeishuWebSessionStore:
         return self._store
@@ -473,11 +627,22 @@ class FeishuWebClient:
                 json=json_body,
                 follow_redirects=follow_redirects,
             )
-        async with create_async_client(
-            url,
-            timeout=self._timeout,
-            follow_redirects=follow_redirects,
-        ) as client:
+        if follow_redirects or self._is_client_factory_monkeypatched():
+            async with create_async_client(
+                url,
+                timeout=self._timeout,
+                follow_redirects=follow_redirects,
+            ) as client:
+                return await client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    content=content,
+                    json=json_body,
+                )
+        client = await self._get_pooled_http_client(url)
+        _IN_FLIGHT_POOLED_CLIENTS[client] = _IN_FLIGHT_POOLED_CLIENTS.get(client, 0) + 1
+        try:
             return await client.request(
                 method,
                 url,
@@ -485,6 +650,12 @@ class FeishuWebClient:
                 content=content,
                 json=json_body,
             )
+        finally:
+            remaining = _IN_FLIGHT_POOLED_CLIENTS.get(client, 1) - 1
+            if remaining <= 0:
+                _IN_FLIGHT_POOLED_CLIENTS.pop(client, None)
+            else:
+                _IN_FLIGHT_POOLED_CLIENTS[client] = remaining
 
     async def page(
         self,
