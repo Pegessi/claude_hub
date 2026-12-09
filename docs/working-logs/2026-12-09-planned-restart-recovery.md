@@ -45,3 +45,10 @@ continue. Both task monitoring and worker retirement check the parent tab for
 live child turns and pending or queued result notifications. Closing the child
 tab does not finish its notification. A terminal inbox receipt releases that
 wait once the parent has no other outstanding children or notifications.
+
+Both stream managers start teardown together. A regression test blocks the
+managed manager through its shutdown deadline and verifies that the manual
+stream still records interruption and cancellation and resumes once. A second
+test injects a scheduling error into the first of two blind reviews. The
+second review and a manual Chat resume, and a second recovery pass sends
+nothing further.

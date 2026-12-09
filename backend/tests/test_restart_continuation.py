@@ -739,3 +739,62 @@ async def test_planned_worker_resumes_once_under_original_assignment(setup, chan
     finally:
         if h.api._tailer_manager is not None:
             await h.api._tailer_manager.stop_all()
+
+
+async def test_slow_managed_shutdown_preserves_manual_chat_terminal_events(setup):
+    from claude_hub.main import _shutdown_step
+
+    h = setup
+    manual = await h.work()
+    managed = SimpleNamespace(tailers=lambda: [], quiesce=lambda: None)
+    stopped = asyncio.Event()
+
+    async def slow_stop():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    managed.stop_all = slow_stop
+    h.monkeypatch.setattr(h.api, "_tailer_manager", managed)
+    h.api._quiesce_tailer_managers()
+    await recovery.capture_interrupted_chats()
+    await _shutdown_step("agent streams", h.api._stop_all_tailer_managers(), 1)
+    assert stopped.is_set()
+    page = await manual.store.read_since(-1, 100, compact=False)
+    events = [e for e in page.events if e.turn_id == "original-turn"]
+    assert any(e.type == "error" and e.payload.get("runtime_interrupted") for e in events)
+    assert any(
+        e.type == "turn_completed" and e.payload.get("status") == "cancelled" for e in events
+    )
+    h.api._reset_tailer_manager()
+    h.monkeypatch.setattr(restart, "INSTANCE_ID", "replacement")
+    await recovery.continue_interrupted_chats()
+    assert [provider.inputs for provider in h.providers[1:]] == [["Please continue."]]
+
+
+async def test_failed_review_ticket_allows_next_review_and_chat_to_resume(setup):
+    from claude_hub.services import workspace_manager
+
+    h = setup
+    await h.work()
+    await h.replace()
+    with h.mailbox.locked() as state:
+        state["operation"]["chat_recovery"]["reviews"] = [
+            restart.ReviewContinuation(
+                task_id=tid, trigger_id="report", cycle=1, attempt=1, epoch=1
+            ).model_dump()
+            for tid in ("bad-review", "next-review")
+        ]
+    attempted = []
+
+    def resume(ticket, operation_id):
+        attempted.append((ticket.task_id, operation_id))
+        if ticket.task_id == "bad-review":
+            raise RuntimeError("review scheduling failed")
+
+    h.monkeypatch.setattr(workspace_manager, "resume_blind_review", resume)
+    await recovery.continue_interrupted_chats()
+    await recovery.continue_interrupted_chats()
+    assert attempted == [("bad-review", "restart-op"), ("next-review", "restart-op")]
+    assert [provider.inputs for provider in h.providers[1:]] == [["Please continue."]]

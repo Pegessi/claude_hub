@@ -11,6 +11,7 @@
 
 - Treat an idle managed Chat as active while its child agents run or their result notifications await delivery. This preserves the task recovery budget and protects the waiting worker from retirement.
 - Resume verified working task Chats once and requeue interrupted blind reviews in the same review round when the operator opts into planned restart recovery.
+- Drain manual and managed Chat streams concurrently under the shutdown deadline. If a blind review fails to resume, continue restoring the other reviews and Chats.
 - Save eligible Chat turns as soon as input admission closes. Bound component shutdown times so a slow monitor or WebSocket connection leaves time for stream teardown. See the [restart recovery notes](docs/working-logs/2026-12-09-planned-restart-recovery.md).
 
 ### feat(antigravity): add bounded in-turn transient error recovery and conversation continuation
