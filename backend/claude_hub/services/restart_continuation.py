@@ -258,6 +258,10 @@ async def capture_interrupted_chats() -> None:
     targets: list[dict[str, Any]] = []
     manager = api._tab_tailer_manager
     for tailer in manager.tailers() if manager is not None else []:
+        # Admission is already closed. A send that still owns this lock
+        # has uncertain delivery and cannot safely justify a continuation.
+        if tailer._send_lock.locked():
+            continue
         async with tailer._send_lock:
             transport = tailer.native_transport
             turn_id = tailer._active_turn_id

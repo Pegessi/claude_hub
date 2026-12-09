@@ -143,6 +143,21 @@ async def setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             await api._tab_tailer_manager.stop_all()
 
 
+async def test_unsettled_send_does_not_block_another_chat_snapshot(setup):
+    h = setup
+    working = await h.work()
+    busy = asyncio.Lock()
+    async with busy:
+        h.monkeypatch.setattr(
+            h.api._tab_tailer_manager,
+            "tailers",
+            lambda: [SimpleNamespace(_send_lock=busy), working],
+        )
+        await asyncio.wait_for(recovery.capture_interrupted_chats(), 1)
+    targets = h.mailbox.read()["operation"]["chat_recovery"]["targets"]
+    assert [target["turn_id"] for target in targets] == ["original-turn"]
+
+
 @pytest.mark.parametrize("text", ["请完成中文任务", "Finish this English task"])
 async def test_planned_restart_sends_fixed_prompt_once_in_same_conversation(setup, text):
     h = setup
