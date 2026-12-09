@@ -91,7 +91,7 @@ class ProcessHost(ABC):
         shell: Optional[str] = ...,
         cwd: Optional[str] = ...,
         created_at: Optional[datetime] = ...,
-        solo_mode: bool = ...,
+        solo_mode: Optional[bool] = ...,
         agent_type: AgentType = ...,
         target: ExecutionTarget = ...,
         remote_profile_id: Optional[str] = ...,

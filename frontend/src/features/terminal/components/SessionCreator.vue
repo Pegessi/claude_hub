@@ -788,9 +788,11 @@ watch(showModal, (newVal) => {
 })
 watch(
   () => form.agent_type,
-  (agentType) => {
-    if (agentType === 'terminal') {
+  (agentType, previousAgentType) => {
+    if (['terminal', 'maso'].includes(agentType)) {
       form.solo_mode = false
+    } else if (previousAgentType && ['terminal', 'maso'].includes(previousAgentType)) {
+      form.solo_mode = true
     }
     if (agentType !== 'codex') {
       form.agent_session_id = ''

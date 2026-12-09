@@ -43,7 +43,7 @@ export function useWorkspaceAgentManager(inputs: WorkspaceAgentManagerInputs) {
     switchEnvAgent.value = agent
     switchEnvForm.env_preset = 'custom'
     switchEnvForm.env_text = serializeAgentEnv(agent.env)
-    switchEnvForm.solo_mode = agent.solo_mode ?? false
+    switchEnvForm.solo_mode = agent.solo_mode ?? !['terminal', 'maso'].includes(agent.agent_type)
     showSwitchEnvModal.value = true
   }
 

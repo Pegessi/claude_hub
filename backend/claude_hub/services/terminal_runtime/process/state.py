@@ -32,7 +32,7 @@ class ProcessStateMixin(ProcessHost):
         shell: Optional[str] = None,
         cwd: Optional[str] = None,
         created_at: Optional[datetime] = None,
-        solo_mode: bool = False,
+        solo_mode: Optional[bool] = None,
         agent_type: AgentType = AgentType.CLAUDE,
         target: ExecutionTarget = ExecutionTarget.LOCAL,
         remote_profile_id: Optional[str] = None,
@@ -68,7 +68,9 @@ class ProcessStateMixin(ProcessHost):
         self.port = port
         self.name = name
         self.cwd = cwd
-        self.solo_mode = solo_mode
+        self.solo_mode = (
+            agent_type == AgentType.ANTIGRAVITY if solo_mode is None else bool(solo_mode)
+        )
         self.agent_type = agent_type
         self.session_kind = session_kind
         self.chat_mode = chat_mode

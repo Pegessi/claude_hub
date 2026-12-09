@@ -564,7 +564,7 @@ async function openSwitchEnvModal() {
   await nextTick()
   switchEnvForm.env_preset = 'custom'
   switchEnvForm.env_text = serializeEnv(props.tab.env)
-  switchEnvForm.solo_mode = props.tab.solo_mode ?? false
+  switchEnvForm.solo_mode = props.tab.solo_mode ?? !['terminal', 'maso'].includes(props.tab.agent_type ?? 'claude')
   showSwitchEnv.value = true
 }
 

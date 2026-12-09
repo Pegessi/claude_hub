@@ -157,7 +157,7 @@ class ManagerStateMixin(ManagerHost):
                         shell=tab_data.get("shell"),
                         cwd=tab_data.get("cwd"),
                         created_at=self._runtime.datetime.fromisoformat(tab_data["created_at"]),
-                        solo_mode=tab_data.get("solo_mode", False),
+                        solo_mode=tab_data.get("solo_mode", agent_type == AgentType.ANTIGRAVITY),
                         agent_type=agent_type,
                         session_kind=session_kind,
                         chat_mode=chat_mode,

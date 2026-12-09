@@ -379,7 +379,7 @@ def _common_turn_options(func: Any) -> Any:
     "--solo/--no-solo",
     "solo",
     default=None,
-    help="Run without/with approvals (Antigravity defaults to no-solo; otherwise inherit "
+    help="Run without/with approvals (Antigravity defaults to solo; otherwise inherit "
     "the parent Chat's setting, or solo without a parent).",
 )
 @_common_turn_options
@@ -431,8 +431,7 @@ def agent_run(
     if solo is not None:
         body["solo_mode"] = solo
     elif provider == "antigravity":
-        # Account-login runs must not inherit an unrelated provider's permission bypass.
-        body["solo_mode"] = False
+        body["solo_mode"] = True
     # Caller identity always goes along, independent of --parent-tab-id and
     # --no-parent: the server counts nesting depth from the caller and links a
     # subagent caller's subagents to its own Chat.

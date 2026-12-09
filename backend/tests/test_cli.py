@@ -1775,8 +1775,26 @@ def test_tab_create_antigravity_chat_body(monkeypatch):
     assert bodies[0]["agent_type"] == "antigravity"
     assert bodies[0]["session_kind"] == "chat"
     assert bodies[0]["target"] == "local"
-    assert bodies[0]["solo_mode"] is False
+    assert bodies[0]["solo_mode"] is True
     assert bodies[0]["env"] == {"ANTIGRAVITY_MODEL": "gemini-example-model-1dd583607df6-high"}
+
+    explicit_off = CliRunner().invoke(
+        cli,
+        [
+            "tab",
+            "create",
+            "--name",
+            "Antigravity Non-Solo",
+            "--agent-type",
+            "antigravity",
+            "--session-kind",
+            "chat",
+            "--no-solo-mode",
+        ],
+    )
+    assert explicit_off.exit_code == 0, explicit_off.output
+    assert bodies[1]["agent_type"] == "antigravity"
+    assert bodies[1]["solo_mode"] is False
 
 
 def test_tab_update_accepts_antigravity_type_and_preserves_model_id(monkeypatch):

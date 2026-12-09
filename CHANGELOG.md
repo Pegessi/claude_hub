@@ -7,6 +7,11 @@
 
 ## Released
 
+### feat(antigravity): default Antigravity sessions to Solo Mode across frontend and backend launchers
+
+- Keep `soloMode` enabled by default when selecting Antigravity in `AgentConfigFields.vue` and `SessionCreator.vue` (and restore `soloMode = true` when switching from `terminal` or `maso` to a solo-capable provider), include `antigravity` (and `cursor`) in `WorkspaceTriagePro.vue` handoff Chat `soloMode` defaults, and fall back to solo-capable defaults when `solo_mode` is omitted in `TabActionsMenu.vue` and `useWorkspaceAgentManager.ts`.
+- Default `solo_mode=True` for new Antigravity tabs, processes, CLI `tab create`, and `agent run` / `SubagentService` subagents (`TerminalTabCreate`, `TTYDManager.create_tab`, `TTYDProcess`, `cli/commands/rest.py`, `cli/commands/subagents.py`, `services/subagents.py`) while preserving explicit `solo_mode=False` opt-outs and continuing to omit `--dangerously-skip-permissions` in Plan mode.
+
 ### fix(harness): preserve delivery rejection details, gate quarantined dispatch, and inject Turn-1 env snapshot
 
 - Preserve `submit_exception` `error_class` and secret-redacted `detail` on `ERROR` and `TURN_COMPLETED` (`delivery_rejected=True`) events in `backend/claude_hub/services/agent_stream/runtime/input.py` with fresh UTC timestamps (`replace(ctx, now=datetime.now(timezone.utc))`).

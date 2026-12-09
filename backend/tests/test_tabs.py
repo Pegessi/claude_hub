@@ -116,6 +116,55 @@ async def test_create_tab_rejects_retired_agent_session_kind(client: AsyncClient
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload_solo", "expected_solo"),
+    [
+        (None, True),
+        (False, False),
+        (True, True),
+    ],
+)
+async def test_create_tab_antigravity_defaults_solo_mode_and_preserves_explicit_false(
+    client: AsyncClient,
+    monkeypatch: MonkeyPatch,
+    payload_solo: bool | None,
+    expected_solo: bool,
+) -> None:
+    captured: dict[str, object] = {}
+
+    async def fake_create_tab(**kwargs: object) -> TerminalTab:
+        captured.update(kwargs)
+        return TerminalTab(
+            id="agy-tab",
+            name=str(kwargs["name"]),
+            cwd="/tmp",
+            solo_mode=bool(kwargs["solo_mode"]),
+            agent_type=AgentType.ANTIGRAVITY,
+            session_kind=SessionKind.CHAT,
+            target=ExecutionTarget.LOCAL,
+            port=12345,
+            created_at=datetime.now(),
+            is_active=True,
+        )
+
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.create_tab", fake_create_tab)
+    body: dict[str, object] = {
+        "name": "Antigravity Chat",
+        "agent_type": "antigravity",
+        "session_kind": "chat",
+    }
+    if payload_solo is not None:
+        body["solo_mode"] = payload_solo
+
+    response = await client.post("/api/tabs", json=body)
+
+    assert response.status_code == 201, response.text
+    assert captured["agent_type"] == AgentType.ANTIGRAVITY
+    assert captured["solo_mode"] is expected_solo
+    assert response.json()["solo_mode"] is expected_solo
+
+
+@pytest.mark.asyncio
 async def test_create_tab_timeout_returns_gateway_timeout(
     client: AsyncClient, monkeypatch: MonkeyPatch
 ) -> None:

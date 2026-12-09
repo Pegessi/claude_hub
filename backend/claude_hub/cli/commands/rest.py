@@ -260,7 +260,11 @@ def _tab_body(
 @click.option("--name", required=True, help="Tab name.")
 @click.option("--shell", default=None, help="Shell command.")
 @click.option("--cwd", default=None, help="Working directory.")
-@click.option("--solo-mode/--no-solo-mode", default=False, help="Run in agent solo mode.")
+@click.option(
+    "--solo-mode/--no-solo-mode",
+    default=None,
+    help="Run in agent solo mode (defaults to on for Antigravity).",
+)
 @click.option(
     "--agent-type",
     type=click.Choice(TAB_AGENT_TYPES),
@@ -290,7 +294,7 @@ def tab_create(
     name: str,
     shell: Optional[str],
     cwd: Optional[str],
-    solo_mode: bool,
+    solo_mode: Optional[bool],
     agent_type: str,
     session_kind: str,
     target: str,
@@ -301,12 +305,16 @@ def tab_create(
     payload_json: Optional[str],
 ) -> None:
     """Create a standalone Chat or Terminal tab."""
+    raw_payload = parse_json_object(payload_json)
+    effective_solo_mode = solo_mode
+    if effective_solo_mode is None and "solo_mode" not in raw_payload:
+        effective_solo_mode = (raw_payload.get("agent_type") or agent_type) == "antigravity"
     body = _tab_body(
         payload_json,
         name=name,
         shell=shell,
         cwd=cwd,
-        solo_mode=solo_mode,
+        solo_mode=effective_solo_mode,
         agent_type=agent_type,
         session_kind=session_kind,
         target=target,
