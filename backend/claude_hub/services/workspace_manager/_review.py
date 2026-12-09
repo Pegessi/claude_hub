@@ -106,8 +106,10 @@ class _ReviewMixin(_WorkspaceManagerBase):
         workspace: Workspace,
         task: WorkspaceTask,
     ) -> ManagedSession:
+        from claude_hub.services.agent_stream.providers.spec import get_spec
         from claude_hub.services.cross_review_settings import read_subagent_settings
         from claude_hub.services.cross_reviewer import (
+            _PROVIDER_MODEL_ENV_KEYS,
             CrossReviewCandidate,
             CrossReviewerTarget,
             CrossReviewerUnavailableError,
@@ -121,6 +123,21 @@ class _ReviewMixin(_WorkspaceManagerBase):
             sanitize_reviewer_env,
         )
 
+        def _env_model_for(
+            agent_type: AgentType,
+            env: dict[str, str] | None,
+            *,
+            fallback_maso_model: str | None = None,
+        ) -> str | None:
+            if env:
+                for key in _PROVIDER_MODEL_ENV_KEYS.get(agent_type, ()):
+                    val = str(env.get(key) or "").strip()
+                    if val:
+                        return val
+            if agent_type == AgentType.MASO and fallback_maso_model:
+                return fallback_maso_model
+            return None
+
         task = self._require_workspace_execution(task)
         placement = self._reviewer_placement(workspace, task)
         worker = self.sessions.get(task.session_id) if task.session_id else None
@@ -128,11 +145,7 @@ class _ReviewMixin(_WorkspaceManagerBase):
         worker_agent_type = worker.agent_type if worker is not None else task.agent_type
         worker_env = sanitize_reviewer_env(worker.env) if worker is not None else {}
         if worker is not None and worker.tab_id:
-            spec_key = (
-                "MASO_MODEL"
-                if worker.agent_type == AgentType.MASO
-                else ("CURSOR_MODEL" if worker.agent_type == AgentType.CURSOR else "")
-            )
+            spec_key = get_spec(worker.agent_type).model_env_key or ""
             if spec_key and (
                 not worker_env.get(spec_key)
                 or worker_env.get(spec_key, "").strip().lower()
@@ -179,15 +192,11 @@ class _ReviewMixin(_WorkspaceManagerBase):
                 and prio_settings is not None
             ):
                 ret_env = dict(reviewer.env or {})
-                ret_model = (
-                    ret_env.get("MASO_MODEL")
-                    or ret_env.get("CODEX_MODEL")
-                    or ret_env.get("CURSOR_MODEL")
-                    or ret_env.get("CLAUDE_MODEL")
-                    or ret_env.get("ANTIGRAVITY_MODEL")
+                ret_model = _env_model_for(
+                    reviewer.agent_type,
+                    ret_env,
+                    fallback_maso_model=default_maso_model,
                 )
-                if reviewer.agent_type == AgentType.MASO and not ret_model and default_maso_model:
-                    ret_model = default_maso_model
                 ret_cand = CrossReviewCandidate(
                     provider=reviewer.agent_type.value,
                     model=ret_model,
@@ -226,12 +235,10 @@ class _ReviewMixin(_WorkspaceManagerBase):
                         not is_candidate_below_reserve(
                             CrossReviewCandidate(
                                 provider=t.agent_type.value,
-                                model=(
-                                    t.env.get("MASO_MODEL")
-                                    or t.env.get("CODEX_MODEL")
-                                    or t.env.get("CURSOR_MODEL")
-                                    or t.env.get("CLAUDE_MODEL")
-                                    or t.env.get("ANTIGRAVITY_MODEL")
+                                model=_env_model_for(
+                                    t.agent_type,
+                                    dict(t.env),
+                                    fallback_maso_model=default_maso_model,
                                 ),
                                 env=dict(t.env) or None,
                             ),
@@ -254,31 +261,11 @@ class _ReviewMixin(_WorkspaceManagerBase):
 
         if is_local_chat and prio_settings is not None:
 
-            healthy_idle = self._first_available_reviewer(
-                workspace.id,
-                target=placement["target"],
-                cwd=placement["cwd"],
-                remote_profile_id=placement["remote_profile_id"],
-                remote_cwd=placement["remote_cwd"],
-                session_kind=expected_kind,
-                worker_agent_type=worker_agent_type,
-                worker_env=worker_env,
-                default_maso_model=default_maso_model,
-                require_heterogeneous=True,
-                quota_by_provider=dict(quota_map),
-                quota_reserve_percent=prio_settings.quota_reserve_percent,
-                exclude_below_reserve=True,
-            )
-            if healthy_idle is not None:
-                return healthy_idle
-
             def _target_is_below_reserve(target: CrossReviewerTarget) -> bool:
-                model_val = (
-                    target.env.get("MASO_MODEL")
-                    or target.env.get("CODEX_MODEL")
-                    or target.env.get("CURSOR_MODEL")
-                    or target.env.get("CLAUDE_MODEL")
-                    or target.env.get("ANTIGRAVITY_MODEL")
+                model_val = _env_model_for(
+                    target.agent_type,
+                    dict(target.env),
+                    fallback_maso_model=default_maso_model,
                 )
                 return is_candidate_below_reserve(
                     CrossReviewCandidate(
@@ -290,15 +277,81 @@ class _ReviewMixin(_WorkspaceManagerBase):
                     prio_settings.quota_reserve_percent,
                 )
 
+            def _find_idle_matching_target(
+                candidate_target: CrossReviewerTarget,
+                *,
+                exclude_below_reserve: bool,
+            ) -> ManagedSession | None:
+                wanted_model = _env_model_for(
+                    candidate_target.agent_type,
+                    dict(candidate_target.env),
+                    fallback_maso_model=default_maso_model,
+                )
+                matches: list[ManagedSession] = []
+                for session in self._sessions_for_workspace_raw(workspace.id):
+                    if (
+                        session.role != WorkspaceSessionRole.REVIEWER
+                        or session.agent_type != candidate_target.agent_type
+                        or session.archived
+                        or session.chat_paused
+                        or session.status == ManagedSessionStatus.STOPPED
+                        or session.runtime_status != AgentRuntimeStatus.IDLE
+                        or session.task_id
+                        or session.current_task_id
+                        or self._reviewer_has_active_task_binding(session)
+                        or not self._reviewer_matches_placement(session, workspace, task)
+                    ):
+                        continue
+                    sess_env = dict(session.env or {})
+                    sess_model = _env_model_for(
+                        session.agent_type,
+                        sess_env,
+                        fallback_maso_model=default_maso_model,
+                    )
+                    if wanted_model and (
+                        (sess_model or "").strip().lower() != wanted_model.strip().lower()
+                    ):
+                        continue
+                    sess_cand = CrossReviewCandidate(
+                        provider=session.agent_type.value,
+                        model=sess_model,
+                        env=sess_env or None,
+                    )
+                    if not is_heterogeneous_reviewer(
+                        worker_agent_type,
+                        worker_env,
+                        session.agent_type,
+                        sess_env,
+                        default_maso_model=default_maso_model,
+                        reviewer_model=sess_model,
+                    ) or is_candidate_ineligible(sess_cand, quota_map):
+                        continue
+                    if exclude_below_reserve and is_candidate_below_reserve(
+                        sess_cand, quota_map, prio_settings.quota_reserve_percent
+                    ):
+                        continue
+                    matches.append(session)
+                if not matches:
+                    return None
+                matches.sort(key=lambda s: (s.ephemeral, s.created_at))
+                return matches[0]
+
             healthy_targets = [t for t in cross_targets if not _target_is_below_reserve(t)]
             below_reserve_targets = [t for t in cross_targets if _target_is_below_reserve(t)]
 
             spawn_errors: list[str] = []
 
-            async def _try_spawn_targets(
+            async def _try_reuse_or_spawn_targets(
                 targets_to_try: list[CrossReviewerTarget],
+                *,
+                exclude_below_reserve: bool,
             ) -> ManagedSession | None:
                 for candidate_target in targets_to_try:
+                    idle_match = _find_idle_matching_target(
+                        candidate_target, exclude_below_reserve=exclude_below_reserve
+                    )
+                    if idle_match is not None:
+                        return idle_match
                     try:
                         return await self.ensure_workspace_agent(
                             workspace.id,
@@ -330,9 +383,35 @@ class _ReviewMixin(_WorkspaceManagerBase):
                         )
                 return None
 
-            spawned_healthy = await _try_spawn_targets(healthy_targets)
-            if spawned_healthy is not None:
-                return spawned_healthy
+            selected_healthy = await _try_reuse_or_spawn_targets(
+                healthy_targets, exclude_below_reserve=True
+            )
+            if selected_healthy is not None:
+                return selected_healthy
+
+            healthy_idle = self._first_available_reviewer(
+                workspace.id,
+                target=placement["target"],
+                cwd=placement["cwd"],
+                remote_profile_id=placement["remote_profile_id"],
+                remote_cwd=placement["remote_cwd"],
+                session_kind=expected_kind,
+                worker_agent_type=worker_agent_type,
+                worker_env=worker_env,
+                default_maso_model=default_maso_model,
+                require_heterogeneous=True,
+                quota_by_provider=dict(quota_map),
+                quota_reserve_percent=prio_settings.quota_reserve_percent,
+                exclude_below_reserve=True,
+            )
+            if healthy_idle is not None:
+                return healthy_idle
+
+            selected_below_reserve = await _try_reuse_or_spawn_targets(
+                below_reserve_targets, exclude_below_reserve=False
+            )
+            if selected_below_reserve is not None:
+                return selected_below_reserve
 
             any_idle = self._first_available_reviewer(
                 workspace.id,
@@ -351,10 +430,6 @@ class _ReviewMixin(_WorkspaceManagerBase):
             )
             if any_idle is not None:
                 return any_idle
-
-            spawned_below_reserve = await _try_spawn_targets(below_reserve_targets)
-            if spawned_below_reserve is not None:
-                return spawned_below_reserve
 
             detail = (
                 "; ".join(spawn_errors)

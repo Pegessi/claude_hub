@@ -344,6 +344,7 @@ async def create_task(
             from ..services.cross_review_settings import read_subagent_settings
             from ..services.cross_reviewer import (
                 CrossReviewCandidate,
+                extract_resolved_fast,
                 is_candidate_below_reserve,
                 is_candidate_ineligible,
                 read_cached_quota_map,
@@ -407,8 +408,12 @@ async def create_task(
                     allowed_agent_types=allowed_agents,
                 )
                 if resolved is not None:
-                    r_agent, r_model, r_effort, _r_env = resolved
+                    r_agent, r_model, r_effort, r_env = resolved
+                    r_fast = extract_resolved_fast(r_agent, r_model, r_env)
                     if probe_env:
+                        from ..services.agent_stream.providers.model_options import (
+                            claude_model_supports_fast,
+                        )
                         from ..services.agent_stream.providers.spec import get_spec
 
                         r_spec = get_spec(r_agent)
@@ -429,8 +434,15 @@ async def create_task(
                             r_model = p_model
                             if not p_effort:
                                 r_effort = None
+                            if r_fast and r_agent == AgentType.CLAUDE:
+                                r_fast = claude_model_supports_fast(r_model, probe_env)
                         if p_effort:
                             r_effort = p_effort
+                        if r_spec.fast_env_key and r_spec.fast_env_key in probe_env:
+                            p_fast_raw = (probe_env.get(r_spec.fast_env_key) or "").strip().lower()
+                            r_fast = p_fast_raw in {"1", "true", "yes", "on", "y"}
+                            if r_fast and r_agent == AgentType.CLAUDE:
+                                r_fast = claude_model_supports_fast(r_model, probe_env)
                     chat_capable = {
                         AgentType.MASO,
                         AgentType.CODEX,
@@ -444,11 +456,15 @@ async def create_task(
                         and r_agent in chat_capable
                         else payload.session_kind
                     )
+                    effective_fast = (
+                        payload.fast if payload.fast is not None else (True if r_fast else None)
+                    )
                     payload = payload.model_copy(
                         update={
                             "agent_type": r_agent,
                             "model": r_model,
                             "effort": r_effort,
+                            "fast": effective_fast,
                             "session_kind": next_kind,
                         }
                     )

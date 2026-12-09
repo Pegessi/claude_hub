@@ -30,7 +30,7 @@ def is_missing_route_404(exc: HubError) -> bool:
 LIFECYCLE_RECIPE = (
     "Lifecycle:\n"
     "- One Hub Workspace per git common-dir (`workspace ensure`); linked worktrees share it.\n"
-    "- Cross-provider Subagent (no Task/review): `agent run --provider codex --prompt-file -`.\n"
+    "- Subagent delegation (no Task/review, global Subagent Priority): `agent run [--tier primary|lightweight] --prompt-file -`.\n"
     "- Tracked Task (1 isolated ephemeral Chat session per task, archived on done; `task cleanup`):\n"
     "  `task run --title ... --goal ... --done-when ...` (wake later via `--related-task-id`).\n"
     "- Feature-worktree session: `session create [WS] --agent-type claude --cwd . --env-preset NAME_OR_ID`\n"

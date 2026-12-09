@@ -182,11 +182,43 @@ def test_codex_window_that_already_rolled_over_is_unknown_and_stale(codex_home) 
     assert quota.stale is True
     assert quota.state == "unknown"
     limit = quota.limits[0]
+    assert limit.stale is True
     assert limit.state == "unknown"
     assert limit.used_percent is None
     assert limit.remaining_percent is None
     # The elapsed boundary is retained as the evidence for withholding a figure.
     assert limit.resets_at == "2020-09-13T12:26:40Z"
+
+
+def test_codex_partial_window_expiry_isolates_staleness_to_expired_limit(codex_home) -> None:
+    """One expired 5h window must not mark the whole ProviderQuota stale when weekly is live."""
+    _write_rollout(
+        codex_home,
+        "rollout-partial-expired.jsonl",
+        [
+            _token_count_line(
+                used_percent=95.0,
+                window_minutes=300,
+                resets_at=PAST_RESET,
+                secondary={
+                    "used_percent": 85.0,
+                    "window_minutes": 10080,
+                    "resets_at": FUTURE_RESET,
+                },
+            )
+        ],
+        mtime=2000.0,
+    )
+
+    quota = pq.read_codex_quota()
+
+    assert quota.available is True
+    assert quota.stale is False
+    assert quota.state == "near"
+    primary, secondary = quota.limits
+    assert primary.scope == "5h" and primary.stale is True and primary.state == "unknown"
+    assert secondary.scope == "weekly" and secondary.stale is False and secondary.state == "near"
+    assert secondary.remaining_percent == 15
 
 
 def test_codex_maps_both_windows_with_stable_scopes(codex_home) -> None:
@@ -1031,17 +1063,47 @@ async def test_antigravity_derives_near_over_disabled_and_expired_windows(
     quota = await pq.read_antigravity_quota()
 
     assert quota.available is True
-    assert quota.stale is True
+    # Only one of the three buckets rolled over; provider-level stale stays False.
+    assert quota.stale is False
     assert quota.state == "over"
     near, disabled, expired = quota.limits
     assert near.state == "near" and near.used_percent == 85 and near.remaining_percent == 15
-    assert disabled.state == "over" and disabled.used_percent == 50
+    assert near.stale is False
+    assert disabled.state == "over" and disabled.used_percent == 50 and disabled.stale is False
     assert (
         expired.state == "unknown"
         and expired.used_percent is None
         and expired.remaining_percent is None
+        and expired.stale is True
     )
     assert expired.resets_at == "2020-01-01T00:00:00Z"
+
+    # When every bucket has rolled over, provider-level stale becomes True.
+    state["payload"] = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "expired-only",
+                                "window": "5h",
+                                "remaining_fraction": 0.0,
+                                "reset_time": "2020-01-01T00:00:00Z",
+                            }
+                        ],
+                    }
+                ]
+            },
+        },
+    }
+    all_expired = await pq.read_antigravity_quota()
+    assert all_expired.available is True
+    assert all_expired.stale is True
+    assert all_expired.state == "unknown"
 
 
 @pytest.mark.asyncio

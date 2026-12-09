@@ -512,6 +512,51 @@ async def test_antigravity_subagent_solo_mode_defaults_and_overrides(
     assert service.get(started["subagent_id"]).solo_mode is expected
 
 
+async def test_antigravity_subagent_inherits_parent_solo_mode_and_defaults_true_without_parent(
+    env,
+) -> None:
+    chats, service, client, tmp_path = env
+    chats.add_tab("parent", cwd=str(tmp_path), solo_mode=True)
+    inherited = (
+        await client.post(
+            "/api/subagents",
+            json=_body(tmp_path, agent_type="antigravity", model="gemini-4-carbon-high"),
+        )
+    ).json()
+    assert chats.create_calls[-1]["agent_type"] == AgentType.ANTIGRAVITY
+    assert chats.create_calls[-1]["solo_mode"] is True
+    assert service.get(inherited["subagent_id"]).solo_mode is True
+
+    parentless = (
+        await client.post(
+            "/api/subagents",
+            json=_body(
+                tmp_path,
+                agent_type="antigravity",
+                model="gemini-4-carbon-high",
+                parent_tab_id=None,
+                cwd=str(tmp_path),
+            ),
+        )
+    ).json()
+    assert chats.create_calls[-1]["solo_mode"] is True
+    assert service.get(parentless["subagent_id"]).solo_mode is True
+
+    explicit_off = (
+        await client.post(
+            "/api/subagents",
+            json=_body(
+                tmp_path,
+                agent_type="antigravity",
+                model="gemini-4-carbon-high",
+                solo_mode=False,
+            ),
+        )
+    ).json()
+    assert chats.create_calls[-1]["solo_mode"] is False
+    assert service.get(explicit_off["subagent_id"]).solo_mode is False
+
+
 # ── workspace attribution ────────────────────────────────────────────────
 
 

@@ -244,31 +244,41 @@ async def test_lightweight_discovery_then_primary_preference(monkeypatch):
             preferred_candidates=[preference("claude", "claude-sonnet-4-6")],
         )
     )
+    # When Lightweight tier is empty, it falls back to Primary tier before unconfigured MASO pool.
     light = await routing.resolve_priority_target("lightweight", maso_probe=probe)
-    assert light and light[1] == "model-flash_reasoning_high"
+    assert light and light[0] == AgentType.CLAUDE
+    # When Primary tier is exhausted, it then falls back to unconfigured live MASO lightweight models.
     light = await routing.resolve_priority_target(
         "lightweight",
         maso_probe=probe,
-        quota_by_provider={"maso": quota(model="model-flash")},
+        quota_by_provider={"claude": quota("claude", remaining=0, state="over")},
     )
-    assert light and light[0] == AgentType.CLAUDE
+    assert light and light[1] == "model-flash_reasoning_high"
 
 
 async def test_reserved_preference_yields_to_live_healthy_then_cli(monkeypatch):
+    # Configured options take precedence over unconfigured discovery fallbacks even below reserve;
+    # within configured options, healthy headroom runs before below-reserve options, and hard
+    # exhaustion (over) falls through to unconfigured live MASO and CLI providers.
     settings_module.write_subagent_settings(
         SubagentPrioritySettings(preferred_candidates=[preference(effort="high")])
     )
     resolved = await routing.resolve_priority_target(
         maso_probe=probe, quota_by_provider={"maso": quota()}
     )
-    assert resolved and resolved[1] == "model-flash_reasoning_high"
+    assert resolved and resolved[1] == "model-alpha_reasoning_high"
+    resolved_after_over = await routing.resolve_priority_target(
+        maso_probe=probe,
+        quota_by_provider={"maso": quota(remaining=0, state="over")},
+    )
+    assert resolved_after_over and resolved_after_over[1] == "model-flash_reasoning_high"
     monkeypatch.setattr(
         native,
         "native_provider_binary_available",
         lambda provider: provider == AgentType.CODEX,
     )
-    reading = quota()
-    reading.limits.extend(quota(model="model-flash").limits)
+    reading = quota(remaining=0, state="over")
+    reading.limits.extend(quota(model="model-flash", remaining=0, state="over").limits)
     resolved = await routing.resolve_priority_target(
         maso_probe=probe, quota_by_provider={"maso": reading}
     )
@@ -1409,3 +1419,387 @@ def test_cli_task_create_and_run_route_through_priority_and_reserve_protection(
         assert res_explicit.exit_code == 0, res_explicit.output
         explicit_out = json.loads(res_explicit.output)
         assert explicit_out["agent_type"] == "codex"
+
+
+@pytest.mark.asyncio
+async def test_soft_ttl_stale_quota_trusts_unreset_recent_windows_and_releases_elapsed_resets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+    from datetime import datetime, timezone
+
+    def _iso(epoch: float) -> str:
+        return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    now = time.time()
+    recent_as_of = _iso(now - 90.0)  # 90s old (past soft TTL, well within 15m)
+    ancient_as_of = _iso(now - 20 * 60.0)  # 20m old (>15m trust bound)
+    future_reset = _iso(now + 3600.0)
+    past_reset = _iso(now - 10.0)
+
+    monkeypatch.setattr(
+        native,
+        "native_provider_binary_available",
+        lambda p: p in {AgentType.ANTIGRAVITY, AgentType.CODEX},
+    )
+    settings_module.write_subagent_settings(
+        SubagentPrioritySettings(
+            preferred_candidates=[
+                preference("antigravity", "gemini-4-carbon-high"),
+                preference("maso", "gemini-4-neon", "high"),
+                preference("codex", "gpt-5.4", "high"),
+            ],
+            quota_reserve_percent=15,
+        )
+    )
+
+    async def _maso_probe(_env):
+        return (
+            "http://127.0.0.1:11004",
+            [catalog_option("gemini-4-neon", "gemini-4-neon_reasoning_high")],
+            "gemini-4-neon_reasoning_high",
+        )
+
+    # 1. Soft-TTL stale=True with recent as_of and future resets_at:
+    #    Antigravity exhausted (0%, over) AND MASO neon below reserve (9% < 15%) -> both skipped,
+    #    selecting healthy Codex!
+    stale_quotas = {
+        "antigravity": ProviderQuota(
+            provider="antigravity",
+            available=True,
+            state="over",
+            stale=True,
+            as_of=recent_as_of,
+            limits=[
+                QuotaLimit(
+                    scope="gemini-5h",
+                    label="Gemini Models · 5-hour limit",
+                    state="over",
+                    used_percent=100,
+                    remaining_percent=0,
+                    resets_at=future_reset,
+                )
+            ],
+        ),
+        "maso": ProviderQuota(
+            provider="maso",
+            available=True,
+            state="near",
+            stale=True,
+            enforcing=True,
+            as_of=recent_as_of,
+            limits=[
+                QuotaLimit(
+                    scope="ep-neon",
+                    label="gemini-4-neon",
+                    state="near",
+                    used_percent=91,
+                    remaining_percent=9,
+                    resets_at=future_reset,
+                )
+            ],
+        ),
+        "codex": ProviderQuota(
+            provider="codex",
+            available=True,
+            state="within",
+            stale=True,
+            as_of=recent_as_of,
+            limits=[
+                QuotaLimit(
+                    scope="5h",
+                    label="5-hour limit",
+                    state="within",
+                    used_percent=20,
+                    remaining_percent=80,
+                    resets_at=future_reset,
+                )
+            ],
+        ),
+    }
+    assert routing.is_candidate_quota_exhausted(
+        routing.CrossReviewCandidate("antigravity", "gemini-4-carbon-high"), stale_quotas
+    )
+    assert routing.is_candidate_below_reserve(
+        routing.CrossReviewCandidate("maso", "gemini-4-neon_reasoning_high"),
+        stale_quotas,
+        15,
+    )
+    picked = await routing.resolve_priority_target(
+        "primary", maso_probe=_maso_probe, quota_by_provider=stale_quotas
+    )
+    assert picked is not None
+    assert picked[0] == AgentType.CODEX
+
+    # 2. Once resets_at <= now, the window has rolled over and is automatically released
+    #    (both when stale=True and when stale=False).
+    for is_stale in (True, False):
+        rolled_over_quotas = {
+            "antigravity": ProviderQuota(
+                provider="antigravity",
+                available=True,
+                state="over",
+                stale=is_stale,
+                as_of=recent_as_of,
+                limits=[
+                    QuotaLimit(
+                        scope="gemini-5h",
+                        label="Gemini Models · 5-hour limit",
+                        state="over",
+                        used_percent=100,
+                        remaining_percent=0,
+                        resets_at=past_reset,
+                    )
+                ],
+            ),
+            "codex": ProviderQuota(
+                provider="codex",
+                available=True,
+                state="over",
+                stale=is_stale,
+                as_of=recent_as_of,
+                limits=[
+                    QuotaLimit(
+                        scope="5h",
+                        label="5-hour limit",
+                        state="over",
+                        used_percent=100,
+                        remaining_percent=0,
+                        resets_at=past_reset,
+                    )
+                ],
+            ),
+        }
+        assert not routing.is_candidate_quota_exhausted(
+            routing.CrossReviewCandidate("antigravity", "gemini-4-carbon-high"), rolled_over_quotas
+        )
+        assert not routing.is_candidate_below_reserve(
+            routing.CrossReviewCandidate("antigravity", "gemini-4-carbon-high"),
+            rolled_over_quotas,
+            15,
+        )
+        assert not routing.is_candidate_quota_exhausted(
+            routing.CrossReviewCandidate("codex", "gpt-5.4"), rolled_over_quotas
+        )
+        picked_reset = await routing.resolve_priority_target(
+            "primary", maso_probe=_maso_probe, quota_by_provider=rolled_over_quotas
+        )
+        assert picked_reset is not None
+        assert picked_reset[0] == AgentType.ANTIGRAVITY
+
+    # 3. Ancient stale reading (>15m old) is not treated as authoritative exhaustion.
+    ancient_quotas = {
+        "antigravity": stale_quotas["antigravity"].model_copy(update={"as_of": ancient_as_of})
+    }
+    assert not routing.is_candidate_quota_exhausted(
+        routing.CrossReviewCandidate("antigravity", "gemini-4-carbon-high"), ancient_quotas
+    )
+
+
+@pytest.mark.asyncio
+async def test_lightweight_order_subagent_tier_fast_passthrough_and_dot_model_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from datetime import datetime
+    from unittest.mock import AsyncMock, Mock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from claude_hub.api import workspaces as ws_api
+    from claude_hub.auth.dependencies import get_current_user
+    from claude_hub.models.schemas import User, Workspace
+    from claude_hub.services.dot.runtime.work import (
+        _infer_delegate_agent_from_model,
+        _resolve_default_delegate_target,
+    )
+    from claude_hub.services.workspace_manager import WorkspaceManager
+
+    monkeypatch.setattr(
+        native,
+        "native_provider_binary_available",
+        lambda p: p in {AgentType.CURSOR, AgentType.ANTIGRAVITY, AgentType.CODEX, AgentType.CLAUDE},
+    )
+
+    async def _cursor_catalog(_provider: str) -> list[StreamModelOption]:
+        return [
+            StreamModelOption.model_validate(
+                {
+                    "id": "gemini-4-neon",
+                    "label": "Neon",
+                    "supports_fast": True,
+                    "supported_reasoning_efforts": [
+                        {
+                            "id": "xhigh",
+                            "label": "Extra High",
+                            "provider_model_id": "gemini-4-neon-xhigh",
+                            "fast_provider_model_id": "gemini-4-neon-xhigh-fast",
+                        }
+                    ],
+                }
+            )
+        ]
+
+    async def _maso_with_unconfigured_flash(_env=None):
+        return (
+            "http://127.0.0.1:11004",
+            [
+                StreamModelOption(id="gemini-4-argon_reasoning_high", label="Argon High"),
+                StreamModelOption(id="unconfigured-flash_reasoning_high", label="Cheap Flash"),
+            ],
+            "gemini-4-argon_reasoning_high",
+        )
+
+    monkeypatch.setattr(native, "available_models_for", _cursor_catalog)
+    monkeypatch.setattr(routing, "discover_maso_service", _maso_with_unconfigured_flash)
+
+    # 1. Lightweight below reserve falls back to healthy Primary BEFORE unconfigured MASO flash,
+    #    and when Primary is also below reserve (not over), configured options STILL beat unconfigured flash!
+    settings_module.write_subagent_settings(
+        SubagentPrioritySettings(
+            lightweight_candidates=[preference("antigravity", "gemini-4-neon-xhigh")],
+            preferred_candidates=[preference("maso", "gemini-4-argon_reasoning_high")],
+            quota_reserve_percent=15,
+        )
+    )
+    agy_low = quota("antigravity", model="gemini-5h", remaining=8, state="near")
+    maso_healthy_and_nolimit = ProviderQuota(
+        provider="maso",
+        available=True,
+        state="within",
+        enforcing=True,
+        limits=[
+            QuotaLimit(
+                scope="gemini-4-argon",
+                label="gemini-4-argon",
+                state="within",
+                used_percent=20,
+                remaining_percent=80,
+            ),
+            QuotaLimit(
+                scope="unconfigured-flash",
+                label="unconfigured-flash",
+                state="no_limit",
+            ),
+        ],
+    )
+    lw_to_primary = await routing.resolve_priority_target(
+        "lightweight",
+        quota_by_provider={"antigravity": agy_low, "maso": maso_healthy_and_nolimit},
+    )
+    assert lw_to_primary is not None
+    assert lw_to_primary[:2] == (AgentType.MASO, "gemini-4-argon_reasoning_high")
+
+    maso_argon_low = ProviderQuota(
+        provider="maso",
+        available=True,
+        state="near",
+        enforcing=True,
+        limits=[
+            QuotaLimit(
+                scope="gemini-4-argon",
+                label="gemini-4-argon",
+                state="near",
+                used_percent=91,
+                remaining_percent=9,
+            ),
+            QuotaLimit(
+                scope="unconfigured-flash",
+                label="unconfigured-flash",
+                state="no_limit",
+            ),
+        ],
+    )
+    lw_protects_configured = await routing.resolve_priority_target(
+        "lightweight",
+        quota_by_provider={"antigravity": agy_low, "maso": maso_argon_low},
+    )
+    assert lw_protects_configured is not None
+    assert lw_protects_configured[:2] == (AgentType.ANTIGRAVITY, "gemini-4-neon-xhigh")
+
+    # 2. SubagentService honors req.tier ("primary" vs "lightweight"), including when agent_type is explicit.
+    settings_module.write_subagent_settings(
+        SubagentPrioritySettings(
+            preferred_candidates=[
+                SubagentModelPreference(
+                    provider="codex", model="gpt-5.4", effort="high", fast=True
+                ),
+                SubagentModelPreference(provider="cursor", model="gemini-4-neon", effort="xhigh"),
+            ],
+            lightweight_candidates=[
+                SubagentModelPreference(
+                    provider="cursor", model="gemini-4-neon", effort="xhigh", fast=True
+                ),
+            ],
+        )
+    )
+    sa_service = SubagentService(
+        tmp_path / "subagents-tier.json",
+        cast(SubagentRuntime, SimpleNamespace(resolve_env=lambda preset, env: env)),
+    )
+    p_res = await sa_service._resolve_subagent_defaults(SubagentCreate(prompt="p", tier="primary"))
+    assert p_res[:3] == (AgentType.CODEX, "gpt-5.4", "high")
+    assert p_res[3].get("CODEX_FAST") == "1"
+
+    lw_res = await sa_service._resolve_subagent_defaults(
+        SubagentCreate(prompt="lw", tier="lightweight")
+    )
+    assert lw_res[:3] == (AgentType.CURSOR, "gemini-4-neon-xhigh-fast", None)
+
+    lw_explicit_provider = await sa_service._resolve_subagent_defaults(
+        SubagentCreate(prompt="lw-cursor", agent_type=AgentType.CURSOR, tier="lightweight")
+    )
+    assert lw_explicit_provider[:3] == (AgentType.CURSOR, "gemini-4-neon-xhigh-fast", None)
+
+    # 3. Fast passthrough in Workspace task creation and Dot delegate default target resolution.
+    dot_target = await _resolve_default_delegate_target(readonly=False)
+    assert dot_target == ("codex", "gpt-5.4", "high", True)
+
+    wm = WorkspaceManager.__new__(WorkspaceManager)
+    WorkspaceManager.__init__(wm)
+    wm._save_state = Mock()  # type: ignore[method-assign]
+    wm._refresh_session_statuses = AsyncMock()  # type: ignore[method-assign]
+    now_dt = datetime.now()
+    ws_dir = tmp_path / "ws_fast"
+    ws_dir.mkdir()
+    wm.workspaces["ws-fast"] = Workspace(
+        id="ws-fast",
+        name="WSFast",
+        path=str(ws_dir),
+        default_branch="main",
+        session_prefix="ws-fast",
+        created_at=now_dt,
+        updated_at=now_dt,
+    )
+    monkeypatch.setattr(ws_api, "workspace_manager", wm)
+    app = FastAPI()
+    app.include_router(ws_api.router)
+    app.dependency_overrides[get_current_user] = lambda: User(
+        open_id="fast-u", name="Fast", email="fast@example.test"
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/workspaces/ws-fast/tasks",
+            json={"title": "Fast task", "prompt": "Check fast passthrough"},
+        )
+        assert resp.status_code in {200, 201}
+        created_json = resp.json()
+        assert created_json["agent_type"] == "codex"
+        assert created_json["model"] == "gpt-5.4"
+        assert created_json["effort"] == "high"
+        assert created_json["fast"] is True
+
+    # 4. Dot delegate model-only reverse lookup checks preferences and catalogs before codex fallback.
+    settings_module.write_subagent_settings(
+        SubagentPrioritySettings(
+            preferred_candidates=[
+                preference("antigravity", "gemini-4-carbon-high"),
+                preference("maso", "gemini-4-argon", "high"),
+            ]
+        )
+    )
+    assert await _infer_delegate_agent_from_model("gemini-4-carbon-high") == "antigravity"
+    assert await _infer_delegate_agent_from_model("gemini-4-argon_reasoning_high") == "maso"
+    assert await _infer_delegate_agent_from_model("claude-sonnet-4-6") == "claude"
+    assert await _infer_delegate_agent_from_model("cursor-grok-4.6-high") == "cursor"
+    assert await _infer_delegate_agent_from_model("unknown-custom-codex-slug") == "codex"

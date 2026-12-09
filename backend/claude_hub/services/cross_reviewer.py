@@ -25,6 +25,18 @@ from claude_hub.models import (
 from claude_hub.models.goal_run import CrossReviewModelPreference
 from claude_hub.models.schema_domains.runtime import REASONING_EFFORTS
 from claude_hub.services import maso_discovery
+from claude_hub.services.cross_reviewer_quota import (
+    _MASO_VARIANT_SUFFIX_RE,
+    _STALE_QUOTA_TRUST_MAX_AGE_SECONDS,
+    _cursor_governing_limits,
+    _is_limit_window_usable,
+    _is_quota_reading_usable,
+    _maso_limit_matches_model,
+    canonical_maso_base_model,
+    is_candidate_below_reserve,
+    is_candidate_ineligible,
+    is_candidate_quota_exhausted,
+)
 from claude_hub.services.local_runtime_settings import local_setting
 from claude_hub.services.maso_discovery import discover_maso_service
 
@@ -35,11 +47,6 @@ DEFAULT_ASTRA_REVIEW_MODEL = local_setting("CLAUDE_HUB_REVIEW_MODEL_ASTRA", "")
 _ORIGINAL_DISCOVER_MASO_SERVICE = maso_discovery.discover_maso_service
 _QUOTA_READ_TIMEOUT_SECONDS = 1.5
 _EFFORT_PATTERN = "|".join(sorted(REASONING_EFFORTS))
-_MASO_VARIANT_SUFFIX_RE = re.compile(
-    rf"(?:[_-]reasoning(?:[_-](?:{_EFFORT_PATTERN}))?"
-    rf"|[_-]thinking(?:[_-](?:{_EFFORT_PATTERN}))?)$",
-    re.IGNORECASE,
-)
 _INTERNAL_TAB_ENV_KEYS = frozenset(
     {
         "CLAUDE_HUB_TAB_ID",
@@ -175,6 +182,21 @@ def _explicit_agent_model(
     return explicit
 
 
+def _default_antigravity_model() -> str:
+    """Return the top/default model ID from the cached or static Antigravity catalog."""
+    try:
+        from .agent_stream.native import cached_model_catalog_for
+
+        options = cached_model_catalog_for("antigravity", trigger_refresh=False).options
+        if options:
+            first_id = str(options[0].id or "").strip()
+            if first_id:
+                return first_id
+    except Exception:
+        logger.debug("Could not read default Antigravity catalog model", exc_info=True)
+    return ""
+
+
 def resolve_agent_model_family(
     agent_type: AgentType,
     env: Mapping[str, str] | None = None,
@@ -196,7 +218,7 @@ def resolve_agent_model_family(
     if agent_type in {AgentType.CODEX, AgentType.TRAEX}:
         return "gpt"
     if agent_type == AgentType.ANTIGRAVITY:
-        return "argon"
+        return canonical_model_family(_default_antigravity_model())
     return ""
 
 
@@ -209,8 +231,6 @@ def _unpinned_default_matches_model(default_family: str, model_code: str) -> boo
         return "astra" not in model_code and (
             "gpt" in model_code or bool(re.match(r"^o[134](?:[-_]|$)", model_code))
         )
-    if default_family == "argon":
-        return "argon" in model_code
     return False
 
 
@@ -291,187 +311,6 @@ def is_heterogeneous_reviewer(
         fam_b=reviewer_family,
         explicit_b=reviewer_explicit,
     )
-
-
-def canonical_maso_base_model(model: str) -> str:
-    """Strip reasoning/thinking effort variant suffixes without conflating distinct endpoints."""
-    cleaned = model.strip().lower()
-    if not cleaned:
-        return ""
-    return _MASO_VARIANT_SUFFIX_RE.sub("", cleaned)
-
-
-def _maso_limit_matches_model(limit_label: str, limit_scope: str, model: str) -> bool:
-    raw_model = model.strip().lower()
-    if not raw_model:
-        return False
-    base_model = canonical_maso_base_model(raw_model)
-    label = limit_label.strip().lower()
-    scope = limit_scope.strip().lower()
-    label_base = canonical_maso_base_model(label)
-    scope_base = canonical_maso_base_model(scope)
-    if label in {raw_model, base_model} or scope in {raw_model, base_model}:
-        return True
-    if base_model and (label_base == base_model or scope_base == base_model):
-        return True
-    return False
-
-
-def is_candidate_quota_exhausted(
-    candidate: CrossReviewCandidate,
-    quota_by_provider: Mapping[str, ProviderQuota] | None,
-) -> bool:
-    """Return True only when an authoritative, non-stale reading shows the candidate is over quota."""
-    if not quota_by_provider:
-        return False
-    provider = (candidate.provider or "").strip().lower()
-    if provider in {"codex", "traex"}:
-        quota = quota_by_provider.get("codex")
-        if quota is None or quota.stale or not quota.available:
-            return False
-        if quota.state == "over":
-            return True
-        return any(limit.state == "over" for limit in (quota.limits or []))
-
-    if provider == "maso":
-        quota = quota_by_provider.get("maso")
-        if quota is None or quota.stale or not quota.available:
-            return False
-        if quota.enforcing is False:
-            return False
-        if not quota.limits:
-            return bool(quota.state == "over" and quota.enforcing is not False)
-        if quota.enforcing is not True:
-            return False
-        raw_model = str(candidate.model or (candidate.env or {}).get("MASO_MODEL") or "").strip()
-        if not raw_model:
-            return False
-        return any(
-            limit.state == "over" and _maso_limit_matches_model(limit.label, limit.scope, raw_model)
-            for limit in quota.limits
-        )
-
-    if provider == "antigravity":
-        quota = quota_by_provider.get("antigravity")
-        if quota is None or quota.stale or not quota.available:
-            return False
-        if not quota.limits:
-            return quota.state == "over"
-        raw_model = str(candidate.model or "").strip().lower()
-        target_group = (
-            "3p"
-            if any(tag in raw_model for tag in ("claude", "gpt", "3p", "sonnet", "opus"))
-            else "gemini"
-        )
-        for limit in quota.limits:
-            if limit.state != "over":
-                continue
-            haystack = f"{limit.scope} {limit.label}".lower()
-            if target_group == "gemini" and "gemini" in haystack:
-                return True
-            if target_group == "3p" and any(
-                tag in haystack for tag in ("3p", "claude", "gpt", "third")
-            ):
-                return True
-        return False
-
-    quota = quota_by_provider.get(provider)
-    if quota is not None and not quota.stale and quota.available and quota.enforcing is not False:
-        limits_to_check = (
-            _cursor_governing_limits(quota.limits)
-            if provider == "cursor" and quota.limits
-            else list(quota.limits or [])
-        )
-        if limits_to_check:
-            return any(limit.state == "over" for limit in limits_to_check)
-        if quota.state == "over":
-            return True
-    return False
-
-
-def _cursor_governing_limits(limits: Sequence[QuotaLimit]) -> list[QuotaLimit]:
-    """Return the Cursor limits that govern exhaustion and reserve headroom."""
-    has_spend_headroom = any(
-        lim.scope in {"spend_limit", "on_demand"}
-        and lim.state != "over"
-        and (lim.remaining_percent is None or lim.remaining_percent > 0)
-        for lim in limits
-    )
-    filtered = [
-        lim
-        for lim in limits
-        if (lim.scope != "team_pool" or lim.state == "over")
-        and not (lim.scope == "included" and has_spend_headroom)
-    ]
-    return filtered or list(limits)
-
-
-def is_candidate_ineligible(
-    candidate: CrossReviewCandidate,
-    quota_by_provider: Mapping[str, ProviderQuota] | None,
-) -> bool:
-    """Return True when a candidate is authoritatively over quota or not configured."""
-    if is_candidate_quota_exhausted(candidate, quota_by_provider):
-        return True
-    if not quota_by_provider:
-        return False
-    provider = (candidate.provider or "").strip().lower()
-    lookup = "codex" if provider in {"codex", "traex"} else provider
-    quota = quota_by_provider.get(lookup)
-    if quota is not None and not quota.stale and quota.state == "not_configured":
-        return True
-    return False
-
-
-def is_candidate_below_reserve(
-    candidate: CrossReviewCandidate,
-    quota_by_provider: Mapping[str, ProviderQuota] | None,
-    reserve_percent: int = 15,
-) -> bool:
-    """Protect automatic headroom without treating stale/advisory data as a limit."""
-    if is_candidate_ineligible(candidate, quota_by_provider):
-        return True
-    provider = candidate.provider
-    quota = (quota_by_provider or {}).get("codex" if provider == "traex" else provider)
-    if (
-        quota is None
-        or quota.stale
-        or not quota.available
-        or quota.enforcing is False
-        or quota.state == "no_limit"
-        or (provider == "maso" and quota.enforcing is not True)
-    ):
-        return False
-    model = candidate.model or (candidate.env or {}).get("MASO_MODEL", "")
-    limits_to_check = (
-        _cursor_governing_limits(quota.limits)
-        if provider == "cursor" and quota.limits
-        else list(quota.limits)
-    )
-    for limit in limits_to_check:
-        if limit.state in {"no_limit", "unknown", "no_data"}:
-            continue
-        if provider == "maso" and not _maso_limit_matches_model(limit.label, limit.scope, model):
-            continue
-        if provider == "antigravity":
-            third_party = any(
-                tag in model.lower() for tag in ("claude", "gpt", "3p", "sonnet", "opus")
-            )
-            tags = ("3p", "claude", "gpt", "third") if third_party else ("gemini",)
-            if not any(tag in f"{limit.scope} {limit.label}".lower() for tag in tags):
-                continue
-        # Quota ingestion normalizes used/remaining to percentages for every
-        # provider; their ratio preserves the upstream headroom calculation.
-        used, remaining = limit.used_percent, limit.remaining_percent
-        if used is not None and remaining is not None and used + remaining > 0:
-            if remaining / (used + remaining) * 100.0 < reserve_percent:
-                return True
-        elif remaining is not None:
-            if remaining < reserve_percent:
-                return True
-        elif limit.state == "near" and reserve_percent > 0:
-            return True
-    return False
 
 
 def sanitize_reviewer_env(env: Mapping[str, str] | None) -> dict[str, str]:
@@ -743,6 +582,24 @@ def _available_cli_candidates(
     return sorted(fallback, key=uncertainty)
 
 
+def extract_resolved_fast(
+    agent_type: AgentType,
+    model: str | None,
+    launch_env: Mapping[str, str] | None,
+) -> bool:
+    """Recover whether ``resolve_priority_target`` enabled Fast mode for the selected target."""
+    from .agent_stream.providers.spec import get_spec
+
+    spec = get_spec(agent_type)
+    if spec.fast_env_key and launch_env:
+        raw_val = str(launch_env.get(spec.fast_env_key) or "").strip().lower()
+        if raw_val in {"1", "true", "yes", "on", "y"}:
+            return True
+    if agent_type == AgentType.CURSOR and model and model.strip().lower().endswith("-fast"):
+        return True
+    return False
+
+
 async def resolve_priority_target(
     tier: Literal["primary", "lightweight"] = "primary",
     *,
@@ -788,7 +645,7 @@ async def resolve_priority_target(
                 {"MASO_BASE_URL": base_url} if base_url and pref.provider == "maso" else None,
                 fast=pref_fast,
             )
-            catalog = models
+            catalog: Sequence[str | StreamModelOption] = models if pref.provider == "maso" else ()
             if pref.provider == "cursor" and (pref.effort or pref_fast):
                 if cursor_models is None:
                     cursor_models = await available_models_for("cursor")
@@ -806,7 +663,9 @@ async def resolve_priority_target(
                 )
             if pref.provider == "maso":
                 if not resolved.model:
-                    resolved = CrossReviewCandidate("maso", default_model, env=resolved.env)
+                    resolved = CrossReviewCandidate(
+                        "maso", default_model, env=resolved.env, fast=resolved.fast
+                    )
                 if not resolved.model or (
                     models
                     and resolved.model not in _advertised_model_ids(models)
@@ -816,31 +675,44 @@ async def resolve_priority_target(
             result.append(resolved)
         return result
 
-    candidates: list[CrossReviewCandidate] = []
+    configured_candidates: list[CrossReviewCandidate] = []
     if tier == "lightweight":
-        candidates.extend(await configured(settings.lightweight_candidates))
-        candidates.extend(_live_maso_candidates(models, base_url, lightweight=True))
-    candidates.extend(await configured(settings.preferred_candidates))
-    candidates.extend(_live_maso_candidates(models, base_url))
+        configured_candidates.extend(await configured(settings.lightweight_candidates))
+    configured_candidates.extend(await configured(settings.preferred_candidates))
 
-    candidates.extend(_available_cli_candidates(quotas))
+    fallback_candidates: list[CrossReviewCandidate] = []
+    if tier == "lightweight":
+        fallback_candidates.extend(_live_maso_candidates(models, base_url, lightweight=True))
+    fallback_candidates.extend(_live_maso_candidates(models, base_url))
+    fallback_candidates.extend(_available_cli_candidates(quotas))
+
+    def _filter_and_partition(pool: Sequence[CrossReviewCandidate]) -> list[CrossReviewCandidate]:
+        allowed_pool = [
+            candidate
+            for candidate in pool
+            if not is_candidate_ineligible(candidate, quotas)
+            and (
+                allowed_agent_types is not None
+                and AgentType(candidate.provider) in allowed_agent_types
+                or (
+                    allowed_agent_types is None and AgentType(candidate.provider) != AgentType.TRAEX
+                )
+            )
+        ]
+        allowed_pool.sort(
+            key=lambda candidate: is_candidate_below_reserve(
+                candidate, quotas, settings.quota_reserve_percent
+            )
+        )
+        return allowed_pool
+
+    # Explicitly configured tiers (Lightweight -> Primary) take precedence over
+    # unconfigured discovery/CLI fallbacks; within each pool, healthy headroom
+    # runs before below-reserve options.
     eligible = [
-        candidate
-        for candidate in candidates
-        if not is_candidate_ineligible(candidate, quotas)
-        and (
-            allowed_agent_types is not None
-            and AgentType(candidate.provider) in allowed_agent_types
-            or (allowed_agent_types is None and AgentType(candidate.provider) != AgentType.TRAEX)
-        )
+        *_filter_and_partition(configured_candidates),
+        *_filter_and_partition(fallback_candidates),
     ]
-    # Stable partition: an explicitly ordered tier wins within a health class,
-    # but never consumes its reserve while any healthy option can run.
-    eligible.sort(
-        key=lambda candidate: is_candidate_below_reserve(
-            candidate, quotas, settings.quota_reserve_percent
-        )
-    )
     for candidate in eligible:
         agent_type = AgentType(candidate.provider)
         spec = get_spec(agent_type)
@@ -1083,7 +955,11 @@ def select_cross_reviewer_candidates(
                 candidate_env or None,
                 fast=pref_fast,
             ),
-            cursor_models if preference.provider == "cursor" else model_seq,
+            (
+                cursor_models
+                if preference.provider == "cursor"
+                else (model_seq if preference.provider == "maso" else ())
+            ),
         )
         if candidate is None:
             continue
@@ -1096,7 +972,9 @@ def select_cross_reviewer_candidates(
                 fast=True,
             )
         if candidate.provider == "maso" and not candidate.model and default_maso_model:
-            candidate = CrossReviewCandidate("maso", default_maso_model, env=candidate.env)
+            candidate = CrossReviewCandidate(
+                "maso", default_maso_model, env=candidate.env, fast=candidate.fast
+            )
         if (
             candidate.provider == "maso"
             and model_seq

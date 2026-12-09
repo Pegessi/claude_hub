@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
-from ...agent_execution_policy import EXECUTION_POLICY
+from ...agent_execution_policy import EXECUTION_POLICY, SUBAGENT_EXECUTION_POLICY
 
 # Interactive question protocol guidance (chat "no timeout").
 #
@@ -67,18 +67,17 @@ _IMAGE_ATTACHMENT_GUIDANCE = (
 
 
 # A Hub subagent Chat (``claude-hub agent run``, env ``SUBAGENT_ID_ENV``) gets
-# the guidance without the ``agent run`` recipe, which bounds fan-out; the
-# server also enforces a nesting depth limit.
+# the guidance without the ``agent run`` CLI recipe (while keeping short native
+# exploratory fan-out freedom); the server also enforces a nesting depth limit.
 _AGENT_RUN_GUIDANCE = (
-    "For help from another provider or cross-review: `claude-hub agent run --prompt-file -` "
-    "follows the shared default subagent priority configured in Settings (or pass "
-    "`claude-hub agent run --provider X --prompt-file -` / `--model Y --effort Z` to override "
-    "explicitly) and returns its final answer (see `agent run --help`). Use Workspace Tasks "
-    "only for tracked, reviewed work (`task run`). A managed Workspace helper from "
-    "`claude-hub session create` defaults to an isolated Chat session. "
-    "For parallel/async subagents across any provider, use `claude-hub agent run --background` "
-    "so Hub automatically wakes this Chat with the result when done; do not wrap "
-    "`agent run` in a background shell and end your turn.\n"
+    'Subagent delegation (default multi-agent entry): `claude-hub agent run --prompt "..."` or '
+    "`claude-hub agent run [--tier primary|lightweight] [--background] --prompt-file - <<'EOF'` "
+    "routes via global Subagent Priority and quota headroom—omit `--provider`/`--model` by default "
+    "(pass `--provider X --prompt-file -` / `--model Y --effort Z` only to override explicitly) and "
+    "prints the final answer. For parallel/async subagents, use `claude-hub agent run --background` "
+    "so Hub wakes this Chat when done; never wrap `agent run` in a background shell and end your "
+    "turn. Use Workspace Tasks only for tracked, reviewed work (`task run`); `claude-hub session "
+    "create` defaults to an isolated Chat session.\n"
 )
 
 
@@ -99,7 +98,7 @@ _AGENT_RUN_GUIDANCE = (
 # :func:`strip_hub_runtime_guidance`) so it reaches neither the persisted
 # timeline nor the Chat UI; the authoritative Hub echo persists the clean
 # user text before the transport ever wraps it.
-def _hub_runtime_guidance(agent_run: str) -> str:
+def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> str:
     return (
         "You are running inside Claude Hub. The `claude-hub` CLI is available on PATH. "
         "Read this Chat's ID from $CLAUDE_HUB_TAB_ID; never hardcode it.\n"
@@ -108,7 +107,7 @@ def _hub_runtime_guidance(agent_run: str) -> str:
         "Hub Goal continuation instructions. For ordinary Chat or provider-native Goals, ignore "
         "those historical formatting requirements and answer normally. This does not prevent "
         "quoting or discussing the protocol when the user asks.\n"
-        + EXECUTION_POLICY
+        + policy
         + agent_run
         + "Task tools: use `claude-hub task context` to inspect current context; consult only the selected "
         "command's help. `task register` creates an initiator-controlled record without dispatch; "
@@ -144,7 +143,7 @@ def _hub_runtime_guidance(agent_run: str) -> str:
 
 
 HUB_RUNTIME_GUIDANCE = _hub_runtime_guidance(_AGENT_RUN_GUIDANCE)
-SUBAGENT_HUB_RUNTIME_GUIDANCE = _hub_runtime_guidance("")
+SUBAGENT_HUB_RUNTIME_GUIDANCE = _hub_runtime_guidance("", policy=SUBAGENT_EXECUTION_POLICY)
 
 
 _HUB_RUNTIME_START = "<claude_hub_instructions>"

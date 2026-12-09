@@ -117,7 +117,7 @@ def test_run_blocks_and_prints_only_final_text(hub: Hub, tmp_path: Path) -> None
 @pytest.mark.parametrize(
     ("flag", "expected_solo"), [(None, None), ("--solo", True), ("--no-solo", False)]
 )
-def test_antigravity_uses_full_model_id_and_explicit_solo(
+def test_antigravity_uses_full_model_id_and_inherits_or_overrides_solo(
     hub: Hub, flag: str | None, expected_solo: bool | None
 ) -> None:
     hub.poll_results = [_turn("completed", final_text="Ready.")]
@@ -144,6 +144,32 @@ def test_antigravity_uses_full_model_id_and_explicit_solo(
     else:
         assert body["solo_mode"] is expected_solo
     assert "effort" not in body
+
+
+@pytest.mark.parametrize(
+    ("tier_args", "expected_tier"),
+    [
+        ([], None),
+        (["--tier", "lightweight"], "lightweight"),
+        (["--tier", "LIGHTWEIGHT"], "lightweight"),
+        (["--tier", "primary"], "primary"),
+    ],
+)
+def test_agent_run_tier_option_forwarding(
+    hub: Hub, tier_args: List[str], expected_tier: str | None
+) -> None:
+    hub.poll_results = [_turn("completed", final_text="ok")]
+    result = _run(["agent", "run", *tier_args, "--prompt", "triage logs"])
+    assert result.exit_code == 0, result.output
+    body = hub.bodies()[0]
+    assert body.get("tier") == expected_tier
+    assert "agent_type" not in body
+
+
+def test_agent_run_rejects_invalid_tier(hub: Hub) -> None:
+    result = _run(["agent", "run", "--tier", "invalid", "--prompt", "x"])
+    assert result.exit_code != 0
+    assert "Invalid value for '--tier'" in result.output
 
 
 @pytest.mark.parametrize(("status", "code"), [("failed", 1), ("timeout", 124), ("cancelled", 130)])

@@ -1,8 +1,8 @@
 """Provider quota response schemas."""
 
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SerializerFunctionWrapHandler, model_serializer
 
 
 class QuotaLimit(BaseModel):
@@ -19,6 +19,14 @@ class QuotaLimit(BaseModel):
     used_percent: Optional[int] = None
     remaining_percent: Optional[int] = None
     resets_at: Optional[str] = None
+    stale: bool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize_quota_limit(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.stale:
+            data.pop("stale", None)
+        return data
 
 
 class ProviderQuota(BaseModel):

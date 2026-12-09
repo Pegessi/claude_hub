@@ -9,8 +9,12 @@ from claude_hub.models import (
     WorkspaceTaskMode,
     WorkspaceTaskStatus,
 )
-from claude_hub.services.agent_execution_policy import EXECUTION_POLICY
+from claude_hub.services.agent_execution_policy import (
+    EXECUTION_POLICY,
+    SUBAGENT_EXECUTION_POLICY,
+)
 from claude_hub.services.agent_stream.native import HUB_RUNTIME_GUIDANCE
+from claude_hub.services.agent_stream.providers.guidance import SUBAGENT_HUB_RUNTIME_GUIDANCE
 from claude_hub.services.workspace_manager import workspace_manager
 
 
@@ -19,12 +23,22 @@ def test_shared_policy_separates_tracking_source_and_execution() -> None:
     assert "execution_control=initiator" in EXECUTION_POLICY
     assert "same Task ID" in EXECUTION_POLICY
     assert "native subagents" in EXECUTION_POLICY
-    assert "another provider/model" in EXECUTION_POLICY
+    assert "short local read-only lookups" in EXECUTION_POLICY
+    assert "subagents may fan out short exploration" in EXECUTION_POLICY
+    assert (
+        "claude-hub agent run [--background] [--tier primary|lightweight] --prompt-file -"
+        in EXECUTION_POLICY
+    )
+    assert "omit `--provider`/`--model` for Subagent Priority" in EXECUTION_POLICY
+    assert "does not transfer Task control" in EXECUTION_POLICY
     assert "Respect explicit provider/model choices" in EXECUTION_POLICY
     assert "never guess available quota" in EXECUTION_POLICY
     assert "new session has new quota" in EXECUTION_POLICY
     assert "routine progress to the Task" in EXECUTION_POLICY
     assert "tmux" in EXECUTION_POLICY
+    assert "bounded exploratory fan-out" in SUBAGENT_EXECUTION_POLICY
+    assert "agent run" not in SUBAGENT_EXECUTION_POLICY
+    assert "bounded exploratory fan-out" in SUBAGENT_HUB_RUNTIME_GUIDANCE
 
 
 def test_native_guidance_uses_task_cli_without_implied_dispatch() -> None:
@@ -46,7 +60,13 @@ def test_native_guidance_uses_task_cli_without_implied_dispatch() -> None:
 
 
 def test_native_guidance_teaches_one_call_subagent_recipe() -> None:
-    assert "claude-hub agent run --provider X --prompt-file -" in HUB_RUNTIME_GUIDANCE
+    assert "default multi-agent entry" in HUB_RUNTIME_GUIDANCE
+    assert (
+        "claude-hub agent run [--tier primary|lightweight] [--background] --prompt-file -"
+        in HUB_RUNTIME_GUIDANCE
+    )
+    assert "omit `--provider`/`--model` by default" in HUB_RUNTIME_GUIDANCE
+    assert "--provider X --prompt-file -" in HUB_RUNTIME_GUIDANCE
     assert "Workspace Tasks only for tracked, reviewed work" in HUB_RUNTIME_GUIDANCE
 
 
