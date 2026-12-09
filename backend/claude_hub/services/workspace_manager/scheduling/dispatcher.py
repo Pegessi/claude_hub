@@ -2,6 +2,7 @@
 
 from typing import Callable
 
+from claude_hub.models.schema_domains.schedules import normalize_schedule_local_naive
 from claude_hub.services.task_transitions import apply_task_update
 
 from ...task_dependencies import require_task_dependencies
@@ -26,14 +27,15 @@ class _ScheduleDispatcherMixin(_SchedulingHost):
         if self._scheduled_chat_recovery_pending:
             await self._recover_scheduled_chat_runs()
             self._scheduled_chat_recovery_pending = False
-        now = self._runtime_now()
+        now = normalize_schedule_local_naive(self._runtime_now()) or self._runtime_now()
         self._disable_deleted_chat_targets(now)
         await self._reap_stale_scheduled_chat_runs(now)
         for task_id in list(self.scheduled_tasks.keys()):
             task = self.scheduled_tasks.get(task_id)
             if task is None or not task.enabled:
                 continue
-            if task.next_run_at is None or task.next_run_at > now:
+            nxt = normalize_schedule_local_naive(task.next_run_at)
+            if nxt is None or nxt > now:
                 continue
             try:
                 await self._fire_scheduled_task(task, now)
@@ -83,7 +85,9 @@ class _ScheduleDispatcherMixin(_SchedulingHost):
             # stays enabled after firing, so the ``enabled`` re-check does not
             # catch the second call, and the ``next_run_at`` re-check is
             # tick-only (it does not apply to the manual path).
-            if task.last_run_at is not None and (now - task.last_run_at) < self._FIRE_COOLDOWN:
+            now = normalize_schedule_local_naive(now) or now
+            last_run = normalize_schedule_local_naive(task.last_run_at)
+            if last_run is not None and (now - last_run) < self._FIRE_COOLDOWN:
                 # A concurrent fire advanced this task within the cooldown
                 # window while we waited for the lock. Join it: don't re-fire.
                 return (
@@ -95,7 +99,8 @@ class _ScheduleDispatcherMixin(_SchedulingHost):
                 if manual:
                     raise ValueError(f"Scheduled task '{task.id}' is disabled")
                 return None
-            if not manual and (task.next_run_at is None or task.next_run_at > now):
+            nxt_run = normalize_schedule_local_naive(task.next_run_at)
+            if not manual and (nxt_run is None or nxt_run > now):
                 # Already advanced by a concurrent manual fire.
                 return None
 

@@ -5,7 +5,7 @@
     "dot_session_pack_default_bytes": 5000,
     "dot_session_pack_max_bytes": 12000,
     "dot_default_role_bytes": 1200,
-    "dot_turn_rules_bytes": 2600,
+    "dot_turn_rules_bytes": 2800,
     "dot_tool_guide_bytes": 1150,
     "dot_brief_template_bytes": 1400,
     "dot_wake_message_bytes": 1100,
@@ -25,8 +25,8 @@
     "blind_review_rules_bytes": 1300,
     "reviewer_bootstrap_prompt_bytes": 2750,
     "blind_review_prompt_typical_bytes": 8600,
-    "cli_hub_runtime_guidance_bytes": 5600,
-    "cli_subagent_runtime_guidance_bytes": 5100,
+    "cli_hub_runtime_guidance_bytes": 6350,
+    "cli_subagent_runtime_guidance_bytes": 5550,
     "cli_question_protocol_guidance_bytes": 1400
   }
 }

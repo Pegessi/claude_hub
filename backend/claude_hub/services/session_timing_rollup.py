@@ -9,6 +9,7 @@ and ``zlib`` unpacking completely—even across cold backend process restarts.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import sqlite3
@@ -20,6 +21,20 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, TypeVar
 
 _TParsed = TypeVar("_TParsed")
+_BUNDLE_INDEX_MEMO: contextvars.ContextVar[Optional[Dict[int, List["StreamIndexEntry"]]]] = (
+    contextvars.ContextVar("_BUNDLE_INDEX_MEMO", default=None)
+)
+
+
+@contextmanager
+def bundle_stream_index_scope() -> Iterator[None]:
+    """Share one SQLite stream-index scan across overview/insights/compare in a bundle pass."""
+    token = _BUNDLE_INDEX_MEMO.set({})
+    try:
+        yield
+    finally:
+        _BUNDLE_INDEX_MEMO.reset(token)
+
 
 from ..models.schema_domains import session_timing as _st
 from .local_storage import unpack
@@ -127,7 +142,15 @@ def load_stream_index_fast(
     resolve_turn_origin_fn: Callable[[Dict[str, Any]], Tuple[str, bool, Optional[str]]],
 ) -> List[StreamIndexEntry]:
     """Return turn-start index metadata for all non-empty streams in O(streams) index seeks."""
-    where_clause = "WHERE s.name LIKE '%terminal-tab-%'" if only_terminal_tabs else ""
+    memo = _BUNDLE_INDEX_MEMO.get()
+    db_id = id(db)
+    if memo is not None and db_id in memo:
+        full_entries = memo[db_id]
+        if only_terminal_tabs:
+            return [e for e in full_entries if "terminal-tab-" in e.stream_name]
+        return list(full_entries)
+    scan_all = memo is not None or not only_terminal_tabs
+    where_clause = "" if scan_all else "WHERE s.name LIKE '%terminal-tab-%'"
     try:
         raw_streams = db.execute(f"""
             SELECT s.id, s.name, s.generation, s.dictionary,
@@ -292,6 +315,10 @@ def load_stream_index_fast(
         except sqlite3.Error:
             pass
 
+    if memo is not None:
+        memo[db_id] = list(entries)
+        if only_terminal_tabs:
+            return [e for e in entries if "terminal-tab-" in e.stream_name]
     return entries
 
 

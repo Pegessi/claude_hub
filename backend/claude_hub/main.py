@@ -96,6 +96,7 @@ async def _backend_runtime_ownership() -> AsyncIterator[None]:
             backup_count=settings.backend_log_backup_count,
         ),
     ):
+        from .services.analytics_swr_cache import shutdown_analytics_swr
         from .services.feishu_web_session.client import close_pooled_feishu_http_clients
         from .services.maso_session_archive import maso_session_archives
         from .services.session_timing_worker import shutdown_analytics_workers
@@ -105,6 +106,7 @@ async def _backend_runtime_ownership() -> AsyncIterator[None]:
                 try:
                     yield
                 finally:
+                    await shutdown_analytics_swr()
                     await shutdown_analytics_workers()
         finally:
             await close_pooled_feishu_http_clients()
@@ -258,6 +260,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 schedule_provider_catalog_prewarm()
             except Exception:
                 logger.exception("Provider catalog prewarm failed to start")
+            try:
+                from .services.analytics_swr_cache import schedule_analytics_swr_prewarm
+
+                schedule_analytics_swr_prewarm()
+            except Exception:
+                logger.exception("Analytics SWR prewarm failed to start")
         else:
             logger.info("Starting Claude Hub Backend in CLAUDE_HUB_SAFE_PREVIEW mode")
         try:

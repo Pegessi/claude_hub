@@ -35,6 +35,7 @@ from .agent_stream.maso_http import (
     configured_maso_base_url,
     maso_endpoint_labels,
     pinned_deployment_labels,
+    request_idempotent_with_retry,
 )
 from .maso_discovery import discover_maso_service, local_maso_registry_ports
 from .provider_proxy import provider_subprocess_env, redact_provider_proxy_diagnostic
@@ -516,8 +517,11 @@ async def read_maso_quota(refresh: bool = False) -> ProviderQuota:
         async with httpx.AsyncClient(
             base_url=base_url, trust_env=False, timeout=_MASO_TIMEOUT_S
         ) as client:
-            response = await client.get(
-                "/api/llm-quota", params={"refresh": "true"} if refresh else None
+            response = await request_idempotent_with_retry(
+                client,
+                "GET",
+                "/api/llm-quota",
+                params={"refresh": "true"} if refresh else None,
             )
             response.raise_for_status()
             payload = response.json()

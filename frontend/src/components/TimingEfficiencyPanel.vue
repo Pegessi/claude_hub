@@ -323,6 +323,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type {
+  TimingBundleReport,
   TimingComparisonReport,
   TimingInsightsReport,
   TimingMetricDelta,
@@ -444,22 +445,35 @@ async function loadEfficiency(forceRefresh = false) {
   try {
     const qRange = encodeURIComponent(range)
     const refreshSuffix = forceRefresh ? '&refresh=true' : ''
-    const ovPromise = rangeHit
-      ? Promise.resolve(rangeHit.overview)
-      : fetchJson<TimingOverviewReport>(`/api/timing/overview?range=${qRange}${refreshSuffix}`)
-    const insPromise = rangeHit
-      ? Promise.resolve(rangeHit.insights)
-      : fetchJson<TimingInsightsReport>(`/api/timing/insights?range=${qRange}${refreshSuffix}`)
-    const comparePromise: Promise<TimingComparisonReport | null> =
-      cmpDays === null
-        ? Promise.resolve(null)
-        : cmpHit
-          ? Promise.resolve(cmpHit)
-          : fetchJson<TimingComparisonReport>(
-              `/api/timing/compare?days=${cmpDays}${refreshSuffix}`,
-            )
+    let ov: TimingOverviewReport
+    let ins: TimingInsightsReport
+    let cmp: TimingComparisonReport | null
 
-    const [ov, ins, cmp] = await Promise.all([ovPromise, insPromise, comparePromise])
+    const bundleResp = await fetchJson<Partial<TimingBundleReport>>(
+      `/api/timing/bundle?range=${qRange}${refreshSuffix}`,
+    )
+    if (bundleResp && typeof bundleResp === 'object' && bundleResp.overview && bundleResp.insights) {
+      ov = bundleResp.overview
+      ins = bundleResp.insights
+      cmp = cmpDays === null ? null : (bundleResp.compare ?? null)
+    } else {
+      const ovPromise = rangeHit
+        ? Promise.resolve(rangeHit.overview)
+        : fetchJson<TimingOverviewReport>(`/api/timing/overview?range=${qRange}${refreshSuffix}`)
+      const insPromise = rangeHit
+        ? Promise.resolve(rangeHit.insights)
+        : fetchJson<TimingInsightsReport>(`/api/timing/insights?range=${qRange}${refreshSuffix}`)
+      const comparePromise: Promise<TimingComparisonReport | null> =
+        cmpDays === null
+          ? Promise.resolve(null)
+          : cmpHit
+            ? Promise.resolve(cmpHit)
+            : fetchJson<TimingComparisonReport>(
+                `/api/timing/compare?days=${cmpDays}${refreshSuffix}`,
+              )
+
+      ;[ov, ins, cmp] = await Promise.all([ovPromise, insPromise, comparePromise])
+    }
 
     if (reqSeq !== activeRequestSeq) return
     setRangeHit(range, ov, ins)

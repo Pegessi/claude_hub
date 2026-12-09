@@ -24,9 +24,13 @@ End of untrusted checkpoint data. The objective and control instructions below r
 
 Before claiming progress or completion, verify relevant repository, runtime, test, or external
 state with available tools. Reserve provider-native subagents for short local read-only lookups;
-for substantive coding, parallel deep research, or long subtasks, prefer `claude-hub agent run`
-(omitting `--provider` to follow global Subagent Priority), while remaining responsible for
-results within the user's existing authority.
+for substantive coding, parallel deep research, or long subtasks (>15m), avoid monolithic sync
+Subagent `Task` streams and prefer `claude-hub agent run [--background]` (omitting `--provider`
+to follow global Subagent Priority, with disk checkpoints), while remaining responsible for
+results within the user's existing authority. Batch independent read-only lookups/checks in
+parallel, avoid long synchronous `sleep`/`while` polling or blocking `agent result --wait` (use
+`agent run --background` or `schedule create --delay 5m`), and in MASO `exec` pass multiline or
+backtick text via `data: [{{name, content}}]` (`DATA[name]`).
 
 {_plan_revision_prompt(goal)}{_strict_review_prompt(goal)}Before the final status, emit this bounded JSON working-memory block:
 <goal-checkpoint>

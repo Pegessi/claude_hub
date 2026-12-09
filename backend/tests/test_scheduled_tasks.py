@@ -3804,3 +3804,174 @@ async def test_inbox_coordinator_retries_failed_startup_evidence_and_drains_fifo
         assert run.status == ScheduledTaskRunStatus.COMPLETED
     finally:
         await inbox.stop()
+
+
+# ---------------------------------------------------------------------------
+# --delay CLI flag & timezone-aware ISO run_at normalization
+# ---------------------------------------------------------------------------
+
+
+def test_schedule_delay_parsing_and_cli_create_update(monkeypatch: MonkeyPatch) -> None:
+    from claude_hub.cli.commands.schedule import parse_delay_duration, resolve_delay_run_at
+
+    assert parse_delay_duration("30s") == timedelta(seconds=30)
+    assert parse_delay_duration("5m") == timedelta(minutes=5)
+    assert parse_delay_duration("2h") == timedelta(hours=2)
+    assert parse_delay_duration("4h") == timedelta(hours=4)
+    assert parse_delay_duration("1h30m") == timedelta(hours=1, minutes=30)
+    assert parse_delay_duration("1d") == timedelta(days=1)
+
+    for bad in ("", "0s", "-5m", "abc", "5m foo"):
+        with pytest.raises(click.ClickException, match="Invalid --delay duration"):
+            parse_delay_duration(bad)
+
+    anchor = datetime(2026, 12, 10, 14, 0, 0)
+    assert resolve_delay_run_at("5m", now=anchor) == "2026-12-10T14:05:00"
+
+    # Mutual exclusivity between --delay and --run-at / --cron / --interval
+    with pytest.raises(click.ClickException, match="Only one of --run-at, --delay"):
+        _schedule_body(
+            None,
+            name="dup",
+            kind="chat_turn",
+            enabled=True,
+            run_at="2026-12-10T15:00:00",
+            delay="5m",
+            cron=None,
+            interval=None,
+            tab_id="chat-1",
+            workspace_id=None,
+            agent_type=None,
+            message="check",
+            task_title=None,
+        )
+
+    captured_requests: List[tuple[str, str, Dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        captured_requests.append((request.method, request.url.path, body))
+        return httpx.Response(
+            201 if request.method == "POST" else 200,
+            json={
+                "id": "sched-delay-1",
+                "name": body.get("name", "followup-5m"),
+                "kind": body.get("kind", "chat_turn"),
+                "enabled": True,
+                "run_at": body.get("run_at"),
+                "next_run_at": body.get("run_at"),
+                "run_count": 0,
+            },
+        )
+
+    mock_transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(
+        cli_main,
+        "get_client",
+        lambda _ctx: HubClient(base_url="http://hub.local", transport=mock_transport),
+    )
+
+    runner = CliRunner()
+    # Exact Suggested fix invocation without --name: auto-fills followup-5m and computes local run_at
+    res = runner.invoke(
+        cli,
+        [
+            "--json",
+            "schedule",
+            "create",
+            "--kind",
+            "chat_turn",
+            "--tab-id",
+            "tab-bottleneck-1",
+            "--delay",
+            "5m",
+            "--message",
+            "Check async job status",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert len(captured_requests) == 1
+    method, path, payload = captured_requests[0]
+    assert (method, path) == ("POST", "/api/scheduled-tasks")
+    assert payload["name"] == "followup-5m"
+    assert payload["kind"] == "chat_turn"
+    assert payload["tab_id"] == "tab-bottleneck-1"
+    parsed_run_at = datetime.fromisoformat(payload["run_at"])
+    assert parsed_run_at.tzinfo is None
+    assert timedelta(minutes=4) <= (parsed_run_at - datetime.now()) <= timedelta(minutes=6)
+
+    # Non-delay create without --name still requires --name
+    res_missing_name = runner.invoke(
+        cli,
+        [
+            "schedule",
+            "create",
+            "--kind",
+            "chat_turn",
+            "--tab-id",
+            "tab-bottleneck-1",
+            "--interval",
+            "300",
+            "--message",
+            "Missing name",
+        ],
+    )
+    assert res_missing_name.exit_code != 0
+    assert "Missing option '--name'" in res_missing_name.output
+
+    # schedule update --delay also converts relative duration to run_at
+    res_upd = runner.invoke(
+        cli,
+        ["--json", "schedule", "update", "sched-delay-1", "--delay", "2h"],
+    )
+    assert res_upd.exit_code == 0, res_upd.output
+    assert captured_requests[-1][0] == "PATCH"
+    upd_dt = datetime.fromisoformat(captured_requests[-1][2]["run_at"])
+    assert timedelta(minutes=118) <= (upd_dt - datetime.now()) <= timedelta(minutes=122)
+
+
+@pytest.mark.asyncio
+async def test_timezone_aware_iso_run_at_normalizes_without_type_error_and_fires(
+    manager: WorkspaceManager, monkeypatch: MonkeyPatch
+) -> None:
+    from datetime import timezone
+
+    chat = _chat_tab()
+    _stub_chat_target(monkeypatch, chat)
+    _stub_goal(monkeypatch)
+    dispatched: List[str] = []
+
+    async def dispatch(run: Any, _task: ScheduledTask) -> None:
+        dispatched.append(run.message)
+
+    manager.configure_scheduled_chat_dispatch(dispatch)
+
+    local_tz = datetime.now().astimezone().tzinfo
+    assert local_tz is not None
+    aware_future = datetime.now(local_tz).replace(microsecond=0) + timedelta(minutes=10)
+    created = manager.create_scheduled_task(
+        ScheduledTaskCreate.model_validate(
+            {
+                "name": "aware-offset",
+                "kind": "chat_turn",
+                "run_at": aware_future.isoformat(),
+                "tab_id": chat.id,
+                "message": "Wake from +offset ISO",
+            }
+        )
+    )
+    assert created.run_at is not None and created.run_at.tzinfo is None
+    assert created.next_run_at == created.run_at
+    assert created.run_at == aware_future.replace(tzinfo=None)
+
+    # Updating with a UTC 'Z' ISO string also converts cleanly to local naive datetime
+    utc_due = (datetime.now(timezone.utc) - timedelta(seconds=5)).replace(microsecond=0)
+    updated = manager.update_scheduled_task(
+        created.id,
+        ScheduledTaskUpdate.model_validate({"run_at": utc_due.isoformat().replace("+00:00", "Z")}),
+    )
+    assert updated.run_at is not None and updated.run_at.tzinfo is None
+    assert updated.next_run_at is not None and updated.next_run_at <= datetime.now()
+
+    await manager._fire_scheduled_task(updated, datetime.now(), manual=False)
+    assert dispatched == ["Wake from +offset ISO"]

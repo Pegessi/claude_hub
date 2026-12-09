@@ -1008,3 +1008,201 @@ test('TokenUsageMenu defers /api/token-usage fetch until modal is explicitly ope
     globalThis.fetch = prevFetch
   }
 })
+
+test('TimingEfficiencyPanel uses single-pass /api/timing/bundle and passes refresh=true on manual Refresh', async () => {
+  effDisplay.invalidateSharedTimingCache()
+  const tokenPayload = buildMockResponse()
+  const requestedUrls = []
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    const u = String(url)
+    requestedUrls.push(u)
+    if (u.startsWith('/api/timing/bundle')) {
+      const rng = u.includes('range=today') ? 'today' : '7d'
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          schema_version: '1.0',
+          generated_at: '2026-12-09T12:00:00Z',
+          time_range: rng,
+          overview: {
+            schema_version: '1.0',
+            generated_at: '2026-12-09T12:00:00Z',
+            time_range: rng,
+            timezone: 'UTC',
+            start_date: '2026-12-03',
+            end_date: '2026-12-09',
+            sessions_analyzed: 5,
+            sessions_total_matched: 5,
+            turns_total: 20,
+            completed_turns: 20,
+            failed_turns: 0,
+            cancelled_turns: 0,
+            rework_turns: 0,
+            rework_rate: 0,
+            phases: {
+              llm_wait_ms: 10000,
+              llm_thinking_ms: 0,
+              llm_output_ms: 5000,
+              llm_total_ms: 15000,
+              tool_shell_ms: 5000,
+              tool_file_ms: 0,
+              tool_external_ms: 0,
+              tool_total_ms: 5000,
+              subagent_wait_ms: 0,
+              context_condense_ms: 0,
+              retry_reconnect_ms: 0,
+              unattributed_overhead_ms: 0,
+              agent_active_ms: 20000,
+              human_approval_wait_ms: 0,
+              turn_wall_ms: 20000,
+              tool_cumulative_ms: 5000,
+              tool_failed_ms: 0,
+              rework_agent_ms: 0,
+            },
+            phase_shares: {},
+            ttft: { count: 20, total_ms: 20000, avg_ms: 1000, p50_ms: 900, p90_ms: 1500, max_ms: 2000 },
+            turn_duration: { count: 20, total_ms: 20000, avg_ms: 1000, p50_ms: 1000, p90_ms: 1500, max_ms: 2000 },
+            llm_step_wait: { count: 20, total_ms: 10000, avg_ms: 500, p50_ms: 500, p90_ms: 800, max_ms: 1000 },
+            tool_call_latency: { count: 20, total_ms: 5000, avg_ms: 250, p50_ms: 200, p90_ms: 400, max_ms: 600 },
+            total_llm_steps: 20,
+            total_tool_calls: 20,
+            total_tool_failed_calls: 0,
+            tool_parallelism: 1.0,
+            avg_tools_per_llm_step: 1.0,
+            cache_correlation: {
+              metered_turns: 20,
+              overall_cache_hit_rate: 0.9,
+              low_cache_turns: 0,
+              high_cache_turns: 20,
+              low_cache_avg_step_wait_ms: null,
+              high_cache_avg_step_wait_ms: 500,
+              low_to_high_ratio: null,
+              threshold_rate: 0.5,
+            },
+            by_provider: [],
+            top_sessions: [],
+          },
+          insights: {
+            schema_version: '1.0',
+            generated_at: '2026-12-09T12:00:00Z',
+            window: rng,
+            start_date: '2026-12-03',
+            end_date: '2026-12-09',
+            timezone: 'UTC',
+            sessions_scanned: 5,
+            turns_scanned: 20,
+            total_estimated_save_ms: 0,
+            playbooks: [],
+          },
+          compare: null,
+        }),
+      }
+    }
+    return { ok: true, status: 200, json: async () => tokenPayload }
+  }
+
+  try {
+    const createNode = tag => ({
+      tag,
+      tagName: String(tag).toUpperCase(),
+      props: {},
+      children: [],
+      parent: null,
+      text: '',
+      focus() {},
+      hasAttribute(attr) { return Boolean(this.props?.[attr]) },
+      getAttribute(attr) { return this.props?.[attr] ?? null },
+      contains() { return false },
+      closest() { return null },
+      querySelector() { return null },
+      querySelectorAll() { return [] },
+      addEventListener() {},
+      removeEventListener() {},
+      getRootNode() { return { activeElement: null } },
+    })
+    const renderer = vue.createRenderer({
+      createElement: tag => createNode(tag),
+      createText: text => ({ tag: '#text', props: {}, children: [], parent: null, text: String(text) }),
+      createComment: text => ({ tag: '#comment', props: {}, children: [], parent: null, text: String(text) }),
+      setText: (node, text) => { node.text = String(text) },
+      setElementText: (el, text) => { el.children = [{ tag: '#text', props: {}, children: [], parent: el, text: String(text) }] },
+      insert: (child, parent, anchor = null) => {
+        child.parent = parent
+        const idx = anchor ? parent.children.indexOf(anchor) : -1
+        if (idx >= 0) parent.children.splice(idx, 0, child)
+        else parent.children.push(child)
+      },
+      remove: child => {
+        if (!child.parent) return
+        const idx = child.parent.children.indexOf(child)
+        if (idx >= 0) child.parent.children.splice(idx, 1)
+        child.parent = null
+      },
+      parentNode: node => node.parent,
+      nextSibling: node => {
+        if (!node.parent) return null
+        const idx = node.parent.children.indexOf(node)
+        return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null
+      },
+      patchProp: (el, key, _prev, next) => {
+        if (next === undefined || next === null) delete el.props[key]
+        else el.props[key] = next
+      },
+      insertStaticContent: (content, parent) => {
+        const node = createNode('#static')
+        node.parent = parent
+        node.text = content
+        parent.children.push(node)
+        return [node, node]
+      },
+    })
+
+    const walk = (node, pred, out = []) => {
+      if (pred(node)) out.push(node)
+      for (const ch of node.children || []) walk(ch, pred, out)
+      return out
+    }
+
+    const root = createNode('root')
+    const app = renderer.createApp({ ...TokenUsageMenu, render: renderTokenUsageMenu })
+    app.mount(root)
+    await flush()
+
+    const triggerBtn = walk(root, n => n.props?.class === 'token-usage-summary')[0]
+    triggerBtn.props.onClick()
+    await flush()
+    assert.deepEqual(requestedUrls, ['/api/token-usage'])
+
+    // Explicit Refresh on Token Usage sends ?refresh=true
+    const refreshBtn = walk(root, n => n.props?.['aria-label'] === 'Refresh usage analytics')[0]
+    refreshBtn.props.onClick()
+    await flush()
+    assert.ok(requestedUrls.includes('/api/token-usage?refresh=true'))
+
+    // Switch to Efficiency tab -> single /api/timing/bundle?range=7d request (no 3-way serial fan-out)
+    requestedUrls.length = 0
+    const effTabBtn = walk(root, n => n.props?.['data-surface'] === 'efficiency')[0]
+    effTabBtn.props.onClick()
+    await flush()
+    assert.deepEqual(requestedUrls, ['/api/timing/bundle?range=7d'])
+
+    // Switch range to Today -> single /api/timing/bundle?range=today request
+    requestedUrls.length = 0
+    const todayBtn = walk(root, n => n.props?.['data-range'] === 'today')[0]
+    todayBtn.props.onClick()
+    await flush()
+    assert.deepEqual(requestedUrls, ['/api/timing/bundle?range=today'])
+
+    // Explicit Refresh on Efficiency sends &refresh=true
+    requestedUrls.length = 0
+    refreshBtn.props.onClick()
+    await flush()
+    assert.deepEqual(requestedUrls, ['/api/timing/bundle?range=today&refresh=true'])
+
+    app.unmount()
+  } finally {
+    globalThis.fetch = prevFetch
+  }
+})

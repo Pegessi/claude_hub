@@ -149,6 +149,7 @@ from claude_hub.models.schema_domains.session_timing import (
     SubagentTimingSummary,
     TaskTimingReport,
     TimingBottleneck,
+    TimingBundleReport,
     TimingComparisonReport,
     TimingComparisonWindowMeta,
     TimingDataQuality,

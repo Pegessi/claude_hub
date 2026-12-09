@@ -5162,3 +5162,147 @@ async def test_maso_steer_message_injected_does_not_resurrect_finished_subagent_
     finally:
         tailer.unsubscribe_completion(completion)
         await tailer.stop()
+
+
+@pytest.mark.parametrize("exc_cls", [httpx.RemoteProtocolError, httpx.ReadError])
+@pytest.mark.asyncio
+async def test_maso_idempotent_get_probes_retry_transient_protocol_and_read_errors_while_post_does_not(
+    monkeypatch: pytest.MonkeyPatch, exc_cls: type[httpx.TransportError]
+) -> None:
+    from claude_hub.services.agent_stream import maso_http
+    from claude_hub.services.provider_quota import read_maso_quota
+
+    monkeypatch.setattr(maso_http, "_TRANSIENT_GET_RETRY_DELAYS", (0.005, 0.01))
+
+    # 1. Catalog / health probes (/api/models, /api/models/default) & endpoint_labels recover cleanly
+    counts: dict[str, int] = {}
+
+    async def flaky_probe_handler(request: httpx.Request) -> httpx.Response:
+        key = f"{request.method} {request.url.path}"
+        counts[key] = counts.get(key, 0) + 1
+        if counts[key] <= 2:
+            raise exc_cls(f"transient {key} disconnect #{counts[key]}")
+        if request.url.path == "/api/models":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "key": "deepseek-v3.2",
+                        "model_name": "ep-ds",
+                        "selector_primary_key": "deepseek-v3.2",
+                    }
+                ],
+            )
+        if request.url.path == "/api/models/default":
+            return httpx.Response(200, json={"key": "deepseek-v3.2"})
+        if request.url.path == "/api/llm-quota":
+            return httpx.Response(
+                200,
+                json={
+                    "state": "within",
+                    "enforcing": True,
+                    "fetchedAt": 1700000000,
+                    "models": [{"model": "ep-ds", "state": "within", "usedPercent": 15}],
+                },
+            )
+        raise AssertionError(f"unexpected {key}")
+
+    async with httpx.AsyncClient(
+        base_url="http://maso.test",
+        transport=httpx.MockTransport(flaky_probe_handler),
+        trust_env=False,
+    ) as probe_client:
+        models, default_key = await maso_http.maso_model_catalog(probe_client)
+        assert default_key == "deepseek-v3.2"
+        assert len(models) == 1
+        assert counts["GET /api/models"] == 3
+        assert counts["GET /api/models/default"] == 3
+
+        counts.clear()
+        labels = await maso_http.maso_endpoint_labels(probe_client)
+        assert labels == {"ep-ds": "deepseek-v3.2"}
+        assert counts["GET /api/models"] == 3
+
+        # Quota GET /api/llm-quota also retries idempotent GET via request_idempotent_with_retry
+        counts.clear()
+        resp = await maso_http.request_idempotent_with_retry(probe_client, "GET", "/api/llm-quota")
+        assert resp.status_code == 200
+        assert counts["GET /api/llm-quota"] == 3
+        _ = read_maso_quota
+
+    # 2. MasoHttpSession retries idempotent GETs (/status, /runtime-options, /messages/pending/...)
+    #    but NEVER replays non-idempotent POST /messages on RemoteProtocolError / ReadError!
+    server = MasoServer()
+    provider = transport(server)
+    base_handle = server.handle
+    flaky_session_counts: dict[str, int] = {}
+    fail_post_messages = False
+
+    async def session_handler(request: httpx.Request) -> httpx.Response:
+        key = f"{request.method} {request.url.path}"
+        flaky_session_counts[key] = flaky_session_counts.get(key, 0) + 1
+        if request.method == "GET" and (
+            request.url.path.endswith("/status")
+            or request.url.path.endswith("/runtime-options")
+            or "/messages/pending/" in request.url.path
+        ):
+            if flaky_session_counts[key] == 1:
+                raise exc_cls(f"transient GET error on {request.url.path}")
+        if (
+            fail_post_messages
+            and request.method == "POST"
+            and request.url.path.endswith("/messages")
+        ):
+            raise exc_cls("ambiguous mid-flight POST disconnect")
+        return await base_handle(request)
+
+    assert provider._client is not None
+    await provider._client.aclose()
+    provider._client = httpx.AsyncClient(
+        base_url="http://maso.test",
+        transport=httpx.MockTransport(session_handler),
+        trust_env=False,
+    )
+
+    try:
+        # First turn exercises GET /status and GET /runtime-options with transient errors -> succeeds via retry
+        await provider.send_message("Hello resilient GET", [])
+        assert any(
+            k.startswith("GET ") and k.endswith("/runtime-options") and v == 2
+            for k, v in flaky_session_counts.items()
+        )
+        assert provider._conversation_id is not None
+        status_doc = await provider._request(
+            "GET", provider._path_for(provider._conversation_id, "status")
+        )
+        assert isinstance(status_doc, dict) and status_doc["status"] == "running"
+        assert any(
+            k.startswith("GET ") and k.endswith("/status") and v >= 3
+            for k, v in flaky_session_counts.items()
+        )
+
+        # Pending-message absence probe (GET /messages/pending/...) retries transient disconnect
+        assert await provider._pending_message_is_absent("nonexistent-msg") is True
+        assert any(
+            "/messages/pending/nonexistent-msg" in k and v == 2
+            for k, v in flaky_session_counts.items()
+        )
+
+        # Finish turn 1 cleanly, then fail POST /messages on turn 2: MUST NOT retry POST!
+        provider.acknowledge_turn_complete()
+        server.running = False
+        flaky_session_counts.clear()
+        fail_post_messages = True
+        with pytest.raises(RuntimeError, match="MASO message acceptance is uncertain"):
+            await provider.send_message("Do not duplicate me", [])
+        post_calls = [
+            v
+            for k, v in flaky_session_counts.items()
+            if k.startswith("POST ") and k.endswith("/messages")
+        ]
+        assert post_calls == [
+            1
+        ], "Non-idempotent POST /messages must NEVER be retried automatically"
+        assert provider._delivery_uncertain is True
+    finally:
+        await provider.stop()

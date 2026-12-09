@@ -2,6 +2,7 @@
 
 import time
 
+from claude_hub.models.schema_domains.schedules import normalize_schedule_local_naive
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
 from claude_hub.services.workspace_manager.workspaces.cleanup import _WorkspaceCleanupMixin
@@ -394,10 +395,9 @@ class _WorkspacesMixin(
                     scheduled_task = self.scheduled_tasks.get(scheduled_task_id)
                     if scheduled_task is None or not scheduled_task.enabled:
                         continue
-                    if (
-                        scheduled_task.next_run_at is None
-                        or scheduled_task.next_run_at > scheduled_now
-                    ):
+                    nxt_sched = normalize_schedule_local_naive(scheduled_task.next_run_at)
+                    now_sched = normalize_schedule_local_naive(scheduled_now)
+                    if nxt_sched is None or nxt_sched > now_sched:
                         continue
                     await _guard_awaitable(
                         "tick_scheduled_tasks",

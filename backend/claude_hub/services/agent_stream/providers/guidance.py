@@ -74,10 +74,10 @@ _AGENT_RUN_GUIDANCE = (
     "`claude-hub agent run [--tier primary|lightweight] [--background] --prompt-file - <<'EOF'` "
     "routes via global Subagent Priority and quota headroom—omit `--provider`/`--model` by default "
     "(pass `--provider X --prompt-file -` / `--model Y --effort Z` only to override explicitly) and "
-    "prints the final answer. For parallel/async subagents, use `claude-hub agent run --background` "
-    "so Hub wakes this Chat when done; never wrap `agent run` in a background shell and end your "
-    "turn. Use Workspace Tasks only for tracked, reviewed work (`task run`); `claude-hub session "
-    "create` defaults to an isolated Chat session.\n"
+    "prints the final answer. For parallel/async or >15m subagents, use `claude-hub agent run "
+    "--background` so Hub wakes this Chat when done (never wrap `agent run` in a background shell "
+    "and end your turn, or block in `agent result`). Use Workspace Tasks only for tracked, reviewed "
+    "work (`task run`); `claude-hub session create` defaults to an isolated Chat session.\n"
 )
 
 
@@ -109,6 +109,13 @@ def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> 
         "quoting or discussing the protocol when the user asks.\n"
         + policy
         + agent_run
+        + "Execution discipline: (1) No long sync `sleep`/`while` polling (>2m) or blocking waits; "
+        'use async wakeups or `claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID" '
+        "--delay 5m`. (2) Batch independent read-only lookups/verifications in parallel or combined "
+        "calls rather than serial 1-tool turns. (3) For >15m subtasks, avoid monolithic sync Subagent "
+        "`Task` calls; use durable background subagents or Hub Tasks with disk checkpoints. (4) In MASO "
+        "`exec`, pass multiline scripts or backtick/`${...}` text via `data: [{name, content}]` "
+        "(`DATA[name]`).\n"
         + "Task tools: use `claude-hub task context` to inspect current context; consult only the selected "
         "command's help. `task register` creates an initiator-controlled record without dispatch; "
         "`task progress` records initiator progress; `task handoff` preserves the Task ID and changes control "

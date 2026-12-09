@@ -2,11 +2,22 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional
+from typing import Optional, TypeVar
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from claude_hub.models.schema_domains.runtime import AgentType
+
+_T = TypeVar("_T")
+
+
+def normalize_schedule_local_naive(value: _T) -> _T:
+    """Convert timezone-aware ISO datetimes (e.g. +08:00 or Z) into local naive time."""
+    if not isinstance(value, datetime):
+        return value
+    if value.tzinfo is not None and value.tzinfo.utcoffset(value) is not None:
+        return value.astimezone().replace(tzinfo=None)  # type: ignore[return-value]
+    return value
 
 
 class ScheduledTaskKind(str, Enum):
@@ -58,6 +69,17 @@ class ScheduledTaskRun(BaseModel):
     # native runtime was cold/not yet ready. Bounds cold-start requeue so a
     # runtime that never comes up fails the run instead of retrying forever.
     dispatch_attempts: int = 0
+
+    @field_validator(
+        "scheduled_for",
+        "queued_at",
+        "dispatched_at",
+        "completed_at",
+        mode="after",
+    )
+    @classmethod
+    def _normalize_run_datetimes(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return normalize_schedule_local_naive(value)
 
 
 class ScheduledTask(BaseModel):
@@ -115,6 +137,18 @@ class ScheduledTask(BaseModel):
     created_at: datetime
     updated_at: datetime
 
+    @field_validator(
+        "run_at",
+        "last_run_at",
+        "next_run_at",
+        "created_at",
+        "updated_at",
+        mode="after",
+    )
+    @classmethod
+    def _normalize_task_datetimes(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return normalize_schedule_local_naive(value)
+
 
 class ScheduledTaskCreate(BaseModel):
     """Payload for creating a scheduled task."""
@@ -135,6 +169,11 @@ class ScheduledTaskCreate(BaseModel):
     message: Optional[str] = None
     task_title: Optional[str] = None
     env_preset: Optional[str] = None
+
+    @field_validator("run_at", mode="after")
+    @classmethod
+    def _normalize_create_run_at(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return normalize_schedule_local_naive(value)
 
 
 class ScheduledTaskUpdate(BaseModel):
@@ -159,6 +198,11 @@ class ScheduledTaskUpdate(BaseModel):
     message: Optional[str] = None
     task_title: Optional[str] = None
     env_preset: Optional[str] = None
+
+    @field_validator("run_at", mode="after")
+    @classmethod
+    def _normalize_update_run_at(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return normalize_schedule_local_naive(value)
 
 
 class ScheduledTaskRunResult(BaseModel):
@@ -188,3 +232,8 @@ class ScheduledTaskView(ScheduledTask):
     # When that in-flight run was dispatched (or queued if dispatch stamp is
     # absent); used by the UI to flag wedged runs.
     in_flight_since: Optional[datetime] = None
+
+    @field_validator("in_flight_since", mode="after")
+    @classmethod
+    def _normalize_view_datetimes(cls, value: Optional[datetime]) -> Optional[datetime]:
+        return normalize_schedule_local_naive(value)
