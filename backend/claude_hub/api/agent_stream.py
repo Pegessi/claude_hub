@@ -149,6 +149,12 @@ async def _notify_goal_turn_completed(event: AgentStreamEvent) -> None:
             retryable=payload.get("retryable") is True,
             delivery_uncertain=payload.get("delivery_uncertain") is True,
             steered=steered,
+            injected=payload.get("injected") is True,
+            continuation_turn_id=(
+                payload.get("superseded_by_turn_id")
+                if isinstance(payload.get("superseded_by_turn_id"), str)
+                else None
+            ),
         )
     finally:
         # Goal and scheduled Chat turns share the transcript observer, but one

@@ -147,6 +147,10 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         self._strict_review_tasks: dict[str, asyncio.Task[Any]] = {}
         self._strict_review_runners: dict[str, asyncio.Task[GoalRun]] = {}
         self._review_steer_images: dict[str, list[ChatImageAttachment]] = {}
+        # A background child result can join a live continuation turn in place.
+        # Remember which turn succeeded it so the dispatch that is still
+        # awaiting provider acceptance keeps following the same step.
+        self._injected_continuations: dict[str, str] = {}
 
     def _lock_for(self, goal_id: str) -> asyncio.Lock:
         return self._locks.setdefault(goal_id, asyncio.Lock())
@@ -759,9 +763,15 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         retryable: bool = False,
         delivery_uncertain: bool = False,
         steered: bool = False,
+        injected: bool = False,
+        continuation_turn_id: str | None = None,
     ) -> GoalRun | None:
         handled, native = await self.native.refresh(tab_id)
         if handled:
+            if injected and continuation_turn_id and native is not None:
+                native = self._follow_native_injected_boundary(
+                    native, turn_id, continuation_turn_id
+                )
             if (
                 not steered
                 and native is not None
@@ -774,7 +784,16 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 native = self.store.put(native)
             return native
         goal = self.store.current_for_tab(tab_id)
-        if goal is None or steered:
+        if goal is None:
+            return goal
+        if steered:
+            # A finished child result injected into the live continuation keeps
+            # the Goal on that continuation: the superseded turn never completed
+            # the step, so its completion must not release the Goal.
+            if injected and continuation_turn_id:
+                async with self._lock_for(goal.id):
+                    goal = self.store.get(goal.id)
+                    self._follow_injected_turn_boundary(goal, turn_id, continuation_turn_id)
             return goal
         async with self._lock_for(goal.id):
             goal = self.store.get(goal.id)
@@ -1152,6 +1171,50 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
             goal.plan_turn_id = goal.pending_step_id
         return self.store.put(goal)
 
+    def _follow_injected_turn_boundary(
+        self, goal: GoalRun, superseded_turn_id: str, continuation_turn_id: str
+    ) -> bool:
+        """Move Goal bookkeeping onto the turn that continues after an injection."""
+        if not isinstance(continuation_turn_id, str) or not continuation_turn_id:
+            return False
+        if goal.current_turn_id != superseded_turn_id:
+            return False
+        # Keep one mapping per dispatch step even when a second child result
+        # joins the first continuation, so the dispatch still awaiting the
+        # provider follows the newest continuation turn.
+        for step_id, followed in self._injected_continuations.items():
+            if followed == superseded_turn_id:
+                self._injected_continuations[step_id] = continuation_turn_id
+        self._injected_continuations[superseded_turn_id] = continuation_turn_id
+        goal.current_turn_id = continuation_turn_id
+        if goal.pending_step_id == superseded_turn_id:
+            goal.pending_step_id = continuation_turn_id
+        if goal.plan_turn_id == superseded_turn_id:
+            goal.plan_turn_id = continuation_turn_id
+        self.store.put(goal)
+        return True
+
+    def _follow_native_injected_boundary(
+        self, native: GoalRun, superseded_turn_id: str, continuation_turn_id: str
+    ) -> GoalRun:
+        """Carry provider-native Goal bookkeeping across an injection."""
+        if not isinstance(continuation_turn_id, str) or not continuation_turn_id:
+            return native
+        changed = False
+        if superseded_turn_id in native.provider_owned_turn_ids:
+            native.provider_owned_turn_ids = [
+                continuation_turn_id if item == superseded_turn_id else item
+                for item in native.provider_owned_turn_ids
+            ]
+            changed = True
+        if native.current_turn_id == superseded_turn_id:
+            native.current_turn_id = continuation_turn_id
+            changed = True
+        if native.pending_step_id == superseded_turn_id:
+            native.pending_step_id = continuation_turn_id
+            changed = True
+        return self.store.put(native) if changed else native
+
     async def _dispatch_prepared(
         self, prepared: GoalRun, *, dispatch: DispatchCallback | None = None
     ) -> GoalRun:
@@ -1169,10 +1232,13 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         self._acceptances[step_id] = acceptance
         try:
             latest = self.store.get(prepared.id)
+            # An injection that already joined the live turn has advanced this
+            # step to its continuation; it is still the same logical dispatch.
+            continuation = self._injected_continuations.get(step_id)
             if (
                 latest.status != GoalRunStatus.ACTIVE
                 or latest.dispatch_state != GoalDispatchState.PENDING
-                or latest.pending_step_id != step_id
+                or latest.pending_step_id not in {step_id, continuation or step_id}
             ):
                 return latest
             callback = self.dispatch if dispatch is None else dispatch
@@ -1191,12 +1257,17 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 next_turn_id = await result if inspect.isawaitable(result) else result
             async with self._lock_for(prepared.id):
                 goal = self.store.get(prepared.id)
+                # An in-flight injection may have advanced this step to its
+                # continuation before the dispatch returned; that is still the
+                # same logical step, never a duplicate.
+                continuation = self._injected_continuations.pop(step_id, None)
+                expected_turn_id = continuation or step_id
                 if (
                     goal.dispatch_state != GoalDispatchState.PENDING
-                    or goal.pending_step_id != step_id
+                    or goal.pending_step_id not in {step_id, expected_turn_id}
                 ):
                     return goal
-                goal.current_turn_id = next_turn_id or step_id
+                goal.current_turn_id = continuation or next_turn_id or step_id
                 goal.dispatch_state = GoalDispatchState.DISPATCHED
                 if (
                     goal.plan_turn_id is not None
@@ -1224,10 +1295,11 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 goal = self.store.get(prepared.id)
                 # A completion observed while dispatch was awaiting the provider
                 # is stronger evidence than the callback's eventual exception.
-                if (
-                    goal.dispatch_state == GoalDispatchState.PENDING
-                    and goal.pending_step_id == step_id
-                ):
+                continuation = self._injected_continuations.pop(step_id, None)
+                if goal.dispatch_state == GoalDispatchState.PENDING and goal.pending_step_id in {
+                    step_id,
+                    continuation or step_id,
+                }:
                     _invalidate_push_authorization(goal)
                     preserved_turn_id = getattr(exc, "_preserved_goal_turn_id", None)
                     if isinstance(preserved_turn_id, str) and preserved_turn_id:

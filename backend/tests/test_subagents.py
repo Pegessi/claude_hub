@@ -2286,7 +2286,7 @@ async def test_auto_notification_uses_real_inbox_fifo_and_terminal_observer(
 
     service.runtime.notify_parent_tab = notify
     service.notify_grace_seconds = 0.05
-    first = await inbox.enqueue(
+    await inbox.enqueue(
         "parent", "local", "Local", ChatMessageCreate(message="first", call_id="first")
     )
     await inbox.pump("parent")
@@ -2294,10 +2294,9 @@ async def test_auto_notification_uses_real_inbox_fifo_and_terminal_observer(
     data = (await client.post("/api/subagents", json=_body(path, notify_parent=policy))).json()
     record, turn = await service.wait_turn(data["subagent_id"], data["turn_id"], 5)
     await _eventually(lambda: turn.parent_notify_status == "queued" and record.closed)
-    # A non-kept child's automatic archival does not discard its queued result.
-    await inbox.pump("parent")
-    assert len(delivered) == 1
-    await inbox.completed("parent", first.turn_id, "completed")
+    # A non-kept child's automatic archival does not discard its queued result,
+    # and a finished child may join the still-live turn instead of waiting for
+    # that turn's completion.
     await inbox.pump("parent")
     assert len(delivered) == 2
     assert delivered[-1].kind == "subagent_result"

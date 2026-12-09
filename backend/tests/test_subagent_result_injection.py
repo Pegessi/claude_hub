@@ -90,6 +90,8 @@ class _SteerTransport:
         self.last_error: Optional[str] = None
         self.cancel_called = False
         self.steer_should_succeed = True
+        self.steer_error: Optional[BaseException] = None
+        self.steer_error_uncertain = False
         self.steered_texts: List[str] = []
         self.sent_messages: List[str] = []
 
@@ -127,6 +129,10 @@ class _SteerTransport:
         self.sent_messages.append(text)
 
     async def steer_active_turn(self, text: str, images: Optional[List[bytes]] = None) -> bool:
+        if self.steer_error is not None:
+            if self.steer_error_uncertain:
+                self._submission_delivery_uncertain = True
+            raise self.steer_error
         if not self.can_steer_in_place():
             return False
         self.steered_texts.append(text)
@@ -478,3 +484,393 @@ def test_injected_boundary_names_the_continuation_turn() -> None:
         )
         is None
     )
+
+
+class _PumpHarness:
+    """Inbox harness whose submit call returns once the provider accepted it."""
+
+    def __init__(self, path: Path) -> None:
+        self.target_value = InboxTarget("inc-1", "conversation-1")
+        self.calls: List[str] = []
+        self.inbox = ChatMessageInbox(path, self.target, self.submit, self.evidence)
+
+    def target(self, tab: str) -> InboxTarget:
+        return self.target_value
+
+    async def evidence(self, item: Any) -> Any:
+        from claude_hub.services.chat_message_inbox import InboxEvidence
+
+        return InboxEvidence("live")
+
+    async def submit(self, item: Any, before: Any) -> None:
+        self.calls.append(item.call_id)
+        before()
+
+    async def child(self, call: str) -> Any:
+        return await self.inbox.enqueue_subagent_result(
+            "tab",
+            subagent_id=f"sub-{call}",
+            subagent_name=f"child-{call}",
+            turn_id=f"turn-{call}",
+            source_tab_id="tab-parent",
+            call_id=call,
+            message=f"[Hub Sub-agent Result]\n{call}",
+            label=call,
+        )
+
+    async def message(self, call: str) -> Any:
+        from claude_hub.models.chat_message import ChatMessageCreate
+
+        return await self.inbox.enqueue(
+            "tab", "actor", "actor", ChatMessageCreate(message=call, call_id=call)
+        )
+
+
+@pytest.mark.asyncio
+async def test_second_child_result_joins_the_accepted_turn(tmp_path: Path) -> None:
+    harness = _PumpHarness(tmp_path / "inbox.json")
+    first = await harness.child("call-a")
+    await harness.inbox.pump("tab")
+    assert harness.calls == ["call-a"]
+    assert harness.inbox.messages[first.message_id].state == "accepted"
+
+    # The first child is still inside the live turn. A second finished child
+    # must be able to attempt the same in-place join instead of sitting queued.
+    second = await harness.child("call-b")
+    await harness.inbox.pump("tab")
+    assert harness.calls == ["call-a", "call-b"]
+    assert harness.inbox.messages[second.message_id].state == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_ordinary_message_waits_behind_the_accepted_turn(tmp_path: Path) -> None:
+    harness = _PumpHarness(tmp_path / "inbox.json")
+    await harness.message("call-1")
+    await harness.inbox.pump("tab")
+    await harness.message("call-2")
+    await harness.inbox.pump("tab")
+    # Strict serialization for ordinary messages: only a background child may
+    # join an accepted turn.
+    assert harness.calls == ["call-1"]
+
+
+def _goal_stub(**overrides: Any) -> Any:
+    from types import SimpleNamespace
+
+    values: Dict[str, Any] = {
+        "status": SimpleNamespace(value="active"),
+        "dispatch_state": SimpleNamespace(value="dispatched"),
+        "current_turn_id": "turn-goal",
+        "strict_review_in_progress": False,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _tailer_stub(**overrides: Any) -> Any:
+    from types import SimpleNamespace
+
+    values: Dict[str, Any] = {
+        "_active_turn_metadata": {
+            "origin": "goal",
+            "protocol": "goal-continuation-v1",
+        },
+        "_active_turn_id": "turn-goal",
+        "can_inject_active_turn_in_place": lambda: True,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_goal_turn_injection_only_for_the_live_readwrite_continuation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream as stream_module
+    from claude_hub.api.routes.agent_stream import messages as messages_module
+
+    def _manager_for(tailer: Any) -> Any:
+        return SimpleNamespace(get_tailer=lambda session_id: tailer)
+
+    session = SimpleNamespace(id="sess-goal")
+    tailer = _tailer_stub()
+    monkeypatch.setattr(stream_module, "_get_tab_tailer_manager", lambda: _manager_for(tailer))
+    assert messages_module._goal_turn_allows_injection(_goal_stub(), session) is True
+
+    cases: List[Any] = [
+        _goal_stub(strict_review_in_progress=True),
+        _goal_stub(status=SimpleNamespace(value="blocked")),
+        _goal_stub(dispatch_state=SimpleNamespace(value="pending")),
+        _goal_stub(current_turn_id="turn-other"),
+    ]
+    for goal in cases:
+        assert messages_module._goal_turn_allows_injection(goal, session) is False
+
+    monkeypatch.setattr(
+        stream_module,
+        "_get_tab_tailer_manager",
+        lambda: _manager_for(
+            _tailer_stub(
+                _active_turn_metadata={
+                    "origin": "goal",
+                    "protocol": "goal-continuation-v1",
+                    "skip_subagent_results": True,
+                }
+            )
+        ),
+    )
+    assert messages_module._goal_turn_allows_injection(_goal_stub(), session) is False
+
+    monkeypatch.setattr(
+        stream_module,
+        "_get_tab_tailer_manager",
+        lambda: _manager_for(_tailer_stub(can_inject_active_turn_in_place=lambda: False)),
+    )
+    assert messages_module._goal_turn_allows_injection(_goal_stub(), session) is False
+
+    monkeypatch.setattr(
+        stream_module,
+        "_get_tab_tailer_manager",
+        lambda: _manager_for(_tailer_stub(_active_turn_metadata={"origin": "hub_message"})),
+    )
+    assert messages_module._goal_turn_allows_injection(_goal_stub(), session) is False
+
+
+class _GoalStore:
+    def __init__(self, goal: Any) -> None:
+        self.goal = goal
+
+    def get(self, goal_id: str) -> Any:
+        return self.goal
+
+    def put(self, goal: Any) -> Any:
+        self.goal = goal
+        return goal
+
+    def current_for_tab(self, tab_id: str) -> Any:
+        return self.goal
+
+
+def _controller_stub(goal: Any) -> Any:
+    from types import SimpleNamespace
+
+    from claude_hub.services.goal_run.controller import GoalRunController
+
+    async def _refresh(tab_id: str) -> Any:
+        return (False, None)
+
+    controller: Any = GoalRunController.__new__(GoalRunController)
+    controller.store = _GoalStore(goal)
+    controller.native = SimpleNamespace(refresh=_refresh)
+    controller._locks = {}
+    controller._mutation_locks = {}
+    controller._acceptances = {}
+    controller._strict_review_tasks = {}
+    controller._strict_review_runners = {}
+    controller._review_steer_images = {}
+    controller._injected_continuations = {}
+    controller.dispatch = lambda prepared, prompt: prepared.pending_step_id
+    return controller
+
+
+@pytest.mark.asyncio
+async def test_goal_dispatch_follows_an_continuation_injected_mid_flight() -> None:
+    from claude_hub.models.goal_run import GoalDispatchState, GoalRun
+
+    goal = GoalRun(tab_id="tab-goal", objective="finish the migration")
+    goal.dispatch_state = GoalDispatchState.PENDING
+    goal.pending_step_id = "step-1"
+    goal.current_turn_id = "step-1"
+    goal.plan_turn_id = "step-1"
+    controller = _controller_stub(goal)
+
+    # The child result joined the live turn while the dispatch was still
+    # awaiting provider acceptance: the Goal already moved to the continuation.
+    controller._injected_continuations["step-1"] = "hub-message-1"
+    goal.pending_step_id = "hub-message-1"
+    goal.current_turn_id = "hub-message-1"
+
+    prepared = goal.model_copy(deep=True)
+    prepared.pending_step_id = "step-1"
+    prepared.current_turn_id = "step-1"
+    result = await controller._dispatch_prepared(prepared)
+
+    assert result.dispatch_state == GoalDispatchState.DISPATCHED
+    assert result.current_turn_id == "hub-message-1"
+    assert result.pending_step_id == "hub-message-1"
+    assert "step-1" not in controller._injected_continuations
+
+
+@pytest.mark.asyncio
+async def test_goal_follow_helper_advances_ids_and_remembers_the_mapping() -> None:
+    from claude_hub.models.goal_run import GoalRun
+
+    goal = GoalRun(tab_id="tab-goal", objective="finish the migration")
+    goal.current_turn_id = "turn-goal"
+    goal.pending_step_id = "turn-goal"
+    goal.plan_turn_id = "turn-goal"
+    controller = _controller_stub(goal)
+
+    assert controller._follow_injected_turn_boundary(goal, "turn-goal", "hub-message-1") is True
+    assert goal.current_turn_id == "hub-message-1"
+    assert goal.pending_step_id == "hub-message-1"
+    assert goal.plan_turn_id == "hub-message-1"
+    assert controller._injected_continuations == {"turn-goal": "hub-message-1"}
+
+    other = GoalRun(tab_id="tab-goal", objective="finish the migration")
+    other.current_turn_id = "turn-different"
+    assert controller._follow_injected_turn_boundary(other, "turn-goal", "hub-message-2") is False
+
+
+@pytest.mark.asyncio
+async def test_pre_write_provider_failure_reopens_instead_of_stranding_uncertain() -> None:
+    session = _make_session()
+    transport = _SteerTransport(session)
+    # The real MASO transport carries a quarantine slot; give the fake one so
+    # the admission bookkeeping actually writes it.
+    transport._quarantined_turn_id = None  # type: ignore[attr-defined]
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: session,
+        store=AgentStreamStore(session.workspace_id, session.id),
+        native_transport=_as_provider_session(transport),
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("initial prompt", [], client_turn_id="turn-old")
+        await _drain(queue)
+        quarantined_before = transport._quarantined_turn_id  # type: ignore[attr-defined]
+        assert quarantined_before == "turn-old"
+        # The provider turn ends between the readiness probe and the write.
+        transport.steer_error = RuntimeError("turn was cancelled before message delivery")
+        with pytest.raises(NativeSteerUnavailable) as exc:
+            await tailer.send_message(
+                "background result",
+                [],
+                client_turn_id="hub-message-9",
+                delivery="inject",
+                turn_metadata={"origin": "hub_message"},
+            )
+        assert exc.value.authoritative_unaccepted is True
+        # A never-written turn must not replace the live turn's quarantine id.
+        assert transport._quarantined_turn_id == quarantined_before  # type: ignore[attr-defined]
+        assert transport.cancel_called is False
+        assert await _drain(queue) == []
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_uncertain_injection_keeps_the_at_most_once_fence() -> None:
+    session = _make_session()
+    transport = _SteerTransport(session)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: session,
+        store=AgentStreamStore(session.workspace_id, session.id),
+        native_transport=_as_provider_session(transport),
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("initial prompt", [], client_turn_id="turn-old")
+        await _drain(queue)
+        transport.steer_error = RuntimeError("lost provider ack")
+        transport.steer_error_uncertain = True
+        with pytest.raises(RuntimeError) as exc:
+            await tailer.send_message(
+                "background result",
+                [],
+                client_turn_id="hub-message-10",
+                delivery="inject",
+                turn_metadata={"origin": "hub_message"},
+            )
+        # A write that may have reached the provider is never replayed.
+        assert not isinstance(exc.value, NativeSteerUnavailable)
+        assert transport.cancel_called is False
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_claude_native_injection_keeps_carried_interrupted_turns() -> None:
+    from claude_hub.services.agent_stream.interrupted_turn import InterruptedTurnContext
+
+    session = _make_session()
+    transport = _SteerTransport(session)
+    transport.adapter_id = "claude-native"  # type: ignore[attr-defined]
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: session,
+        store=AgentStreamStore(session.workspace_id, session.id),
+        native_transport=_as_provider_session(transport),
+    )
+    carried = InterruptedTurnContext(turn_id="turn-earlier", user_text="earlier work")
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("initial prompt", [], client_turn_id="turn-old")
+        await _drain(queue)
+        # The live turn already carries an interrupted-turn context that the
+        # provider may still need to replay.
+        tailer._active_turn_carried_interrupted_turns = [carried]
+        await tailer.send_message(
+            "[Hub Sub-agent Result]\nanswer",
+            [],
+            client_turn_id="hub-message-11",
+            delivery="inject",
+            turn_metadata={"origin": "hub_message"},
+        )
+        assert carried in tailer._active_turn_carried_interrupted_turns
+        assert tailer._goal_protocol_turn is False
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_injection_preserves_the_goal_protocol_quarantine() -> None:
+    session = _make_session()
+    transport = _SteerTransport(session)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: session,
+        store=AgentStreamStore(session.workspace_id, session.id),
+        native_transport=_as_provider_session(transport),
+    )
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message(
+            "goal continuation",
+            [],
+            client_turn_id="turn-goal",
+            turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
+        )
+        await _drain(queue)
+        assert tailer._goal_protocol_turn is True
+        sanitizer = tailer._goal_protocol_sanitizer
+        assert sanitizer is not None
+
+        await tailer.send_message(
+            "[Hub Sub-agent Result]\nanswer",
+            [],
+            client_turn_id="hub-message-12",
+            delivery="inject",
+            turn_metadata={"origin": "hub_message", "hub_message": {"message_id": "m12"}},
+        )
+        # The injected result continues the Goal turn: its protocol tags must
+        # stay quarantined on the continuation.
+        assert tailer._goal_protocol_turn is True
+        assert tailer._goal_protocol_sanitizer is sanitizer
+    finally:
+        tailer.unsubscribe(queue)
+        await tailer.stop()

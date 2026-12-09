@@ -221,6 +221,46 @@ def _bind_turn_guard_listener(item: ChatMessageEnvelope, session: object) -> Non
     transport._turn_guard_release_listener = _notify
 
 
+def _goal_turn_allows_injection(goal: object, session: object) -> bool:
+    """Whether this live turn is a Goal continuation a result may join.
+
+    A Goal owns its continuation turn down to the provider prompt: its text
+    carries the Goal protocol and its completion drives the next step. A
+    background result may only join that exact turn, and only while the Goal is
+    running normally. Strict review, plan-only, signal-recovery and blocked
+    turns keep the turn-end handoff so their protocol stays untouched.
+    """
+    from ... import agent_stream as stream
+
+    status = getattr(goal, "status", None)
+    if getattr(status, "value", None) != "active":
+        return False
+    if bool(getattr(goal, "strict_review_in_progress", False)):
+        return False
+    dispatch_state = getattr(goal, "dispatch_state", None)
+    if getattr(dispatch_state, "value", None) != "dispatched":
+        return False
+    manager = stream._get_tab_tailer_manager()
+    get_tailer = getattr(manager, "get_tailer", None)
+    tailer = get_tailer(getattr(session, "id", "")) if callable(get_tailer) else None
+    if tailer is None:
+        return False
+    metadata = getattr(tailer, "_active_turn_metadata", None) or {}
+    if not isinstance(metadata, dict):
+        return False
+    if metadata.get("origin") != "goal" or metadata.get("protocol") != "goal-continuation-v1":
+        return False
+    if metadata.get("skip_subagent_results"):
+        return False
+    active_turn_id = getattr(tailer, "_active_turn_id", None)
+    if not isinstance(active_turn_id, str) or active_turn_id != getattr(
+        goal, "current_turn_id", None
+    ):
+        return False
+    probe = getattr(tailer, "can_inject_active_turn_in_place", None)
+    return bool(probe()) if callable(probe) else False
+
+
 async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
     from ....services.agent_stream.runtime.values import NativeSteerUnavailable
     from ....services.goal_run import get_goal_admission_lock, get_goal_manager
@@ -239,15 +279,25 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             goal = await get_goal_manager().refresh_current(item.tab_id)
         except NativeGoalError as exc:
             raise InboxError(503, "Waiting for native Goal state confirmation") from exc
-        if goal is not None and (
+        session = None
+        goal_owns_tab = goal is not None and (
             (goal.status.value in ({"active"} if item.scheduled_run_id else {"active", "blocked"}))
             or goal.dispatch_state.value != "idle"
-        ):
-            raise InboxError(409, "Waiting for Goal ownership to be released in Web Chat")
+        )
+        if goal_owns_tab:
+            # A finished child result may join the Goal's own live continuation;
+            # every other Goal state keeps the ownership gate.
+            if injectable:
+                session = stream._terminal_tab_session_or_404(item.tab_id)
+            if not (
+                injectable and session is not None and _goal_turn_allows_injection(goal, session)
+            ):
+                raise InboxError(409, "Waiting for Goal ownership to be released in Web Chat")
         target = _target(item.tab_id)
         if target.waiting_reason:
             raise InboxError(409, target.waiting_reason)
-        session = stream._terminal_tab_session_or_404(item.tab_id)
+        if session is None:
+            session = stream._terminal_tab_session_or_404(item.tab_id)
         manager = stream._get_tab_tailer_manager()
         from ....services.agent_stream.question_answers import answers
 
