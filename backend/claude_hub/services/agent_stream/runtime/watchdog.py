@@ -6,7 +6,12 @@ import logging
 import time
 from typing import Any, Dict, Optional
 
-from ....models import AgentRuntimeStatus, AgentStreamEvent, AgentStreamEventType
+from ....models import (
+    AgentRuntimeStatus,
+    AgentStreamEvent,
+    AgentStreamEventType,
+    AgentType,
+)
 from ...goal_signals import parse_goal_signal
 from ..activity_labels import (
     FAILED_TURN_DETAIL,
@@ -92,6 +97,28 @@ class WatchdogMixin(SessionState):
             detail=detail,
         )
 
+    def _refresh_background_activity_stamp(self) -> bool:
+        """Advance ``_last_event_at`` when provider background work reports progress."""
+        transport = self._native_transport
+        bg_check = getattr(transport, "has_pending_background_work", None)
+        has_bg_work = bool(callable(bg_check) and bg_check())
+        if not has_bg_work and self._active_turn_id is not None:
+            session = self._session_getter()
+            tab_id = session.tab_id if session is not None else ""
+            if tab_id and self._deps.has_running_hub_subagents(tab_id):
+                has_bg_work = True
+        if has_bg_work or self._active_subagent_threads:
+            bg_at_fn = getattr(transport, "latest_background_activity_monotonic", None)
+            if callable(bg_at_fn):
+                bg_at = bg_at_fn()
+                if (
+                    isinstance(bg_at, (int, float))
+                    and not isinstance(bg_at, bool)
+                    and (self._last_event_at is None or bg_at > self._last_event_at)
+                ):
+                    self._last_event_at = float(bg_at)
+        return has_bg_work
+
     def _waiting_for_external_activity(self) -> bool:
         """True while the model is legitimately blocked on a tool, question, or retry sleep.
 
@@ -100,12 +127,14 @@ class WatchdogMixin(SessionState):
         longer than the streaming timeout without producing model deltas.
         """
         has_active_retry = self._prune_expired_provider_retries()
+        has_bg_work = self._refresh_background_activity_stamp()
         return bool(
             self._active_tool_call_ids
             or self._active_subagent_threads
             or self._blocking_approval_call_ids
             or self._waiting_for_model_capacity
             or has_active_retry
+            or has_bg_work
         )
 
     def _stream_inactive(self) -> bool:
@@ -143,6 +172,7 @@ class WatchdogMixin(SessionState):
         """
         if self._blocking_approval_call_ids or self._prune_expired_provider_retries():
             return False
+        self._refresh_background_activity_stamp()
         last = self._last_event_at
         if last is None:
             return False
@@ -528,19 +558,30 @@ class WatchdogMixin(SessionState):
                 self._provider_retry_until.pop(sub_thread.strip(), None)
             else:
                 self._provider_retry_until.pop("main", None)
-        if (
-            event.type == AgentStreamEventType.STATUS
-            and isinstance(event.payload, dict)
-            and event.payload.get("provider_status") == "subagent_lifecycle"
-        ):
-            thread_id = event.payload.get("subagent_thread")
-            sub_status = event.payload.get("subagent_status")
-            if isinstance(thread_id, str) and thread_id.strip():
-                normalized_thread = thread_id.strip()
-                if sub_status == "active":
-                    self._active_subagent_threads.add(normalized_thread)
-                elif sub_status in {"completed", "failed", "cancelled"}:
-                    self._active_subagent_threads.discard(normalized_thread)
+        if event.type == AgentStreamEventType.STATUS and isinstance(event.payload, dict):
+            provider_status = event.payload.get("provider_status")
+            if event.agent_type == AgentType.ANTIGRAVITY and provider_status == "retrying":
+                if (
+                    self._active_turn_id is not None
+                    and not self._turn_completed_seen
+                    and not self._turn_teardown_pending
+                ):
+                    retry_in = event.payload.get("retry_in_seconds")
+                    if (
+                        isinstance(retry_in, (int, float))
+                        and not isinstance(retry_in, bool)
+                        and retry_in > 0
+                    ):
+                        self._provider_retry_until["main"] = time.monotonic() + float(retry_in)
+            elif provider_status == "subagent_lifecycle":
+                thread_id = event.payload.get("subagent_thread")
+                sub_status = event.payload.get("subagent_status")
+                if isinstance(thread_id, str) and thread_id.strip():
+                    normalized_thread = thread_id.strip()
+                    if sub_status == "active":
+                        self._active_subagent_threads.add(normalized_thread)
+                    elif sub_status in {"completed", "failed", "cancelled"}:
+                        self._active_subagent_threads.discard(normalized_thread)
         call_id = event.call_id or (
             event.payload.get("tool_call_id") if isinstance(event.payload, dict) else None
         )
@@ -619,6 +660,27 @@ class WatchdogMixin(SessionState):
         refreshed.
         """
         if not isinstance(record, dict):
+            return False
+        if record.get("event") == "retry_status":
+            if (
+                self._active_turn_id is None
+                or self._turn_completed_seen
+                or self._turn_teardown_pending
+            ):
+                return False
+            retry = record.get("retry")
+            if isinstance(retry, dict):
+                now = time.monotonic()
+                delay_raw = retry.get("delay_seconds")
+                delay_s = (
+                    float(delay_raw)
+                    if isinstance(delay_raw, (int, float))
+                    and not isinstance(delay_raw, bool)
+                    and delay_raw > 0
+                    else 0.0
+                )
+                self._provider_retry_until["main"] = now + delay_s
+                self._last_event_at = now
             return False
         if record.get("type") == "status_record":
             data = record.get("data")
