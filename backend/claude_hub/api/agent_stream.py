@@ -298,12 +298,15 @@ async def _stop_all_tailer_managers() -> None:
     managers = [
         manager for manager in (_tailer_manager, _tab_tailer_manager) if manager is not None
     ]
-    for manager in managers:
+
+    async def stop_manager(manager: TailerManager) -> None:
         try:
             await manager.stop_all()
         except Exception:
             # One namespace failing cleanup must not strand the other one.
             logger.exception("failed to stop an agent-stream tailer manager")
+
+    await asyncio.gather(*(stop_manager(manager) for manager in managers))
 
 
 def _quiesce_tailer_managers() -> None:

@@ -782,7 +782,10 @@ async def continue_interrupted_chats(*, reviewers_ready: bool = True) -> None:
             pending = live["chat_recovery"].pop("reviews", [])
         for ticket in recovery.reviews:
             if ticket.model_dump() in pending:
-                workspace_manager.resume_blind_review(ticket, operation["id"])
+                try:
+                    workspace_manager.resume_blind_review(ticket, operation["id"])
+                except Exception:
+                    logger.exception("Failed to resume blind review for task %s", ticket.task_id)
 
     semaphore = asyncio.Semaphore(4)
 
