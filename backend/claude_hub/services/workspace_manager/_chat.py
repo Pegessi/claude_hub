@@ -4,6 +4,7 @@ import asyncio
 from typing import Optional
 
 import claude_hub.services.managed_chat as managed_chat
+from claude_hub.services.restart_continuation import stop_worker_continuation
 
 from ...models import (
     AgentRuntimeStatus,
@@ -167,13 +168,11 @@ class _ChatMixin(_WorkspaceManagerBase):
                 if session.session_kind != SessionKind.CHAT:
                     raise ValueError("This endpoint requires a managed Chat session")
                 self._assert_session_seat(session)
-                from ..restart_continuation import cancel_pending_continuation
-
-                continuation = cancel_pending_continuation(session.tab_id, expected_turn_id)
+                continuation, parked = await stop_worker_continuation(session, expected_turn_id)
                 cancelled = await managed_chat.cancel(
                     session, expected_turn_id=continuation or expected_turn_id
                 )
-                if cancelled:
+                if parked or cancelled:
                     # Re-read after awaiting: a final report may have updated task ownership.
                     session = self.sessions[session_id]
                     self.sessions[session_id] = session.model_copy(
@@ -185,7 +184,7 @@ class _ChatMixin(_WorkspaceManagerBase):
                         }
                     )
                     self._save_state()
-                return cancelled
+                return parked or cancelled
 
     async def _reset_session_context(self, session: ManagedSession) -> None:
         if session.session_kind != SessionKind.CHAT:

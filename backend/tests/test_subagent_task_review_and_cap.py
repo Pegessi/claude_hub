@@ -348,6 +348,9 @@ async def test_restart_requeues_only_captured_blind_review(
     reloaded = WorkspaceManager()
     monkeypatch.setattr(services, "workspace_manager", reloaded)
     monkeypatch.setattr(service_restart, "INSTANCE_ID", "new")
+    await restart_continuation.continue_interrupted_chats(reviewers_ready=False)
+    assert len(calls) == 1
+    assert not reloaded.tasks["t"].review_completed_at
     await asyncio.gather(
         restart_continuation.continue_interrupted_chats(),
         restart_continuation.continue_interrupted_chats(),

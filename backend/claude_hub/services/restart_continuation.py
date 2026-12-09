@@ -208,6 +208,7 @@ def _goal_control_digest(goal: GoalRun, tab: Any, continuation_id: str | None = 
 
 def _worker_session(session_id: str) -> tuple[Any, str]:
     from . import managed_chat, workspace_manager
+    from .session_seat import SessionSeatMismatch
 
     session = workspace_manager.sessions.get(session_id)
     task = (
@@ -237,6 +238,10 @@ def _worker_session(session_id: str) -> tuple[Any, str]:
         or not session.agent_session_id
     ):
         raise ContinuationSkipped("The active worker assignment could not be verified")
+    try:
+        workspace_manager._assert_session_seat(session)
+    except SessionSeatMismatch as exc:
+        raise ContinuationSkipped("The original managed Chat seat is no longer registered") from exc
     identity = [
         task.workspace_id,
         task.id,
@@ -734,7 +739,7 @@ async def _continue_chat(operation_id: str, target: ChatContinuation) -> None:
         )
 
 
-async def continue_interrupted_chats() -> None:
+async def continue_interrupted_chats(*, reviewers_ready: bool = True) -> None:
     """Consume only this launcher's valid planned-restart intent, at most once."""
     state = restart.get_store().read()
     operation = state.get("operation") or {}
@@ -766,7 +771,7 @@ async def continue_interrupted_chats() -> None:
                     "Automatic continuation expired; check the Chat before continuing",
                 )
         return
-    if recovery.reviews:
+    if recovery.reviews and reviewers_ready:
         from . import workspace_manager
 
         with restart.get_store().locked() as current:
@@ -806,6 +811,47 @@ async def continue_interrupted_chats() -> None:
         )
     finally:
         _recovering_workers.difference_update(workers)
+
+
+async def stop_worker_continuation(
+    session: Any, expected_turn_id: str | None
+) -> tuple[str | None, bool]:
+    """Map Stop to the replacement turn and recognize a revoked, still-idle wake."""
+    from .agent_stream.store import AgentStreamStore
+
+    state = restart.get_store().read()
+    operation = state.get("operation")
+    if not _operation_matches(operation, capturing=False):
+        return cancel_pending_continuation(session.tab_id, expected_turn_id), False
+    recovery = _recovery(operation)
+    if (
+        recovery is None
+        or recovery.launcher_id != state.get("launcher_id")
+        or recovery.launcher_id != os.environ.get("CLAUDE_HUB_LAUNCHER_ID")
+        or not 0 <= time.time() - recovery.captured_at <= MAX_RECOVERY_AGE_SECONDS
+    ):
+        return None, False
+    for row in recovery.targets:
+        if row.managed_session_id != session.id or row.tab_id != session.tab_id:
+            continue
+        if expected_turn_id not in {None, row.turn_id, row.continuation_id}:
+            continue
+        try:
+            _, assignment = _worker_session(session.id)
+            if row.assignment_digest != assignment:
+                return None, False
+        except ContinuationSkipped:
+            return None, False
+        translated = cancel_pending_continuation(session.tab_id, expected_turn_id)
+        if row.state in {"pending", "claimed"}:
+            try:
+                await _verify_interruption(AgentStreamStore(session.workspace_id, session.id), row)
+            except ContinuationSkipped:
+                pass  # A newer turn wins. Ordinary runtime Stop decides what to pause.
+            else:
+                return translated, True
+        return translated, False
+    return None, False
 
 
 def cancel_pending_continuation(

@@ -433,9 +433,9 @@ class _SubagentTaskReviewMixin:
         restart_id: str | None = None,
     ) -> None:
         if not hasattr(self, "_blind_review_tickets"):
-            self._blind_review_tickets = {}
+            self._blind_review_tickets: dict[str, ReviewContinuation] = {}
         if not hasattr(self, "_subagent_review_tasks"):
-            self._subagent_review_tasks = {}
+            self._subagent_review_tasks: dict[str, asyncio.Task[None]] = {}
         tasks = self._subagent_review_tasks
         tickets = self._blind_review_tickets
         tickets[task.id] = ReviewContinuation(

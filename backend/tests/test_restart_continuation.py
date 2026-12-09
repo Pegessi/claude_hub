@@ -663,10 +663,10 @@ def test_cursor_requires_unique_database_in_effective_workspace(setup, tmp_path,
     assert recovery._cursor_database_exists(provider) is (store_kind == "matching")
 
 
-@pytest.mark.parametrize("change", [None, "stop", "reassigned", "unplanned"])
+@pytest.mark.parametrize("change", [None, "stop", "reassigned", "seat_changed", "unplanned"])
 async def test_planned_worker_resumes_once_under_original_assignment(setup, change):
     from claude_hub.models import ManagedSession, WorkspaceTask
-    from claude_hub.services import workspace_manager
+    from claude_hub.services import ttyd_manager, workspace_manager
 
     h = setup
     now = datetime.now()
@@ -703,6 +703,8 @@ async def test_planned_worker_resumes_once_under_original_assignment(setup, chan
     h.monkeypatch.setattr(h.api, "_tailer_manager", None)
     h.monkeypatch.setattr(h.api, "_notify_task_activity", AsyncMock())
     h.monkeypatch.setattr(h.api, "_notify_goal_turn_completed", AsyncMock())
+    seat = SimpleNamespace(session_kind=SessionKind.CHAT, workspace_id=session.workspace_id)
+    h.monkeypatch.setattr(ttyd_manager, "processes", {session.tab_id: seat})
     manager = h.api._get_tailer_manager()
     try:
         await manager.send_message(
@@ -715,13 +717,20 @@ async def test_planned_worker_resumes_once_under_original_assignment(setup, chan
         h.api._tailer_manager = None
         h.monkeypatch.setattr(restart, "INSTANCE_ID", "replacement")
         if change == "stop":
-            recovery.cancel_pending_continuation(session.tab_id, "turn")
+            h.monkeypatch.setattr(workspace_manager, "_save_state", lambda: None)
+            assert await workspace_manager.cancel_chat_session(session.id, expected_turn_id="turn")
+            assert workspace_manager.sessions[session.id].chat_paused
+            assert (await workspace_manager._liveness_facts(task)).blocked.startswith(
+                "Chat was explicitly paused"
+            )
+        if change == "seat_changed":
+            seat.workspace_id = "another-workspace"
         if change == "reassigned":
             workspace_manager.tasks[task.id] = task.model_copy(update={"execution_epoch": 2})
         await asyncio.gather(
             recovery.continue_interrupted_chats(), recovery.continue_interrupted_chats()
         )
-        assert [provider.inputs for provider in h.providers] == (
+        assert [provider.inputs for provider in h.providers if provider.inputs] == (
             [["Original work"], ["Please continue."]] if change is None else [["Original work"]]
         )
         if change is None:
