@@ -559,12 +559,28 @@ def parent_has_outstanding_subagent_work(tab_id: str) -> bool:
     service = subagents_module._service
     if not tab_id or service is None or service._shutting_down:
         return False
-    return service.has_running_for_parent(tab_id) or any(
-        turn.parent_notify_status in {"pending", "queued"}
-        for record in service._subagents.values()
-        if record.parent_tab_id == tab_id
-        for turn in record.turns
-    )
+    if service.has_running_for_parent(tab_id):
+        return True
+    from ..api.routes.agent_stream import messages
+
+    inbox = messages._inbox
+    for record in service._subagents.values():
+        if record.parent_tab_id != tab_id:
+            continue
+        for turn in record.turns:
+            if turn.parent_notify_status == "pending":
+                return True
+            if turn.parent_notify_status == "queued" and inbox is not None:
+                # Inbox completion and the child projection are separate commits.
+                receipt = inbox.messages.get(turn.parent_notify_message_id or "")
+                if (
+                    receipt
+                    and receipt.tab_id == tab_id
+                    and receipt.kind == "subagent_result"
+                    and receipt.state in {"queued", "waiting", "dispatching", "accepted"}
+                ):
+                    return True
+    return False
 
 
 def active_parent_wait_by_tab() -> Dict[str, Tuple[str, datetime]]:
