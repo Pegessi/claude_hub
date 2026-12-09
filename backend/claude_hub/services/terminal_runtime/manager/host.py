@@ -145,7 +145,7 @@ class ManagerHost(ABC):
         name: str,
         shell: Optional[str] = ...,
         cwd: Optional[str] = ...,
-        solo_mode: bool = ...,
+        solo_mode: Optional[bool] = ...,
         agent_type: AgentType = ...,
         target: ExecutionTarget = ...,
         remote_profile_id: Optional[str] = ...,

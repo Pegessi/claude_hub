@@ -115,7 +115,7 @@ def test_run_blocks_and_prints_only_final_text(hub: Hub, tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
-    ("flag", "expected_solo"), [(None, False), ("--solo", True), ("--no-solo", False)]
+    ("flag", "expected_solo"), [(None, True), ("--solo", True), ("--no-solo", False)]
 )
 def test_antigravity_uses_full_model_id_and_explicit_solo(
     hub: Hub, flag: str | None, expected_solo: bool

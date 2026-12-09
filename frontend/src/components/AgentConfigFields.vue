@@ -310,14 +310,17 @@ function closeEnvPresetManager() {
 }
 
 function onAgentTypeChange(value: string) {
+  const previousAgentType = props.agentType
   const agentType = value as AgentType
   emit('update:agentType', agentType)
-  // User-driven type change: reset solo for unsupported types and re-apply the
-  // type's default env preset/text. Programmatic prop updates (e.g. populating
-  // an existing config) do NOT pass through here, so they are not clobbered.
-  // Antigravity requires a fresh, explicit choice to bypass permissions.
-  if (['terminal', 'maso', 'antigravity'].includes(agentType)) {
+  // User-driven type change: reset solo for unsupported types, restore default
+  // solo when leaving an unsupported type, and re-apply the type's default env
+  // preset/text. Programmatic prop updates (e.g. populating an existing config)
+  // do NOT pass through here, so they are not clobbered.
+  if (['terminal', 'maso'].includes(agentType)) {
     emit('update:soloMode', false)
+  } else if (['terminal', 'maso'].includes(previousAgentType)) {
+    emit('update:soloMode', true)
   }
   emit('update:envPreset', defaultLaunchEnvPresetForAgent(agentType))
   emit('update:envText', defaultPresetTextForAgent(agentType))

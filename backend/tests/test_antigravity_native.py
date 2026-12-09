@@ -110,14 +110,43 @@ def test_command_model_and_verified_resume() -> None:
 
 
 def test_command_solo_and_plan() -> None:
+    from claude_hub.models import SessionKind, TerminalTabCreate
+    from claude_hub.services.ttyd_manager import TTYDProcess
+
+    # New Antigravity tabs and processes default to solo_mode=True unless explicitly False.
+    default_tab = TerminalTabCreate(
+        name="agy", agent_type=AgentType.ANTIGRAVITY, session_kind=SessionKind.CHAT
+    )
+    assert default_tab.solo_mode is True
+    explicit_false_tab = TerminalTabCreate(
+        name="agy",
+        agent_type=AgentType.ANTIGRAVITY,
+        session_kind=SessionKind.CHAT,
+        solo_mode=False,
+    )
+    assert explicit_false_tab.solo_mode is False
+
+    default_proc = TTYDProcess("t-default", 8001, "agy", agent_type=AgentType.ANTIGRAVITY)
+    assert default_proc.solo_mode is True
+    assert default_proc._antigravity_launch_command() == "agyx --dangerously-skip-permissions"
+
+    non_solo_proc = TTYDProcess(
+        "t-nonsolo", 8002, "agy", agent_type=AgentType.ANTIGRAVITY, solo_mode=False
+    )
+    assert non_solo_proc.solo_mode is False
+    assert non_solo_proc._antigravity_launch_command() == "agyx"
+
     solo = AntigravityNativeSession(_session(solo_mode=True))
     assert "--dangerously-skip-permissions" in solo._build_command({})
 
-    plan = AntigravityNativeSession(_session(chat_mode=ChatMode.PLAN))
+    non_solo = AntigravityNativeSession(_session(solo_mode=False))
+    assert "--dangerously-skip-permissions" not in non_solo._build_command({})
+
+    plan = AntigravityNativeSession(_session(solo_mode=True, chat_mode=ChatMode.PLAN))
     plan._current_mode = ChatMode.PLAN.value
     plan_cmd = plan._build_command({})
     assert plan_cmd[-2:] == ["--mode", "plan"]
-    # Plan mode does not combine with the permission bypass.
+    # Plan mode does not combine with the permission bypass even when solo_mode=True.
     assert "--dangerously-skip-permissions" not in plan_cmd
     # agy makes --mode plan a no-op while slash expansion is disabled; the two
     # flags must never be combined or the UI shows an empty "successful" turn.

@@ -20,6 +20,9 @@ const agentConfigFields = readSource('../src/components/AgentConfigFields.vue')
 const residentAgentDialog = readSource('../src/features/workspace/components/ResidentAgentDialog.vue')
 const scheduledTasksPanel = readSource('../src/features/scheduled-tasks/ScheduledTasksPanel.vue')
 const agentAvatar = readSource('../src/components/AgentAvatar.vue')
+const workspaceTriagePro = readSource('../src/features/workspace/components/WorkspaceTriagePro.vue')
+const tabActionsMenu = readSource('../src/features/terminal/components/TabActionsMenu.vue')
+const useWorkspaceAgentManager = readSource('../src/features/workspace/composables/useWorkspaceAgentManager.ts')
 
 test('Antigravity is opt-in for local Chat surfaces and scheduled tasks, not Resident or Terminal', () => {
   assert.match(agentConfigFields, /v-if="allowAntigravity && !excludeTypes\.includes\('antigravity'\)"/)
@@ -31,10 +34,30 @@ test('Antigravity is opt-in for local Chat surfaces and scheduled tasks, not Res
   assert.match(chatComposer, /:show-schedule="!isManagedChat"/)
 })
 
-test('Antigravity solo is an explicit choice and its identity is not rendered as Terminal', () => {
-  assert.match(agentConfigFields, /'antigravity'\]\s*\.includes\(agentType\)\) \{\s*emit\('update:soloMode', false\)/)
+test('Antigravity defaults to solo mode across launchers while preserving explicit opt-out and identity', () => {
+  assert.match(
+    agentConfigFields,
+    /if \(\['terminal', 'maso'\]\.includes\(agentType\)\) \{\s*emit\('update:soloMode', false\)\s*\} else if \(\['terminal', 'maso'\]\.includes\(previousAgentType\)\) \{\s*emit\('update:soloMode', true\)\s*\}/,
+  )
+  assert.doesNotMatch(agentConfigFields, /'antigravity'\]\s*\.includes\(agentType\)\)\s*\{\s*emit\('update:soloMode',\s*false\)/)
   assert.match(agentConfigFields, /Runs Antigravity with --dangerously-skip-permissions/)
   assert.match(sessionCreator, /\['claude', 'codex', 'traex', 'cursor', 'antigravity'\]\.includes\(form\.agent_type\)/)
+  assert.match(
+    sessionCreator,
+    /if \(\['terminal', 'maso'\]\.includes\(agentType\)\) \{\s*form\.solo_mode = false\s*\} else if \(previousAgentType && \['terminal', 'maso'\]\.includes\(previousAgentType\)\) \{\s*form\.solo_mode = true\s*\}/,
+  )
+  assert.match(
+    workspaceTriagePro,
+    /const soloMode = \['claude', 'codex', 'cursor', 'antigravity'\]\.includes\(chosenAgent\)/,
+  )
+  assert.match(
+    tabActionsMenu,
+    /switchEnvForm\.solo_mode = props\.tab\.solo_mode \?\? !\['terminal', 'maso'\]\.includes\(props\.tab\.agent_type \?\? 'claude'\)/,
+  )
+  assert.match(
+    useWorkspaceAgentManager,
+    /switchEnvForm\.solo_mode = agent\.solo_mode \?\? !\['terminal', 'maso'\]\.includes\(agent\.agent_type\)/,
+  )
   assert.match(agentAvatar, /v-else-if="kind === 'antigravity'"/)
   assert.match(agentAvatar, /raw === 'antigravity'/)
   assert.match(agentAvatar, /official Google Gemini mark/)

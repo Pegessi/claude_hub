@@ -46,6 +46,11 @@ class FakeChats:
     def add_tab(
         self, tab_id: str, *, cwd: str, archived: bool = False, **extra: Any
     ) -> TerminalTab:
+        agent_type = extra.pop("agent_type", AgentType.CLAUDE)
+        session_kind = extra.pop(
+            "session_kind",
+            SessionKind.TERMINAL if agent_type == AgentType.TERMINAL else SessionKind.CHAT,
+        )
         tab = TerminalTab(
             id=tab_id,
             name=tab_id,
@@ -53,8 +58,8 @@ class FakeChats:
             port=0,
             created_at=datetime.now(timezone.utc),
             is_active=True,
-            agent_type=AgentType.CLAUDE,
-            session_kind=SessionKind.CHAT,
+            agent_type=agent_type,
+            session_kind=session_kind,
             archived=archived,
             **extra,
         )
@@ -471,6 +476,40 @@ async def test_solo_mode_defaults_on_without_parent(env) -> None:
     body = _body(tmp_path, parent_tab_id=None, cwd=str(tmp_path))
     assert (await client.post("/api/subagents", json=body)).status_code == 201
     assert chats.create_calls[-1]["solo_mode"] is True
+
+
+@pytest.mark.parametrize(
+    ("parent_type", "parent_solo", "requested", "expected"),
+    [
+        (None, False, None, True),
+        (AgentType.MASO, False, None, True),
+        (AgentType.TERMINAL, False, None, True),
+        (AgentType.CLAUDE, True, None, True),
+        (AgentType.CLAUDE, False, None, False),
+        (AgentType.ANTIGRAVITY, True, False, False),
+        (AgentType.ANTIGRAVITY, False, True, True),
+    ],
+)
+async def test_antigravity_subagent_solo_mode_defaults_and_overrides(
+    env,
+    parent_type: Optional[AgentType],
+    parent_solo: bool,
+    requested: Optional[bool],
+    expected: bool,
+) -> None:
+    chats, service, client, tmp_path = env
+    extra: Dict[str, Any] = {"agent_type": "antigravity", "cwd": str(tmp_path)}
+    if parent_type is None:
+        extra["parent_tab_id"] = None
+    else:
+        chats.add_tab("parent", cwd=str(tmp_path), agent_type=parent_type, solo_mode=parent_solo)
+    if requested is not None:
+        extra["solo_mode"] = requested
+    resp = await client.post("/api/subagents", json=_body(tmp_path, **extra))
+    assert resp.status_code == 201, resp.text
+    started = resp.json()
+    assert chats.create_calls[-1]["solo_mode"] is expected
+    assert service.get(started["subagent_id"]).solo_mode is expected
 
 
 # ── workspace attribution ────────────────────────────────────────────────

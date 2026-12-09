@@ -66,7 +66,7 @@ class ManagerCreateMixin(ManagerHost):
         name: str,
         shell: Optional[str] = None,
         cwd: Optional[str] = None,
-        solo_mode: bool = False,
+        solo_mode: Optional[bool] = None,
         agent_type: AgentType = AgentType.CLAUDE,
         target: ExecutionTarget = ExecutionTarget.LOCAL,
         remote_profile_id: Optional[str] = None,
@@ -92,10 +92,13 @@ class ManagerCreateMixin(ManagerHost):
         # Global backstop: bound the total number of live tabs so even
         # non-fork creation cannot grow without limit. The per-source fork
         # cap is enforced in fork_tab; this catches everything else.
+        effective_solo_mode = (
+            agent_type == AgentType.ANTIGRAVITY if solo_mode is None else bool(solo_mode)
+        )
         self._check_live_tab_capacity()
         self._require_valid_state()
         logger.info(
-            f"create_tab called with: name={name}, solo_mode={solo_mode}, shell={shell}, cwd={cwd}, agent_type={agent_type}, session_kind={session_kind}, target={target}, remote_profile_id={remote_profile_id}, remote_forward_port={remote_forward_port}, workspace_id={workspace_id}, workspace_role={workspace_role}, agent_session_id={agent_session_id}"
+            f"create_tab called with: name={name}, solo_mode={effective_solo_mode}, shell={shell}, cwd={cwd}, agent_type={agent_type}, session_kind={session_kind}, target={target}, remote_profile_id={remote_profile_id}, remote_forward_port={remote_forward_port}, workspace_id={workspace_id}, workspace_role={workspace_role}, agent_session_id={agent_session_id}"
         )
         if workspace_role is not None and chat_mode != ChatMode.DEFAULT:
             raise ValueError("managed workspace Chat mode must use default")
@@ -165,7 +168,7 @@ class ManagerCreateMixin(ManagerHost):
             name,
             shell,
             cwd,
-            solo_mode=solo_mode,
+            solo_mode=effective_solo_mode,
             agent_type=agent_type,
             session_kind=session_kind,
             chat_mode=chat_mode,

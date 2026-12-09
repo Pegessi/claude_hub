@@ -111,6 +111,8 @@ class TerminalTabCreate(TerminalTabBase):
         # drive it over SSH.
         if self.agent_type == AgentType.ANTIGRAVITY and self.target == ExecutionTarget.REMOTE:
             raise ValueError("Antigravity runs on the Hub host; remote sessions are not supported")
+        if self.agent_type == AgentType.ANTIGRAVITY and "solo_mode" not in self.model_fields_set:
+            self.solo_mode = True
         return self
 
 

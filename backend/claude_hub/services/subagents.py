@@ -883,7 +883,12 @@ class SubagentService:
         if req.solo_mode is not None:
             solo_mode = req.solo_mode
         elif agent_type == AgentType.ANTIGRAVITY:
-            solo_mode = False
+            solo_mode = (
+                parent.solo_mode
+                if parent is not None
+                and parent.agent_type not in {AgentType.TERMINAL, AgentType.MASO}
+                else True
+            )
         else:
             solo_mode = parent.solo_mode if parent is not None else True
         subagent_id = f"sa-{uuid.uuid4().hex[:12]}"

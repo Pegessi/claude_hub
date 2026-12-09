@@ -1805,7 +1805,7 @@ async function continueInNewChat(item: TriageTaskViewModel) {
     const chosenAgent = supportedChatTypes.has(item.task.agent_type)
       ? item.task.agent_type
       : 'claude'
-    const soloMode = ['claude', 'codex'].includes(chosenAgent)
+    const soloMode = ['claude', 'codex', 'cursor', 'antigravity'].includes(chosenAgent)
 
     const newTab = await terminalStore.createTab({
       name: `Handoff ${item.code}`,
