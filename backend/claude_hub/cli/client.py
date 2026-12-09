@@ -513,17 +513,20 @@ class HubClient:
 
     # -- Tabs / remote ------------------------------------------------------
 
-    def list_tabs(self) -> Any:
+    def list_tabs(self, *, include_subagents: bool = True) -> Any:
         """GET /api/tabs."""
-        return self._request("GET", "/api/tabs")
+        params = None if include_subagents else {"include_subagents": "false"}
+        return self._request("GET", "/api/tabs", params=params)
 
-    def list_archived_tabs(self) -> Any:
+    def list_archived_tabs(self, *, include_subagents: bool = True) -> Any:
         """GET /api/tabs/archived."""
-        return self._request("GET", "/api/tabs/archived")
+        params = None if include_subagents else {"include_subagents": "false"}
+        return self._request("GET", "/api/tabs/archived", params=params)
 
-    def list_tab_statuses(self) -> Any:
+    def list_tab_statuses(self, *, include_subagents: bool = True) -> Any:
         """GET /api/tabs/status."""
-        return self._request("GET", "/api/tabs/status")
+        params = None if include_subagents else {"include_subagents": "false"}
+        return self._request("GET", "/api/tabs/status", params=params)
 
     def create_tab(self, body: Dict[str, Any]) -> Any:
         """POST /api/tabs."""

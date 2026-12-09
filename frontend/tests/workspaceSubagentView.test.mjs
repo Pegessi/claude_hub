@@ -59,7 +59,7 @@ function mountPanel(t, options = {}) {
       return terminalTabs.value.filter(
         row =>
           row.workspace_id === wsId &&
-          Boolean(row.parent_tab_id) &&
+          (Boolean(row.parent_tab_id) || Boolean(row.subagent_id)) &&
           !row.archived &&
           row.session_kind === 'chat',
       )
@@ -112,18 +112,28 @@ test('Subagents view lists only attributed live child chats of the active worksp
         runtimeStatus: 'working',
         statusText: 'Working',
       }),
+      // Unlinked workspace blind reviewer (subagent_id without parent_tab_id): included.
+      tab({
+        id: 'child-blind',
+        name: 'antigravity subagent: blind review',
+        parent_tab_id: null,
+        subagent_id: 'sa-blind',
+        runtimeStatus: 'working',
+        statusText: 'Working',
+      }),
       // Another workspace: excluded.
       tab({ id: 'child-b', workspace_id: 'ws-2' }),
       // Attributed to ws-1 but not a sub-agent link (e.g. a managed session tab): excluded.
-      tab({ id: 'child-c', parent_tab_id: null }),
+      tab({ id: 'child-c', parent_tab_id: null, subagent_id: null }),
       // Archived child: excluded from the live view.
       tab({ id: 'child-d', archived: true }),
     ],
   })
 
   const rows = subagentRows(panel)
-  assert.equal(rows.length, 1)
+  assert.equal(rows.length, 2)
   assert.ok(contains(rows[0], 'codex subagent: parser'))
+  assert.ok(contains(rows[1], 'antigravity subagent: blind review'))
   assert.ok(contains(rows[0], 'Sub-agent'))
   assert.ok(contains(rows[0], 'Working'))
   const dot = findAll(

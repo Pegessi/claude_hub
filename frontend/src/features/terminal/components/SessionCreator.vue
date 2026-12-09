@@ -457,7 +457,7 @@ interface DirectoryListing {
   items: FileInfo[]
 }
 const store = useTerminalStore()
-const { tabs, manualTabs, isLoading } = storeToRefs(store)
+const { manualTabs, isLoading } = storeToRefs(store)
 const { defaultPresetTextForAgent } = useLaunchEnvPresets()
 const { isPending, runPending } = usePendingActions()
 const showModal = ref(false)
@@ -526,7 +526,7 @@ const cwdHistoryScope = computed(() =>
 )
 const { recentCwds, dismissedCwds, mostRecentCwd, addCwd, removeCwd } = useCwdHistory(cwdHistoryScope)
 const cwdChoices = computed(() => {
-  const openPaths = tabs.value
+  const openPaths = manualTabs.value
     .filter(tab => !tab.archived && (form.target === 'remote'
       ? tab.target === 'remote' && tab.remote_profile_id === form.remote_profile_id
       : tab.target !== 'remote'))

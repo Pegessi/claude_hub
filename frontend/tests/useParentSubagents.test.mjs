@@ -78,6 +78,9 @@ function makeHarness() {
     setActiveTab(id) {
       calls.push(['setActiveTab', id])
     },
+    inspectSubagentTab(id) {
+      calls.push(['inspectSubagentTab', id])
+    },
     async unarchiveTab(id) {
       calls.push(['unarchiveTab', id])
       return true
@@ -153,7 +156,7 @@ test('failed fetch keeps prior rows and is non-fatal', async () => {
   assert.equal(controller.chips.value.length, 1)
 })
 
-test('jump to a live tab refreshes and focuses in terminal mode', async () => {
+test('jump to a live tab opens read-only subagent inspection without changing active tab', async () => {
   const harness = makeHarness()
   stubFetch([{ prefix: '/api/subagents', rows: [summaryRow()] }])
   const controller = useParentSubagents(vue.ref('parent-tab'))
@@ -164,13 +167,11 @@ test('jump to a live tab refreshes and focuses in terminal mode', async () => {
 
   await controller.jump(controller.chips.value[0])
   assert.deepEqual(harness.calls, [
-    'fetchTabs',
-    ['setMode', 'terminal'],
-    ['setActiveTab', 'child-tab'],
+    ['inspectSubagentTab', 'child-tab'],
   ])
 })
 
-test('jump to an archived child restores it first', async () => {
+test('jump to an archived child opens read-only inspection without unarchiving', async () => {
   const harness = makeHarness()
   stubFetch([
     {
@@ -190,12 +191,11 @@ test('jump to an archived child restores it first', async () => {
   assert.equal(chip.state, 'closed')
   await controller.jump(chip)
   assert.deepEqual(harness.calls, [
-    ['unarchiveTab', 'child-tab'],
-    ['setMode', 'terminal'],
+    ['inspectSubagentTab', 'child-tab'],
   ])
 })
 
-test('jump to a child that auto-archived before archivedTabs loaded still restores it', async () => {
+test('jump to a child that auto-archived before archivedTabs loaded inspects without unarchiving', async () => {
   const harness = makeHarness()
   stubFetch([
     {
@@ -205,15 +205,11 @@ test('jump to a child that auto-archived before archivedTabs loaded still restor
   ])
   const controller = useParentSubagents(vue.ref('parent-tab'))
   await controller.refresh()
-  // Even if the chip was still running on the last poll tick and archived
-  // right before jump(), missing from terminalStore.tabs triggers unarchiveTab.
   const chip = controller.chips.value[0]
   assert.equal(chip.archived, false)
   await controller.jump(chip)
   assert.deepEqual(harness.calls, [
-    'fetchTabs',
-    ['unarchiveTab', 'child-tab'],
-    ['setMode', 'terminal'],
+    ['inspectSubagentTab', 'child-tab'],
   ])
 })
 

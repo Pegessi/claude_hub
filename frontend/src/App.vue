@@ -131,7 +131,7 @@
           <TabBar v-if="isMobile" />
           <LayoutSelector />
           <div
-            v-if="tabs.length === 0"
+            v-if="manualTabs.length === 0"
             class="empty-state"
           >
             <div
@@ -178,6 +178,7 @@
         v-if="appStore.restartDialogVisible"
         @close="appStore.restartDialogVisible = false"
       />
+      <HubSubagentInspectorDrawer />
     </template>
   </div>
 </template>
@@ -202,11 +203,13 @@ import ServiceRestartDialog from '@/components/ServiceRestartDialog.vue'
 import FeishuBotSettingsDialog from '@/components/FeishuBotSettingsDialog.vue'
 import SubagentSettingsDialog from '@/components/SubagentSettingsDialog.vue'
 import ScheduledTasksPanel from '@/components/ScheduledTasksPanel.vue'
+import HubSubagentInspectorDrawer from '@/features/chat/components/HubSubagentInspectorDrawer.vue'
 import LoginView from '@/views/LoginView.vue'
 import { useAppStore } from '@/stores/appStore'
 import { useTerminalStore } from '@/stores/terminalStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useAuthStore } from '@/stores/authStore'
+import { isSubagentTab } from '@/utils/managedChatSurface'
 import {
   parseTabDeepLink,
   parseWorkspaceDeepLink,
@@ -222,7 +225,7 @@ const appStore = useAppStore()
 const store = useTerminalStore()
 const workspaceStore = useWorkspaceStore()
 const authStore = useAuthStore()
-const { tabs, activePane, activePaneIsChat } = storeToRefs(store)
+const { manualTabs, activePane, activePaneIsChat } = storeToRefs(store)
 const {
   mode,
   feishuBotSettingsVisible,
@@ -550,7 +553,13 @@ async function handleDeepLink() {
   const tabId = parseTabDeepLink(window.location.search)
   if (!tabId) return
 
-  if (store.tabs.some(tab => tab.id === tabId)) {
+  const activeTarget = store.tabs.find(tab => tab.id === tabId)
+  if (activeTarget) {
+    if (isSubagentTab(activeTarget)) {
+      store.inspectSubagentTab(tabId)
+      clearTabQueryParam()
+      return
+    }
     appStore.setMode('terminal')
     store.setActiveTab(tabId)
     return
@@ -558,7 +567,13 @@ async function handleDeepLink() {
 
   // Not active — check the archive before giving up.
   await store.fetchArchivedTabs()
-  if (store.archivedTabs.some(tab => tab.id === tabId)) {
+  const archivedTarget = store.archivedTabs.find(tab => tab.id === tabId)
+  if (archivedTarget) {
+    if (isSubagentTab(archivedTarget)) {
+      store.inspectSubagentTab(tabId)
+      clearTabQueryParam()
+      return
+    }
     const restored = await store.unarchiveTab(tabId)
     // unarchiveTab surfaces its own error toast on failure; only confirm
     // success here so a failed restore doesn't show a contradictory

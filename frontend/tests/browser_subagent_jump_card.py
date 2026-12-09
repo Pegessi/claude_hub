@@ -214,6 +214,30 @@ async def main(browser_run: BrowserRun) -> None:
                 )
                 live = finished_live if all_done.is_set() else live_sub
                 body = [live, arch_sub] if parent_id == PARENT else []
+            elif path == f"/api/tabs/{LIVE}" and request.method == "GET":
+                body = tab(
+                    LIVE,
+                    "codex subagent: analyze parser",
+                    workspace_id=WS,
+                    workspace_name="Repo",
+                    parent_tab_id=PARENT,
+                    subagent_id="sa-live0000001",
+                )
+            elif path == f"/api/tabs/{ARCH}" and request.method == "GET":
+                body = tab(
+                    ARCH,
+                    "codex subagent: archived review",
+                    archived=not arch_restored.is_set(),
+                    archived_at=None if arch_restored.is_set() else NOW,
+                    workspace_id=WS,
+                    workspace_name="Repo",
+                    parent_tab_id=PARENT,
+                    subagent_id="sa-arch0000002",
+                )
+            elif path == "/api/subagents/sa-live0000001" and request.method == "GET":
+                body = dict(live_sub, turns=[])
+            elif path == "/api/subagents/sa-arch0000002" and request.method == "GET":
+                body = dict(arch_sub, turns=[])
             elif path == "/api/subagents/sa-live0000001/notify-parent" and request.method == "POST":
                 delivered.set()
                 body = {"status": "queued"}
@@ -446,27 +470,29 @@ async def main(browser_run: BrowserRun) -> None:
         await page.screenshot(path=str(output / "01-workspace-grouped.png"))
         await managed_row.locator(".inbox-row-main").click()
         await expect(inbox_panel).to_be_hidden()
-        await wait_until(lambda: LIVE in event_tabs)
-        # Back on the parent for the pane-chrome flows below.
-        await page.locator(".tab-bar .tab", has_text="Parent Chat").click()
+        inspector = page.get_by_test_id("hub-subagent-inspector")
+        await expect(inspector).to_be_visible()
+        await expect(inspector).to_contain_text("Hub sub-agent")
+        await expect(inspector).to_contain_text("analyze parser")
+        await expect(page.locator(".tab-bar .tab")).to_have_count(1)
+        await page.get_by_test_id("hub-subagent-inspector-close").click()
+        await expect(inspector).to_have_count(0)
 
         # Clicking a Hub child in the pane-chrome dock opens the unified detail
-        # window first, with an optional action to switch to the child session.
+        # window read-only without exposing an action that hijacks panes or detaches.
         await pill.click()
         await live_row.click()
         overlay = page.get_by_test_id("native-subagent-overlay")
         await expect(overlay).to_be_visible()
         await expect(overlay).to_contain_text("Hub sub-agent")
         await expect(overlay).to_contain_text("analyze parser")
-        open_session_btn = overlay.get_by_test_id("hub-subagent-open-session")
-        await expect(open_session_btn).to_have_text("Open session")
-        await open_session_btn.click()
-        await expect(overlay).to_have_count(0)
+        await expect(overlay.get_by_test_id("hub-subagent-open-session")).to_have_count(0)
         await wait_until(lambda: LIVE in event_tabs)
+        await page.get_by_test_id("native-subagent-close").click()
+        await expect(overlay).to_have_count(0)
 
-        # Back on the parent Chat, clicking the archived child previews its
-        # summary in the unified window, and "Restore & open" unarchives it.
-        await page.locator(".tab-bar .tab", has_text="Parent Chat").click()
+        # Clicking the archived child previews its summary and transcript in the
+        # unified window without unarchiving or detaching it into manual tabs.
         await expect(pill).to_be_visible()
         assert not unarchived
         await pill.click()
@@ -475,17 +501,19 @@ async def main(browser_run: BrowserRun) -> None:
         await arch_row.click()
         await expect(overlay).to_be_visible()
         await expect(overlay).to_contain_text("Found two failing edge cases.")
-        restore_btn = overlay.get_by_test_id("hub-subagent-open-session")
-        await expect(restore_btn).to_have_text("Restore & open")
-        await restore_btn.click()
-        await wait_until(lambda: bool(unarchived))
+        await expect(overlay.get_by_test_id("hub-subagent-open-session")).to_have_count(0)
         await wait_until(lambda: ARCH in event_tabs)
-        await page.screenshot(path=str(output / "02-archived-restored.png"))
+        assert not unarchived
+        await expect(page.locator(".tab-bar .tab")).to_have_count(1)
+        await page.screenshot(path=str(output / "02-archived-inspected.png"))
+        await page.get_by_test_id("native-subagent-close").click()
+        await expect(overlay).to_have_count(0)
 
         # Mobile: the same Agents pill keeps its place in the pane chrome, next
         # to the session-name pill, instead of adding a bar above the composer.
         await page.locator(".tab-bar .tab", has_text="Parent Chat").click()
         await page.set_viewport_size(MOBILE)
+        await expect(page.locator(".terminal-main-column > .tab-bar")).to_be_visible()
         await expect(waiting).to_be_visible()
         assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
         await expect(pill).to_be_visible()
@@ -617,8 +645,8 @@ async def main(browser_run: BrowserRun) -> None:
             "desktop Agents pill + popover: Active first, collapsible Earlier, Esc closes",
             "workspace-attributed child excluded from manual tab strip",
             "child grouped under its workspace in the inbox Agents view, with sub marker",
-            "one-click jump focuses live child Chat",
-            "archived child click restores (unarchive) then focuses it",
+            "one-click inbox row opens read-only Hub subagent inspector without adding a manual tab",
+            "archived child click previews transcript read-only without unarchiving or detaching",
             "mobile keeps the pill in the pane chrome (no composer bar); sheet closes via Esc"
             " (focused or not), Done, backdrop tap and a breakpoint change; history-only"
             ' reads "2 done" and still opens the sheet',

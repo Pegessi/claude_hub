@@ -13,6 +13,7 @@ const { outputText } = ts.transpileModule(source, {
 })
 const {
   chatStreamIdentity,
+  isSubagentTab,
   providerSupportsManagedSurface,
   tabOwnsStructuredChat,
 } = await import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`)
@@ -60,4 +61,12 @@ test('surface support permits local managed Chat and rejects unsupported combina
   assert.equal(providerSupportsManagedSurface('antigravity', 'terminal', 'remote'), false)
   assert.equal(providerSupportsManagedSurface('codex', 'terminal', 'remote'), true)
   assert.equal(providerSupportsManagedSurface('terminal', 'terminal', 'local'), true)
+})
+
+test('isSubagentTab identifies parent-linked and blind-reviewer Hub subagents without matching forked chats', () => {
+  assert.equal(isSubagentTab(null), false)
+  assert.equal(isSubagentTab({ session_kind: 'chat' }), false)
+  assert.equal(isSubagentTab({ session_kind: 'chat', forked_from_tab_id: 'tab-parent' }), false)
+  assert.equal(isSubagentTab({ session_kind: 'chat', subagent_id: 'sa-1', parent_tab_id: null }), true)
+  assert.equal(isSubagentTab({ session_kind: 'chat', subagent_id: null, parent_tab_id: 'tab-parent' }), true)
 })

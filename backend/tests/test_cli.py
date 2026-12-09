@@ -2615,3 +2615,107 @@ async def test_backend_task_update_agent_type_and_remote_start_cwd(monkeypatch, 
     assert len(captured_ensure) == 1
     assert captured_ensure[0][1].remote_cwd == "~/remote_sub"
     assert captured_ensure[0][1].cwd is None
+
+
+def test_tab_list_excludes_subagents_by_default_and_honors_include_subagents(monkeypatch):
+    all_live_tabs = [
+        {"id": "manual-1", "name": "Manual Chat", "session_kind": "chat", "is_active": True},
+        {
+            "id": "sub-review-1",
+            "name": "antigravity subagent: blind review",
+            "session_kind": "chat",
+            "is_active": True,
+            "subagent_id": "sa-review-1",
+            "parent_tab_id": None,
+        },
+        {
+            "id": "sub-child-1",
+            "name": "codex subagent: helper",
+            "session_kind": "chat",
+            "is_active": True,
+            "subagent_id": None,
+            "parent_tab_id": "manual-1",
+        },
+    ]
+    all_archived_tabs = [
+        {"id": "arch-manual", "name": "Old Manual", "session_kind": "chat", "archived": True},
+        {
+            "id": "arch-sub",
+            "name": "codex subagent: done",
+            "session_kind": "chat",
+            "archived": True,
+            "subagent_id": "sa-done",
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tabs":
+            # Return unfiltered rows even when include_subagents=false to test client defense too.
+            return httpx.Response(200, json=all_live_tabs)
+        if request.url.path == "/api/tabs/archived":
+            return httpx.Response(200, json=all_archived_tabs)
+        return httpx.Response(404, json={"detail": "not found"})
+
+    captured = patch_get_client(monkeypatch, handler)
+    runner = CliRunner()
+
+    default_res = runner.invoke(cli, ["--json", "tab", "list"])
+    assert default_res.exit_code == 0, default_res.output
+    assert [row["id"] for row in json.loads(default_res.output)] == ["manual-1"]
+    assert captured[-1].url.path == "/api/tabs"
+    assert captured[-1].url.params["include_subagents"] == "false"
+
+    include_res = runner.invoke(cli, ["--json", "tab", "list", "--include-subagents"])
+    assert include_res.exit_code == 0, include_res.output
+    assert [row["id"] for row in json.loads(include_res.output)] == [
+        "manual-1",
+        "sub-review-1",
+        "sub-child-1",
+    ]
+    assert "include_subagents" not in captured[-1].url.params
+
+    archived_res = runner.invoke(cli, ["--json", "tab", "list", "--archived"])
+    assert archived_res.exit_code == 0, archived_res.output
+    assert [row["id"] for row in json.loads(archived_res.output)] == ["arch-manual"]
+    assert captured[-1].url.path == "/api/tabs/archived"
+    assert captured[-1].url.params["include_subagents"] == "false"
+
+
+def test_tab_status_excludes_subagents_by_default_and_honors_include_subagents(monkeypatch):
+    all_live_tabs = [
+        {"id": "manual-1", "name": "Manual Chat", "session_kind": "chat"},
+        {"id": "sub-review-1", "name": "blind reviewer", "subagent_id": "sa-review-1"},
+    ]
+    all_statuses = [
+        {"tab_id": "manual-1", "tab_name": "Manual Chat", "agent_type": "codex", "status": "idle"},
+        {
+            "tab_id": "sub-review-1",
+            "tab_name": "blind reviewer",
+            "agent_type": "antigravity",
+            "status": "working",
+        },
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tabs/status":
+            return httpx.Response(200, json=all_statuses)
+        if request.url.path == "/api/tabs":
+            return httpx.Response(200, json=all_live_tabs)
+        return httpx.Response(404, json={"detail": "not found"})
+
+    captured = patch_get_client(monkeypatch, handler)
+    runner = CliRunner()
+
+    default_res = runner.invoke(cli, ["--json", "tab", "status"])
+    assert default_res.exit_code == 0, default_res.output
+    assert [row["tab_id"] for row in json.loads(default_res.output)] == ["manual-1"]
+    assert captured[0].url.path == "/api/tabs/status"
+    assert captured[0].url.params["include_subagents"] == "false"
+
+    include_res = runner.invoke(cli, ["--json", "tab", "status", "--include-subagents"])
+    assert include_res.exit_code == 0, include_res.output
+    assert [row["tab_id"] for row in json.loads(include_res.output)] == [
+        "manual-1",
+        "sub-review-1",
+    ]
+    assert "include_subagents" not in captured[-1].url.params

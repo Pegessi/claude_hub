@@ -109,7 +109,7 @@ test('managedChatSurface identifies managed Chat tabs vs manual, subagent, and t
   )
 })
 
-test('terminalStore separates archivedManualTabs from archivedManagedTabs', () => {
+test('terminalStore separates archivedManualTabs from archivedManagedTabs and excludes archived subagents', () => {
   storage.clear()
   setActivePinia(createPinia())
   const store = useTerminalStore()
@@ -131,7 +131,7 @@ test('terminalStore separates archivedManualTabs from archivedManagedTabs', () =
 
   assert.deepEqual(
     store.archivedManualTabs.map(t => t.id),
-    ['arch-manual', 'arch-sub'],
+    ['arch-manual'],
   )
   assert.deepEqual(
     store.archivedManagedTabs.map(t => t.id),

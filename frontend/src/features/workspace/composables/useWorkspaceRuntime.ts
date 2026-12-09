@@ -248,9 +248,7 @@ export function useWorkspaceRuntime() {
   }
 
   async function openSubagentTab(tabId: string) {
-    await terminalStore.fetchTabs()
-    appStore.setMode('terminal')
-    terminalStore.setActiveTab(tabId)
+    terminalStore.inspectSubagentTab(tabId)
   }
 
   function subagentRuntimeStatus(tab: TerminalTab): AgentRuntimeStatus {

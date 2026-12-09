@@ -3,7 +3,7 @@ import logging
 from contextlib import asynccontextmanager, suppress
 from typing import AsyncIterator, List
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from ..auth.dependencies import get_current_user
@@ -173,10 +173,19 @@ class ForkTabRequest(BaseModel):
     ordinal: int
 
 
+def _is_subagent_tab(tab: TerminalTab) -> bool:
+    return bool(tab.subagent_id or tab.parent_tab_id)
+
+
 @router.get("", response_model=List[TerminalTab])
-async def list_tabs(current_user: User = Depends(get_current_user)) -> List[TerminalTab]:
+async def list_tabs(
+    include_subagents: bool = Query(default=True),
+    current_user: User = Depends(get_current_user),
+) -> List[TerminalTab]:
     """List all terminal tabs."""
     tabs = ttyd_manager.list_tabs()
+    if not include_subagents:
+        tabs = [tab for tab in tabs if not _is_subagent_tab(tab)]
     # Attach the unread flag (computed from the event stream) so the sidebar
     # can highlight tabs with unread completed turns.
     processes = [
@@ -191,10 +200,16 @@ async def list_tabs(current_user: User = Depends(get_current_user)) -> List[Term
 
 @router.get("/status", response_model=List[TerminalAgentStatus])
 async def list_tab_statuses(
+    include_subagents: bool = Query(default=True),
     current_user: User = Depends(get_current_user),
 ) -> List[TerminalAgentStatus]:
     """List best-effort runtime statuses for terminal agents."""
-    return await ttyd_manager.list_tab_agent_statuses()
+    statuses = await ttyd_manager.list_tab_agent_statuses()
+    if not include_subagents:
+        subagent_tab_ids = {tab.id for tab in ttyd_manager.list_tabs() if _is_subagent_tab(tab)}
+        if subagent_tab_ids:
+            statuses = [status for status in statuses if status.tab_id not in subagent_tab_ids]
+    return statuses
 
 
 async def _wait_for_disconnect(request: Request) -> None:
@@ -303,7 +318,7 @@ def _valid_pinnable_tab_ids() -> set[str]:
     return {
         tab.id
         for tab in [*ttyd_manager.list_tabs(), *ttyd_manager.list_archived_tabs()]
-        if tab.session_kind.value == "chat" and not tab.workspace_id
+        if tab.session_kind.value == "chat" and not tab.workspace_id and not _is_subagent_tab(tab)
     }
 
 
@@ -508,13 +523,17 @@ async def _switch_tab_env_locked(
 
 @router.get("/archived", response_model=List[TerminalTab])
 async def list_archived_tabs(
+    include_subagents: bool = Query(default=True),
     current_user: User = Depends(get_current_user),
 ) -> List[TerminalTab]:
     """List archived (soft-deleted) tabs, most recently archived first.
 
     Declared before ``GET /{tab_id}`` so "archived" is not captured as a tab id.
     """
-    return ttyd_manager.list_archived_tabs()
+    archived = ttyd_manager.list_archived_tabs()
+    if not include_subagents:
+        archived = [tab for tab in archived if not _is_subagent_tab(tab)]
+    return archived
 
 
 @router.post("/{tab_id}/archive", response_model=TerminalTab)
@@ -569,6 +588,8 @@ async def unarchive_tab(
             tab = await ttyd_manager.unarchive_tab(tab_id)
         except TabLimitExceededError as exc:
             raise HTTPException(status_code=429, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
         return tab

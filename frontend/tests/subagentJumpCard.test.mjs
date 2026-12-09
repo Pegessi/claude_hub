@@ -18,6 +18,8 @@ const panel = readSrc('features/agent-status/AgentInboxContent.vue')
 const workspaceStatus = readSrc('features/workspace/components/WorkspaceAgentStatus.vue')
 const workspaceRuntime = readSrc('features/workspace/composables/useWorkspaceRuntime.ts')
 const terminalTypes = readSrc('types/terminal.ts')
+const appVue = readSrc('App.vue')
+const inspectorDrawer = readSrc('features/chat/components/HubSubagentInspectorDrawer.vue')
 
 test('TerminalTab carries the Hub subagent linkage fields', () => {
   assert.match(terminalTypes, /parent_tab_id\?: string \| null/)
@@ -94,8 +96,10 @@ test('list shows Active first and a collapsible Earlier with unified View action
   assert.match(list, /:aria-expanded="earlierOpen"/)
   assert.match(list, /chip\.group === 'active'/)
   assert.match(rows, /if \(props\.chip\.canOpen\) return 'View'/)
-  assert.match(overlay, /Restore & open/)
-  assert.match(overlay, /Open session/)
+  assert.doesNotMatch(overlay, /Restore & open/)
+  assert.doesNotMatch(overlay, /Open session/)
+  assert.doesNotMatch(hubLink, /Restore & open/)
+  assert.doesNotMatch(hubLink, /Open session/)
   assert.match(rows, /:data-state="chip\.state"/)
   assert.match(rows, /\{\{ chip\.summary \}\}/)
   // A row is inert only when neither action exists: both Hub and native
@@ -187,29 +191,34 @@ test('the native window replays the inline thread rows and can jump back', () =>
 test('inline Hub agent run calls link to a matching sub-agent only', () => {
   assert.match(toolGroup, /<ChatHubSubagentLink/)
   assert.match(hubLink, /hubSubagentIdFromTool\(props\.argsText, props\.resultText\)/)
-  assert.match(hubLink, /dock\?\.jump\(chip\)/)
+  assert.match(hubLink, /nativeDock\?\.open\(chip,/)
+  assert.doesNotMatch(hubLink, /dock\?\.jump/)
 })
 
-test('controller polls the durable subagent list and supports archived restore', () => {
+test('controller polls the durable subagent list and inspects children read-only', () => {
   assert.match(controller, /\$\{API_BASE\}\/subagents\?parent_tab_id=/)
   assert.match(controller, /include_closed=true/)
   assert.match(controller, /subagentPollIntervalMs\(\)/)
-  assert.match(controller, /terminalStore\.unarchiveTab\(chip\.tabId\)/)
-  assert.match(controller, /appStore\.setMode\('terminal'\)/)
+  assert.match(controller, /terminalStore\.inspectSubagentTab\(chip\.tabId\)/)
+  assert.doesNotMatch(controller, /terminalStore\.unarchiveTab/)
+  assert.match(appVue, /<HubSubagentInspectorDrawer \/>/)
+  assert.match(appVue, /v-if="manualTabs\.length === 0"/)
+  assert.match(inspectorDrawer, /data-testid="hub-subagent-inspector"/)
 })
 
-test('the agent inbox marks sub-agent rows', () => {
-  // Same requirement as the old flat status panel: a child Chat started by
-  // another Chat must be recognizable in the list, not just in the Workspace.
-  assert.match(panel, /v-if="row\.tab\.parent_tab_id"/)
+test('the agent inbox marks sub-agent rows and blocks inline replies to subagents', () => {
+  // Both parent-linked child Chats and workspace blind reviewers carry subagent markers.
+  assert.match(panel, /v-if="row\.tab\.parent_tab_id \|\| row\.tab\.subagent_id"/)
   assert.match(panel, /class="inbox-row-sub"/)
+  assert.match(panel, /if \(isSubagentTab\(row\.tab\)\) return false/)
 })
 
 test('Workspace mode has a Subagents view of attributed role-less child chats', () => {
   // View/state lives in the runtime composable and reaches the panel via context.
   assert.match(workspaceRuntime, /tab\.workspace_id === wsId/)
-  assert.match(workspaceRuntime, /Boolean\(tab\.parent_tab_id\)/)
+  assert.match(workspaceRuntime, /\(Boolean\(tab\.parent_tab_id\) \|\| Boolean\(tab\.subagent_id\)\)/)
   assert.match(workspaceRuntime, /tab\.session_kind === 'chat'/)
+  assert.match(workspaceRuntime, /terminalStore\.inspectSubagentTab\(tabId\)/)
   assert.match(workspaceStatus, /data-testid="workspace-subagents-toggle"/)
   assert.match(workspaceStatus, /visibleWorkspaceSessions.length > 0 \|\| workspaceSubagentTabs.length > 0/)
   assert.doesNotMatch(workspaceStatus, /Reviewers|No agents, reviewers/)

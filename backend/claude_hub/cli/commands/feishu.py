@@ -259,19 +259,31 @@ def _build_card(
     if kind == "tabs":
         try:
             with cli_main.get_client(ctx) as client:
-                tabs = client._request("GET", "/api/tabs")
+                tabs = client._request("GET", "/api/tabs", params={"include_subagents": "false"})
                 try:
-                    statuses = client._request("GET", "/api/tabs/status")
+                    statuses = client._request(
+                        "GET", "/api/tabs/status", params={"include_subagents": "false"}
+                    )
                 except HubError:
                     statuses = []
         except HubError as e:
             raise click.ClickException(str(e)) from e
+        if isinstance(tabs, list):
+            tabs = [
+                row
+                for row in tabs
+                if not (
+                    isinstance(row, dict) and (row.get("subagent_id") or row.get("parent_tab_id"))
+                )
+            ]
         return build_tabs_card(tabs, statuses)
 
     if kind == "tab_status":
         try:
             with cli_main.get_client(ctx) as client:
-                statuses = client._request("GET", "/api/tabs/status")
+                statuses = client._request(
+                    "GET", "/api/tabs/status", params={"include_subagents": "false"}
+                )
         except HubError as e:
             raise click.ClickException(str(e)) from e
         return build_tab_status_card(statuses)

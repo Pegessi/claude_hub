@@ -756,3 +756,113 @@ test('switchEnv updates the target tab optimistically without full-list refetch 
   await assert.rejects(store.switchEnv('a', { env: { CODEX_MODEL: 'rejected' } }), /conflict/)
   assert.deepEqual(store.tabs[0].env, { CODEX_MODEL: 'new' })
 })
+
+test('Hub subagent tabs are excluded from manual live and archived lists while keeping forked chats', t => {
+  const { store } = setup(t)
+  store.tabs = [
+    { id: 'a', cwd: '/repo', session_kind: 'chat' },
+    { id: 'forked', cwd: '/repo', session_kind: 'chat', forked_from_tab_id: 'a' },
+    { id: 'terminal', session_kind: 'terminal' },
+    { id: 'unattributed-sub', cwd: '/other', session_kind: 'chat', subagent_id: 'sa-1' },
+    { id: 'parent-only-sub', cwd: '/repo', session_kind: 'chat', parent_tab_id: 'a' },
+    { id: 'blind-reviewer', cwd: '/repo', workspace_id: 'ws', session_kind: 'chat', subagent_id: 'sa-rev' },
+    { id: 'managed', workspace_id: 'ws', session_kind: 'chat' },
+  ]
+  store.archivedTabs = [
+    { id: 'arch-manual', cwd: '/repo', session_kind: 'chat', archived: true },
+    { id: 'arch-forked', cwd: '/repo', session_kind: 'chat', archived: true, forked_from_tab_id: 'a' },
+    { id: 'arch-sub-unattributed', cwd: '/other', session_kind: 'chat', archived: true, subagent_id: 'sa-closed' },
+    { id: 'arch-sub-parent', cwd: '/repo', session_kind: 'chat', archived: true, parent_tab_id: 'a' },
+    {
+      id: 'arch-managed',
+      cwd: '/repo',
+      session_kind: 'chat',
+      archived: true,
+      workspace_id: 'ws',
+      managed_session_id: 'ms-1',
+    },
+  ]
+
+  assert.deepEqual(store.manualTabs.map(tab => tab.id), ['a', 'forked', 'terminal'])
+  assert.deepEqual(store.chatTabs.map(tab => tab.id), ['a', 'forked'])
+  assert.deepEqual(
+    store.chatTabsByCwd.flatMap(group => group.tabs.map(tab => tab.id)),
+    ['a', 'forked'],
+  )
+  assert.deepEqual(
+    store.managedTabs.map(tab => tab.id),
+    ['unattributed-sub', 'parent-only-sub', 'blind-reviewer', 'managed'],
+  )
+  assert.deepEqual(store.archivedManualTabs.map(tab => tab.id), ['arch-manual', 'arch-forked'])
+  assert.deepEqual(store.archivedManagedTabs.map(tab => tab.id), ['arch-managed'])
+})
+
+test('reordering manual tabs and workspaces preserves hidden Hub subagent tabs in store.tabs', t => {
+  const { store } = setup(t)
+  store.tabs = [
+    { id: 'a', cwd: '/repo-1', session_kind: 'chat' },
+    { id: 'unattributed-sub', cwd: '/repo-1', session_kind: 'chat', subagent_id: 'sa-1' },
+    { id: 'b', cwd: '/repo-2', session_kind: 'chat' },
+    { id: 'managed', workspace_id: 'ws', session_kind: 'chat' },
+  ]
+
+  store.reorderTabById('b', 'a')
+  assert.deepEqual(store.manualTabs.map(tab => tab.id), ['b', 'a'])
+  assert.equal(store.tabs.some(tab => tab.id === 'unattributed-sub'), true)
+  assert.equal(store.tabs.some(tab => tab.id === 'managed'), true)
+
+  store.reorderChatWorkspace('/repo-1', '/repo-2')
+  assert.deepEqual(store.manualTabs.map(tab => tab.id), ['a', 'b'])
+  assert.equal(store.tabs.some(tab => tab.id === 'unattributed-sub'), true)
+})
+
+test('focusing, assigning, fetching, or unarchiving a subagent tab opens read-only inspection without pane leakage', async t => {
+  const { store } = setup(t)
+  store.tabs = [
+    { id: 'a', cwd: '/repo', session_kind: 'chat' },
+    { id: 'live-sub', cwd: '/other', session_kind: 'chat', subagent_id: 'sa-live', is_unread: true },
+  ]
+  store.archivedTabs = [
+    { id: 'arch-sub', cwd: '/other', session_kind: 'chat', archived: true, subagent_id: 'sa-arch' },
+  ]
+  store.initializePanes()
+  store.setActiveTab('a')
+  const paneId = store.panes[0].id
+  assert.equal(store.activeTabId, 'a')
+
+  const requests = []
+  globalThis.fetch.mock.mockImplementation(async url => {
+    requests.push(url)
+    if (url === '/api/tabs') return { ok: true, json: async () => [...store.tabs] }
+    if (url === '/api/tabs/sidebar-preferences/migrate-browser-pins') {
+      return { ok: true, json: async () => ({ pinned_tab_ids: [] }) }
+    }
+    throw new Error(`unexpected request: ${url}`)
+  })
+
+  store.setActiveTab('live-sub')
+  assert.equal(store.inspectedSubagentTabId, 'live-sub')
+  assert.equal(store.activeTabId, 'a')
+  assert.equal(store.panes[0].tabId, 'a')
+  assert.deepEqual(requests, [])
+
+  store.closeSubagentInspection()
+  assert.equal(store.inspectedSubagentTabId, null)
+
+  store.assignTabToPane('live-sub', paneId)
+  assert.equal(store.inspectedSubagentTabId, 'live-sub')
+  assert.equal(store.panes[0].tabId, 'a')
+
+  const restored = await store.unarchiveTab('arch-sub')
+  assert.equal(restored, false)
+  assert.equal(store.inspectedSubagentTabId, 'arch-sub')
+  assert.equal(store.activeTabId, 'a')
+  assert.deepEqual(requests, [])
+
+  // Simulate stale browser state holding a subagent tab in a pane before fetchTabs.
+  store.panes[0].tabId = 'live-sub'
+  store.activeTabId = 'live-sub'
+  await store.fetchTabs()
+  assert.equal(store.panes[0].tabId, 'a')
+  assert.equal(store.activeTabId, 'a')
+})
