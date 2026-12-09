@@ -121,9 +121,9 @@
                       <span class="inbox-row-top">
                         <span class="inbox-row-name">{{ row.tab.name }}</span>
                         <span
-                          v-if="row.tab.parent_tab_id"
+                          v-if="row.tab.parent_tab_id || row.tab.subagent_id"
                           class="inbox-row-sub"
-                          title="Hub sub-agent started from another Chat"
+                          title="Hub sub-agent"
                         >sub</span>
                         <span
                           v-if="row.tab.agent_type"
@@ -228,6 +228,7 @@ import {
   flattenRows,
   formatElapsed,
   groupRowsByWorkspace,
+  isSubagentTab,
   keyTargetKind,
   moveSelection,
   resolveInboxKey,
@@ -408,6 +409,7 @@ function openTab(row: InboxRow) {
 }
 
 function canReply(row: InboxRow): boolean {
+  if (isSubagentTab(row.tab)) return false
   return canReplyInline({
     chatTab: row.tab.session_kind === 'chat',
     pendingQuestion: Boolean(row.status?.pending_question),
@@ -416,6 +418,7 @@ function canReply(row: InboxRow): boolean {
 }
 
 function replyBlockedReason(row: InboxRow): string {
+  if (isSubagentTab(row.tab)) return 'Inspect this Hub sub-agent in read-only view.'
   if (row.tab.session_kind !== 'chat') return 'Open the terminal to type there.'
   if (row.status?.status === 'working') return 'This turn is still running — open the Chat to steer it.'
   return 'Open the Chat to reply.'

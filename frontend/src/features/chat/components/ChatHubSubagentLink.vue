@@ -21,14 +21,6 @@
     >
       View
     </button>
-    <button
-      v-if="chip.canJump"
-      type="button"
-      class="hub-subagent-open"
-      @click="dock?.jump(chip)"
-    >
-      {{ chip.archived ? 'Restore & open' : 'Open session' }}
-    </button>
   </div>
 </template>
 

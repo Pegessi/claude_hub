@@ -192,16 +192,36 @@ TAB_AGENT_TYPES = [
 ]
 
 
+def _is_subagent_tab_row(row: Any) -> bool:
+    return isinstance(row, dict) and bool(row.get("subagent_id") or row.get("parent_tab_id"))
+
+
+def _call_with_include_subagents(fn: Any, include_subagents: bool) -> Any:
+    try:
+        return fn(include_subagents=include_subagents)
+    except TypeError:
+        return fn()
+
+
 @tab.command("list")
 @click.option("--archived", is_flag=True, default=False, help="List archived tabs instead.")
+@click.option(
+    "--include-subagents",
+    is_flag=True,
+    default=False,
+    help="Include Hub-managed subagent tabs.",
+)
 @click.pass_context
-def tab_list(ctx: click.Context, archived: bool) -> None:
+def tab_list(ctx: click.Context, archived: bool, include_subagents: bool) -> None:
     """List standalone Chat and Terminal tabs."""
     try:
         with cli_main.get_client(ctx) as client:
-            data = client.list_archived_tabs() if archived else client.list_tabs()
+            target_fn = client.list_archived_tabs if archived else client.list_tabs
+            data = _call_with_include_subagents(target_fn, include_subagents)
     except HubError as e:
         raise click.ClickException(str(e)) from e
+    if not include_subagents and isinstance(data, list):
+        data = [row for row in data if not _is_subagent_tab_row(row)]
     if cli_main.as_json(ctx):
         emit(data, True)
     else:
@@ -209,12 +229,29 @@ def tab_list(ctx: click.Context, archived: bool) -> None:
 
 
 @tab.command("status")
+@click.option(
+    "--include-subagents",
+    is_flag=True,
+    default=False,
+    help="Include Hub-managed subagent tabs.",
+)
 @click.pass_context
-def tab_status(ctx: click.Context) -> None:
+def tab_status(ctx: click.Context, include_subagents: bool) -> None:
     """List best-effort tab runtime statuses."""
     try:
         with cli_main.get_client(ctx) as client:
-            data = client.list_tab_statuses()
+            data = _call_with_include_subagents(client.list_tab_statuses, include_subagents)
+            list_tabs_fn = getattr(client, "list_tabs", None)
+            if not include_subagents and isinstance(data, list) and data and callable(list_tabs_fn):
+                tabs = _call_with_include_subagents(list_tabs_fn, True)
+                if isinstance(tabs, list):
+                    subagent_ids = {row.get("id") for row in tabs if _is_subagent_tab_row(row)}
+                    if subagent_ids:
+                        data = [
+                            row
+                            for row in data
+                            if not (isinstance(row, dict) and row.get("tab_id") in subagent_ids)
+                        ]
     except HubError as e:
         raise click.ClickException(str(e)) from e
     emit(data, cli_main.as_json(ctx))

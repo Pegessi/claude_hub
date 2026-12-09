@@ -285,13 +285,16 @@ class ManagerRetirementMixin(ManagerHost):
         async with self._locked_current_tab(tab_id) as process:
             if process is None:
                 return None
+            if process.subagent_id or process.parent_tab_id:
+                raise ValueError(
+                    "Hub subagent tabs are managed by Claude Hub and cannot be restored as manual tabs"
+                )
             if process.archived:
                 self._check_live_tab_capacity()
                 process.archived = False
                 process.archived_at = None
                 if getattr(process, "session_kind", None) == SessionKind.CHAT:
                     process.resume_quarantined = False
-                self._detach_subagent_process(process)
             logger.info("Unarchiving tab %s (%s)", tab_id, process.name)
             self._save_state()
 

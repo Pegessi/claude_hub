@@ -12,6 +12,7 @@ import type {
 import { groupChatsByCwd, moveCwdGroup, moveTabById } from '@/utils/chatGroups'
 import {
   isManagedChatTab,
+  isSubagentTab,
   resolveTabDeletePath,
   resolveTabUnarchivePath,
 } from '@/utils/managedChatSurface'
@@ -73,19 +74,42 @@ export const useTerminalStore = defineStore('terminal', () => {
   // tabs) so the archive browser can list them without polluting the grid.
   const archivedTabs = ref<TerminalTab[]>([])
   const archivedManualTabs = computed(() =>
-    archivedTabs.value.filter(tab => !isManagedChatTab(tab) && !tab.workspace_role)
+    archivedTabs.value.filter(
+      tab => !isManagedChatTab(tab) && !tab.workspace_role && !isSubagentTab(tab),
+    )
   )
   const archivedManagedTabs = computed(() =>
-    archivedTabs.value.filter(tab => isManagedChatTab(tab) || Boolean(tab.workspace_role))
+    archivedTabs.value.filter(
+      tab => (isManagedChatTab(tab) || Boolean(tab.workspace_role)) && !isSubagentTab(tab),
+    )
   )
   const isLoadingArchived = ref(false)
+  // Ephemeral read-only inspection target for Hub sub-agents opened outside
+  // their parent Chat dock (Workspace Subagents view, Needs-you inbox, deep link).
+  const inspectedSubagentTabId = ref<string | null>(null)
 
-  const activeTab = computed(() => tabs.value.find(tab => tab.id === activeTabId.value) || null)
-  const manualTabs = computed(() => tabs.value.filter(tab => !tab.workspace_id))
-  const managedTabs = computed(() => tabs.value.filter(tab => Boolean(tab.workspace_id)))
-  // Chat sessions only (excludes raw terminal tabs), for the sidebar.
+  function inspectSubagentTab(tabId: string) {
+    const trimmed = tabId.trim()
+    if (!trimmed) return
+    inspectedSubagentTabId.value = trimmed
+  }
+
+  function closeSubagentInspection() {
+    inspectedSubagentTabId.value = null
+  }
+
+  const activeTab = computed(
+    () => tabs.value.find(tab => tab.id === activeTabId.value && !isSubagentTab(tab)) || null,
+  )
+  const manualTabs = computed(() =>
+    tabs.value.filter(tab => !tab.workspace_id && !isSubagentTab(tab)),
+  )
+  const managedTabs = computed(() =>
+    tabs.value.filter(tab => Boolean(tab.workspace_id) || isSubagentTab(tab)),
+  )
+  // Chat sessions only (excludes raw terminal tabs and Hub sub-agents), for the sidebar.
   const chatTabs = computed(() =>
-    tabs.value.filter(tab => !tab.workspace_id && tab.session_kind === 'chat')
+    manualTabs.value.filter(tab => tab.session_kind === 'chat')
   )
   const chatTabsByCwd = computed(() => groupChatsByCwd(chatTabs.value))
   const { setChatPinned, sync: syncChatSidebarPreferences } = createSidebarPreferences({
@@ -212,7 +236,16 @@ export const useTerminalStore = defineStore('terminal', () => {
     { flush: 'post' },
   )
 
+  function findKnownTab(tabId: string): TerminalTab | undefined {
+    return tabs.value.find(tab => tab.id === tabId) ?? archivedTabs.value.find(tab => tab.id === tabId)
+  }
+
   function assignTabToPane(tabId: string, paneId?: string) {
+    const known = findKnownTab(tabId)
+    if (known && isSubagentTab(known)) {
+      inspectSubagentTab(tabId)
+      return
+    }
     const targetPaneId = paneId || activePaneId.value
     if (!targetPaneId) return
 
@@ -299,6 +332,7 @@ export const useTerminalStore = defineStore('terminal', () => {
         if (generation !== tabSnapshotGeneration) return
         const nextTabs = snapshot as TerminalTab[]
         const nextIds = new Set(nextTabs.map(tab => tab.id))
+        const subagentIds = new Set(nextTabs.filter(tab => isSubagentTab(tab)).map(tab => tab.id))
         // Decide at snapshot application, not before the request: a later user
         // selection must win, while our own removed-tab fallback is not navigation.
         const replacement = options.activeTabReplacement
@@ -308,19 +342,20 @@ export const useTerminalStore = defineStore('terminal', () => {
           && activeTabId.value === replacement.from
           && (!activePane || activePane.tabId === replacement.from)
           && nextIds.has(replacement.to)
+          && !subagentIds.has(replacement.to)
           ? replacement.to
           : null
         const removedIds = tabs.value
           .map(tab => tab.id)
           .filter(tabId => !nextIds.has(tabId))
         tabs.value = nextTabs
-        if (removedIds.length > 0) {
-          const removed = new Set(removedIds)
+        if (removedIds.length > 0 || subagentIds.size > 0) {
+          const evicted = new Set([...removedIds, ...subagentIds])
           for (const pane of panes.value) {
-            if (pane.tabId && removed.has(pane.tabId)) pane.tabId = null
+            if (pane.tabId && evicted.has(pane.tabId)) pane.tabId = null
           }
-          for (const tabId of removedIds) discardQueuedChat(tabId)
-          if (activeTabId.value && removed.has(activeTabId.value)) activeTabId.value = null
+          for (const tabId of evicted) discardQueuedChat(tabId)
+          if (activeTabId.value && evicted.has(activeTabId.value)) activeTabId.value = null
         }
         if (manualTabs.value.length && !activeTabId.value) {
           activeTabId.value = manualTabs.value[0].id
@@ -599,6 +634,11 @@ export const useTerminalStore = defineStore('terminal', () => {
     isLoading.value = true
     try {
       const targetTab = await findTabMetadata(tabId, true)
+      if (isSubagentTab(targetTab)) {
+        inspectSubagentTab(tabId)
+        notifyError('Hub sub-agent sessions are read-only and cannot be restored into manual tabs')
+        return false
+      }
       const url = resolveTabUnarchivePath(API_BASE, tabId, targetTab)
       const response = await fetch(url, {
         method: 'POST',
@@ -676,6 +716,11 @@ export const useTerminalStore = defineStore('terminal', () => {
   }
 
   function setActiveTab(tabId: string) {
+    const known = findKnownTab(tabId)
+    if (known && isSubagentTab(known)) {
+      inspectSubagentTab(tabId)
+      return
+    }
     if (tabs.value.some(tab => tab.id === tabId)) {
       activeTabId.value = tabId
       // Also assign to active pane
@@ -799,6 +844,9 @@ export const useTerminalStore = defineStore('terminal', () => {
     archivedManualTabs,
     archivedManagedTabs,
     isLoadingArchived,
+    inspectedSubagentTabId,
+    inspectSubagentTab,
+    closeSubagentInspection,
     fetchTabs,
     fetchAgentStatuses,
     startAgentStatusPolling,

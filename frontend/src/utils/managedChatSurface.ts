@@ -17,6 +17,16 @@ export interface ManagedChatRouteTab extends ChatSurfaceTab {
   workspace_id?: string | null
 }
 
+export interface SubagentIdentityTab {
+  subagent_id?: string | null
+  parent_tab_id?: string | null
+}
+
+/** True when a tab is a Hub-managed sub-agent (`claude-hub agent run`, blind reviewer, etc.). */
+export function isSubagentTab(tab?: SubagentIdentityTab | null): boolean {
+  return Boolean(tab && (tab.subagent_id || tab.parent_tab_id))
+}
+
 /**
  * Matches backend `_managed_chat_session_for_tab`: a direct Chat carrying
  * `workspace_id` purely for grouping is NOT a managed Chat.

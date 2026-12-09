@@ -17,6 +17,7 @@ from ....models import (
     TerminalAgentStatus,
     WorkspaceSessionRole,
 )
+from ....models.subagent import SUBAGENT_ID_ENV
 from ...local_storage import document_exists, read_document, write_document
 from ...maso_session_archive import MasoArchiveSource, References, session_reference
 from ..defaults import _TABS_STATE_VERSION
@@ -134,8 +135,16 @@ class ManagerStateMixin(ManagerHost):
                         if workspace_role_str in [e.value for e in WorkspaceSessionRole]
                         else None
                     )
+                    raw_env = tab_data.get("env", {})
                     parent_tab_id = tab_data.get("parent_tab_id")
                     subagent_id = tab_data.get("subagent_id")
+                    if (
+                        not subagent_id
+                        and isinstance(raw_env, dict)
+                        and isinstance(raw_env.get(SUBAGENT_ID_ENV), str)
+                        and raw_env[SUBAGENT_ID_ENV].strip()
+                    ):
+                        subagent_id = raw_env[SUBAGENT_ID_ENV].strip()
                     managed_session_id = tab_data.get("managed_session_id")
                     workspace_id = tab_data.get("workspace_id")
                     workspace_name = tab_data.get("workspace_name")

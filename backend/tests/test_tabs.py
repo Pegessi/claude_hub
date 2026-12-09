@@ -17,7 +17,15 @@ from starlette.types import Message, Scope
 
 from claude_hub.api.tabs import router as tabs_router
 from claude_hub.auth.dependencies import get_current_user
-from claude_hub.models import AgentType, ExecutionTarget, SessionKind, TerminalTab, User
+from claude_hub.models import (
+    AgentRuntimeStatus,
+    AgentType,
+    ExecutionTarget,
+    SessionKind,
+    TerminalAgentStatus,
+    TerminalTab,
+    User,
+)
 from claude_hub.services.chat_sidebar_preferences import ChatSidebarPreferencesStore
 from claude_hub.services.ttyd_manager import (
     TabLimitExceededError,
@@ -794,3 +802,159 @@ async def test_mark_tab_viewed_route_returns_404_for_missing_tab(
     response = await client.post("/api/tabs/missing-id/view")
 
     assert response.status_code == 404
+
+
+def _make_route_tab(
+    tab_id: str,
+    *,
+    archived: bool = False,
+    parent_tab_id: str | None = None,
+    subagent_id: str | None = None,
+    workspace_id: str | None = None,
+) -> TerminalTab:
+    now = datetime.now()
+    return TerminalTab(
+        id=tab_id,
+        name=tab_id,
+        shell=None,
+        cwd="/tmp/repo",
+        solo_mode=False,
+        agent_type=AgentType.CODEX,
+        session_kind=SessionKind.CHAT,
+        target=ExecutionTarget.LOCAL,
+        remote_profile_id=None,
+        remote_cwd=None,
+        remote_reconnect=True,
+        port=0,
+        created_at=now,
+        is_active=not archived,
+        workspace_id=workspace_id,
+        workspace_name="Repo" if workspace_id else None,
+        workspace_role=None,
+        parent_tab_id=parent_tab_id,
+        subagent_id=subagent_id,
+        archived=archived,
+        archived_at=now if archived else None,
+    )
+
+
+async def test_list_tabs_archived_and_status_respect_include_subagents_filter(
+    client: AsyncClient, monkeypatch: MonkeyPatch
+) -> None:
+    live_tabs = [
+        _make_route_tab("manual-chat"),
+        _make_route_tab("parent-linked-sub", parent_tab_id="manual-chat", subagent_id="sa-1"),
+        _make_route_tab("blind-reviewer-sub", workspace_id="ws-1", subagent_id="sa-blind"),
+    ]
+    archived_tabs = [
+        _make_route_tab("archived-manual", archived=True),
+        _make_route_tab(
+            "archived-sub",
+            archived=True,
+            parent_tab_id="manual-chat",
+            subagent_id="sa-closed",
+        ),
+    ]
+    now = datetime.now()
+    statuses = [
+        TerminalAgentStatus(
+            tab_id=row.id,
+            tab_name=row.name,
+            agent_type=AgentType.CODEX,
+            status=AgentRuntimeStatus.WORKING,
+            status_text="Working",
+            tmux_session=f"tmux-{row.id}",
+            sampled_at=now,
+        )
+        for row in live_tabs
+    ]
+
+    async def fake_list_tab_agent_statuses() -> list[TerminalAgentStatus]:
+        return list(statuses)
+
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_tabs", lambda: list(live_tabs))
+    monkeypatch.setattr(
+        "claude_hub.api.tabs.ttyd_manager.list_archived_tabs", lambda: list(archived_tabs)
+    )
+    monkeypatch.setattr(
+        "claude_hub.api.tabs.ttyd_manager.list_tab_agent_statuses",
+        fake_list_tab_agent_statuses,
+    )
+    monkeypatch.setattr(
+        "claude_hub.api.tabs.ttyd_manager.get_tab",
+        lambda tab_id: next((row for row in live_tabs if row.id == tab_id), None),
+    )
+
+    default_live = await client.get("/api/tabs")
+    assert default_live.status_code == 200
+    assert [row["id"] for row in default_live.json()] == [
+        "manual-chat",
+        "parent-linked-sub",
+        "blind-reviewer-sub",
+    ]
+
+    filtered_live = await client.get("/api/tabs?include_subagents=false")
+    assert filtered_live.status_code == 200
+    assert [row["id"] for row in filtered_live.json()] == ["manual-chat"]
+
+    default_archived = await client.get("/api/tabs/archived")
+    assert default_archived.status_code == 200
+    assert [row["id"] for row in default_archived.json()] == ["archived-manual", "archived-sub"]
+
+    filtered_archived = await client.get("/api/tabs/archived?include_subagents=false")
+    assert filtered_archived.status_code == 200
+    assert [row["id"] for row in filtered_archived.json()] == ["archived-manual"]
+
+    default_status = await client.get("/api/tabs/status")
+    assert default_status.status_code == 200
+    assert [row["tab_id"] for row in default_status.json()] == [
+        "manual-chat",
+        "parent-linked-sub",
+        "blind-reviewer-sub",
+    ]
+
+    filtered_status = await client.get("/api/tabs/status?include_subagents=false")
+    assert filtered_status.status_code == 200
+    assert [row["tab_id"] for row in filtered_status.json()] == ["manual-chat"]
+
+
+async def test_sidebar_pins_reject_and_drop_subagent_tabs(
+    client: AsyncClient, monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    store = ChatSidebarPreferencesStore(tmp_path)
+    monkeypatch.setattr("claude_hub.api.tabs.chat_sidebar_preferences.get_store", lambda: store)
+    live_tabs = [
+        _make_route_tab("manual-chat"),
+        _make_route_tab("unattributed-sub", subagent_id="sa-unattributed"),
+        _make_route_tab("parent-only-sub", parent_tab_id="manual-chat"),
+    ]
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_tabs", lambda: list(live_tabs))
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_archived_tabs", lambda: [])
+
+    rejected = await client.put(
+        "/api/tabs/sidebar-preferences/pins/unattributed-sub",
+        json={"pinned": True},
+    )
+    assert rejected.status_code == 404
+
+    migrated = await client.post(
+        "/api/tabs/sidebar-preferences/migrate-browser-pins",
+        json={"pinned_tab_ids": ["manual-chat", "unattributed-sub", "parent-only-sub"]},
+    )
+    assert migrated.status_code == 200
+    assert migrated.json() == {"pinned_tab_ids": ["manual-chat"]}
+
+
+async def test_unarchive_tab_route_returns_409_for_managed_subagent(
+    client: AsyncClient, monkeypatch: MonkeyPatch
+) -> None:
+    async def fake_unarchive_tab(tab_id: str) -> TerminalTab:
+        raise ValueError(
+            "Hub subagent tabs are managed by Claude Hub and cannot be restored as manual tabs"
+        )
+
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.unarchive_tab", fake_unarchive_tab)
+
+    response = await client.post("/api/tabs/subagent-tab/unarchive")
+    assert response.status_code == 409
+    assert "cannot be restored as manual tabs" in response.json()["detail"]

@@ -72,15 +72,6 @@
           >
             Show in transcript
           </button>
-          <button
-            v-else-if="liveHubChip && liveHubChip.canJump"
-            type="button"
-            class="native-subagent-locate"
-            data-testid="hub-subagent-open-session"
-            @click="openHubSession"
-          >
-            {{ liveHubChip.archived ? 'Restore & open' : 'Open session' }}
-          </button>
           <span
             v-if="deliveryError"
             class="delivery-error"
@@ -127,9 +118,8 @@ import ChatSubthreadBody from './ChatSubthreadBody.vue'
  *
  * Native children render directly from the parent turn's timeline (`ChatSubthreadBody`)
  * and offer `Show in transcript`. Hub children (`claude-hub agent run`) fetch
- * their compacted stream events on demand, project into the same `ChatSubthreadBody`,
- * and offer an optional `Open session` / `Restore & open` action to switch to
- * the child Chat tab.
+ * their compacted stream events on demand and project into the same read-only
+ * `ChatSubthreadBody` without promoting or unarchiving the child into manual tabs.
  */
 const dock = useNativeSubagentDock()
 const hubDock = useSubagentDock()
@@ -276,13 +266,6 @@ function locate() {
   if (!target || target.kind !== 'native') return
   void revealSubthread(target.turnKey, target.threadId)
   close()
-}
-
-function openHubSession() {
-  const target = liveHubChip.value
-  if (!target) return
-  close()
-  void hubDock?.jump(target)
 }
 
 /** Whether another modal surface (the image/attachment lightbox is a real

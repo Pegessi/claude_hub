@@ -69,22 +69,7 @@ export function useParentSubagents(tabId: Ref<string>) {
 
   async function jump(chip: SubagentJumpChip): Promise<void> {
     if (!chip.tabId) return
-    if (chip.archived) {
-      // unarchiveTab refreshes the tab list and loads the tab into the pane.
-      const restored = await terminalStore.unarchiveTab(chip.tabId)
-      if (!restored) return
-      appStore.setMode('terminal')
-      return
-    }
-    await terminalStore.fetchTabs()
-    if (!terminalStore.tabs.some(tab => tab.id === chip.tabId)) {
-      const restored = await terminalStore.unarchiveTab(chip.tabId)
-      if (!restored) return
-      appStore.setMode('terminal')
-      return
-    }
-    appStore.setMode('terminal')
-    terminalStore.setActiveTab(chip.tabId)
+    terminalStore.inspectSubagentTab(chip.tabId)
   }
 
   async function deliverToParent(chip: SubagentJumpChip): Promise<{ ok: boolean; error?: string }> {

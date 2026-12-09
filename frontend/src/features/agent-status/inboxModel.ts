@@ -8,6 +8,9 @@
  * browser. The panel component only renders this model.
  */
 import type { TerminalAgentStatus, TerminalTab } from '@/types'
+import { isSubagentTab } from '@/utils/managedChatSurface'
+
+export { isSubagentTab }
 
 /** Row buckets, in display order. */
 export type InboxGroup = 'needs' | 'working' | 'done'
@@ -53,10 +56,6 @@ export const RECENT_DONE_WINDOW_MS = 12 * 60 * 60 * 1000
 /** Idle rows that only exist because a shell is open are not inbox items. */
 function isAgentTab(tab: TerminalTab): boolean {
   return tab.session_kind === 'chat' || Boolean(tab.agent_type)
-}
-
-function isSubagentTab(tab: TerminalTab): boolean {
-  return Boolean(tab.parent_tab_id || tab.subagent_id)
 }
 
 /** A manual top-level session created in the Terminal/Chat UI, not a Workspace

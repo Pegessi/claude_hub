@@ -1234,37 +1234,29 @@ async def test_real_manager_parent_retirement_notifies_service(
     await service.stop()
 
 
-async def test_unarchived_subagent_tab_is_detached_and_never_re_archived(
+async def test_unarchive_rejects_subagent_tab_and_preserves_subagent_identity(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     manager = _real_manager(monkeypatch, tmp_path)
     manager.processes["child"].workspace_id = "ws-display"
     manager.processes["child"].workspace_name = "Display WS"
-    manager.processes["child"].resume_quarantined = True
     path = tmp_path / "subagents.json"
     _seed_record(path, tmp_path)
     service = SubagentService(path, _manager_runtime(manager), archive_grace_seconds=0)
     await service.start()
-    # The user archives the subagent Chat (closing the record), then restores it.
     await manager.archive_tab("child")
     await _eventually(lambda: service.get("sa-real").closed)
-    restored = await manager.unarchive_tab("child")
-    assert restored is not None and restored.archived is False
-    assert restored.subagent_id is None and restored.parent_tab_id is None
-    assert restored.workspace_id is None and restored.workspace_name is None
-    assert manager.processes["child"].resume_quarantined is False
-    assert "CLAUDE_HUB_SUBAGENT_ID" not in restored.env
-    # Neither parent closure nor startup reconciliation re-archives it.
-    await manager.archive_tab("parent")
-    await _settle()
+    with pytest.raises(ValueError, match="Hub subagent tabs are managed by Claude Hub"):
+        await manager.unarchive_tab("child")
+    child = manager.get_tab("child")
+    assert child is not None and child.archived is True
+    assert child.subagent_id == "sa-real" and child.parent_tab_id == "parent"
+    assert child.workspace_id == "ws-display" and child.workspace_name == "Display WS"
+    assert child.env.get("CLAUDE_HUB_SUBAGENT_ID") == "sa-real"
     await service.stop()
-    again = SubagentService(path, _manager_runtime(manager), archive_grace_seconds=0)
-    await again.start()
-    assert manager.get_tab("child").archived is False
-    await again.stop()
 
 
-async def test_viewed_non_kept_subagent_detaches_instead_of_archiving_on_grace(
+async def test_viewed_non_kept_subagent_archives_without_detaching_on_grace(
     tmp_path: Path,
 ) -> None:
     chats = FakeChats()
@@ -1274,21 +1266,11 @@ async def test_viewed_non_kept_subagent_detaches_instead_of_archiving_on_grace(
         workspace_id="ws-display",
         workspace_name="Display WS",
     )
+    detach_calls: list[str] = []
 
     def detach_tab(tab_id: str) -> Optional[TerminalTab]:
-        tab = chats.tabs.get(tab_id)
-        if tab is None:
-            return None
-        updated = tab.model_copy(
-            update={
-                "subagent_id": None,
-                "parent_tab_id": None,
-                "workspace_id": None,
-                "workspace_name": None,
-            }
-        )
-        chats.tabs[tab_id] = updated
-        return updated
+        detach_calls.append(tab_id)
+        return chats.tabs.get(tab_id)
 
     runtime = dataclasses.replace(
         chats.runtime(),
@@ -1304,16 +1286,18 @@ async def test_viewed_non_kept_subagent_detaches_instead_of_archiving_on_grace(
     )
     await service.wait_turn(record.id, turn.turn_id, 5)
     assert record.tab_id is not None
-    # User switches to the subagent tab during the grace window.
+    # Inspecting/viewing a subagent tab during the grace window must never detach
+    # it into a manual user Chat; it still closes and archives cleanly.
     chats.tabs[record.tab_id] = chats.tabs[record.tab_id].model_copy(
         update={"last_viewed_at": datetime.now(timezone.utc)}
     )
     await _eventually(lambda: record.closed)
-    assert record.close_reason == "subagent tab detached"
+    assert detach_calls == []
+    assert record.close_reason == "turn completed"
     tab = chats.tabs[record.tab_id]
-    assert tab.archived is False
-    assert tab.subagent_id is None and tab.parent_tab_id is None
-    assert tab.workspace_id is None and tab.workspace_name is None
+    assert tab.archived is True
+    assert tab.subagent_id == record.id and tab.parent_tab_id == "parent"
+    assert tab.workspace_id == "ws-display" and tab.workspace_name == "Display WS"
     await service.stop()
 
 
@@ -1360,6 +1344,7 @@ async def test_reconciliation_archives_orphans_but_keeps_detached_tabs(
     chats = FakeChats()
     chats.add_tab("parent", cwd=str(tmp_path))
     chats.add_tab("orphan", cwd=str(tmp_path), subagent_id="sa-gone", parent_tab_id="parent")
+    chats.add_tab("parent-only-orphan", cwd=str(tmp_path), parent_tab_id="parent")
     chats.add_tab("detached", cwd=str(tmp_path))  # a restored subagent: link cleared
     chats.add_tab("stale-owner", cwd=str(tmp_path), subagent_id="sa-real")
     path = tmp_path / "subagents.json"
@@ -1370,11 +1355,46 @@ async def test_reconciliation_archives_orphans_but_keeps_detached_tabs(
     service = SubagentService(path, chats.runtime(), archive_grace_seconds=0)
     await service.start()
     assert chats.tabs["orphan"].archived is True
+    assert chats.tabs["parent-only-orphan"].archived is True
     assert chats.tabs["stale-owner"].archived is True  # record points at another tab
     # Its record closes (the tab no longer belongs to it) but the tab stays live.
     assert service.get("sa-real").close_reason == "subagent tab detached"
     assert chats.tabs["detached"].archived is False
     await service.stop()
+
+
+def test_load_state_backfills_subagent_id_from_launch_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    manager = _real_manager(monkeypatch, tmp_path)
+    now = datetime.now(timezone.utc).isoformat()
+    write_document(
+        tmp_path / "runtime" / "tabs.json",
+        {
+            "version": 2,
+            "tabs": [
+                {
+                    "id": "legacy-subagent",
+                    "port": 14050,
+                    "name": "antigravity subagent: review",
+                    "agent_type": "antigravity",
+                    "session_kind": "chat",
+                    "cwd": str(tmp_path),
+                    "created_at": now,
+                    "solo_mode": True,
+                    "env": {"CLAUDE_HUB_SUBAGENT_ID": "sa-legacy0001"},
+                    "subagent_id": None,
+                    "parent_tab_id": None,
+                    "archived": False,
+                }
+            ],
+            "pending_stream_cleanup": [],
+        },
+    )
+    manager._load_state()
+    loaded = manager.get_tab("legacy-subagent")
+    assert loaded is not None
+    assert loaded.subagent_id == "sa-legacy0001"
 
 
 async def test_close_stays_open_and_retryable_when_the_tab_will_not_archive(

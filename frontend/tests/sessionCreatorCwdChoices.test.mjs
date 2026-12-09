@@ -71,7 +71,8 @@ test('AC2: useCwdHistory exposes removeCwd/dismissedCwds and empty-key cleanup',
   assert.match(history, /memoryFallback\.delete\(scopeValue\)/)
 })
 
-test('AC3: cwdChoices merges open tabs then filters dismissed paths', () => {
+test('AC3: cwdChoices merges open manual tabs then filters dismissed paths', () => {
+  assert.match(choicesBlock, /const openPaths = manualTabs\.value/)
   assert.match(choicesBlock, /\.\.\.recentCwds\.value, \.\.\.openPaths/)
   assert.match(script, /dismissedCwds,?[\s\S]*removeCwd/)
   assert.match(choicesBlock, /const dismissed = new Set\(dismissedCwds\.value\)/)

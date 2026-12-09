@@ -423,11 +423,12 @@ class SubagentService:
                 reason = "Claude Hub restarted" if record.id in interrupted else "turn finished"
                 await self._close(record, reason)
         # A crash between tab creation and record update can leave a tab that
-        # no record owns; archive it (history stays restorable). A subagent tab
-        # the user unarchived was detached (no subagent_id), so it is kept.
+        # no record owns; archive it (history stays restorable).
         for tab in list(self.runtime.list_tabs()):
-            if tab.subagent_id and not tab.archived:
-                owner = known_tabs.get(tab.id) or self._subagents.get(tab.subagent_id)
+            if (tab.subagent_id or tab.parent_tab_id) and not tab.archived:
+                owner = known_tabs.get(tab.id) or (
+                    self._subagents.get(tab.subagent_id) if tab.subagent_id else None
+                )
                 if owner is None or owner.closed or owner.tab_id != tab.id:
                     await self._archive_tab(tab.id)
 
@@ -1142,17 +1143,6 @@ class SubagentService:
     async def _close_after_grace(self, record: Subagent, reason: str) -> None:
         if self.archive_grace_seconds > 0:
             await asyncio.sleep(self.archive_grace_seconds)
-        if record.tab_id:
-            tab = self.runtime.get_tab(record.tab_id)
-            if (
-                tab is not None
-                and tab.subagent_id == record.id
-                and getattr(tab, "last_viewed_at", None) is not None
-            ):
-                # A user who opened the subagent tab in a pane keeps it as an
-                # ordinary Chat: detach instead of archiving out from under them.
-                self.runtime.detach_tab(record.tab_id)
-                reason = "subagent tab detached"
         await self._close(record, reason)
 
     async def _cancel_running(self, record: Subagent, *, turn_id: Optional[str] = None) -> None:
