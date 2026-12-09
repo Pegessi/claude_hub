@@ -1,5 +1,5 @@
 import type { AgentStreamEvent } from '@/types'
-import type { TimelineTurnOrigin, TimelineFeishuProvenance, TimelineHubMessageProvenance, TimelineTurn } from './types'
+import type { TimelineTurnOrigin, TimelineFeishuProvenance, TimelineHubMessageProvenance, TimelineHubSubagentResult, TimelineTurn } from './types'
 
 export function payloadString(event: AgentStreamEvent, key: string): string {
   const value = event.payload[key]
@@ -50,6 +50,32 @@ export function toolResultText(raw: unknown): string {
 
 type ExplicitTimelineTurnOrigin = Exclude<TimelineTurnOrigin, 'unknown'>
 
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
+/** Parse the display-only child-result list carried by a Hub wakeup turn. */
+export function subagentResultsFromMetadata(
+  raw: unknown,
+): TimelineHubSubagentResult[] {
+  if (!Array.isArray(raw)) return []
+  return raw.flatMap((entry): TimelineHubSubagentResult[] => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return []
+    const value = entry as Record<string, unknown>
+    const name = text(value.subagent_name) || text(value.label)
+    if (!name) return []
+    return [{
+      subagentId: text(value.subagent_id),
+      subagentName: name.replace(/^Sub-agent result:\s*/, ''),
+      turnId: text(value.subagent_turn_id),
+      status: text(value.status),
+      provider: text(value.provider),
+      model: text(value.model),
+      summary: text(value.summary),
+    }]
+  })
+}
+
 export function turnProvenance(event: AgentStreamEvent): {
   origin: ExplicitTimelineTurnOrigin
   feishu: TimelineFeishuProvenance | null
@@ -63,14 +89,36 @@ export function turnProvenance(event: AgentStreamEvent): {
       ? raw as Record<string, unknown> : {}
     const valid = typeof value.message_id === 'string' && value.message_id.trim() &&
       typeof value.actor === 'string' && value.actor.trim()
+    if (!valid) {
+      return { origin, feishu: null, hubMessage: null }
+    }
+    const actor = (value.actor as string).trim()
+    // Envelopes older than the structured list carry only the child identity;
+    // they still render as a fused card instead of the raw provider prompt.
+    const legacyResults: TimelineHubSubagentResult[] =
+      subagentResultsFromMetadata(value.subagent_results).length === 0 &&
+      typeof value.subagent_id === 'string' && value.subagent_id.trim()
+        ? [{
+            subagentId: value.subagent_id.trim(),
+            subagentName: actor.replace(/^Sub-agent:\s*/, '') || actor,
+            turnId: text(value.subagent_turn_id),
+            status: null,
+            provider: null,
+            model: null,
+            summary: null,
+          }]
+        : []
     return {
       origin, feishu: null,
-      hubMessage: valid ? {
+      hubMessage: {
         messageId: (value.message_id as string).trim(),
-        actor: (value.actor as string).trim(),
+        actor,
         sourceTabId: typeof value.source_tab_id === 'string' && value.source_tab_id.trim()
           ? value.source_tab_id.trim() : null,
-      } : null,
+        subagentResults: legacyResults.length > 0
+          ? legacyResults
+          : subagentResultsFromMetadata(value.subagent_results),
+      },
     }
   }
   if (origin !== 'feishu' && origin !== 'web') return null
@@ -113,6 +161,55 @@ export function turnProvenance(event: AgentStreamEvent): {
 export function statusText(event: AgentStreamEvent): string {
   return payloadString(event, 'text') || payloadString(event, 'message') ||
     payloadString(event, 'status')
+}
+
+const WAKEUP_CLOSING_INSTRUCTIONS = [
+  'Integrate this result and continue the task or reply to the user.',
+  'Integrate these sub-agent results and continue the task or reply to the user.',
+]
+
+function stripWakeupHeader(body: string): string {
+  const lines = body.split('\n')
+  let index = 0
+  const first = (lines[0] ?? '').trim()
+  if (first === '[Hub Sub-agent Result]' || /^\[Hub Sub-agent Results \(\d+\)\]$/.test(first)) {
+    index = 1
+    if (/^\d+ sub-agents finished while this Chat was busy or waiting:$/.test((lines[1] ?? '').trim())) {
+      index = 2
+    }
+  }
+  while (index < lines.length && /^(Subagent|Name|Provider\/model|Turn|Status):/.test(lines[index])) {
+    index += 1
+  }
+  while (index < lines.length && lines[index].trim() === '') index += 1
+  return lines.slice(index).join('\n')
+}
+
+/**
+ * The provider prompt is scaffolding, not conversation: drop the wakeup
+ * protocol header, the live sibling-status appendix and the closing
+ * instruction so the expanded card shows only the child's answer.
+ */
+export function subagentDeliveryBody(raw: string): string {
+  let body = raw.replace(/\r\n/g, '\n').trim()
+  for (const footer of WAKEUP_CLOSING_INSTRUCTIONS) {
+    if (body.endsWith(footer)) body = body.slice(0, -footer.length).trim()
+  }
+  const statusIndex = body.indexOf('\n\n[Parent Sub-agents Status]')
+  if (statusIndex >= 0) body = body.slice(0, statusIndex).trim()
+  return stripWakeupHeader(body)
+}
+
+/** A Hub wakeup turn carrying background child results is a system event. */
+export function isSubagentDeliveryTurn(turn: TimelineTurn): boolean {
+  return turn.origin === 'hub_message' && (turn.hubMessage?.subagentResults.length ?? 0) > 0
+}
+
+export function subagentDeliveryHeading(turn: TimelineTurn): string {
+  const results = turn.hubMessage?.subagentResults ?? []
+  if (results.length === 1) return results[0].subagentName
+  if (results.length > 1) return `${results.length} sub-agents joined`
+  return turn.hubMessage?.actor ?? 'Sub-agent'
 }
 
 export function createTurn(key: string, turnId: string | null): TimelineTurn {

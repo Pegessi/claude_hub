@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import shutil
 from abc import ABC, abstractmethod
@@ -37,6 +38,8 @@ from .contracts import (
 )
 from .guidance import SUBAGENT_HUB_RUNTIME_GUIDANCE, build_startup_env_snapshot
 from .spec import ApprovalChannel, ImageTransport, ProviderSpec, Surface, get_spec
+
+logger = logging.getLogger(__name__)
 
 
 class SessionCore(ABC):
@@ -166,6 +169,10 @@ class SessionCore(ABC):
         # the moment ``_spawn_oneshot`` returned).
         self._turn_in_flight: bool = False
         self._turn_completion: Optional[asyncio.Future[None]] = None
+        # Synchronous listener fired exactly when the turn guard is released.
+        # The Chat inbox installs it so a queued background result hands off at
+        # that instant instead of waiting for the coordinator's periodic pass.
+        self._turn_guard_release_listener: Optional[Callable[[], None]] = None
         # A provider can expose acceptance before its request response arrives.
         # If that response is lost, completion or confirmed Stop still owns the
         # live turn; generic send failure cleanup must not release its guard.
@@ -236,11 +243,24 @@ class SessionCore(ABC):
 
     def _end_turn(self) -> None:
         """Mark the active turn as complete and resolve its completion future."""
+        was_in_flight = self._turn_in_flight
         self._turn_in_flight = False
         fut = self._turn_completion
         self._turn_completion = None
         if fut is not None and not fut.done():
             fut.set_result(None)
+        if was_in_flight:
+            self._notify_turn_guard_released()
+
+    def _notify_turn_guard_released(self) -> None:
+        """Fire the optional turn-guard listener without ever blocking release."""
+        listener = self._turn_guard_release_listener
+        if listener is None:
+            return
+        try:
+            listener()
+        except Exception:
+            logger.exception("turn-guard release listener failed for %s", self.session.id)
 
     def acknowledge_turn_complete(self) -> None:
         """Acknowledge that the tailer has consumed the turn-end signal.

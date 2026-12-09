@@ -48,6 +48,11 @@ class ChatMessageReceipt(BaseModel):
     created_at: datetime
     updated_at: datetime
     status_url: str
+    # Display-only identity so a background sub-agent delivery can render as a
+    # titled pill instead of a generic queue row. Absent for ordinary messages.
+    kind: Literal["message", "question_answer", "subagent_result"] = "message"
+    subagent_id: str | None = None
+    subagent_name: str | None = None
 
 
 class ChatMessageEnvelope(ChatMessageReceipt):
@@ -79,7 +84,20 @@ class ChatMessageEnvelope(ChatMessageReceipt):
         )
 
     def receipt(self) -> ChatMessageReceipt:
-        return ChatMessageReceipt.model_validate(self.model_dump())
+        dump = self.model_dump()
+        if self.kind == "subagent_result":
+            hub = (self.turn_metadata or {}).get("hub_message")
+            if isinstance(hub, dict):
+                results = hub.get("subagent_results")
+                first = results[0] if isinstance(results, list) and results else None
+                source = first if isinstance(first, dict) else hub
+                subagent_id = source.get("subagent_id")
+                name = source.get("subagent_name")
+                if not isinstance(name, str) or not name:
+                    name = str(hub.get("actor") or "").removeprefix("Sub-agent: ")
+                dump["subagent_id"] = subagent_id if isinstance(subagent_id, str) else None
+                dump["subagent_name"] = name if isinstance(name, str) and name else None
+        return ChatMessageReceipt.model_validate(dump)
 
 
 class QuestionMirror(BaseModel):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from typing import Callable
+from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException
 
@@ -164,13 +164,77 @@ async def ensure_chat_runtime(tab_id: str) -> bool:
     return True
 
 
-async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
-    from ....services.goal_run import get_goal_admission_lock, get_goal_manager
-    from ....services.goal_run.native import NativeGoalError
+async def _blocked_subagent_delivery(
+    item: ChatMessageEnvelope,
+) -> InboxError | None:
+    """Cheap pre-flight for a background result, before any expensive gate.
+
+    A busy parent is only acceptable when the active turn can absorb the result
+    losslessly; everything else parks the intent for the turn-end handoff. An
+    open question card on an otherwise idle Chat takes the same handoff: a new
+    turn would bump the run epoch and orphan the card the user still has to
+    answer.
+    """
     from ... import agent_stream as stream
 
+    session = stream._terminal_tab_stream_session(item.tab_id)
+    if session is None:
+        return None
+    manager = stream._get_tab_tailer_manager()
+    if await manager.turn_in_flight(session):
+        steer_probe = getattr(manager, "can_steer_active_turn_in_place", None)
+        if callable(steer_probe) and steer_probe(session):
+            return None
+        return InboxError(409, "Waiting for the current Chat turn")
+    get_tailer = getattr(manager, "get_tailer", None)
+    tailer = get_tailer(session.id) if callable(get_tailer) else None
+    probe = getattr(tailer, "has_pending_question", None)
+    if tailer is not None and callable(probe) and probe():
+        return InboxError(409, "Waiting for the question answer")
+    return None
+
+
+def _bind_turn_guard_listener(item: ChatMessageEnvelope, session: object) -> None:
+    """Let the runtime wake the inbox the instant its turn guard is released.
+
+    Without this the inbox can only learn about a released guard from the
+    periodic coordinator pass, which is what made a finished child result feel
+    late even after the parent turn had ended.
+    """
+    from ... import agent_stream as stream
+
+    manager = stream._get_tab_tailer_manager()
+    get_tailer = getattr(manager, "get_tailer", None)
+    tailer = get_tailer(getattr(session, "id", "")) if callable(get_tailer) else None
+    transport = getattr(tailer, "native_transport", None)
+    if transport is None:
+        return
+    inbox = _inbox
+    if inbox is None:
+        return
+
+    tab_id = item.tab_id
+
+    def _notify() -> None:
+        inbox.note_runtime_ready(tab_id)
+
+    transport._turn_guard_release_listener = _notify
+
+
+async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
+    from ....services.agent_stream.runtime.values import NativeSteerUnavailable
+    from ....services.goal_run import get_goal_admission_lock, get_goal_manager
+    from ....services.goal_run.native import NativeGoalError
+    from ....services.subagent_parent_notify import strip_subagent_prompt_bodies
+    from ... import agent_stream as stream
+
+    injectable = item.kind == "subagent_result"
     async with get_goal_admission_lock(item.tab_id):
         _require_actor(item)
+        if injectable:
+            blocked = await _blocked_subagent_delivery(item)
+            if blocked is not None:
+                raise blocked
         try:
             goal = await get_goal_manager().refresh_current(item.tab_id)
         except NativeGoalError as exc:
@@ -196,10 +260,12 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
 
             if feishu_dispatch_in_progress(item.tab_id):
                 raise InboxError(409, "Waiting for the current Chat turn")
-        if await manager.turn_in_flight(session):
+        if not injectable and await manager.turn_in_flight(session):
             raise InboxError(409, "Waiting for the current Chat turn")
         if not await ensure_chat_runtime(item.tab_id):
             raise InboxError(503, "Waiting for the Chat runtime to start")
+        if injectable:
+            _bind_turn_guard_listener(item, session)
         metadata = (
             item.turn_metadata
             if item.scheduled_run_id or (item.kind == "subagent_result" and item.turn_metadata)
@@ -225,6 +291,10 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                 },
             }
             message_text = refresh_subagent_wakeup_message(item.tab_id, metadata, item.message)
+            # The provider prompt stays in `message_text`; the durable timeline
+            # keeps only display fields so a 60-KB body is never duplicated into
+            # every replayed turn event.
+            metadata = strip_subagent_prompt_bodies(metadata)
 
         # Check incarnation again inside the native send lock, then durably
         # mark possible submission immediately before touching the provider.
@@ -236,6 +306,11 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             if current.incarnation != item.incarnation or current.waiting_reason:
                 raise InboxError(409, "Chat target changed before submission")
 
+        send_kwargs: dict[str, Any] = {}
+        if injectable:
+            # Strict in-place path: the transport joins the live turn or parks;
+            # it never cancels it.
+            send_kwargs["delivery"] = "inject"
         try:
             await manager.send_message(
                 session,
@@ -246,7 +321,14 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                 before_send=check_target,
                 before_delivery=before_delivery,
                 allow_question_answer=False,
+                **send_kwargs,
             )
+        except NativeSteerUnavailable as exc:
+            raise InboxError(
+                409,
+                "Waiting for the current Chat turn",
+                unaccepted=exc.authoritative_unaccepted,
+            ) from exc
         except RuntimeError as exc:
             if "turn is already in flight" in str(exc):
                 raise InboxError(409, "Waiting for the current Chat turn") from exc

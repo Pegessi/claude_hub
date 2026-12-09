@@ -6,8 +6,8 @@ import { createSidebarLoader, makeRenderer } from './chatSidebarTestHarness.mjs'
 import { loadChatFeature, loadChatUtility } from './chatPresentationTestHarness.mjs'
 
 const { groupEventsIntoTurns } = await loadChatUtility('agentStreamTimeline')
-const { messageSourceLabel } = await loadChatFeature('timeline/eventValues')
-const { pendingMessageReceipts, messageInboxReadError } = await loadChatFeature('presentation/chatMessageInbox')
+const { messageSourceLabel, isSubagentDeliveryTurn, subagentDeliveryHeading, subagentDeliveryBody, subagentResultsFromMetadata } = await loadChatFeature('timeline/eventValues')
+const { pendingMessageReceipts, messageInboxReadError, deliveryPresentation } = await loadChatFeature('presentation/chatMessageInbox')
 const { default: Inbox } = await createSidebarLoader()('features/chat/components/ChatMessageInbox.vue')
 const event = metadata => ({ stream_sequence: 1, session_id: 's', tab_id: 't', agent_type: 'codex',
   type: 'turn_started', payload: { summary: 'hello', metadata }, created_at: '2026-10-20T00:00:00Z',
@@ -17,7 +17,7 @@ test('hub origin replays with server actor and unverified source hint, without F
   const first = event({ origin: 'hub_message', hub_message: { message_id: 'inbox-1', actor: 'local CLI', source_tab_id: 'source' } })
   const [turn] = groupEventsIntoTurns([first, { ...first, stream_sequence: 2 }])
   assert.equal(turn.origin, 'hub_message')
-  assert.deepEqual(turn.hubMessage, { messageId: 'inbox-1', actor: 'local CLI', sourceTabId: 'source' })
+  assert.deepEqual(turn.hubMessage, { messageId: 'inbox-1', actor: 'local CLI', sourceTabId: 'source', subagentResults: [] })
   assert.equal(turn.feishu, null)
   assert.equal(messageSourceLabel(turn), 'Hub message · local CLI')
 })
@@ -84,12 +84,13 @@ test('manual inbox retry issues its own GET without advancing the automatic poll
   await setImmediate()
   const nodes = node => [node, ...(node.children ?? []).flatMap(nodes)]
   assert.equal(calls.length, 1)
-  assert.equal(nodes(root).some(node => node.tag === 'button'), false, 'single transient error with empty receipts suppresses noisy banner')
+  const retryButton = () => nodes(root).find(node => node.attributes?.['data-testid'] === 'inbox-retry')
+  assert.equal(retryButton(), undefined, 'single transient error with empty receipts suppresses noisy banner')
 
   // Second consecutive failure surfaces the error banner and Retry status button.
   t.mock.timers.tick(3000)
   await setImmediate()
-  const button = nodes(root).find(node => node.tag === 'button')
+  const button = retryButton()
   assert.ok(button, 'consecutive failed status reads offer the retry control')
   assert.equal(calls.length, 2)
   button.attributes.onClick()
@@ -99,7 +100,7 @@ test('manual inbox retry issues its own GET without advancing the automatic poll
   assert.deepEqual(retryEvents, ['retry'])
   assert.deepEqual(recoveredEvents, ['recovered'])
   assert.ok(nodes(root).some(node => node.text?.includes('fresh')))
-  assert.equal(nodes(root).some(node => node.tag === 'button'), false)
+  assert.equal(retryButton(), undefined)
 })
 
 test('inbox stops 3s polling on 401/403 and pauses while deactivated', async t => {
@@ -151,7 +152,8 @@ test('repeated malformed successful inbox responses surface an error and recover
   app.mount(root)
   t.after(() => app.unmount())
   await setImmediate()
-  assert.equal(nodes(root).some(node => node.tag === 'button'), false)
+  const retryButton = () => nodes(root).find(node => node.attributes?.['data-testid'] === 'inbox-retry')
+  assert.equal(retryButton(), undefined)
   for (let i = 0; i < 3; i += 1) {
     t.mock.timers.tick(3000)
     await setImmediate()
@@ -160,10 +162,10 @@ test('repeated malformed successful inbox responses surface an error and recover
   assert.equal(calls, 4)
   assert.equal(recovered, 0)
   valid = true
-  nodes(root).find(node => node.tag === 'button').attributes.onClick()
+  retryButton().attributes.onClick()
   await setImmediate()
   assert.equal(recovered, 1)
-  assert.equal(nodes(root).some(node => node.tag === 'button'), false)
+  assert.equal(retryButton(), undefined)
 })
 
 test('user bubble separates Hub badge from Feishu avatar and inbox lifecycle clears polling', async () => {
@@ -183,4 +185,133 @@ test('receipt labels are trimmed and legacy receipts retain a null label', () =>
     { message_id: 'c', state: 'waiting', label: '  ' },
   ] })
   assert.deepEqual(rows.map(row => row.label), ['Sub-agent result: analyze parser', null, null])
+})
+
+test('background child results parse into a fused card, not a fake user bubble', () => {
+  const metadata = {
+    origin: 'hub_message',
+    hub_message: {
+      message_id: 'hub-42',
+      actor: 'Sub-agent: reviewer',
+      subagent_id: 'sa-1',
+      subagent_results: [{
+        subagent_id: 'sa-1',
+        subagent_name: 'reviewer',
+        subagent_turn_id: 'turn-1',
+        status: 'completed',
+        provider: 'codex',
+        model: 'gpt-5',
+        summary: 'Found two edge cases',
+      }],
+    },
+  }
+  const [turn] = groupEventsIntoTurns([event(metadata)])
+  assert.equal(turn.origin, 'hub_message')
+  assert.deepEqual(turn.hubMessage.subagentResults, [{
+    subagentId: 'sa-1', subagentName: 'reviewer', turnId: 'turn-1',
+    status: 'completed', provider: 'codex', model: 'gpt-5', summary: 'Found two edge cases',
+  }])
+  assert.equal(isSubagentDeliveryTurn(turn), true)
+  assert.equal(subagentDeliveryHeading(turn), 'reviewer')
+
+  const [plain] = groupEventsIntoTurns([event({ origin: 'hub_message', hub_message: { message_id: 'm', actor: 'local CLI' } })])
+  assert.equal(isSubagentDeliveryTurn(plain), false, 'an ordinary Hub message keeps the bubble')
+  assert.deepEqual(plain.hubMessage.subagentResults, [])
+
+  const multi = subagentResultsFromMetadata([
+    { subagent_id: 'sa-1', subagent_name: 'reviewer' },
+    { subagent_id: 'sa-2', subagent_name: 'builder' },
+    { subagent_name: 42 },
+  ])
+  assert.deepEqual(multi.map(item => item.subagentName), ['reviewer', 'builder'])
+})
+
+test('a legacy child-only wakeup still fuses into a card', () => {
+  const [turn] = groupEventsIntoTurns([event({ origin: 'hub_message', hub_message: {
+    message_id: 'm-legacy', actor: 'Sub-agent: reviewer', subagent_id: 'sa-9', subagent_turn_id: 't-9',
+  } })])
+  assert.equal(isSubagentDeliveryTurn(turn), true)
+  assert.equal(turn.hubMessage.subagentResults[0].subagentName, 'reviewer')
+  assert.equal(turn.hubMessage.subagentResults[0].status, null)
+})
+
+test('expanded child result strips provider protocol scaffolding and keeps the answer', () => {
+  const single = [
+    '[Hub Sub-agent Result]',
+    'Subagent: sa-1',
+    'Name: reviewer',
+    'Provider/model: codex/gpt-5',
+    'Turn: turn-1',
+    'Status: completed',
+    '',
+    'ANSWER: looks good',
+    '',
+    '[Parent Sub-agents Status]',
+    'Still running (1): sa-2 (builder)',
+    '',
+    'Integrate this result and continue the task or reply to the user.',
+  ].join('\n')
+  assert.equal(subagentDeliveryBody(single), 'ANSWER: looks good')
+
+  const batch = [
+    '[Hub Sub-agent Results (2)]',
+    '2 sub-agents finished while this Chat was busy or waiting:',
+    '',
+    '--- [1/2] sa-1 (reviewer) ---',
+    'first answer',
+    '',
+    '--- [2/2] sa-2 (builder) ---',
+    'second answer',
+    '',
+    'Integrate these sub-agent results and continue the task or reply to the user.',
+  ].join('\n')
+  assert.match(subagentDeliveryBody(batch), /--- \[1\/2\] sa-1 \(reviewer\) ---/)
+  assert.doesNotMatch(subagentDeliveryBody(batch), /Hub Sub-agent Results|Integrate these/)
+})
+
+test('pending delivery wording distinguishes live injection from a turn-end handoff', () => {
+  const base = { message_id: 'm1', label: null, waiting_reason: null, kind: 'subagent_result',
+    subagent_id: 'sa-1', subagent_name: 'reviewer' }
+  assert.deepEqual(deliveryPresentation({ ...base, state: 'dispatching' }),
+    { title: 'reviewer', status: 'Delivering to active turn…', tone: 'active' })
+  assert.deepEqual(deliveryPresentation({ ...base, state: 'waiting', waiting_reason: 'Waiting for the current Chat turn' }),
+    { title: 'reviewer', status: 'Ready · delivers after current step', tone: 'ready' })
+  assert.equal(deliveryPresentation({ ...base, state: 'waiting', waiting_reason: 'Waiting for the question answer' }).status,
+    'Ready · delivers after the open question')
+  assert.equal(deliveryPresentation({ ...base, state: 'uncertain' }).tone, 'warning')
+  assert.equal(deliveryPresentation({ ...base, state: 'queued', subagent_name: null }).title, 'Hub message m1')
+})
+
+test('inbox renders a titled sub-agent pill instead of a raw queued list row', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ messages: [{
+    message_id: 'm1', state: 'waiting', kind: 'subagent_result',
+    subagent_id: 'sa-1', subagent_name: 'reviewer',
+    waiting_reason: 'Waiting for the current Chat turn',
+  }] }))
+  const root = { children: [] }
+  const app = makeRenderer().createApp(Inbox, { tabId: 'tab-pill' })
+  app.mount(root)
+  t.after(() => app.unmount())
+  await setImmediate()
+  const nodes = node => [node, ...(node.children ?? []).flatMap(nodes)]
+  const pill = nodes(root).find(node => node.attributes?.['data-testid'] === 'inbox-subagent-pill')
+  assert.ok(pill, 'a background result renders as a pill')
+  assert.equal(pill.attributes['data-receipt-kind'], 'subagent_result')
+  assert.ok(nodes(pill).some(node => node.text === 'reviewer'), 'the pill is titled by the child name')
+  assert.ok(nodes(pill).some(node => node.text === 'Ready · delivers after current step'))
+  assert.equal(nodes(root).some(node => node.text === 'queued'), false, 'no raw queue-state word')
+  const main = nodes(pill).find(node => node.tag === 'button')
+  main.attributes.onClick()
+  await setImmediate()
+  assert.ok(nodes(pill).some(node => node.attributes?.['data-testid'] === 'inbox-receipt-detail'))
+})
+
+test('ChatTurn renders the fused card and keeps hub bubbles for ordinary messages', async () => {
+  const turn = await readFile(new URL('../src/features/chat/components/ChatTurn.vue', import.meta.url), 'utf8')
+  assert.match(turn, /<ChatSubagentDeliveryCard\s+v-if="isSubagentDeliveryTurn\(turn\)"/)
+  assert.match(turn, /<ChatUserMessage\s+v-else-if=/)
+  const card = await readFile(new URL('../src/features/chat/components/ChatSubagentDeliveryCard.vue', import.meta.url), 'utf8')
+  assert.match(card, /data-testid="subagent-delivery-card"/)
+  assert.match(card, /subagentDeliveryBody\(props.turn.userText\)/)
 })

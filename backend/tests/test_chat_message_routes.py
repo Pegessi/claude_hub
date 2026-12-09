@@ -263,7 +263,9 @@ async def test_native_adapter_disables_approval_interception_and_records_metadat
             ),
         },
     }
-    assert "delivery" not in kwargs
+    # A background child result is delivered through the strict in-place path;
+    # an ordinary message keeps the historical normal-delivery contract.
+    assert kwargs.get("delivery") == ("inject" if subagent_result else None)
     await kwargs["before_send"]()
 
 
@@ -572,16 +574,26 @@ async def test_internal_subagent_result_is_durable_idempotent_and_visible(setup,
     item = inbox.messages[receipt.message_id]
     assert item.kind == "subagent_result"
     assert item.principal == "subagent"
-    assert item.turn_metadata == {
-        "origin": "hub_message",
-        "hub_message": {
-            "message_id": receipt.message_id,
-            "actor": "Sub-agent: Reviewer",
-            "source_tab_id": "child-tab",
+    hub = item.turn_metadata["hub_message"]
+    assert item.turn_metadata["origin"] == "hub_message"
+    assert hub["message_id"] == receipt.message_id
+    assert hub["actor"] == "Sub-agent: Reviewer"
+    assert hub["source_tab_id"] == "child-tab"
+    assert hub["subagent_id"] == "sa-1"
+    assert hub["subagent_turn_id"] == "child-turn"
+    # Even a single child carries the structured list so the timeline can render
+    # one fused card without parsing the provider prompt.
+    assert hub["subagent_results"] == [
+        {
             "subagent_id": "sa-1",
+            "subagent_name": "Reviewer",
             "subagent_turn_id": "child-turn",
-        },
-    }
+            "source_tab_id": "child-tab",
+            "call_id": "subagent-result:sa-1:child-turn",
+            "label": "Sub-agent result: Reviewer",
+            "message": "The answer",
+        }
+    ]
     restored = ChatMessageInbox(inbox.path, inbox.target, inbox.submit, inbox.evidence)
     assert restored.messages[receipt.message_id] == item
     monkeypatch.setattr(settings, "feishu_app_id", "fake-app")

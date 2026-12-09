@@ -579,6 +579,24 @@ def _answers_last(tab_id: str) -> bool:
         return False
 
 
+def injected_continuation_turn_id(event: AgentStreamEvent) -> Optional[str]:
+    """Turn a background-result injection continues, if this is its boundary.
+
+    A completed background child folds its result into the live turn, which
+    closes that turn with ``steered``/``injected`` and names its successor. An
+    external waiter blocked on the original turn must follow the chain instead
+    of treating the boundary as its answer.
+    """
+    if event.type != AgentStreamEventType.TURN_COMPLETED:
+        return None
+    if event.payload.get("status") not in {"cancelled", "canceled"}:
+        return None
+    if event.payload.get("steered") is not True or event.payload.get("injected") is not True:
+        return None
+    follow = event.payload.get("superseded_by_turn_id")
+    return follow.strip() if isinstance(follow, str) and follow.strip() else None
+
+
 async def dispatch_tab_chat_and_wait(
     tab_id: str,
     text: str,
@@ -710,6 +728,12 @@ async def dispatch_tab_chat_and_wait(
                 message = event.payload.get("message")
                 if isinstance(message, str):
                     last_error = message
+                continue
+            continuation = injected_continuation_turn_id(event)
+            if continuation is not None:
+                # A background child result joined this turn while the caller
+                # was waiting; keep waiting on the continuation turn.
+                expected_turn_id = continuation
                 continue
             if event.type != AgentStreamEventType.TURN_COMPLETED:
                 continue

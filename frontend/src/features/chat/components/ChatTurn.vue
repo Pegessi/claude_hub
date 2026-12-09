@@ -3,11 +3,17 @@
     class="structured-turn"
     :data-turn-key="turn.key"
   >
+    <!-- A background child result is a system event, never a fake user bubble:
+         it joins the transcript as one compact card. -->
+    <ChatSubagentDeliveryCard
+      v-if="isSubagentDeliveryTurn(turn)"
+      :turn="turn"
+    />
     <!-- A right-aligned user bubble and a left-aligned assistant bubble make
                this the same conversation as the terminal, not terminal text
                pasted into a second surface. -->
     <ChatUserMessage
-      v-if="turn.userText || turn.attachments?.length"
+      v-else-if="turn.userText || turn.attachments?.length"
       :turn="turn"
     />
 
@@ -17,7 +23,7 @@
                sat behind the bubble (which is itself positioned) and swallowed
                clicks. -->
     <div
-      v-if="turn.userText && !isEditingTurn(turn)"
+      v-if="turn.userText && !isSubagentDeliveryTurn(turn) && !isEditingTurn(turn)"
       class="turn-actions turn-actions--message"
     >
       <button
@@ -155,8 +161,10 @@ import { nextTick } from 'vue'
 import { requireChatOwner, chatActionsKey, chatComposerKey, chatDeliveryKey, chatGoalKey, chatTimelineKey, chatIdentityKey } from '../owners'
 import { messageClockLabel, turnClockLabel } from '../timeline/turnProcess'
 import ChatUserMessage from './ChatUserMessage.vue'
+import ChatSubagentDeliveryCard from './ChatSubagentDeliveryCard.vue'
 import ChatTurnParts from './ChatTurnParts.vue'
 import ChatTurnWorking from './ChatTurnWorking.vue'
+import { isSubagentDeliveryTurn } from '../timeline/eventValues'
 import GoalPlanCard from '../goal-plan/GoalPlanCard.vue'
 import { canOfferEdit } from '@/utils/chatEditResend'
 import { formatTurnUsageCompact, formatTurnUsageTooltip } from '@/utils/tokenUsageDisplay'
@@ -175,6 +183,9 @@ const { supportsEditResend, isManagedChat } = requireChatOwner(chatIdentityKey)
  *  screen, so resending them as the reader's own message would rewrite history
  *  with text that was never sent. ``utils/chatEditResend`` owns the rule. */
 function canEditTurn(turn: TimelineTurn): boolean {
+  // A folded background result is rendered as a system card; its provider text
+  // is Hub protocol, so it must never be rewritten as the reader's own message.
+  if (isSubagentDeliveryTurn(turn)) return false
   return canOfferEdit({
     supportsEditResend: supportsEditResend.value,
     providerOrigin: turn.providerOrigin,

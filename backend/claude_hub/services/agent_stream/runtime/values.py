@@ -23,6 +23,24 @@ class EditResendTurnInFlightError(RuntimeError):
     """
 
 
+class NativeSteerUnavailable(RuntimeError):
+    """The active turn cannot accept a lossless in-place injection right now.
+
+    Raised instead of falling back to ``cancel_active_turn``: an injected
+    background result must never interrupt in-flight provider work. The caller
+    parks the intent for the turn-end handoff.
+
+    ``authoritative_unaccepted`` is ``True`` only when the provider proved that
+    no bytes of this input were accepted (a pre-write guard, or an RPC rejection
+    that rolled its own state back), so the durable ``submission_started``
+    fence may be reset and the intent retried once the turn guard is released.
+    """
+
+    def __init__(self, detail: str, *, authoritative_unaccepted: bool = False) -> None:
+        super().__init__(detail)
+        self.authoritative_unaccepted = authoritative_unaccepted
+
+
 @dataclass(frozen=True)
 class NativeRuntimeSnapshot:
     """Read-only runtime state derived from the sole native transport owner.
