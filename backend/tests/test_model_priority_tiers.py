@@ -354,16 +354,32 @@ async def test_cursor_preference_uses_advertised_provider_model_id(monkeypatch):
 
 
 def test_cross_review_reserve_moves_preference_after_healthy_provider():
+    # Within configured preferred_candidates, a below-reserve option moves after
+    # healthy configured preferences, while unconfigured fallback providers
+    # never jump ahead of an unexhausted configured preference.
     candidates = routing.select_cross_reviewer_candidates(
+        AgentType.CURSOR,
+        {"CURSOR_MODEL": "gemini-4-neon-xhigh"},
+        preferred_candidates=[
+            preference("codex", "gpt-5.4"),
+            preference("claude", "claude-sonnet-4-6"),
+        ],
+        quota_by_provider={"codex": quota("codex", remaining=20)},
+        quota_reserve_percent=25,
+    )
+    assert [c.provider for c in candidates[:2]] == ["claude", "codex"]
+    assert candidates[-1].provider == "cursor"
+
+    single_pref = routing.select_cross_reviewer_candidates(
         AgentType.CURSOR,
         {"CURSOR_MODEL": "gemini-4-neon-xhigh"},
         preferred_candidates=[preference("codex", "gpt-5.4")],
         quota_by_provider={"codex": quota("codex", remaining=20)},
         quota_reserve_percent=25,
     )
-    assert candidates[0].provider == "claude"
-    assert [c.provider for c in candidates[:-1]] == ["claude", "codex", "codex"]
-    assert candidates[-1].provider == "cursor"
+    assert single_pref[0].provider == "codex"
+    assert single_pref[0].model == "gpt-5.4"
+    assert single_pref[-1].provider == "cursor"
 
 
 async def test_subagent_reserve_defaults_explicit_override_and_hard_over(

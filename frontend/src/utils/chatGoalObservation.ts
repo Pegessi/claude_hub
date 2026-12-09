@@ -44,6 +44,8 @@ export function goalObservationVersion(goal: ChatGoal | null): string {
     goal.strict_review_preset ?? 'standard',
     goal.strict_review_rounds ?? 0,
     goal.strict_review_in_progress ? '1' : '0',
+    goal.strict_review_history?.length ?? 0,
+    goal.status_message ?? '',
   ].join('\u0000')
 }
 

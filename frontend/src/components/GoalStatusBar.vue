@@ -149,10 +149,27 @@
               :key="`${round.cycle ?? 1}-${round.round_number}`"
               class="goal-strict-round"
             >
-              <p>
-                <b>Round {{ round.round_number }} · {{ round.verdict }}</b>
-                ({{ formatReviewerLabel(round.reviewer_provider, round.reviewer_model) }}):
-                {{ round.summary }}
+              <div class="goal-strict-round-head">
+                <p>
+                  <b>Round {{ round.round_number }} · {{ round.verdict }}</b>
+                  ({{ formatReviewerLabel(round.reviewer_provider, round.reviewer_model) }}):
+                  {{ round.summary }}
+                </p>
+                <button
+                  v-if="canOpenCrossReviewSession(round)"
+                  type="button"
+                  class="goal-strict-open-btn"
+                  data-testid="goal-status-open-review-session"
+                  @click="openRoundSession(round)"
+                >
+                  Open review session
+                </button>
+              </div>
+              <p
+                v-if="round.reviewed_scope"
+                class="goal-strict-scope"
+              >
+                <b>Coverage:</b> <code>{{ round.reviewed_scope }}</code>
               </p>
               <ul
                 v-if="round.findings?.length"
@@ -228,11 +245,21 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import type { ChatGoal } from '@/types'
+import { useSubagentDock } from '@/features/chat/controllers/subagentDock'
+import {
+  canOpenCrossReviewSession,
+  openCrossReviewSession,
+} from '@/features/chat/presentation/crossReviewSession'
+import { useAppStore } from '@/stores/appStore'
+import { useTerminalStore } from '@/stores/terminalStore'
+import type { ChatGoal, ChatGoalStrictReviewRound } from '@/types'
 import { canCompleteGoal, goalStatusLabel, goalStopRetryAction, isGoalTerminal } from '@/utils/chatGoalPolicy'
 
 const props = defineProps<{ goal: ChatGoal; busy?: boolean; error?: string | null }>()
 const emit = defineEmits<{ pause: []; resume: []; complete: []; clear: []; edit: []; refresh: [] }>()
+const dock = useSubagentDock()
+const terminalStore = useTerminalStore()
+const appStore = useAppStore()
 const expanded = ref(false)
 const summaryEl = ref<HTMLButtonElement | null>(null)
 const closeEl = ref<HTMLButtonElement | null>(null)
@@ -273,6 +300,14 @@ const liveStatus = computed(() =>
 )
 function formatReviewerLabel(provider: string, model?: string | null): string {
   return model ? `${provider}/${model}` : provider
+}
+async function openRoundSession(round: ChatGoalStrictReviewRound): Promise<void> {
+  expanded.value = false
+  await openCrossReviewSession(round, {
+    dock,
+    terminalStore,
+    appStore,
+  })
 }
 function formatTime(value: string): string { return new Date(value).toLocaleString() }
 
@@ -405,11 +440,17 @@ watch([expanded, isPhone], ([open, phone], [wasOpen, wasPhone]) => {
 .goal-status-error--summary { max-width: 260px; margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .goal-checkpoint { padding-top: 8px; border-top: 1px solid var(--ch-color-border-muted); }
 .goal-checkpoint p { margin: 5px 0 0; color: var(--ch-color-text-muted); }
+.goal-strict-round-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.goal-strict-round-head p { flex: 1 1 220px; margin: 5px 0 0; }
+.goal-strict-open-btn { flex: 0 0 auto; margin-top: 4px; padding: 3px 8px; color: var(--ch-color-accent); background: var(--ch-color-surface-control); border: 1px solid var(--ch-color-border); border-radius: var(--ch-radius-sm); font: inherit; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.goal-strict-open-btn:hover { background: var(--ch-color-surface-control-hover); }
+.goal-strict-scope { margin: 3px 0 0; font-size: 11px; color: var(--ch-color-text-muted); }
+.goal-strict-scope code { font-family: var(--ch-font-mono); font-size: 10.5px; }
 .goal-strict-findings { margin: 4px 0 6px 16px; padding: 0; color: var(--ch-color-text-muted); font-size: 11.5px; }
 .goal-strict-findings li { margin: 2px 0; }
 .goal-checkpoint-warning { color: var(--ch-color-warning, #e0a800); }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
-@media (pointer: coarse) { .goal-status-summary, .goal-status-actions button, .goal-status-details-close { min-height: 44px; } .goal-status-actions button, .goal-status-details-close { min-width: 44px; } }
+@media (pointer: coarse) { .goal-status-summary, .goal-status-actions button, .goal-status-details-close, .goal-strict-open-btn { min-height: 44px; } .goal-status-actions button, .goal-status-details-close, .goal-strict-open-btn { min-width: 44px; } }
 
 /* Phones: one tappable row (summary + one quick action); the details open as a
    bottom sheet whose actions stay pinned below the scrolling text, so a long

@@ -185,8 +185,11 @@ export interface ChatGoalStrictReviewRound {
   round_number: number
   worker_turn_id: string
   reviewer_subagent_id?: string | null
+  reviewer_tab_id?: string | null
   reviewer_provider: string
   reviewer_model?: string | null
+  reviewed_scope?: string | null
+  reviewed_head_sha?: string | null
   verdict: 'PASS' | 'BLOCK'
   summary: string
   findings: ChatGoalStrictReviewFinding[]
@@ -259,6 +262,7 @@ export interface ModelCatalogResponse {
 export interface StrictReviewOptions {
   strict_review_preset?: StrictReviewPreset
   strict_review_push_branch?: boolean
+  strict_review_reviewer?: SubagentModelPreference | null
 }
 
 export interface ChatGoal extends StrictReviewOptions {

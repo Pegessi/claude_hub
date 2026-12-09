@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
 import json
@@ -68,6 +69,13 @@ _PLAN_RE = re.compile(
 _MAX_PLAN_JSON_CHARS = 16 * 1024
 
 
+from .review_execution import (
+    GoalStrictReviewExecutionMixin,
+    _is_blind_review_first,
+    _should_start_blind_initial_review,
+)
+
+
 def _append_pending_input(pending: str | None, text: str) -> str:
     combined = (
         pending + "\n\n--- Next user message ---\n\n" + text
@@ -118,7 +126,7 @@ def _parse_plan(assistant_text: str) -> GoalPlan | None:
     return GoalPlan.model_validate(payload)
 
 
-class GoalRunController:
+class GoalRunController(GoalStrictReviewExecutionMixin):
     def __init__(
         self,
         store: GoalRunStore,
@@ -137,6 +145,7 @@ class GoalRunController:
         # acceptance, never for the HTTP/observer task that called dispatch.
         self._acceptances: dict[str, asyncio.Future[None]] = {}
         self._strict_review_tasks: dict[str, asyncio.Task[Any]] = {}
+        self._strict_review_runners: dict[str, asyncio.Task[GoalRun]] = {}
         self._review_steer_images: dict[str, list[ChatImageAttachment]] = {}
 
     def _lock_for(self, goal_id: str) -> asyncio.Lock:
@@ -169,6 +178,7 @@ class GoalRunController:
                         "strict_review",
                         "strict_review_preset",
                         "strict_review_push_branch",
+                        "strict_review_reviewer",
                     }
                 ),
             ),
@@ -176,18 +186,33 @@ class GoalRunController:
             request,
         )
 
+    async def _inspect_push_candidate(
+        self, goal: GoalRun, assistant_text: str
+    ) -> tuple[str | None, str | None]:
+        return await inspect_push_candidate(goal, assistant_text)
+
     async def create_and_start(self, tab_id: str, request: GoalRunCreate) -> GoalRun:
         native = await self.native.create(tab_id, request)
         if native is not None:
             return native
         goal = self.create(tab_id, request)
+        started_blind_review = False
         async with self._lock_for(goal.id):
             goal = self.store.get(goal.id)
             if (
                 goal.status == GoalRunStatus.ACTIVE
                 and goal.dispatch_state == GoalDispatchState.IDLE
             ):
-                goal = self._prepare_dispatch_locked(goal.id)
+                if _should_start_blind_initial_review(goal):
+                    if request.attachments:
+                        self._review_steer_images[goal.id] = list(request.attachments)
+                    goal = self._prepare_blind_review_locked(goal.id)
+                    started_blind_review = True
+                else:
+                    goal = self._prepare_dispatch_locked(goal.id)
+        if started_blind_review:
+            self._spawn_background_strict_review(goal.id)
+            return goal
         if goal.dispatch_state == GoalDispatchState.PENDING:
             return await self._dispatch_prepared(goal)
         return goal
@@ -225,12 +250,6 @@ class GoalRunController:
         goal.idempotency[client_request_id] = operation
         return self.store.put(goal)
 
-    async def _cancel_strict_review(self, goal_id: str) -> None:
-        task = self._strict_review_tasks.pop(goal_id, None)
-        if task is not None and not task.done() and task is not asyncio.current_task():
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-
     async def _cancel_current(self, goal: GoalRun, *, for_steer: bool = False) -> GoalRun:
         was_reviewing = goal.strict_review_in_progress
         self._review_steer_images.pop(goal.id, None)
@@ -250,7 +269,7 @@ class GoalRunController:
                     latest.dispatch_state = GoalDispatchState.IDLE
                     changed = True
                 if latest.status_message and latest.status_message.startswith(
-                    "Running strict cross-model review"
+                    ("Running strict cross-model review", "Running blind cross-model review")
                 ):
                     latest.status_message = "strict cross-model review was stopped"
                     changed = True
@@ -381,6 +400,14 @@ class GoalRunController:
                     step_id=step_id,
                     dispatch=dispatch,
                 )
+        if (
+            goal.strict_review_in_progress
+            and goal.current_turn_id is None
+            and step_id is None
+            and dispatch is None
+        ):
+            self._spawn_background_strict_review(goal.id)
+            return goal
         if goal.dispatch_state == GoalDispatchState.PENDING:
             # A replay must not apply its one-shot callback to a later Goal step.
             if step_id is not None and goal.pending_step_id != step_id:
@@ -433,6 +460,8 @@ class GoalRunController:
         goal = self._mutate_once(goal_id, client_request_id, "resume", apply)
         if goal.dispatch_state != GoalDispatchState.IDLE or goal.resume_after_turn:
             return goal
+        if step_id is None and dispatch is None and _should_start_blind_initial_review(goal):
+            return self._prepare_blind_review_locked(goal.id)
         return self._prepare_dispatch_locked(goal.id, step_id=step_id, dispatch=dispatch)
 
     async def steer(
@@ -763,7 +792,7 @@ class GoalRunController:
                 and (parsed := parse_goal_signal(assistant_text)) is not None
                 and parsed.state == "complete"
             ):
-                target, reason = await inspect_push_candidate(goal, assistant_text)
+                target, reason = await self._inspect_push_candidate(goal, assistant_text)
                 if reason is not None or target != goal.strict_review_push_target:
                     _invalidate_push_authorization(goal)
                     if goal.strict_review_push_attempts >= GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS:
@@ -782,6 +811,13 @@ class GoalRunController:
                 return self.store.put(block_unverifiable_push(result, push_block_reason))
 
         if result is not None and result.strict_review_in_progress:
+            if (
+                _is_blind_review_first(result)
+                and result.turns_completed == 0
+                and result.strict_review_rounds == 0
+            ):
+                self._spawn_background_strict_review(result.id)
+                return result
             review_text = assistant_text
             if goal.signal_recovery_text and goal.current_turn_id == turn_id:
                 review_text = (
@@ -798,221 +834,6 @@ class GoalRunController:
         if result is not None and result.dispatch_state == GoalDispatchState.PENDING:
             return await self._dispatch_prepared(result)
         return result
-
-    async def _execute_strict_review(
-        self,
-        goal_id: str,
-        *,
-        worker_turn_id: str,
-        assistant_text: str,
-    ) -> GoalRun:
-        current = self.store.get(goal_id)
-        if not current.strict_review_in_progress or current.status != GoalRunStatus.ACTIVE:
-            return current
-        round_number = current.strict_review_rounds + 1
-        reviewed_objective_revision = current.dispatched_objective_revision
-        reviewed_cycle = current.strict_review_cycle
-        reviewer_cb = self.strict_reviewer or run_subagent_strict_review
-
-        async def _invoke_reviewer() -> Any:
-            pre_target = None
-            if current.strict_review_push_branch:
-                pre_target, _ = await inspect_push_candidate(current, assistant_text)
-            return pre_target, await reviewer_cb(current, assistant_text, round_number)
-
-        task: asyncio.Task[Any] = asyncio.create_task(_invoke_reviewer())
-        self._strict_review_tasks[goal_id] = task
-        review_error = False
-        try:
-            pre_target, outcome = await task
-        except asyncio.CancelledError:
-            async with self._lock_for(goal_id):
-                latest = self.store.get(goal_id)
-                if latest.strict_review_in_progress:
-                    latest.strict_review_in_progress = False
-                    latest.strict_review_subagent_id = None
-                    if (
-                        latest.dispatch_state == GoalDispatchState.DISPATCHED
-                        and latest.current_turn_id is None
-                    ):
-                        latest.dispatch_state = GoalDispatchState.IDLE
-                    latest = self.store.put(latest)
-            caller = asyncio.current_task()
-            if caller is not None and caller.cancelling() > 0:
-                raise
-            return latest
-        except Exception as exc:
-            # An error is failed verification, never a PASS. Keep an auditable
-            # round and let queued user input reach the worker with this evidence.
-            outcome = StrictReviewOutcome(
-                verdict="BLOCK",
-                summary=f"Strict cross-review could not complete: {exc}"[:2000],
-                findings=[],
-                reviewer_provider="unavailable",
-            )
-            review_error = True
-        finally:
-            if self._strict_review_tasks.get(goal_id) is task:
-                self._strict_review_tasks.pop(goal_id, None)
-
-        prepared: GoalRun | None = None
-        async with self._lock_for(goal_id):
-            latest = self.store.get(goal_id)
-            if not latest.strict_review_in_progress or latest.status != GoalRunStatus.ACTIVE:
-                return latest
-            post_target: str | None = None
-            skip_reason: str | None = None
-            if latest.strict_review_push_branch and outcome.verdict == "PASS":
-                post_target, skip_reason = await inspect_push_candidate(latest, assistant_text)
-            stale_review = (
-                latest.objective_revision != reviewed_objective_revision
-                or latest.dispatched_objective_revision != latest.objective_revision
-                or latest.strict_review_cycle != reviewed_cycle
-            )
-            changed_target = (
-                latest.strict_review_push_branch
-                and outcome.verdict == "PASS"
-                and pre_target != post_target
-            )
-            retry_changed_target = changed_target and latest.pending_input is None
-            if retry_changed_target and not stale_review:
-                latest.strict_review_push_attempts += 1
-                if latest.strict_review_push_attempts >= GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS:
-                    latest.strict_review_subagent_id = None
-                    return self.store.put(
-                        block_unverifiable_push(latest, "checkout changed during review")
-                    )
-            if retry_changed_target or stale_review:
-                # Objective or cycle changed while reviewer ran: do not charge the new
-                # cycle's round counter or pollute its history with a stale verdict.
-                latest.strict_review_in_progress = False
-                latest.strict_review_subagent_id = None
-                latest.strict_review_feedback = None
-                latest.dispatch_state = GoalDispatchState.IDLE
-                self.store.put(latest)
-                prepared = self._prepare_dispatch_locked(latest.id)
-            else:
-                latest.strict_review_in_progress = False
-                latest.strict_review_rounds = round_number
-                latest.strict_review_subagent_id = outcome.reviewer_subagent_id
-                round_record = GoalStrictReviewRound(
-                    cycle=latest.strict_review_cycle,
-                    round_number=round_number,
-                    worker_turn_id=worker_turn_id,
-                    reviewer_subagent_id=outcome.reviewer_subagent_id,
-                    reviewer_provider=outcome.reviewer_provider,
-                    reviewer_model=outcome.reviewer_model,
-                    verdict="PASS" if outcome.verdict == "PASS" else "BLOCK",
-                    summary=outcome.summary,
-                    findings=outcome.findings,
-                )
-                latest.strict_review_history.append(round_record)
-                latest.strict_review_history = latest.strict_review_history[
-                    -GOAL_STRICT_REVIEW_HISTORY_LIMIT:
-                ]
-                latest.dispatch_state = GoalDispatchState.IDLE
-                if latest.pending_input is not None:
-                    latest.strict_review_feedback = format_strict_review_feedback(round_record)
-                    latest.status_message = (
-                        "Strict cross-review finished; addressing queued user input"
-                    )
-                    # A queued human steer takes precedence over automatic PASS
-                    # completion or BLOCK parking, including the last review round.
-                    # Start a fresh budget only when this cycle has exhausted it.
-                    if round_number >= latest.strict_review_max_rounds:
-                        latest.strict_review_cycle += 1
-                        latest.strict_review_rounds = 0
-                        latest.strict_review_max_rounds = GOAL_STRICT_REVIEW_MAX_ROUNDS
-                    self.store.put(latest)
-                    prepared = self._prepare_dispatch_locked(latest.id)
-                elif review_error:
-                    latest.status = GoalRunStatus.BLOCKED
-                    latest.status_message = round_record.summary
-                    return self.store.put(latest)
-                elif (
-                    round_record.verdict == "PASS"
-                    and latest.strict_review_push_branch
-                    and not skip_reason
-                ):
-                    if latest.strict_review_push_attempts >= GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS:
-                        return self.store.put(
-                            block_unverifiable_push(latest, "automatic push retry limit reached")
-                        )
-                    latest.strict_review_push_attempts += 1
-                    latest.strict_review_feedback = None
-                    latest.strict_review_push_pending = True
-                    latest.strict_review_push_target = post_target
-                    latest.status_message = "Review passed; preparing the feature branch push"
-                    if self.dispatch is None:
-                        _invalidate_push_authorization(latest)
-                        latest.status = GoalRunStatus.PAUSED
-                        latest.status_message = (
-                            "Review passed; automatic push continuation is not connected"
-                        )
-                        return self.store.put(latest)
-                    self.store.put(latest)
-                    prepared = self._prepare_dispatch_locked(latest.id)
-                elif round_record.verdict == "PASS":
-                    latest.strict_review_feedback = None
-                    latest.status = GoalRunStatus.COMPLETE
-                    latest.completed_at = utc_now()
-                    latest.status_message = (
-                        f"Passed strict cross-review (round {round_number}, "
-                        f"{round_record.reviewer_provider}): {round_record.summary[:240]}"
-                    )
-                    if skip_reason:
-                        latest.status_message += f"; automatic push skipped: {skip_reason}"
-                    return self.store.put(latest)
-                else:
-                    active_cycle_history = [
-                        item
-                        for item in latest.strict_review_history
-                        if item.cycle == latest.strict_review_cycle
-                    ]
-                    decision = evaluate_review_continuation(
-                        active_cycle_history,
-                        base_max_rounds=latest.strict_review_max_rounds,
-                        hard_max_rounds=GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS,
-                    )
-                    latest.strict_review_feedback = format_strict_review_feedback(round_record)
-                    if not decision.should_continue:
-                        latest.status = GoalRunStatus.BLOCKED
-                        if decision.reason == "impasse":
-                            latest.status_message = (
-                                f"Strict cross-review stopped early on round {round_number}/"
-                                f"{latest.strict_review_max_rounds} due to a recurring blocker "
-                                f"impasse ({round_record.reviewer_provider}): "
-                                f"{round_record.summary[:200]} — steer the Goal or complete manually"
-                            )
-                        else:
-                            latest.status_message = (
-                                f"Strict cross-review blocked after {round_number}/"
-                                f"{latest.strict_review_max_rounds} rounds: "
-                                f"{round_record.summary[:240]}"
-                            )
-                        return self.store.put(latest)
-
-                    if decision.reason == "converging_grace":
-                        latest.strict_review_max_rounds = decision.effective_max_rounds
-                        latest.status_message = (
-                            f"Cross-review round {round_number} blockers are converging; "
-                            f"granted grace round {round_number + 1}/"
-                            f"{latest.strict_review_max_rounds} ({round_record.reviewer_provider})…"
-                        )
-                    else:
-                        latest.status_message = (
-                            f"Cross-review round {round_number} requested fixes "
-                            f"({round_record.reviewer_provider}); continuing…"
-                        )
-                    if self.dispatch is None:
-                        latest.status = GoalRunStatus.PAUSED
-                        latest.status_message = "automatic continuation is not connected"
-                        return self.store.put(latest)
-                    self.store.put(latest)
-                    prepared = self._prepare_dispatch_locked(latest.id)
-        if prepared is not None and prepared.dispatch_state == GoalDispatchState.PENDING:
-            return await self._dispatch_prepared(prepared)
-        return self.store.get(goal_id)
 
     def _on_turn_completed_locked(
         self,
@@ -1277,12 +1098,17 @@ class GoalRunController:
         goal.resume_after_turn = False
         goal.status_message = None
         self.store.put(goal)
+        if _should_start_blind_initial_review(goal):
+            return self._prepare_blind_review_locked(goal.id)
         return self._prepare_dispatch_locked(goal.id)
 
     async def release_deferred_resume(self, goal_id: str) -> GoalRun:
         """Dispatch a deferred resume whose blocking Chat turn already ended."""
         async with self._lock_for(goal_id):
             goal = self._release_deferred_resume_locked(self.store.get(goal_id))
+        if goal.strict_review_in_progress and goal.current_turn_id is None:
+            self._spawn_background_strict_review(goal.id)
+            return goal
         if goal.dispatch_state == GoalDispatchState.PENDING:
             return await self._dispatch_prepared(goal)
         return goal

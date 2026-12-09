@@ -166,8 +166,11 @@ class GoalStrictReviewRound(BaseModel):
     round_number: int = Field(ge=1, le=GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS)
     worker_turn_id: str = Field(min_length=1, max_length=128)
     reviewer_subagent_id: str | None = Field(default=None, max_length=128)
+    reviewer_tab_id: str | None = Field(default=None, max_length=128)
     reviewer_provider: str = Field(min_length=1, max_length=80)
     reviewer_model: str | None = Field(default=None, max_length=120)
+    reviewed_scope: str | None = Field(default=None, max_length=500)
+    reviewed_head_sha: str | None = Field(default=None, max_length=64)
     verdict: Literal["PASS", "BLOCK"]
     summary: str = Field(min_length=1, max_length=2000)
     findings: list[GoalStrictReviewFinding] = Field(default_factory=list, max_length=30)
@@ -215,6 +218,7 @@ class StrictReviewOptions(BaseModel):
     strict_review: bool = False
     strict_review_preset: StrictReviewPreset = "standard"
     strict_review_push_branch: bool = False
+    strict_review_reviewer: SubagentModelPreference | None = None
 
     @field_validator("strict_review_preset", mode="before")
     @classmethod
@@ -231,9 +235,16 @@ class StrictReviewOptions(BaseModel):
     def validate_review_options(self) -> "StrictReviewOptions":
         if self.strict_review_preset == "readonly_brief" and self.strict_review_push_branch:
             raise ValueError("Read-only audit preset cannot push branches")
-        if self.strict_review_preset != "standard":
+        if self.strict_review_preset != "standard" or self.strict_review_reviewer is not None:
             self.strict_review = True
         return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_review_options(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data = dict(handler(self))
+        if self.strict_review_reviewer is None:
+            data.pop("strict_review_reviewer", None)
+        return data
 
 
 class GoalRun(StrictReviewOptions):

@@ -152,6 +152,9 @@ function mountDialog(t, setupRender, cleanupDom) {
       value: '',
       checked: false,
       scrollTop: 0,
+      get options() {
+        return node.children.filter(c => c.tag === 'option')
+      },
       focus() {},
       addEventListener(type, fn) {
         if (!elListeners.has(type)) elListeners.set(type, new Set())
@@ -562,4 +565,141 @@ test('mounted CrossReviewDialog opens instantly on warm cache via SWR without fl
   await vue.nextTick()
   assert.equal(Boolean(startBtn()?.props?.disabled), false)
   assert.ok(summaryText().includes('Read-Only Audit'))
+})
+
+test('CrossReviewDialog supports optional single-run reviewer override without mutating shared settings and resets on reopen', async t => {
+  resetSubagentSettingsCache()
+  resetModelCatalogCache()
+  const { cleanupDom } = createDomMocks()
+
+  t.mock.method(globalThis, 'fetch', async () =>
+    new Response(
+      JSON.stringify({
+        settings: {
+          preferred_candidates: [{ provider: 'claude', model: 'claude-opus-4-6', effort: null }],
+          lightweight_candidates: [],
+          quota_reserve_percent: 15,
+          push_remote_branch: false,
+          default_preset: 'cross_review_slim',
+        },
+        providers: [
+          {
+            provider: 'codex',
+            label: 'Codex',
+            models: ['gpt-5.4'],
+            model_options: [
+              {
+                id: 'gpt-5.4',
+                label: 'GPT-5.4',
+                provider_model_id: 'gpt-5.4',
+                supports_fast: true,
+                supported_reasoning_efforts: [
+                  { id: 'high', label: 'High' },
+                  { id: 'xhigh', label: 'Extra High' },
+                ],
+              },
+            ],
+            supports_effort: true,
+            effort_mode: 'env_key',
+            effort_options: ['high', 'xhigh'],
+            supports_fast: true,
+            model_env_key: 'CODEX_MODEL',
+            effort_env_key: 'CODEX_REASONING_EFFORT',
+            fast_env_key: 'CODEX_FAST',
+            quota_state: null,
+          },
+          {
+            provider: 'claude',
+            label: 'Claude',
+            models: ['claude-opus-4-6'],
+            model_options: [{ id: 'claude-opus-4-6', label: 'Claude Opus 4.6' }],
+            supports_effort: false,
+            effort_mode: 'none',
+            effort_options: [],
+            supports_fast: false,
+            model_env_key: 'ANTHROPIC_MODEL',
+            effort_env_key: null,
+            quota_state: null,
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    ),
+  )
+
+  const openRef = vue.ref(false)
+  const submitted = []
+  const { body, find, textOf } = mountDialog(
+    t,
+    () => () =>
+      vue.h(CrossReviewDialog, {
+        open: openRef.value,
+        busy: false,
+        error: null,
+        onClose: () => {
+          openRef.value = false
+        },
+        onSubmit: payload => {
+          submitted.push(payload)
+        },
+      }),
+    cleanupDom,
+  )
+
+  openRef.value = true
+  await new Promise(r => setTimeout(r, 15))
+  await vue.nextTick()
+
+  const summaryText = () => textOf(find(n => n.props?.class === 'cr-run-summary', body))
+  const form = () => find(n => n.tag === 'form', body)
+
+  // Default run omits strict_review_reviewer.
+  assert.ok(summaryText().includes('1 shared priority subagent'))
+  form().props.onSubmit({ preventDefault() {} })
+  assert.equal(submitted.length, 1)
+  assert.equal('strict_review_reviewer' in submitted[0], false)
+
+  // Enable single-run override and configure codex / gpt-5.4 / high / fast.
+  const toggleBtn = find(n => n.props?.['data-testid'] === 'cr-override-toggle', body)
+  toggleBtn.props.onClick()
+  await vue.nextTick()
+
+  const providerSel = find(n => n.props?.['data-testid'] === 'cr-override-provider', body)
+  providerSel.props['onUpdate:modelValue']('codex')
+  await vue.nextTick()
+
+  const modelSel = find(n => n.props?.['data-testid'] === 'cr-override-model', body)
+  modelSel.props['onUpdate:modelValue']('gpt-5.4')
+  await vue.nextTick()
+
+  const effortSel = find(n => n.props?.['data-testid'] === 'cr-override-effort', body)
+  effortSel.props['onUpdate:modelValue']('high')
+  await vue.nextTick()
+
+  const fastCheckbox = find(n => n.props?.['data-testid'] === 'cr-override-fast', body)
+  fastCheckbox.props['onUpdate:modelValue'](true)
+  await vue.nextTick()
+
+  assert.ok(summaryText().includes('Override: Codex/gpt-5.4 (high) · Fast'))
+  form().props.onSubmit({ preventDefault() {} })
+  assert.equal(submitted.length, 2)
+  assert.deepEqual(submitted[1].strict_review_reviewer, {
+    provider: 'codex',
+    model: 'gpt-5.4',
+    effort: 'high',
+    fast: true,
+  })
+  // Shared cached settings remain untouched.
+  assert.equal(getCachedSubagentSettings().preferred_candidates[0].provider, 'claude')
+
+  // Closing and reopening resets the single-run override back to shared priority.
+  openRef.value = false
+  await vue.nextTick()
+  openRef.value = true
+  await new Promise(r => setTimeout(r, 15))
+  await vue.nextTick()
+  assert.ok(summaryText().includes('1 shared priority subagent'))
+  form().props.onSubmit({ preventDefault() {} })
+  assert.equal(submitted.length, 3)
+  assert.equal('strict_review_reviewer' in submitted[2], false)
 })

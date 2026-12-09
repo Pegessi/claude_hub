@@ -116,6 +116,11 @@ export function useChatGoal(deps: Dependencies) {
             strict_review_push_branch: input.strict_review_push_branch,
           }
         : {}),
+      ...(input.strict_review_reviewer
+        ? {
+            strict_review_reviewer: input.strict_review_reviewer,
+          }
+        : {}),
     })
     if (saved) {
       deps.attachments.value = []
