@@ -50,12 +50,13 @@ async def _resolve_default_delegate_target(
     readonly: bool = False,
     remote: bool = False,
     maso_env: Optional[dict[str, str]] = None,
-) -> tuple[str, Optional[str], Optional[str]]:
-    """Resolve default worker (agent_type, model, effort) via two-tier priority routing, fallback ('codex', None, None)."""
+) -> tuple[str, Optional[str], Optional[str], Optional[bool]]:
+    """Resolve default worker (agent_type, model, effort, fast) via two-tier priority routing, fallback ('codex', None, None, None)."""
     from claude_hub.models import AgentType
     from claude_hub.services.cross_review_settings import read_subagent_settings
     from claude_hub.services.cross_reviewer import (
         CrossReviewCandidate,
+        extract_resolved_fast,
         is_candidate_below_reserve,
         is_candidate_ineligible,
         read_cached_quota_map,
@@ -70,7 +71,7 @@ async def _resolve_default_delegate_target(
             "Priority routing unavailable for dot delegate; falling back to codex",
             exc_info=True,
         )
-        return "codex", None, None
+        return "codex", None, None, None
 
     has_configured_tier = bool(settings.lightweight_candidates or settings.preferred_candidates)
     codex_below_reserve = is_candidate_below_reserve(
@@ -98,13 +99,153 @@ async def _resolve_default_delegate_target(
             allowed_agent_types=allowed,
         )
         if resolved is not None:
-            agent_type, resolved_model, resolved_effort, _env = resolved
-            return agent_type.value, resolved_model, resolved_effort
+            agent_type, resolved_model, resolved_effort, r_env = resolved
+            r_fast = extract_resolved_fast(agent_type, resolved_model, r_env)
+            return (
+                str(agent_type.value),
+                resolved_model,
+                resolved_effort,
+                (True if r_fast else None),
+            )
         if is_candidate_ineligible(CrossReviewCandidate("codex"), quotas):
             raise ValueError(
                 "No eligible automatic provider available (all configured/installed providers are over quota or unconfigured)."
             )
-    return "codex", None, None
+    return "codex", None, None, None
+
+
+async def _infer_delegate_agent_from_model(
+    raw_model: str,
+    *,
+    readonly: bool = False,
+    remote: bool = False,
+    maso_env: Optional[dict[str, str]] = None,
+) -> str:
+    """Infer the provider for a model-only ``dot delegate --model`` call before falling back to codex."""
+    from claude_hub.models import AgentType
+    from claude_hub.services.agent_stream.native import (
+        cached_model_catalog_for,
+        native_provider_binary_available,
+    )
+    from claude_hub.services.cross_review_settings import read_subagent_settings
+    from claude_hub.services.cross_reviewer import (
+        _advertised_model_ids,
+        canonical_model_family,
+        discover_priority_maso,
+    )
+
+    cleaned = raw_model.strip()
+    if not cleaned:
+        return "codex"
+    lowered = cleaned.lower()
+    allowed = (
+        {AgentType.CLAUDE, AgentType.CODEX, AgentType.CURSOR}
+        if remote
+        else {
+            AgentType.CLAUDE,
+            AgentType.CODEX,
+            AgentType.CURSOR,
+            AgentType.MASO,
+            AgentType.ANTIGRAVITY,
+        }
+    )
+
+    for sep in (":", "/"):
+        if sep in lowered:
+            prefix, rest = lowered.split(sep, 1)
+            try:
+                prefixed_agent = AgentType(prefix.strip())
+            except ValueError:
+                prefixed_agent = None
+            if prefixed_agent is not None and prefixed_agent in allowed and rest.strip():
+                return str(prefixed_agent.value)
+
+    base_url: str | None = None
+    maso_models: list[Any] = []
+    if AgentType.MASO in allowed:
+        try:
+            base_url, maso_models, _ = await discover_priority_maso(env=maso_env)
+        except Exception:
+            base_url, maso_models = None, []
+
+    def _provider_usable(agent_type: AgentType) -> bool:
+        if agent_type not in allowed:
+            return False
+        if agent_type == AgentType.MASO:
+            return bool(base_url)
+        return native_provider_binary_available(agent_type)
+
+    preferences: list[Any] = []
+    try:
+        settings = await asyncio.to_thread(read_subagent_settings)
+        preferences = (
+            [*settings.lightweight_candidates, *settings.preferred_candidates]
+            if readonly
+            else [*settings.preferred_candidates, *settings.lightweight_candidates]
+        )
+    except Exception:
+        preferences = []
+
+    # 1. Exact or variant match against user's configured priority preferences.
+    for pref in preferences:
+        try:
+            p_type = AgentType(pref.provider)
+        except ValueError:
+            continue
+        if not pref.model or not _provider_usable(p_type):
+            continue
+        pref_model_low = pref.model.strip().lower()
+        variants = {pref_model_low}
+        if pref.effort:
+            eff = pref.effort.strip().lower()
+            if pref.provider == "maso":
+                variants.add(f"{pref_model_low}_reasoning_{eff}")
+            elif pref.provider == "cursor":
+                variants.add(f"{pref_model_low}-{eff}")
+                variants.add(f"{pref_model_low}-{eff}-fast")
+        if getattr(pref, "fast", False) and pref.provider == "cursor":
+            variants.add(f"{pref_model_low}-fast")
+        if lowered in variants:
+            return str(p_type.value)
+
+    # 2. Live/cached provider catalogs.
+    if AgentType.MASO in allowed and base_url and maso_models:
+        maso_ids = {item.lower() for item in _advertised_model_ids(maso_models)}
+        if lowered in maso_ids:
+            return str(AgentType.MASO.value)
+
+    for cli_type in (
+        AgentType.CLAUDE,
+        AgentType.CODEX,
+        AgentType.ANTIGRAVITY,
+        AgentType.CURSOR,
+    ):
+        if not _provider_usable(cli_type):
+            continue
+        cat_options = cached_model_catalog_for(str(cli_type.value), trigger_refresh=False).options
+        cat_ids = {item.lower() for item in _advertised_model_ids(cat_options)}
+        if lowered in cat_ids:
+            return str(cli_type.value)
+
+    # 3. Canonical base model family match against configured priority preferences.
+    target_family = canonical_model_family(cleaned)
+    if target_family:
+        for pref in preferences:
+            try:
+                p_type = AgentType(pref.provider)
+            except ValueError:
+                continue
+            if not pref.model or not _provider_usable(p_type):
+                continue
+            if canonical_model_family(pref.model) == target_family:
+                return str(p_type.value)
+
+    # 4. Unambiguous transport-specific naming conventions before legacy codex fallback.
+    if "_reasoning_" in lowered and _provider_usable(AgentType.MASO):
+        return str(AgentType.MASO.value)
+    if lowered.startswith("claude-") and _provider_usable(AgentType.CLAUDE):
+        return str(AgentType.CLAUDE.value)
+    return "codex"
 
 
 class DotWorkService(DotSessionService, ABC):
@@ -400,12 +541,33 @@ class DotWorkService(DotSessionService, ABC):
             target_is_local = (
                 ws_obj is None or getattr(ws_obj, "target", None) == ExecutionTarget.LOCAL
             )
+            caller_fast = fast
             resolved_effort: Optional[str] = effort
             resolved_fast: Optional[bool] = fast
+            preset_probe_env: Optional[dict[str, str]] = None
+            if env_preset:
+                from ...env_preset_resolver import (
+                    EnvPresetNotFoundError,
+                    EnvPresetParseError,
+                    merge_env_with_preset,
+                )
+
+                try:
+                    preset_probe_env = merge_env_with_preset(preset=env_preset, explicit_env={})
+                except (EnvPresetNotFoundError, EnvPresetParseError):
+                    preset_probe_env = None
+
             if caller_agent_type:
                 resolved_agent = caller_agent_type
-            elif session_id or caller_model:
+            elif session_id:
                 resolved_agent = "codex"
+            elif caller_model:
+                resolved_agent = await _infer_delegate_agent_from_model(
+                    caller_model,
+                    readonly=effective_readonly,
+                    remote=not target_is_local,
+                    maso_env=preset_probe_env,
+                )
             elif replay_task is not None:
                 resolved_agent = getattr(
                     replay_task.agent_type, "value", str(replay_task.agent_type)
@@ -420,26 +582,17 @@ class DotWorkService(DotSessionService, ABC):
                 target_kwargs: dict[str, Any] = {"readonly": effective_readonly}
                 if not target_is_local:
                     target_kwargs["remote"] = True
-                if env_preset:
-                    from ...env_preset_resolver import (
-                        EnvPresetNotFoundError,
-                        EnvPresetParseError,
-                        merge_env_with_preset,
-                    )
-
-                    try:
-                        target_kwargs["maso_env"] = merge_env_with_preset(
-                            preset=env_preset, explicit_env={}
-                        )
-                    except (EnvPresetNotFoundError, EnvPresetParseError):
-                        pass
-                (
-                    resolved_agent,
-                    priority_model,
-                    priority_effort,
-                ) = await _resolve_default_delegate_target(**target_kwargs)
+                if preset_probe_env is not None:
+                    target_kwargs["maso_env"] = preset_probe_env
+                resolved_tuple = await _resolve_default_delegate_target(**target_kwargs)
+                resolved_agent, priority_model, priority_effort = resolved_tuple[:3]
+                priority_fast = resolved_tuple[3] if len(resolved_tuple) > 3 else None
                 preset_dict = target_kwargs.get("maso_env")
                 if isinstance(preset_dict, dict):
+                    from ...agent_stream.providers.model_options import (
+                        claude_model_supports_fast,
+                    )
+
                     r_spec = get_spec(AgentType(resolved_agent))
                     p_model = (
                         (preset_dict.get(r_spec.model_env_key) or "").strip()
@@ -458,12 +611,26 @@ class DotWorkService(DotSessionService, ABC):
                         priority_model = p_model
                         if not p_effort:
                             priority_effort = None
+                        if priority_fast and resolved_agent == AgentType.CLAUDE.value:
+                            priority_fast = (
+                                True
+                                if claude_model_supports_fast(priority_model, preset_dict)
+                                else None
+                            )
                     if p_effort:
                         priority_effort = p_effort
+                    if r_spec.fast_env_key and r_spec.fast_env_key in preset_dict:
+                        p_fast_raw = (preset_dict.get(r_spec.fast_env_key) or "").strip().lower()
+                        is_p_fast = p_fast_raw in {"1", "true", "yes", "on", "y"}
+                        if is_p_fast and resolved_agent == AgentType.CLAUDE.value:
+                            is_p_fast = claude_model_supports_fast(priority_model, preset_dict)
+                        priority_fast = True if is_p_fast else None
                 if not model and priority_model:
                     model = priority_model
                 if not resolved_effort and priority_effort:
                     resolved_effort = priority_effort
+                if resolved_fast is None and priority_fast is not None:
+                    resolved_fast = priority_fast
 
             session_kind = None
             use_ephemeral: Optional[bool] = ephemeral
@@ -622,6 +789,8 @@ class DotWorkService(DotSessionService, ABC):
                 else:
                     fp_fields.pop("model", None)
                 fp_fields.pop("effort", None)
+                if caller_fast is None:
+                    fp_fields.pop("fast", None)
                 if not caller_agent_type and not session_id:
                     fp_fields.pop("session_kind", None)
                 fp_payload = WorkspaceTaskCreate(**fp_fields)
@@ -781,8 +950,17 @@ class DotWorkService(DotSessionService, ABC):
                             "model": model,
                             "env_preset": env_preset,
                         }
-                        if effort and "effort" in StartTaskRequest.model_fields:
-                            start_fields["effort"] = effort
+                        effective_start_effort = (
+                            effort
+                            if (
+                                not target_session_id
+                                and ephemeral is False
+                                and hasattr(workspace_manager, "ensure_workspace_agent")
+                            )
+                            else resolved_effort
+                        )
+                        if effective_start_effort and "effort" in StartTaskRequest.model_fields:
+                            start_fields["effort"] = effective_start_effort
                         if resolved_fast is not None and "fast" in StartTaskRequest.model_fields:
                             start_fields["fast"] = resolved_fast
                         task = await workspace_manager.start_task(

@@ -124,7 +124,7 @@ BRIEF_TEMPLATE = """\
   separate Goal Packet approval round.
 - Report progress at each milestone: what you learned and what comes next.
 - If findings point away from the Goal or the plan, stop and ask instead of widening scope.
-- Prefer independent progress; use sub-agents when they help.
+- Prefer independent progress; keep native sub-agents to short read-only lookups (nested fan-out ok) and use `claude-hub agent run` (no `--provider`) for heavy work.
 - Ask for clarification when a missing decision blocks useful progress.
 - Follow the repository rules (CLAUDE.md / AGENTS.md) when they exist.
 - An independent blind review may send findings. Fix the real defects. If a

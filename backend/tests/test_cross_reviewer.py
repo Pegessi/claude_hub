@@ -270,7 +270,11 @@ async def test_resolve_cross_reviewer_target_pairing_and_fallbacks(
     ):
         target = await resolve_cross_reviewer_target(
             provider,
-            {"ANTHROPIC_API_KEY": "secret-do-not-leak", "OPENAI_API_KEY": "secret-2", **extra_env},
+            {
+                "ANTHROPIC_API_KEY": "secret-do-not-leak",
+                "OPENAI_API_KEY": "secret-2",
+                **extra_env,
+            },
             maso_probe=fake_probe,
         )
         assert target is not None
@@ -917,3 +921,281 @@ def test_reviewer_retains_sorted_fallback_for_configured_preference() -> None:
         )
         == "gemini-a"
     )
+
+
+@pytest.mark.asyncio
+async def test_antigravity_default_family_and_priority_ranked_idle_reviewer_reuse(
+    monkeypatch: MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from claude_hub.models.goal_run import SubagentModelPreference
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services import cross_review_settings, subagents
+    from claude_hub.services.agent_stream import native
+
+    monkeypatch.setattr(native, "_models_cache", {})
+    # 1. Unpinned Antigravity derives its default family from the Antigravity catalog
+    #    (gemini-4-neon), so it does NOT falsely exclude maso:gemini-4-argon.
+    agy_default_family = resolve_agent_model_family(AgentType.ANTIGRAVITY, {})
+    assert agy_default_family == "gemini-4-neon"
+    assert is_heterogeneous_reviewer(
+        AgentType.ANTIGRAVITY,
+        {},
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+    )
+    assert is_heterogeneous_reviewer(
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-argon_reasoning_high"},
+        AgentType.ANTIGRAVITY,
+        {},
+    )
+    assert not is_heterogeneous_reviewer(
+        AgentType.ANTIGRAVITY,
+        {},
+        AgentType.MASO,
+        {"MASO_MODEL": "gemini-4-neon_reasoning_xhigh"},
+    )
+
+    # 2. Legacy _select_or_create_reviewer respects cross_targets priority ranking over a
+    #    lower-ranked idle reviewer session on the same checkout, while reusing an idle
+    #    session that matches the top-ranked candidate.
+    root = tmp_path / "state"
+    root.mkdir()
+    index = root / "index.json"
+    monkeypatch.setattr(_wm, "STATE_ROOT", root)
+    monkeypatch.setattr(_wm, "INDEX_FILE", index)
+    monkeypatch.setattr(_wm._persistence, "INDEX_FILE", index)
+    monkeypatch.setattr(_wm._state, "INDEX_FILE", index)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    tabs = _wm.ttyd_manager
+    monkeypatch.setattr(tabs, "processes", {})
+    monkeypatch.setattr(tabs, "_tab_order", [])
+    monkeypatch.setattr(tabs, "_status_snapshots", {})
+    monkeypatch.setattr(tabs, "_status_cache", {})
+    monkeypatch.setattr(tabs, "_start_locks", {})
+    monkeypatch.setattr(tabs, "_save_state", lambda: None)
+    monkeypatch.setattr(tabs, "_save_order", lambda: None)
+    monkeypatch.setattr(tabs, "_get_next_port", lambda: 25000 + len(tabs.processes))
+    monkeypatch.setattr(
+        native,
+        "native_provider_binary_available",
+        lambda p: p in {AgentType.ANTIGRAVITY, AgentType.CLAUDE, AgentType.CODEX},
+    )
+
+    async def fake_discover_maso(_env: dict[str, str]):
+        return (
+            "http://127.0.0.1:11004",
+            _maso_catalog(include_argon=True, include_astra=True, include_deepseek=True),
+            "gemini-example_reasoning_high",
+        )
+
+    from claude_hub.services import maso_discovery
+
+    monkeypatch.setattr(maso_discovery, "discover_maso_service", fake_discover_maso)
+    monkeypatch.setattr(cross_reviewer, "discover_maso_service", fake_discover_maso)
+    monkeypatch.setattr(managed_chat, "send_message", lambda *_a, **_k: None)
+    monkeypatch.setattr(managed_chat, "delivery_state", lambda _s, _cid: "accepted")
+    monkeypatch.setattr(managed_chat, "is_turn_running", lambda _s: False)
+    monkeypatch.setattr(managed_chat, "runtime_status", lambda _s: AgentRuntimeStatus.IDLE)
+
+    saved = cross_review_settings.SubagentPrioritySettings(
+        preferred_candidates=[
+            SubagentModelPreference(provider="antigravity", model="gemini-4-carbon-high"),
+            SubagentModelPreference(provider="maso", model="deepseek-example-reasoning-high"),
+        ]
+    )
+    monkeypatch.setattr(cross_review_settings, "read_subagent_settings", lambda: saved)
+
+    manager = WorkspaceManager()
+    monkeypatch.setattr(manager, "_build_session_bootstrap_prompt", lambda *_a, **_k: "")
+    workspace = manager.create_workspace(
+        WorkspaceCreate(name="Priority Reuse Repo", path=str(repo), target=ExecutionTarget.LOCAL)
+    )
+    worker = await manager.ensure_workspace_agent(
+        workspace.id,
+        EnsureWorkspaceAgentRequest(
+            agent_type=AgentType.CODEX,
+            session_kind=SessionKind.CHAT,
+            role=WorkspaceSessionRole.ORCHESTRATOR,
+            cwd=str(repo),
+            env={"CODEX_MODEL": "gpt-5.4"},
+            reuse_existing=False,
+        ),
+    )
+    low_ranked_idle = await manager.ensure_workspace_agent(
+        workspace.id,
+        EnsureWorkspaceAgentRequest(
+            agent_type=AgentType.MASO,
+            session_kind=SessionKind.CHAT,
+            role=WorkspaceSessionRole.REVIEWER,
+            cwd=str(repo),
+            env={
+                "MASO_BASE_URL": "http://127.0.0.1:11004",
+                "MASO_MODEL": "deepseek-example-reasoning-high",
+            },
+            reuse_existing=False,
+        ),
+    )
+    for sid in (worker.id, low_ranked_idle.id):
+        manager.sessions[sid] = manager.sessions[sid].model_copy(
+            update={
+                "status": ManagedSessionStatus.IDLE,
+                "runtime_status": AgentRuntimeStatus.IDLE,
+            }
+        )
+
+    task = manager.create_task(
+        workspace.id,
+        WorkspaceTaskCreate(
+            title="Priority rank over low idle reviewer",
+            prompt="Verify #1 antigravity spawns over #2 idle deepseek",
+            agent_type=AgentType.CODEX,
+            session_kind=SessionKind.CHAT,
+            auto_worktree=False,
+            auto_push_remote=False,
+        ),
+    )
+    manager.tasks[task.id] = task.model_copy(update={"session_id": worker.id})
+    selected = await manager._select_or_create_reviewer(workspace, manager.tasks[task.id])
+    assert selected.id != low_ranked_idle.id
+    assert selected.agent_type == AgentType.ANTIGRAVITY
+    assert selected.env.get("ANTIGRAVITY_MODEL") == "gemini-4-carbon-high"
+
+    # Once the #1 antigravity reviewer is idle on the checkout, it IS reused on the next selection.
+    manager.sessions[selected.id] = selected.model_copy(
+        update={
+            "status": ManagedSessionStatus.IDLE,
+            "runtime_status": AgentRuntimeStatus.IDLE,
+        }
+    )
+    reused_top = await manager._select_or_create_reviewer(workspace, manager.tasks[task.id])
+    assert reused_top.id == selected.id
+
+    # 3. Verified subagent review reuse writes ANTHROPIC_MODEL (not CLAUDE_MODEL) for Claude
+    #    and resolves active tab model via spec_key for Antigravity/Claude/Codex workers.
+    claude_worker = await manager.ensure_workspace_agent(
+        workspace.id,
+        EnsureWorkspaceAgentRequest(
+            agent_type=AgentType.CLAUDE,
+            session_kind=SessionKind.CHAT,
+            role=WorkspaceSessionRole.ORCHESTRATOR,
+            cwd=str(repo),
+            env={},
+            reuse_existing=False,
+        ),
+    )
+    monkeypatch.setattr(
+        cross_reviewer,
+        "resolve_active_maso_tab_model",
+        lambda tab_id: "claude-opus-4-8" if tab_id == claude_worker.tab_id else None,
+    )
+    from claude_hub.services.workspace_manager import subagent_review as sr_mod
+
+    monkeypatch.setattr(
+        sr_mod,
+        "resolve_active_maso_tab_model",
+        lambda tab_id: "claude-opus-4-8" if tab_id == claude_worker.tab_id else None,
+    )
+    claude_task = manager.create_task(
+        workspace.id,
+        WorkspaceTaskCreate(
+            title="Claude opus worker reviewed by Claude sonnet subagent",
+            prompt="Check ANTHROPIC_MODEL heterogeneity",
+            agent_type=AgentType.CLAUDE,
+            session_kind=SessionKind.CHAT,
+            task_mode=WorkspaceTaskMode.REVIEWED,
+            auto_worktree=False,
+            auto_push_remote=False,
+        ),
+    )
+    manager.tasks[claude_task.id] = claude_task.model_copy(
+        update={"session_id": claude_worker.id, "status": WorkspaceTaskStatus.WORKING}
+    )
+    now_utc = manager._runtime_now()
+    sa_id = "sa-112233445566"
+    same_id = "sa-998877665544"
+    fake_sa_record = Subagent(
+        id=sa_id,
+        tab_id="sub-tab-claude",
+        parent_tab_id=claude_worker.tab_id,
+        agent_type=AgentType.CLAUDE,
+        model="claude-sonnet-4-6",
+        cwd=str(repo),
+        name="Claude Sonnet Reviewer",
+        created_at=now_utc,
+        turns=[
+            SubagentTurn(
+                turn_id="t-1",
+                status=SubagentTurnStatus.COMPLETED,
+                final_text='<task-review>{"verdict":"review_passed","summary":"Clean.","findings":[]}</task-review>',
+                started_at=now_utc,
+                completed_at=now_utc,
+                timeout_seconds=600.0,
+            )
+        ],
+    )
+    same_sa_record = fake_sa_record.model_copy(
+        update={"id": same_id, "model": "claude-opus-4-8", "name": "Same Opus Reviewer"}
+    )
+    fake_service = type(
+        "FakeSubagentSvc",
+        (),
+        {
+            "_subagents": {sa_id: fake_sa_record, same_id: same_sa_record},
+            "runtime": None,
+        },
+    )()
+    monkeypatch.setattr(subagents, "get_subagent_service", lambda: fake_service)
+
+    from typing import Any
+
+    bridged_reviewers: list[Any] = []
+    orig_bridge = manager._bridge_report_to_agent_event
+
+    def _capture_bridge(rep: Any, rev: Any) -> tuple[str, str] | None:
+        bridged_reviewers.append(rev)
+        return orig_bridge(rep, rev)
+
+    monkeypatch.setattr(manager, "_bridge_report_to_agent_event", _capture_bridge)
+
+    same_trigger = _wm.AgentReport(
+        id="rep-trigger-claude-same",
+        workspace_id=workspace.id,
+        task_id=claude_task.id,
+        session_id=claude_worker.id,
+        state=AgentReportState.COMPLETED,
+        message="Done",
+        verified_review_subagent_id=same_id,
+        review_cycle=1,
+        created_at=now_utc,
+    )
+    assert (
+        await manager._try_reuse_verified_subagent_review(
+            workspace, manager.tasks[claude_task.id], same_trigger
+        )
+        is False
+    )
+
+    trigger = _wm.AgentReport(
+        id="rep-trigger-claude",
+        workspace_id=workspace.id,
+        task_id=claude_task.id,
+        session_id=claude_worker.id,
+        state=AgentReportState.COMPLETED,
+        message="Done",
+        verified_review_subagent_id=sa_id,
+        review_cycle=1,
+        created_at=now_utc,
+    )
+    reused = await manager._try_reuse_verified_subagent_review(
+        workspace, manager.tasks[claude_task.id], trigger
+    )
+    assert reused is True
+    assert manager.tasks[claude_task.id].review_session_id == f"subagent-reviewer:{sa_id}"
+    assert len(bridged_reviewers) == 1
+    assert bridged_reviewers[0].env.get("ANTHROPIC_MODEL") == "claude-sonnet-4-6"
+    assert "CLAUDE_MODEL" not in bridged_reviewers[0].env

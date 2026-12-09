@@ -15,6 +15,7 @@ from .schema_domains.runtime import AgentType
 
 SubagentNotifyParent = Literal["auto", "always", "never"]
 SubagentParentNotifyStatus = Literal["pending", "queued", "delivered", "skipped", "failed"]
+SubagentPriorityTier = Literal["primary", "lightweight"]
 
 SUBAGENT_PROMPT_MAX_BYTES = 256 * 1024
 SUBAGENT_DEFAULT_TIMEOUT_SECONDS = 30 * 60
@@ -104,6 +105,10 @@ class SubagentCreate(SubagentTurnCreate):
     """Create a subagent Chat tab and start its first turn."""
 
     agent_type: Optional[AgentType] = None
+    tier: SubagentPriorityTier = Field(
+        default="primary",
+        description="Shared Subagent Priority tier (primary or lightweight) for default resolution.",
+    )
     model: Optional[str] = Field(default=None, min_length=1, max_length=200)
     effort: Optional[str] = Field(default=None, min_length=1, max_length=32)
     fast: Optional[bool] = None
@@ -167,6 +172,7 @@ class Subagent(BaseModel):
     tab_id: Optional[str] = None
     parent_tab_id: Optional[str] = None
     agent_type: AgentType
+    tier: SubagentPriorityTier = "primary"
     model: Optional[str] = None
     effort: Optional[str] = None
     fast: Optional[bool] = None

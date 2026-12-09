@@ -49,17 +49,17 @@ SUBAGENT_COLUMNS = [
     "tab_id",
 ]
 
-RUN_HELP = """Ask another provider for help and print its final answer.
+RUN_HELP = """Delegate work to a Hub subagent and print its final answer.
 
 \b
-For help from another provider:
-  claude-hub agent run --prompt-file - <<'EOF'
+Default delegation (follows global Subagent Priority & quota headroom):
+  claude-hub agent run [--tier primary|lightweight] [--background] --prompt-file - <<'EOF'
   ...task...
   EOF
-uses the shared default subagent priority configured in Settings (or pass
-`--provider X --model Y --effort Z` to override explicitly) and returns the
-subagent's final answer on stdout (progress goes to stderr). Use Workspace Tasks
-only for tracked, reviewed work.
+uses the shared Subagent Priority tier configured in Settings (`primary` by default,
+or `--tier lightweight` for read-only/triage helpers; pass `--provider X --model Y --effort Z`
+only to override explicitly) and returns the subagent's final answer on stdout
+(progress goes to stderr). Use Workspace Tasks only for tracked, reviewed work.
 
 \b
 The subagent is a native Hub Chat (visible in the UI) linked to the calling
@@ -340,12 +340,19 @@ def _common_turn_options(func: Any) -> Any:
 
 @agent.command("run", help=RUN_HELP)
 @click.option(
+    "--tier",
+    type=click.Choice(["primary", "lightweight"], case_sensitive=False),
+    default="primary",
+    show_default=True,
+    help="Subagent Priority tier from Settings when provider/model is omitted.",
+)
+@click.option(
     "--provider",
     "--agent-type",
     "provider",
     type=click.Choice(PROVIDERS),
     default=None,
-    help="Chat provider for the subagent (default: shared subagent priority from Settings).",
+    help="Chat provider override (default: omit to use shared Subagent Priority from Settings).",
 )
 @click.option("--model", default=None, help="Provider model id.")
 @click.option("--effort", default=None, help="Reasoning effort (Codex/TraeX only).")
@@ -386,6 +393,7 @@ def _common_turn_options(func: Any) -> Any:
 @click.pass_context
 def agent_run(
     ctx: click.Context,
+    tier: str,
     provider: Optional[str],
     model: Optional[str],
     effort: Optional[str],
@@ -424,6 +432,10 @@ def agent_run(
     }
     if notification is not None:
         body["notify_parent"] = notification
+    normalized_tier = (tier or "primary").strip().lower()
+    tier_source = ctx.get_parameter_source("tier")
+    if normalized_tier != "primary" or tier_source == click.core.ParameterSource.COMMANDLINE:
+        body["tier"] = normalized_tier
     if provider:
         body["agent_type"] = provider
     if fast is not None:

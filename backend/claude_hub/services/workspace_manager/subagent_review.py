@@ -193,11 +193,9 @@ class _SubagentTaskReviewMixin:
         worker_agent_type = worker.agent_type if worker else task.agent_type
         worker_env = dict(worker.env or {}) if worker else {}
         if worker and worker.tab_id:
-            spec_key = (
-                "MASO_MODEL"
-                if worker_agent_type == AgentType.MASO
-                else ("CURSOR_MODEL" if worker_agent_type == AgentType.CURSOR else "")
-            )
+            from claude_hub.services.agent_stream.providers.spec import get_spec
+
+            spec_key = get_spec(worker_agent_type).model_env_key or ""
             if spec_key and (
                 not worker_env.get(spec_key)
                 or worker_env.get(spec_key, "").strip().lower()
@@ -250,13 +248,9 @@ class _SubagentTaskReviewMixin:
                 except Exception:
                     subagent_env = {}
             if record.model:
-                model_key = {
-                    AgentType.CLAUDE: "CLAUDE_MODEL",
-                    AgentType.CODEX: "CODEX_MODEL",
-                    AgentType.CURSOR: "CURSOR_MODEL",
-                    AgentType.MASO: "MASO_MODEL",
-                    AgentType.ANTIGRAVITY: "ANTIGRAVITY_MODEL",
-                }.get(record.agent_type)
+                from claude_hub.services.agent_stream.providers.spec import get_spec
+
+                model_key = get_spec(record.agent_type).model_env_key
                 if model_key and not subagent_env.get(model_key):
                     subagent_env[model_key] = record.model
 
@@ -562,11 +556,9 @@ class _SubagentTaskReviewMixin:
             worker_agent_type = worker.agent_type if worker else task.agent_type
             worker_env = dict(worker.env or {}) if worker else {}
             if worker and worker.tab_id:
-                spec_key = (
-                    "MASO_MODEL"
-                    if worker_agent_type == AgentType.MASO
-                    else ("CURSOR_MODEL" if worker_agent_type == AgentType.CURSOR else "")
-                )
+                from claude_hub.services.agent_stream.providers.spec import get_spec
+
+                spec_key = get_spec(worker_agent_type).model_env_key or ""
                 if spec_key and (
                     not worker_env.get(spec_key)
                     or worker_env.get(spec_key, "").strip().lower()

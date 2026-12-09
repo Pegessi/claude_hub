@@ -36,7 +36,7 @@ from typing import (
     Tuple,
 )
 
-from ..models import AgentType, SessionKind, StreamModelOption, TerminalTab
+from ..models import AgentType, SessionKind, TerminalTab
 from ..models.schema_domains.runtime import REASONING_EFFORTS
 from ..models.subagent import (
     SUBAGENT_ID_ENV,
@@ -178,7 +178,8 @@ def _create_digest(req: SubagentCreate) -> str:
             mode="json",
             exclude={"call_id", "caller_tab_id", "caller_subagent_id"}
             | ({"notify_parent"} if req.notify_parent is None else set())
-            | ({"fast"} if req.fast is None else set()),
+            | ({"fast"} if req.fast is None else set())
+            | ({"tier"} if req.tier == "primary" else set()),
         )
     )
 
@@ -566,155 +567,13 @@ class SubagentService:
     async def _resolve_subagent_defaults(
         self, req: SubagentCreate
     ) -> Tuple[AgentType, Optional[str], Optional[str], Dict[str, str]]:
-        from .cross_review_settings import read_subagent_settings
-        from .cross_reviewer import (
-            CrossReviewCandidate,
-            discover_priority_maso,
-            is_candidate_below_reserve,
-            is_candidate_quota_exhausted,
-            read_cached_quota_map,
-            resolve_candidate_variant,
-            resolve_priority_target,
+        from .subagent_defaults import resolve_subagent_target_defaults
+
+        return await resolve_subagent_target_defaults(
+            req,
+            resolve_env=self.runtime.resolve_env,
+            error_cls=SubagentError,
         )
-
-        agent_type = req.agent_type
-        if agent_type == AgentType.TERMINAL:
-            raise SubagentError(400, "agent_type must be a Chat provider, not terminal")
-        try:
-            env = self.runtime.resolve_env(req.env_preset, dict(req.env))
-        except ValueError as exc:
-            raise SubagentError(400, str(exc)) from exc
-
-        model = req.model.strip() if req.model else None
-        effort = req.effort.strip().lower() if req.effort else None
-        quota_map = await read_cached_quota_map()
-        default_model: str | None = None
-        default_effort: str | None = None
-        if agent_type is None:
-            target = await resolve_priority_target(
-                maso_env=env,
-                quota_by_provider=quota_map,
-                allowed_agent_types={
-                    AgentType.CLAUDE,
-                    AgentType.CODEX,
-                    AgentType.CURSOR,
-                    AgentType.MASO,
-                    AgentType.ANTIGRAVITY,
-                    AgentType.TRAEX,
-                },
-            )
-            if target is None:
-                raise SubagentError(503, "No eligible subagent provider is available")
-            agent_type, default_model, default_effort, target_env = target
-            # Discovery supplies transport details, never overrides caller env.
-            # Apply model/effort defaults below after checking explicit values.
-            spec = all_specs()[agent_type]
-            model_keys = {spec.model_env_key, *spec.effort_env_keys}
-            env = {**{k: v for k, v in target_env.items() if k not in model_keys}, **env}
-
-        spec = all_specs()[agent_type]
-        env_model = (env.get(spec.model_env_key) or "").strip() if spec.model_env_key else ""
-        model = model or env_model or None
-        effort = effort or next(
-            (
-                env[key].strip().lower()
-                for key in spec.effort_env_keys
-                if (env.get(key) or "").strip()
-            ),
-            None,
-        )
-        catalog: list[StreamModelOption] = []
-        discovered_default: str | None = None
-        if req.agent_type is None:
-            model = model or default_model
-            effort = effort or default_effort
-            if agent_type == AgentType.MASO and (not model or effort):
-                base_url, catalog, discovered_default = await discover_priority_maso(env=env)
-                if base_url:
-                    env.setdefault("MASO_BASE_URL", base_url)
-                model = model or discovered_default
-        else:
-            settings = await asyncio.to_thread(read_subagent_settings)
-            matching = [
-                pref
-                for pref in settings.preferred_candidates
-                if pref.provider == agent_type.value
-                and (model is None or pref.model in {None, model})
-            ]
-            needs_maso_discovery = agent_type == AgentType.MASO and (
-                not model
-                or bool(effort)
-                or any(pref.model is None or bool(pref.effort) for pref in matching)
-            )
-            if needs_maso_discovery:
-                base_url, catalog, discovered_default = await discover_priority_maso(env=env)
-                if base_url:
-                    env.setdefault("MASO_BASE_URL", base_url)
-
-            def _pref_candidate(pref: Any) -> CrossReviewCandidate:
-                pref_model = pref.model or (
-                    discovered_default if agent_type == AgentType.MASO else None
-                )
-                cand = CrossReviewCandidate(pref.provider, pref_model, pref.effort, env)
-                if agent_type == AgentType.MASO and pref.effort and catalog:
-                    resolved_pref = resolve_candidate_variant(cand, catalog)
-                    if resolved_pref is not None:
-                        return resolved_pref
-                return cand
-
-            matching.sort(
-                key=lambda pref: is_candidate_below_reserve(
-                    _pref_candidate(pref),
-                    quota_map,
-                    settings.quota_reserve_percent,
-                )
-            )
-            chosen = next(
-                (
-                    pref
-                    for pref in matching
-                    if not is_candidate_quota_exhausted(
-                        _pref_candidate(pref),
-                        quota_map,
-                    )
-                ),
-                matching[0] if matching else None,
-            )
-            if chosen:
-                model = model or chosen.model
-                effort = effort or chosen.effort
-            if agent_type == AgentType.MASO and not model:
-                model = discovered_default
-        fast = req.fast
-        if fast is None and req.agent_type is not None and chosen is not None:
-            fast = bool(getattr(chosen, "fast", False))
-        candidate = CrossReviewCandidate(agent_type.value, model, effort, env)
-        if agent_type in {AgentType.MASO, AgentType.CURSOR} and (
-            effort or (fast and agent_type == AgentType.CURSOR)
-        ):
-            if agent_type == AgentType.CURSOR:
-                from .agent_stream.native import available_models_for
-
-                catalog = await available_models_for("cursor")
-            if effort:
-                resolved = resolve_candidate_variant(candidate, catalog)
-                if resolved is None:
-                    raise SubagentError(
-                        400, "The selected model does not advertise that reasoning effort"
-                    )
-                model, effort = resolved.model, resolved.effort
-                candidate = resolved
-            if fast and agent_type == AgentType.CURSOR and model:
-                from .cross_reviewer import resolve_cursor_fast_model
-
-                model = resolve_cursor_fast_model(model, catalog)
-                candidate = CrossReviewCandidate(agent_type.value, model, effort, env)
-        from .agent_stream.providers.model_options import apply_provider_fast_env
-
-        apply_provider_fast_env(agent_type, env, model=model, fast=fast)
-        if is_candidate_quota_exhausted(candidate, quota_map):
-            raise SubagentError(503, "The requested subagent provider/model is quota-exhausted")
-        return agent_type, model, effort, env
 
     def _launch_env(
         self,
@@ -871,9 +730,16 @@ class SubagentService:
     async def _create_locked(
         self, req: SubagentCreate, digest: str, created_by: Optional[str]
     ) -> Tuple[Subagent, SubagentTurn]:
+        from .cross_reviewer import extract_resolved_fast
+
         agent_type, model, effort, base_env = await self._resolve_subagent_defaults(req)
         env = self._launch_env(
             req, agent_type=agent_type, model=model, effort=effort, base_env=base_env
+        )
+        effective_fast = (
+            req.fast
+            if req.fast is not None
+            else (True if extract_resolved_fast(agent_type, model, env) else None)
         )
         parent = self._resolve_parent(req)
         cwd = self._resolve_cwd(req, parent)
@@ -900,9 +766,10 @@ class SubagentService:
             id=subagent_id,
             parent_tab_id=parent_id,
             agent_type=agent_type,
+            tier=req.tier or "primary",
             model=model,
             effort=effort,
-            fast=req.fast,
+            fast=effective_fast,
             cwd=cwd,
             env_preset=req.env_preset,
             name=name,

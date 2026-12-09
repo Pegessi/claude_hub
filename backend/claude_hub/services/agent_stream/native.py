@@ -291,6 +291,9 @@ _STATIC_MODELS: Dict[str, List[str]] = {
         "openrouter-1",
     ],
     "cursor": [
+        "gemini-4-neon-xhigh",
+        "gemini-4-carbon-high",
+        "gemini-4-argon-high",
         "claude-opus-4-8-thinking-high",
         "claude-opus-4-8-high",
         "claude-4.6-sonnet-medium-thinking",
@@ -304,6 +307,13 @@ _STATIC_MODELS: Dict[str, List[str]] = {
     "antigravity": [
         # Fallback slugs when ``agyx models`` cannot be probed; at runtime the
         # catalog is discovered via ``_probe_antigravity_models``.
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-low",
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-low",
         "gemini-3.8-flash-high",
         "gemini-3.8-flash-medium",
         "gemini-3.8-flash-low",
@@ -326,10 +336,12 @@ _CLAUDE_MODEL_ENV_KEYS = (
 
 def _static_options(agent_type: str) -> List[StreamModelOption]:
     configured = local_setting(f"CLAUDE_HUB_{agent_type.upper()}_FALLBACK_MODELS")
-    model_ids = [item.strip() for item in configured.split(",") if item.strip()]
-    options = provider_model_options.model_options_from_ids(
-        model_ids if configured else _STATIC_MODELS.get(agent_type, [])
+    configured_ids = [item.strip() for item in configured.split(",") if item.strip()]
+    defaults = _STATIC_MODELS.get(agent_type, [])
+    model_ids = (
+        list(dict.fromkeys([*configured_ids, *defaults])) if configured_ids else list(defaults)
     )
+    options = provider_model_options.model_options_from_ids(model_ids)
     if agent_type == "claude":
         for opt in options:
             opt.supports_fast = provider_model_options.claude_model_supports_fast(opt.id)

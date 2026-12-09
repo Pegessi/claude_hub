@@ -68,9 +68,11 @@ _CODEX_MAX_FILES_READ = 8
 _CODEX_MAX_CANDIDATES = 64
 _CODEX_MAX_FILES_VISITED = 20000
 
-# MASO already caches this reading for ~60s server-side; the Hub-side TTL only
-# keeps a shared panel from re-running service discovery on every poll.
-_QUOTA_CACHE_TTL = 30.0
+# MASO already caches this reading for ~60s server-side; a 2-minute Hub-side
+# soft TTL prevents routing calls from constantly seeing soft-expired entries,
+# while hard-expired entries (>15 min) wait briefly for fast refreshes.
+_QUOTA_CACHE_TTL = 120.0
+_QUOTA_HARD_STALE_TTL = 900.0
 _MASO_TIMEOUT_S = 3.0
 _CURSOR_TIMEOUT_S = 5.0
 _CURSOR_DEFAULT_BASE_URL = "https://api2.cursor.sh"
@@ -306,6 +308,7 @@ def _codex_limit(window: Any, now: float) -> Optional[Tuple[QuotaLimit, bool]]:
             used_percent=used,
             remaining_percent=None if used is None else 100 - used,
             resets_at=_iso_utc(resets_epoch) if resets_epoch is not None else None,
+            stale=expired,
         ),
         expired,
     )
@@ -337,25 +340,27 @@ def read_codex_quota() -> ProviderQuota:
     as_of, rate_limits = reading
     now = time.time()
     limits: List[QuotaLimit] = []
-    stale = False
+    expired_flags: List[bool] = []
     for key in ("primary", "secondary"):
         built = _codex_limit(rate_limits.get(key), now)
         if built is None:
             continue
         limit, expired = built
         limits.append(limit)
-        stale = stale or expired
+        expired_flags.append(expired)
     if not limits:
         # A record with no parseable window is no reading at all; keeping
         # available=True here would promise the panel rows it cannot draw.
         return _codex_no_data()
+    stale = all(expired_flags)
+    live_states = [limit.state for limit in limits if not limit.stale]
     credits = rate_limits.get("credits")
     balance = credits.get("balance") if isinstance(credits, dict) else None
     plan = rate_limits.get("plan_type")
     return ProviderQuota(
         provider="codex",
         available=True,
-        state=_worst_state([limit.state for limit in limits]),
+        state=_worst_state(live_states or [limit.state for limit in limits]),
         message="",
         as_of=as_of,
         stale=stale,
@@ -661,6 +666,7 @@ def _antigravity_limit(
             used_percent=used,
             remaining_percent=remaining,
             resets_at=resets_at,
+            stale=expired,
         ),
         expired,
     )
@@ -721,7 +727,7 @@ async def read_antigravity_quota(refresh: bool = False) -> ProviderQuota:
         return _antigravity_unavailable()
     now = time.time()
     limits: List[QuotaLimit] = []
-    stale = False
+    expired_flags: List[bool] = []
     for group in groups:
         if not isinstance(group, dict):
             continue
@@ -736,13 +742,15 @@ async def read_antigravity_quota(refresh: bool = False) -> ProviderQuota:
                 continue
             limit, expired = built
             limits.append(limit)
-            stale = stale or expired
+            expired_flags.append(expired)
     if not limits:
         return _antigravity_unavailable()
+    stale = all(expired_flags)
+    live_states = [limit.state for limit in limits if not limit.stale]
     return ProviderQuota(
         provider="antigravity",
         available=True,
-        state=_worst_state([limit.state for limit in limits]),
+        state=_worst_state(live_states or [limit.state for limit in limits]),
         message="",
         as_of=_iso_utc(now),
         stale=stale,
@@ -943,6 +951,7 @@ def _cursor_cents_limit(
         used_percent=used_pct,
         remaining_percent=rem_pct,
         resets_at=resets_at,
+        stale=expired,
     )
 
 
@@ -1115,6 +1124,7 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
                     used_percent=used_pct,
                     remaining_percent=rem_pct,
                     resets_at=resets_at,
+                    stale=expired,
                 )
             )
 
@@ -1253,12 +1263,13 @@ async def read_cursor_quota(refresh: bool = False) -> ProviderQuota:
         and not (limit.scope == "included" and has_active_spend_headroom)
     ] or limits
     enforcing = not all(limit.state == "no_limit" for limit in governing_limits)
+    stale = bool(limits) and all(limit.stale for limit in limits)
     return ProviderQuota(
         provider="cursor",
         available=True,
         state=_worst_state([limit.state for limit in governing_limits]),
         as_of=_iso_utc(now),
-        stale=False,
+        stale=stale,
         limits=limits,
         plan=plan,
         credit_balance=primary_balance,
@@ -1310,7 +1321,12 @@ def _retain_last_reading(reading: ProviderQuota, previous: ProviderQuota) -> Pro
         )
         limits.append(
             limit.model_copy(
-                update={"state": "unknown", "used_percent": None, "remaining_percent": None}
+                update={
+                    "state": "unknown",
+                    "used_percent": None,
+                    "remaining_percent": None,
+                    "stale": True,
+                }
             )
             if expired
             else limit
@@ -1431,6 +1447,9 @@ async def read_provider_quota_best_effort(timeout: float) -> Dict[str, ProviderQ
         if cached is not None:
             reading = cached[1]
             result[name] = reading if reading.stale else reading.model_copy(update={"stale": True})
+            cache_age = now - (cached[0] - _QUOTA_CACHE_TTL)
+            if cache_age > _QUOTA_HARD_STALE_TTL and task is not None:
+                cold_tasks[task] = name
             continue
         if task is not None:
             cold_tasks[task] = name
