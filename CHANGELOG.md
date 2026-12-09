@@ -9,6 +9,7 @@
 
 ### fix: capture interrupted work before planned restart drains
 
+- Resume verified working task Chats once and requeue interrupted blind reviews in the same review round when the operator opts into planned restart recovery.
 - Save eligible Chat turns as soon as input admission closes. Bound component shutdown times so a slow monitor or WebSocket connection leaves time for stream teardown. See the [restart recovery notes](docs/working-logs/2026-12-09-planned-restart-recovery.md).
 
 ### feat(antigravity): add bounded in-turn transient error recovery and conversation continuation

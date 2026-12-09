@@ -19,12 +19,15 @@ from claude_hub.services.cross_reviewer import (
     select_cross_reviewer_candidates,
 )
 from claude_hub.services.maso_discovery import discover_maso_service
+from claude_hub.services.service_restart import ReviewContinuation
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_identity import resolve_path
 
 from ._constants import *  # noqa: F401,F403
 from ._task_execution import TaskExecutionConflict
 from .prompts.review import BLIND_REVIEW_RULES
+
+_PLANNED_RESTART = "Blind review interrupted by planned restart"
 
 _SUBAGENT_ID_RE = re.compile(r"\bsa-[0-9a-f]{12}\b", re.IGNORECASE)
 _BLOCKING_SEVERITY_RE = re.compile(
@@ -418,19 +421,85 @@ class _SubagentTaskReviewMixin:
             cause="review_request",
         )
         self._save_state()
-        tasks: dict[str, asyncio.Task[None]] | None = getattr(self, "_subagent_review_tasks", None)
-        if tasks is None:
-            tasks = {}
-            self._subagent_review_tasks = tasks
+        self._schedule_blind_review(workspace, self.tasks[task.id], trigger_report, lessons)
+
+    def _schedule_blind_review(
+        self: Any,
+        workspace: Workspace,
+        task: WorkspaceTask,
+        trigger_report: AgentReport,
+        lessons: list[dict[str, Any]],
+        *,
+        restart_id: str | None = None,
+    ) -> None:
+        if not hasattr(self, "_blind_review_tickets"):
+            self._blind_review_tickets = {}
+        if not hasattr(self, "_subagent_review_tasks"):
+            self._subagent_review_tasks = {}
+        tasks = self._subagent_review_tasks
+        tickets = self._blind_review_tickets
+        tickets[task.id] = ReviewContinuation(
+            task_id=task.id,
+            trigger_id=trigger_report.id,
+            cycle=task.review_cycle,
+            attempt=task.review_attempts,
+            epoch=task.execution_epoch,
+        )
         review = asyncio.create_task(
             self._execute_subagent_task_review(
-                workspace, self.tasks[task.id], trigger_report, lessons
+                workspace,
+                task,
+                trigger_report,
+                lessons,
+                restart_id=restart_id,
             )
         )
         tasks[task.id] = review
-        review.add_done_callback(
-            lambda done: tasks.pop(task.id, None) if tasks.get(task.id) is done else None
+
+        def finished(done: asyncio.Task[None]) -> None:
+            if tasks.get(task.id) is done:
+                tasks.pop(task.id)
+                tickets.pop(task.id, None)
+
+        review.add_done_callback(finished)
+
+    def interrupted_blind_reviews(self: Any) -> list[ReviewContinuation]:
+        return [
+            ticket
+            for tid, ticket in getattr(self, "_blind_review_tickets", {}).items()
+            if tid in self.tasks and self._subagent_review_is_active(self.tasks[tid])
+        ]
+
+    def park_blind_reviews(self: Any, tickets: list[ReviewContinuation]) -> None:
+        for ticket in tickets:
+            self._subagent_review_tasks[ticket.task_id].cancel(_PLANNED_RESTART)
+
+    def resume_blind_review(self: Any, ticket: ReviewContinuation, restart_id: str) -> None:
+        task = self.tasks.get(ticket.task_id)
+        trigger = self.reports.get(ticket.trigger_id)
+        if (
+            task is None
+            or trigger is None
+            or trigger.task_id != task.id
+            or trigger.workspace_id != task.workspace_id
+            or task.workspace_id not in self.workspaces
+            or task.execution_epoch != ticket.epoch
+            or task.review_cycle != ticket.cycle
+            or task.review_attempts != ticket.attempt
+            or task.review_session_id
+            or task.status != WorkspaceTaskStatus.REVIEW
+            or task.review_completed_at
+            or task.execution_released
+            or not self._workspace_owns_task(task)
+            or task.human_acceptance_requested_at
+            or self._subagent_review_is_active(task)
+        ):
+            return
+        workspace = self.workspaces[task.workspace_id]
+        lessons = self._lesson_context_payload(
+            workspace, f"{task.title}\n{task.prompt}\n{trigger.message}"
         )
+        self._schedule_blind_review(workspace, task, trigger, lessons, restart_id=restart_id)
 
     async def _execute_subagent_task_review(
         self: Any,
@@ -438,6 +507,8 @@ class _SubagentTaskReviewMixin:
         task: WorkspaceTask,
         trigger_report: AgentReport,
         lessons: list[dict[str, Any]],
+        *,
+        restart_id: str | None = None,
     ) -> None:
         worker = self.sessions.get(task.session_id) if task.session_id else None
         cwd = task.worktree_path or (worker.workspace_path if worker else None) or workspace.path
@@ -636,7 +707,8 @@ class _SubagentTaskReviewMixin:
                             keep=False,
                             solo_mode=True,
                             notify_parent="never",
-                            call_id=f"task-review:{task.id}:{task.review_cycle}:{task.review_attempts}:{index}",
+                            call_id=f"task-review:{task.id}:{task.review_cycle}:{task.review_attempts}:{index}"
+                            + (f":{restart_id}" if restart_id else ""),
                         )
                     )
                     record_id = record.id
@@ -682,11 +754,17 @@ class _SubagentTaskReviewMixin:
                     risks = str(data.get("risks") or "")
                     marker = f"subagent-reviewer:{record.id}"
                     break
-                except asyncio.CancelledError:
+                except asyncio.CancelledError as exc:
                     if record_id:
-                        await asyncio.shield(
-                            service.close(record_id, reason="task review cancelled")
+                        reason = (
+                            _PLANNED_RESTART
+                            if exc.args == (_PLANNED_RESTART,)
+                            else "task review cancelled"
                         )
+                        try:
+                            await asyncio.shield(service.close(record_id, reason=reason))
+                        except Exception:
+                            logger.exception("Could not retire interrupted review %s", record_id)
                     raise
                 except Exception as exc:
                     errors.append(f"{candidate.provider}: {exc}")

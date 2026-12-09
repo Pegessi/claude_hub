@@ -661,3 +661,72 @@ def test_cursor_requires_unique_database_in_effective_workspace(setup, tmp_path,
         elif store_kind == "conflicting_root":
             provider.session.env["CURSOR_DATA_DIR"] = str(tmp_path / "other-root")
     assert recovery._cursor_database_exists(provider) is (store_kind == "matching")
+
+
+@pytest.mark.parametrize("change", [None, "stop", "reassigned", "unplanned"])
+async def test_planned_worker_resumes_once_under_original_assignment(setup, change):
+    from claude_hub.models import ManagedSession, WorkspaceTask
+    from claude_hub.services import workspace_manager
+
+    h = setup
+    now = datetime.now()
+    session = ManagedSession(
+        id="worker",
+        workspace_id="w",
+        current_task_id="task",
+        tab_id=h.tab.id,
+        session_kind="chat",
+        agent_type="claude",
+        role="orchestrator",
+        status="working",
+        workspace_path=h.tab.cwd,
+        title="Worker",
+        tmux_session="",
+        created_at=now,
+        updated_at=now,
+        agent_session_id=h.tab.agent_session_id,
+        agent_session_id_verified=True,
+    )
+    task = WorkspaceTask(
+        id="task",
+        workspace_id="w",
+        title="Task",
+        prompt="Test",
+        agent_type="claude",
+        status="working",
+        session_id=session.id,
+        created_at=now,
+        updated_at=now,
+    )
+    h.monkeypatch.setattr(workspace_manager, "sessions", {session.id: session})
+    h.monkeypatch.setattr(workspace_manager, "tasks", {task.id: task})
+    h.monkeypatch.setattr(h.api, "_tailer_manager", None)
+    h.monkeypatch.setattr(h.api, "_notify_task_activity", AsyncMock())
+    h.monkeypatch.setattr(h.api, "_notify_goal_turn_completed", AsyncMock())
+    manager = h.api._get_tailer_manager()
+    try:
+        await manager.send_message(
+            session, "Original work", [], "turn", turn_metadata={"origin": "workspace"}
+        )
+        manager.quiesce()
+        if change != "unplanned":
+            await recovery.capture_interrupted_chats()
+        await manager.stop_all()
+        h.api._tailer_manager = None
+        h.monkeypatch.setattr(restart, "INSTANCE_ID", "replacement")
+        if change == "stop":
+            recovery.cancel_pending_continuation(session.tab_id, "turn")
+        if change == "reassigned":
+            workspace_manager.tasks[task.id] = task.model_copy(update={"execution_epoch": 2})
+        await asyncio.gather(
+            recovery.continue_interrupted_chats(), recovery.continue_interrupted_chats()
+        )
+        assert [provider.inputs for provider in h.providers] == (
+            [["Original work"], ["Please continue."]] if change is None else [["Original work"]]
+        )
+        if change is None:
+            assert h.providers[-1]._conversation_id == session.agent_session_id
+            assert h.providers[-1].session.id == session.id
+    finally:
+        if h.api._tailer_manager is not None:
+            await h.api._tailer_manager.stop_all()

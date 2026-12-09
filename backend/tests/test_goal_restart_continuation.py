@@ -280,7 +280,7 @@ async def test_archive_veto_before_capture_publication_is_private_and_effective(
     capture = asyncio.create_task(recovery.capture_interrupted_chats())
     try:
         await asyncio.wait_for(entered.wait(), 2)
-        assert "chat_recovery" not in h.mailbox.read()["operation"]
+        assert not h.mailbox.read()["operation"]["chat_recovery"]["targets"]
         recovery.cancel_pending_continuation(h.tab.id, None, veto_capture=True)
         # Restore the same visible tab before capture publishes its local list.
         h.tab.archived = True

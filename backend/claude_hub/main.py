@@ -275,6 +275,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                 # Capture while the original turn and assignment still own their
                 # transports. Even a slow producer drain must come after this.
                 _quiesce_tailer_managers()
+                workspace_manager.quiesce_background_monitor()
                 await _shutdown_step("restart capture", capture_interrupted_chats(), 5)
                 await _shutdown_step(
                     "workspace monitor", workspace_manager.stop_background_monitor()
