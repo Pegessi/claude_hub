@@ -23,11 +23,38 @@ const displaySource = readSource('utils/tokenUsageDisplay.ts')
 const displayUrl = moduleUrl(displaySource)
 const display = await import(displayUrl)
 
-const imports = { vue: vueUrl, '@/utils/tokenUsageDisplay': displayUrl }
+const effDisplaySource = readSource('utils/timingEfficiencyDisplay.ts')
+const effDisplayUrl = moduleUrl(effDisplaySource)
+const effDisplay = await import(effDisplayUrl)
+
+const imports = {
+  vue: vueUrl,
+  '@/utils/tokenUsageDisplay': displayUrl,
+  '@/utils/timingEfficiencyDisplay': effDisplayUrl,
+}
 const rewrite = text =>
   text.replace(/from\s+(['"])([^'"]+)\1/g, (full, _quote, name) =>
     imports[name] ? `from ${JSON.stringify(imports[name])}` : full,
   )
+
+const effPanelSource = readSource('components/TimingEfficiencyPanel.vue')
+const effPanelDesc = parse(effPanelSource, { filename: 'TimingEfficiencyPanel.vue' }).descriptor
+const effPanelCompiled = compileScript(effPanelDesc, {
+  id: 'timing-efficiency-panel',
+  genDefaultAs: '__effPanel',
+})
+const effPanelTemplate = compileTemplate({
+  source: effPanelDesc.template.content,
+  filename: 'TimingEfficiencyPanel.vue',
+  id: 'timing-efficiency-panel',
+  compilerOptions: { bindingMetadata: effPanelCompiled.bindings },
+}).code
+const effPanelUrl = moduleUrl(
+  rewrite(
+    `${effPanelCompiled.content}\n${effPanelTemplate}\n__effPanel.render = render\nexport default __effPanel`,
+  ),
+)
+imports['@/components/TimingEfficiencyPanel.vue'] = effPanelUrl
 
 const menuSource = readSource('components/TokenUsageMenu.vue')
 const { descriptor } = parse(menuSource, { filename: 'TokenUsageMenu.vue' })
@@ -358,12 +385,13 @@ test('mounted TokenUsageMenu defaults to Today trigger badge and 7d daily trend 
 
     const badge = walk(root, n => n.props?.['data-testid'] === 'token-usage-trigger-badge')[0]
     assert.ok(badge, 'trigger badge rendered')
-    assert.equal(textOf(badge).trim(), 'Today 4.22B')
+    assert.equal(textOf(badge).trim(), 'Inspect')
 
-    // Open modal
+    // Open modal -> triggers lazy fetch and updates trigger badge to Today 4.22B
     const triggerBtn = walk(root, n => n.props?.class === 'token-usage-summary')[0]
     triggerBtn.props.onClick()
     await flush()
+    assert.equal(textOf(badge).trim(), 'Today 4.22B')
 
     // Verify 7d is active by default and KPI shows 7d gross total (9.2B) alongside Effective (4.18B)
     const btn7d = walk(root, n => n.props?.['data-range'] === '7d')[0]
@@ -516,4 +544,467 @@ test('parseTimelineTurnUsage combines main and child-agent usage without double 
   assert.match(display.formatTurnUsageCompact(parsed), /In 1\.5k/)
   assert.match(display.formatTurnUsageCompact(parsed), /\+1 sub \(380\)/)
   assert.match(display.formatTurnUsageTooltip(parsed), /Child-agent work \(1\)/)
+})
+
+test('timingEfficiencyDisplay derives 4-state low-bandwidth verdicts and Pareto quality guardrails', () => {
+  assert.equal(effDisplay.formatDurationCompact(0), '0s')
+  assert.equal(effDisplay.formatDurationCompact(18_600), '18.6s')
+  assert.equal(effDisplay.formatDurationCompact(98_000), '1m 38s')
+  assert.equal(effDisplay.formatDurationCompact(9_600_000), '2h 40m')
+
+  const baseOverview = {
+    turns_total: 120,
+    completed_turns: 100,
+    rework_rate: 0.2,
+    phases: {
+      llm_total_ms: 65_000,
+      tool_total_ms: 23_000,
+      agent_active_ms: 100_000,
+    },
+  }
+
+  const confoundedBanner = effDisplay.deriveEfficiencyStatusBanner(
+    baseOverview,
+    { total_estimated_save_ms: 3_600_000, playbooks: [{ id: 'p1' }] },
+    { overall_verdict: 'confounded', confounded: true, provider_mix_tvd: 0.37 },
+  )
+  assert.equal(confoundedBanner.tone, 'confounded')
+  assert.equal(confoundedBanner.badge, 'Mix Shifted')
+  assert.match(confoundedBanner.headline, /37%/)
+
+  const regBanner = effDisplay.deriveEfficiencyStatusBanner(
+    baseOverview,
+    { total_estimated_save_ms: 0, playbooks: [] },
+    {
+      overall_verdict: 'regressed',
+      confounded: false,
+      provider_mix_tvd: 0.04,
+      quality_deltas: [{ label: 'Goal Strict Review Pass Rate', verdict: 'regressed' }],
+      macro_deltas: [],
+    },
+  )
+  assert.equal(regBanner.tone, 'regressed')
+  assert.equal(regBanner.badge, 'Regression')
+  assert.match(regBanner.headline, /Goal Strict Review Pass Rate/)
+
+  const wasteBanner = effDisplay.deriveEfficiencyStatusBanner(
+    baseOverview,
+    { total_estimated_save_ms: 45 * 60 * 1000, playbooks: [{ id: 'p1' }, { id: 'p2' }] },
+    { overall_verdict: 'neutral', confounded: false, provider_mix_tvd: 0.05 },
+  )
+  assert.equal(wasteBanner.tone, 'attention')
+  assert.equal(wasteBanner.badge, 'Actionable Waste')
+
+  const qSum = effDisplay.resolveQualityGuardrailSummary(baseOverview, {
+    after: {
+      quality: {
+        goal_review_pass: 44,
+        goal_review_block: 42,
+        task_review_pass: 355,
+        task_review_fail: 305,
+      },
+    },
+  })
+  assert.equal(qSum.primaryValue, '53.5%')
+  assert.match(qSum.subline, /Goal 44P\/42B/)
+  assert.match(qSum.subline, /Task 355P\/305F/)
+})
+
+test('TokenUsageMenu switches to Efficiency & Bottlenecks tab with 3 KPIs, Top-3 cap, and collapsed folds', async () => {
+  const tokenPayload = buildMockResponse()
+  const mockOverview = {
+    schema_version: '1.0',
+    generated_at: '2026-12-09T12:00:00Z',
+    time_range: '7d',
+    timezone: 'Asia/Shanghai',
+    start_date: '2026-12-03',
+    end_date: '2026-12-09',
+    sessions_analyzed: 48,
+    sessions_total_matched: 48,
+    turns_total: 320,
+    completed_turns: 270,
+    failed_turns: 15,
+    cancelled_turns: 35,
+    rework_turns: 64,
+    rework_rate: 0.2,
+    phases: {
+      llm_wait_ms: 40_000_000,
+      llm_thinking_ms: 15_000_000,
+      llm_output_ms: 10_000_000,
+      llm_total_ms: 65_000_000,
+      tool_shell_ms: 18_000_000,
+      tool_file_ms: 3_000_000,
+      tool_external_ms: 2_000_000,
+      tool_total_ms: 23_000_000,
+      subagent_wait_ms: 10_000_000,
+      context_condense_ms: 1_000_000,
+      retry_reconnect_ms: 500_000,
+      unattributed_overhead_ms: 500_000,
+      agent_active_ms: 100_000_000,
+      human_approval_wait_ms: 0,
+      turn_wall_ms: 100_000_000,
+      tool_cumulative_ms: 26_000_000,
+      tool_failed_ms: 2_000_000,
+      rework_agent_ms: 20_000_000,
+    },
+    phase_shares: {},
+    ttft: { count: 320, total_ms: 960_000, avg_ms: 3000, p50_ms: 2400, p90_ms: 6800, max_ms: 25_000 },
+    turn_duration: { count: 320, total_ms: 100_000_000, avg_ms: 312_500, p50_ms: 98_000, p90_ms: 590_000, max_ms: 2_400_000 },
+    llm_step_wait: { count: 900, total_ms: 20_000_000, avg_ms: 22_200, p50_ms: 18_600, p90_ms: 44_000, max_ms: 120_000 },
+    tool_call_latency: { count: 1100, total_ms: 23_000_000, avg_ms: 20_900, p50_ms: 1200, p90_ms: 18_000, max_ms: 60_000 },
+    total_llm_steps: 900,
+    total_tool_calls: 1107,
+    total_tool_failed_calls: 42,
+    tool_parallelism: 1.13,
+    avg_tools_per_llm_step: 1.23,
+    cache_correlation: {
+      metered_turns: 280,
+      overall_cache_hit_rate: 0.918,
+      low_cache_turns: 24,
+      high_cache_turns: 256,
+      low_cache_avg_step_wait_ms: 41_200,
+      high_cache_avg_step_wait_ms: 18_600,
+      low_to_high_ratio: 2.22,
+      threshold_rate: 0.5,
+    },
+    by_provider: [],
+    top_sessions: [],
+  }
+  const mockInsights = {
+    schema_version: '1.0',
+    generated_at: '2026-12-09T12:00:00Z',
+    window: '7d',
+    start_date: '2026-12-03',
+    end_date: '2026-12-09',
+    timezone: 'Asia/Shanghai',
+    sessions_scanned: 48,
+    turns_scanned: 320,
+    total_estimated_save_ms: 5_400_000,
+    playbooks: [1, 2, 3, 4, 5].map(idx => ({
+      rank: idx,
+      id: `pb-${idx}`,
+      priority: idx <= 2 ? 'high' : 'medium',
+      category: 'tool_execution',
+      title: `Bottleneck #${idx}`,
+      impact_ms: 2_000_000,
+      estimated_save_ms: 1_200_000,
+      occurrence_count: 10 * idx,
+      why: `Root cause ${idx}`,
+      concrete_fix: `Apply fix ${idx}`,
+      verification: 'Verify metric',
+      requires_human_confirmation: true,
+      evidence: [],
+    })),
+  }
+  const mockCompare = {
+    schema_version: '1.0',
+    generated_at: '2026-12-09T12:00:00Z',
+    timezone: 'Asia/Shanghai',
+    sample_sufficient: true,
+    provider_mix_tvd: 0.06,
+    confounded: false,
+    confounding_warnings: [],
+    overall_verdict: 'neutral',
+    summary: 'Stable across windows.',
+    before: {
+      label: 'Prior 7d',
+      start_date: '2026-11-26',
+      end_date: '2026-12-02',
+      sessions: 40,
+      turns: 290,
+      agent_active_ms: 90_000_000,
+      provider_shares: { maso: 0.8 },
+      quality: { goal_review_pass: 10, goal_review_block: 8, goal_review_pass_rate: 0.556, task_review_pass: 40, task_review_fail: 30, task_review_pass_rate: 0.571 },
+    },
+    after: {
+      label: 'Recent 7d',
+      start_date: '2026-12-03',
+      end_date: '2026-12-09',
+      sessions: 48,
+      turns: 320,
+      agent_active_ms: 100_000_000,
+      provider_shares: { maso: 0.82 },
+      quality: { goal_review_pass: 12, goal_review_block: 8, goal_review_pass_rate: 0.6, task_review_pass: 48, task_review_fail: 32, task_review_pass_rate: 0.6 },
+    },
+    macro_deltas: [
+      {
+        key: 'per_step_active_ms',
+        label: 'Per-step active latency (GeoMean)',
+        unit: 'ms',
+        higher_is_better: false,
+        before: 24000,
+        after: 19560,
+        delta: -4440,
+        pct_change: -0.185,
+        ci_low: -0.26,
+        ci_high: -0.1,
+        p_value: 0.004,
+        stat_method: 'session_clustered_log_bootstrap',
+        verdict: 'improved',
+      },
+      {
+        key: 'avg_tools_per_llm_step',
+        label: 'Tools / LLM step',
+        unit: 'ratio',
+        higher_is_better: true,
+        before: 1.05,
+        after: 1.5,
+        delta: 0.45,
+        pct_change: 0.4286,
+        ci_low: 0.3,
+        ci_high: 0.6,
+        p_value: 0.002,
+        stat_method: 'session_clustered_bootstrap',
+        verdict: 'improved',
+      },
+      {
+        key: 'cache_hit_rate',
+        label: 'Prompt cache hit rate',
+        unit: 'pct',
+        higher_is_better: true,
+        before: 0.818,
+        after: 0.918,
+        delta: 0.1,
+        pct_change: 0.1222,
+        ci_low: 0.04,
+        ci_high: 0.16,
+        p_value: 0.008,
+        stat_method: 'session_clustered_bootstrap',
+        verdict: 'improved',
+      },
+    ],
+    quality_deltas: [
+      {
+        key: 'goal_strict_review_pass_rate',
+        label: 'Goal strict review pass rate',
+        unit: 'pct',
+        higher_is_better: true,
+        before: 0.5556,
+        after: 0.6,
+        delta: 0.0444,
+        pct_change: 0.0799,
+        ci_low: -0.05,
+        ci_high: 0.14,
+        p_value: 0.42,
+        stat_method: 'bootstrap_rate',
+        verdict: 'neutral',
+      },
+    ],
+    forensic_deltas: [],
+  }
+
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    const u = String(url)
+    let body = tokenPayload
+    if (u.startsWith('/api/timing/overview')) body = mockOverview
+    else if (u.startsWith('/api/timing/insights')) body = mockInsights
+    else if (u.startsWith('/api/timing/compare')) body = mockCompare
+    return { ok: true, status: 200, json: async () => body }
+  }
+
+  try {
+    const createNode = tag => ({
+      tag,
+      tagName: String(tag).toUpperCase(),
+      props: {},
+      children: [],
+      parent: null,
+      text: '',
+      focus() {},
+      hasAttribute(attr) { return Boolean(this.props?.[attr]) },
+      getAttribute(attr) { return this.props?.[attr] ?? null },
+      contains() { return false },
+      closest() { return null },
+      querySelector() { return null },
+      querySelectorAll() { return [] },
+      addEventListener() {},
+      removeEventListener() {},
+      getRootNode() { return { activeElement: null } },
+    })
+    const renderer = vue.createRenderer({
+      createElement: tag => createNode(tag),
+      createText: text => ({ tag: '#text', props: {}, children: [], parent: null, text: String(text) }),
+      createComment: text => ({ tag: '#comment', props: {}, children: [], parent: null, text: String(text) }),
+      setText: (node, text) => { node.text = String(text) },
+      setElementText: (el, text) => { el.children = [{ tag: '#text', props: {}, children: [], parent: el, text: String(text) }] },
+      insert: (child, parent, anchor = null) => {
+        child.parent = parent
+        const idx = anchor ? parent.children.indexOf(anchor) : -1
+        if (idx >= 0) parent.children.splice(idx, 0, child)
+        else parent.children.push(child)
+      },
+      remove: child => {
+        if (!child.parent) return
+        const idx = child.parent.children.indexOf(child)
+        if (idx >= 0) child.parent.children.splice(idx, 1)
+        child.parent = null
+      },
+      parentNode: node => node.parent,
+      nextSibling: node => {
+        if (!node.parent) return null
+        const idx = node.parent.children.indexOf(node)
+        return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null
+      },
+      patchProp: (el, key, _prev, next) => {
+        if (next === undefined || next === null) delete el.props[key]
+        else el.props[key] = next
+      },
+      insertStaticContent: (content, parent) => {
+        const node = createNode('#static')
+        node.parent = parent
+        node.text = content
+        parent.children.push(node)
+        return [node, node]
+      },
+    })
+
+    const root = createNode('root')
+    const app = renderer.createApp({ ...TokenUsageMenu, render: renderTokenUsageMenu })
+    app.mount(root)
+    await flush()
+
+    const walk = (node, pred, out = []) => {
+      if (pred(node)) out.push(node)
+      for (const ch of node.children || []) walk(ch, pred, out)
+      return out
+    }
+    const textOf = node => {
+      if (!node) return ''
+      if (node.tag === '#text' || node.tag === '#static') return node.text || ''
+      return (node.children || []).map(textOf).join('')
+    }
+
+    const triggerBtn = walk(root, n => n.props?.class === 'token-usage-summary')[0]
+    triggerBtn.props.onClick()
+    await flush()
+
+    const effTabBtn = walk(root, n => n.props?.['data-surface'] === 'efficiency')[0]
+    assert.ok(effTabBtn, 'Efficiency tab button rendered')
+    effTabBtn.props.onClick()
+    await flush()
+
+    const statusBadge = walk(root, n => n.props?.['data-testid'] === 'efficiency-status-badge')[0]
+    assert.equal(textOf(statusBadge).trim(), 'Actionable Waste')
+    assert.equal(textOf(walk(root, n => n.props?.['data-testid'] === 'eff-kpi-step-p50')[0]).trim(), '18.6s')
+    assert.equal(textOf(walk(root, n => n.props?.['data-testid'] === 'eff-kpi-quality')[0]).trim(), '60%')
+    assert.equal(textOf(walk(root, n => n.props?.['data-testid'] === 'eff-kpi-cache')[0]).trim(), '91.8% hit')
+
+    const cards = walk(root, n => n.props?.['data-testid'] === 'efficiency-playbook-card')
+    assert.equal(cards.length, 3)
+
+    const cmpFold = walk(root, n => n.props?.['data-testid'] === 'efficiency-compare-fold')[0]
+    const detailsFold = walk(root, n => n.props?.['data-testid'] === 'efficiency-details-fold')[0]
+    assert.ok(cmpFold && !cmpFold.props.open, 'Compare fold closed by default')
+    assert.ok(detailsFold && !detailsFold.props.open, 'Extra details fold closed by default')
+    const cmpText = textOf(cmpFold)
+    assert.ok(cmpText.includes('91.8%'), 'pct unit renders as 91.8% instead of 0.92')
+    assert.ok(cmpText.includes('55.6%'), 'pct unit renders as 55.6% instead of 0.56')
+    assert.ok(cmpText.includes('[+4pp, +16pp]'), 'pct CI renders in percentage points (pp)')
+    assert.ok(cmpText.includes('[+0.30, +0.60]'), 'ratio CI renders as signed decimal, not %')
+    assert.ok(cmpText.includes('[-26%, -10%]'), 'log-bootstrap CI renders as relative %')
+
+    app.unmount()
+  } finally {
+    globalThis.fetch = prevFetch
+  }
+})
+
+test('TokenUsageMenu defers /api/token-usage fetch until modal is explicitly opened', async () => {
+  effDisplay.invalidateSharedTimingCache()
+  const mockBody = buildMockResponse()
+  const fetchUrls = []
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async url => {
+    fetchUrls.push(String(url))
+    return {
+      ok: true,
+      status: 200,
+      json: async () => mockBody,
+    }
+  }
+  try {
+    const createNode = tag => ({
+      tag,
+      props: {},
+      children: [],
+      parent: null,
+      text: '',
+      focus() {},
+      addEventListener() {},
+      removeEventListener() {},
+      closest() {
+        return null
+      },
+    })
+    const renderer = vue.createRenderer({
+      createElement: tag => createNode(tag),
+      createText: text => {
+        const n = createNode('#text')
+        n.text = text
+        return n
+      },
+      createComment: () => createNode('#comment'),
+      setText: (n, t) => {
+        n.text = t
+      },
+      setElementText: (el, t) => {
+        el.text = t
+        el.children = []
+      },
+      insert: (child, parent) => {
+        child.parent = parent
+        parent.children.push(child)
+      },
+      remove: child => {
+        if (!child.parent) return
+        child.parent.children = child.parent.children.filter(c => c !== child)
+        child.parent = null
+      },
+      parentNode: n => n.parent,
+      nextSibling: () => null,
+      patchProp: (el, key, _prev, next) => {
+        if (next === undefined || next === null) delete el.props[key]
+        else el.props[key] = next
+      },
+      insertStaticContent: (content, parent) => {
+        const n = createNode('#static')
+        n.parent = parent
+        n.text = content
+        parent.children.push(n)
+        return [n, n]
+      },
+    })
+
+    const walk = (node, pred, out = []) => {
+      if (pred(node)) out.push(node)
+      for (const ch of node.children || []) walk(ch, pred, out)
+      return out
+    }
+
+    const root = createNode('div')
+    const app = renderer.createApp({ ...TokenUsageMenu, render: renderTokenUsageMenu })
+    app.mount(root)
+    await new Promise(r => setTimeout(r, 20))
+
+    assert.equal(
+      fetchUrls.filter(u => u.includes('/api/token-usage')).length,
+      0,
+      'Must NOT fetch /api/token-usage on mount or menu open before clicking Token Usage',
+    )
+
+    const triggerBtn = walk(root, n => n.props?.class === 'token-usage-summary')[0]
+    triggerBtn.props.onClick()
+    await new Promise(r => setTimeout(r, 20))
+
+    assert.equal(
+      fetchUrls.filter(u => u.includes('/api/token-usage')).length,
+      1,
+      'Fetches /api/token-usage once modal is opened',
+    )
+
+    app.unmount()
+  } finally {
+    globalThis.fetch = prevFetch
+  }
 })

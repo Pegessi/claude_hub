@@ -7,6 +7,12 @@
 
 ## Released
 
+### feat(timing): add isolated session timing analytics, Efficiency & Bottlenecks UI, and paired replay benchmark
+
+- Add read-only Agent execution timing, system bottleneck attribution, and forensic root-cause mining (`backend/claude_hub/services/session_timing*.py`, `api/timing.py`, `cli/commands/timing.py`) over existing SQLite `stream_events` (`stream_kind` indexed pruning, zero schema migration) and durable Hub documents, exposed via `GET /api/timing/{overview,sessions/{id},tasks/{id},insights,compare}` and `claude-hub timing overview|session|task|insights|compare` (plus Dot `TOOL_GUIDE` wiring).
+- Upgrade `compare_timing_windows_sync` (`backend/claude_hub/services/session_timing_stats.py`) with per-step normalized geometric-mean / session-clustered Bootstrap 95% CIs, provider-mix TVD (`> 0.15`) confounding suppression, and SQLite Goal `strict_review_history` + Workspace Task `review_passed`/`review_failed` Pareto quality guardrails, paired with a 20-task offline frozen replay benchmark (`backend/evals/harness_efficiency_golden_v1.json` and `backend/scripts/harness_paired_eval.py`).
+- Integrate a low-bandwidth `Efficiency & Bottlenecks` second tab into `TokenUsageMenu.vue` (`TimingEfficiencyPanel.vue` and `timingEfficiencyDisplay.ts`: 4-state verdict banner, 3 Pareto KPI cards, Top-3 actionable playbooks, collapsed secondary folds, and lazy modal-open fetching), backed by an out-of-process `nice -n 19` single-flight analytics worker (`session_timing_worker.py`, owner-scoped kill-on-cancel, zero `uvicorn` GIL contention) and collision-proof persistent incremental sidecar SQLite rollups (`session_timing_rollup.py`). See [design and validation](docs/working-logs/2026-12-08-session-timing-analytics-v1.md).
+
 ### fix(feishu): eliminate MainThread CPU burn from per-request SSLContext reloads and realtime cache scans
 
 - Cache thread-local default `ssl.SSLContext` instances in `backend/claude_hub/services/proxy_rules.py` (`default_ssl_context` / `ssl_context_cache_key`, keyed by thread ID plus `(SSL_CERT_FILE, stat, SSL_CERT_DIR, stat)`) and pass them via `verify` in `create_async_client` so outbound HTTPX transports stop re-parsing CA bundles from disk on every client creation while remaining thread-safe and rotation-aware.

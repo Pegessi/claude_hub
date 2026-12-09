@@ -54,6 +54,7 @@ def test_help_lists_groups():
         "tab",
         "feishu",
         "quota",
+        "timing",
         "remote",
         "auth",
         "api",
