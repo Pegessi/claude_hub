@@ -115,10 +115,10 @@ def test_run_blocks_and_prints_only_final_text(hub: Hub, tmp_path: Path) -> None
 
 
 @pytest.mark.parametrize(
-    ("flag", "expected_solo"), [(None, True), ("--solo", True), ("--no-solo", False)]
+    ("flag", "expected_solo"), [(None, None), ("--solo", True), ("--no-solo", False)]
 )
 def test_antigravity_uses_full_model_id_and_explicit_solo(
-    hub: Hub, flag: str | None, expected_solo: bool
+    hub: Hub, flag: str | None, expected_solo: bool | None
 ) -> None:
     hub.poll_results = [_turn("completed", final_text="Ready.")]
     args = [
@@ -139,7 +139,10 @@ def test_antigravity_uses_full_model_id_and_explicit_solo(
     body = hub.bodies()[0]
     assert body["agent_type"] == "antigravity"
     assert body["model"] == "gemini-example-model-1dd583607df6-high"
-    assert body["solo_mode"] is expected_solo
+    if expected_solo is None:
+        assert "solo_mode" not in body
+    else:
+        assert body["solo_mode"] is expected_solo
     assert "effort" not in body
 
 
