@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import time
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 from pathlib import Path
@@ -583,7 +584,11 @@ def test_adapter_surfaces_truncated_response_and_post_response_error_step() -> N
     unrecovered_events = [
         e for r in unrecovered_records for e in ad.normalize_line(r, unrecovered_ctx)
     ]
-    assert [e.type.value for e in unrecovered_events] == ["text_delta", "error", "turn_completed"]
+    assert [e.type.value for e in unrecovered_events] == [
+        "text_delta",
+        "error",
+        "turn_completed",
+    ]
     assert unrecovered_events[-1].payload["status"] == "failed"
 
 
@@ -731,7 +736,10 @@ def test_remote_tab_rejected() -> None:
 
 
 def _usage_result(
-    usage: dict[str, Any], num_turns: int | None, *, conversation_id: str = "conversation-1"
+    usage: dict[str, Any],
+    num_turns: int | None,
+    *,
+    conversation_id: str = "conversation-1",
 ) -> dict[str, Any]:
     return {
         "event": "result",
@@ -746,7 +754,11 @@ def _usage_result(
 
 
 def _step_usage(
-    index: int, usage: dict[str, Any], *, state: str = "DONE", step_type: str = "agent_response"
+    index: int,
+    usage: dict[str, Any],
+    *,
+    state: str = "DONE",
+    step_type: str = "agent_response",
 ) -> dict[str, Any]:
     return {
         "event": "step_update",
@@ -797,7 +809,8 @@ def test_adapter_usage_deduplicates_step_snapshots_and_sums_checkpoints() -> Non
     adapter.normalize_line(final, ctx)
     adapter.normalize_line(final, ctx)
     adapter.normalize_line(
-        _step_usage(5, {"input_tokens": 2, "output_tokens": 1}, step_type="checkpoint"), ctx
+        _step_usage(5, {"input_tokens": 2, "output_tokens": 1}, step_type="checkpoint"),
+        ctx,
     )
     out = adapter.normalize_line(
         _usage_result({"input_tokens": 9999, "output_tokens": 999}, 9), ctx
@@ -878,7 +891,9 @@ def test_adapter_usage_cancelled_turn_steps_do_not_leak() -> None:
 
 
 @pytest.mark.parametrize("invalid", [-1, True, "10", 1.5, None])
-def test_adapter_usage_rejects_malformed_counter_without_poisoning_step(invalid: Any) -> None:
+def test_adapter_usage_rejects_malformed_counter_without_poisoning_step(
+    invalid: Any,
+) -> None:
     adapter = AntigravityEventAdapter()
     ctx = _ctx()
     adapter.normalize_line(_step_usage(0, {"input_tokens": 7}), ctx)
@@ -965,6 +980,7 @@ async def persistent_native(
         "_probe_antigravity_models",
         AsyncMock(return_value=(native_module._static_options("antigravity"), False)),
     )
+    monkeypatch.setattr(antigravity_module, "_TURN_RECOVERY_RETRY_DELAYS", (0.01, 0.02))
     native = AntigravityNativeSession(_session())
     monkeypatch.setattr(native, "_prepare_turn_context", AsyncMock(return_value=""))
     try:
@@ -994,7 +1010,9 @@ def _make_tailer(
     )
 
 
-async def _through_completion(queue: asyncio.Queue[AgentStreamEvent]) -> list[AgentStreamEvent]:
+async def _through_completion(
+    queue: asyncio.Queue[AgentStreamEvent],
+) -> list[AgentStreamEvent]:
     events: list[AgentStreamEvent] = []
     async with asyncio.timeout(2):
         while True:
@@ -1055,7 +1073,9 @@ async def test_dot_rotation_reuses_a_fresh_process_before_its_first_turn(
         await _stop_native_consumer(consumer)
 
 
-async def test_dot_rotation_waits_for_init_on_a_fresh_process(persistent_native) -> None:
+async def test_dot_rotation_waits_for_init_on_a_fresh_process(
+    persistent_native,
+) -> None:
     native, spawn, processes = persistent_native
     persisted: list[str] = []
     native._conversation_id_persist = persisted.append
@@ -1235,7 +1255,9 @@ async def test_dot_preparation_rotates_antigravity_before_the_first_turn(
         await _stop_native_consumer(consumer)
 
 
-async def test_persistent_concurrent_start_and_send_share_one_process(persistent_native) -> None:
+async def test_persistent_concurrent_start_and_send_share_one_process(
+    persistent_native,
+) -> None:
     native, spawn, processes = persistent_native
     await asyncio.gather(native.start(), native.start(), native.send_message("hello", []))
     assert spawn.await_count == 1
@@ -1244,7 +1266,9 @@ async def test_persistent_concurrent_start_and_send_share_one_process(persistent
     assert len(processes[0].stdin.written) == 1
 
 
-async def test_persistent_two_turns_preserve_reader_framing_and_guidance(persistent_native) -> None:
+async def test_persistent_two_turns_preserve_reader_framing_and_guidance(
+    persistent_native,
+) -> None:
     native, spawn, processes = persistent_native
     await native.send_message("first\n行", [])
     process = processes[0]
@@ -1365,7 +1389,9 @@ async def test_persistent_inflight_env_and_mode_change_do_not_replace_process(
     assert not processes[0]._terminated
 
 
-async def test_persistent_cancel_resumes_and_discards_old_generation(persistent_native) -> None:
+async def test_persistent_cancel_resumes_and_discards_old_generation(
+    persistent_native,
+) -> None:
     native, spawn, processes = persistent_native
     await native.send_message("working", [])
     native.maybe_capture_conversation_id({"event": "init", "conversation_id": "keep-history"})
@@ -1385,7 +1411,9 @@ async def test_persistent_cancel_resumes_and_discards_old_generation(persistent_
     assert native.turn_in_flight
 
 
-async def test_persistent_large_fragmented_records_do_not_wait_for_eof(persistent_native) -> None:
+async def test_persistent_large_fragmented_records_do_not_wait_for_eof(
+    persistent_native,
+) -> None:
     native, _spawn, processes = persistent_native
     await native.send_message("hello", [])
     record = {"event": "step_update", "step_update": {"text_delta": "x" * 70000}}
@@ -1964,7 +1992,9 @@ async def test_antigravity_models_probe_fallback_includes_carbon(
 
     monkeypatch.setattr(native_module, "_models_cache", {})
     monkeypatch.setattr(
-        asyncio, "create_subprocess_exec", AsyncMock(side_effect=FileNotFoundError("agyx"))
+        asyncio,
+        "create_subprocess_exec",
+        AsyncMock(side_effect=FileNotFoundError("agyx")),
     )
     missing_catalog = await native_module.model_catalog_for("antigravity")
     assert missing_catalog.metadata_cacheable is False
@@ -1977,7 +2007,8 @@ async def test_antigravity_models_probe_timeout_and_cancel_kill_process(
     native_module = importlib.import_module("claude_hub.services.agent_stream.native")
     monkeypatch.setattr(native_module, "_models_cache", {})
     monkeypatch.setenv(
-        "CLAUDE_HUB_ANTIGRAVITY_FALLBACK_MODELS", "gemini-example-model-1d11bad5f3fe-high"
+        "CLAUDE_HUB_ANTIGRAVITY_FALLBACK_MODELS",
+        "gemini-example-model-1d11bad5f3fe-high",
     )
     monkeypatch.setattr(native_module.settings, "antigravity_models_probe_timeout_seconds", 0.05)
 
@@ -2012,7 +2043,9 @@ async def test_antigravity_models_probe_timeout_and_cancel_kill_process(
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("inf"), float("nan")])
-def test_antigravity_models_probe_timeout_setting_requires_positive_finite(timeout: float) -> None:
+def test_antigravity_models_probe_timeout_setting_requires_positive_finite(
+    timeout: float,
+) -> None:
     from claude_hub.config import Settings
 
     with pytest.raises(ValueError, match="antigravity_models_probe_timeout_seconds"):
@@ -2047,3 +2080,1483 @@ async def test_cursor_and_antigravity_cold_probes_run_concurrently(
     )
     assert cursor_catalog.options
     assert agy_catalog.options
+
+
+# ── transient turn recovery & retry guardrails ───────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "NOT_FOUND (code 404): Requested entity was not found.",
+        (
+            "agent executor error: generating and executing: transport error "
+            "(NotFound, HTTP 404): Requested entity was not found.: "
+            "NOT_FOUND (code 404): Requested entity was not found."
+        ),
+        "DEADLINE_EXCEEDED: context deadline exceeded",
+        "API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded",
+        (
+            "API error (attempt 1): request failed: Post "
+            '"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF'
+        ),
+        (
+            "API error (attempt 1): request failed: Post "
+            '"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": '
+            "unexpected EOF (response may be truncated)"
+        ),
+        "read tcp 127.0.0.1:41234->127.0.0.1:18123: read: connection reset by peer",
+        "proxy EOF while reading response headers",
+        "UNAVAILABLE (code 503): Service Unavailable",
+        "INTERNAL (code 500): Internal error encountered.",
+        "502 Bad Gateway",
+        "504 Gateway Timeout",
+        "provider exited with code 1",
+    ],
+)
+def test_antigravity_error_classifier_accepts_transient_failures(
+    error_text: str,
+) -> None:
+    from claude_hub.services.agent_stream.antigravity_events import (
+        _has_non_retryable_antigravity_error,
+        _is_retryable_antigravity_error,
+    )
+
+    assert _has_non_retryable_antigravity_error(error_text) is False
+    assert _is_retryable_antigravity_error(error_text) is True
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "",
+        "   ",
+        "Antigravity is not currently available in your location.",
+        "UNSUPPORTED_LOCATION: region is not supported",
+        "timed out after 10s, skipping keyring auth",
+        "authentication failed or timed out",
+        "UNAUTHENTICATED (code 401): Request had invalid authentication credentials.",
+        "PERMISSION_DENIED (code 403): caller does not have permission",
+        "RESOURCE_EXHAUSTED (code 429): Quota exceeded for quota metric",
+        "INVALID_ARGUMENT (code 400): model gemini-bogus-123 not found",
+        "NOT_FOUND (code 404): model gemini-unknown was not found",
+        "Unknown model: gemini-nonexistent",
+        "failed to decode stream input: unexpected EOF",
+        "headless mode cannot prompt for permission",
+        "provider exited with code 23: certificate verify failed",
+        "context canceled",
+    ],
+)
+def test_antigravity_error_classifier_rejects_non_retryable_failures(
+    error_text: str,
+) -> None:
+    from claude_hub.services.agent_stream.antigravity_events import (
+        _is_retryable_antigravity_error,
+    )
+
+    assert _is_retryable_antigravity_error(error_text) is False
+
+
+async def test_persistent_tailer_recovers_mid_turn_transient_404_with_conversation_continuation(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Reproduce the mr 4563 failure mode: agy runs multiple tool steps on a
+    # verified conversation, hits a single upstream HTTP 404 / NOT_FOUND on
+    # streamGenerateContent, emits result(status="ERROR") and exits the process.
+    # Hub must intercept the transient failure, emit a retrying STATUS event,
+    # respawn agyx with --conversation <id>, send a continuation prompt without
+    # re-running completed tools, and accumulate token usage across both attempts.
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    conv_id = "15977d55-7be8-4794-9df2-98c8f52f67be"
+    try:
+        await tailer.send_message("Review MR 4563", [], client_turn_id="turn-404")
+        _emit(processes[0], {"event": "init", "conversation_id": conv_id})
+        _emit(processes[0], _tool_step(2, "ACTIVE"))
+        _emit(processes[0], _tool_step(2, "DONE", output="SKILL.md content"))
+        _emit(processes[0], _tool_step(10, "ACTIVE"))
+        _emit(
+            processes[0],
+            {
+                **_tool_step(10, "DONE", output="Command exited with code 0."),
+                "step_update": {
+                    **_tool_step(10, "DONE", output="Command exited with code 0.")["step_update"],
+                    "usage": {
+                        "input_tokens": 35975,
+                        "cache_read_tokens": 80546,
+                        "output_tokens": 1261,
+                        "thinking_tokens": 968,
+                        "total_tokens": 37236,
+                    },
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 11,
+                    "state": "ERROR",
+                    "step_type": "error_message",
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "ERROR",
+                    "finished_reason": "error",
+                    "response": "",
+                    "error": "NOT_FOUND (code 404): Requested entity was not found.",
+                    "num_turns": 1,
+                },
+            },
+        )
+        processes[0].returncode = 1
+        processes[0].stdout.push(b"")
+
+        await _wait_until(lambda: len(processes) == 2 and len(processes[1].stdin.written) == 1)
+        assert spawn.await_count == 2
+        retry_args = list(spawn.call_args_list[1].args)
+        assert "--conversation" in retry_args
+        assert retry_args[retry_args.index("--conversation") + 1] == conv_id
+        continuation_msg = json.loads(processes[1].stdin.written[0])["message"]["content"]
+        assert continuation_msg == antigravity_module._RECOVERY_CONTINUE_PROMPT
+        assert "Review MR 4563" not in continuation_msg
+
+        _emit(processes[1], {"event": "init", "conversation_id": conv_id})
+        _emit(processes[1], _tool_step(12, "ACTIVE"))
+        _emit(processes[1], _tool_step(12, "DONE", output="diff output"))
+        _emit(
+            processes[1],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 13,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "MR 4563 review completed after automatic continuation.",
+                    "usage": {
+                        "input_tokens": 10000,
+                        "cache_read_tokens": 90000,
+                        "output_tokens": 500,
+                        "thinking_tokens": 200,
+                        "total_tokens": 10500,
+                    },
+                },
+            },
+        )
+        _emit(
+            processes[1],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "SUCCESS",
+                    "response": "MR 4563 review completed after automatic continuation.",
+                    "num_turns": 2,
+                },
+            },
+        )
+
+        events = await _through_completion(queue)
+        assert [e for e in events if e.type == AgentStreamEventType.ERROR] == []
+        status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
+        assert len(status_events) == 1
+        assert status_events[0].payload["provider_status"] == "retrying"
+        assert status_events[0].payload["attempt"] == 1
+        assert status_events[0].payload["max_attempts"] == 2
+        assert status_events[0].payload["resumed"] is True
+        assert status_events[0].payload["continuation"] is True
+        assert "NOT_FOUND (code 404)" in status_events[0].payload["text"]
+
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].turn_id == "turn-404"
+        assert completions[0].payload["status"] == "completed"
+        usage = completions[0].payload["usage"]
+        # Attempt 0: input=35975+80546=116521, cached=80546, output=1261, reasoning=968, total=37236
+        # Attempt 1: input=10000+90000=100000, cached=90000, output=500, reasoning=200, total=10500
+        assert usage == {
+            "input": 216521,
+            "cached": 170546,
+            "output": 1761,
+            "reasoning": 1168,
+            "total": 47736,
+            "source": "antigravity",
+        }
+        assert not tailer.hard_failed
+    finally:
+        await tailer.stop()
+
+
+@pytest.mark.parametrize(
+    ("failure_mode", "error_text"),
+    [
+        ("result_error", "DEADLINE_EXCEEDED: context deadline exceeded"),
+        (
+            "result_error",
+            "API error (attempt 1): request failed: Post "
+            '"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": '
+            "unexpected EOF (response may be truncated)",
+        ),
+        ("result_error", "UNAVAILABLE (code 503): Service Unavailable"),
+        ("result_error", "INTERNAL (code 500): Internal error encountered."),
+        ("mid_turn_eof", "read: connection reset by peer"),
+        ("abnormal_exit", ""),
+    ],
+)
+async def test_persistent_tailer_recovers_timeout_eof_5xx_and_abnormal_exit(
+    persistent_native,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    failure_mode: str,
+    error_text: str,
+) -> None:
+    native, spawn, processes = persistent_native
+    normal_spawn = spawn.side_effect
+
+    async def with_open_stderr(*args: Any, **kwargs: Any) -> _PersistentProcess:
+        process = cast(_PersistentProcess, await normal_spawn(*args, **kwargs))
+        process.stderr = _FakeStream()
+        return process
+
+    spawn.side_effect = with_open_stderr
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Run diagnostics", [], client_turn_id=f"turn-{failure_mode}")
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-transient"})
+        _emit(processes[0], _tool_step(1, "ACTIVE"))
+        if failure_mode == "result_error":
+            _emit(processes[0], _tool_step(1, "DONE", output="ok"))
+            _emit(
+                processes[0],
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-transient",
+                        "status": "ERROR",
+                        "error": error_text,
+                        "num_turns": 1,
+                    },
+                },
+            )
+        elif failure_mode == "mid_turn_eof":
+            # Tool step 1 was left ACTIVE when the stream dropped; adapter must
+            # close the open tool call as failed before emitting retrying STATUS.
+            processes[0].stderr.push(f"{error_text}\n".encode())
+            processes[0].stderr.push(b"")
+            processes[0].returncode = 1
+            processes[0].stdout.push(b"")
+        else:
+            _emit(processes[0], _tool_step(1, "DONE", output="ok"))
+            processes[0].stderr.push(b"")
+            processes[0].returncode = 2
+            processes[0].stdout.push(b"")
+
+        await _wait_until(lambda: len(processes) == 2 and len(processes[1].stdin.written) == 1)
+        retry_args = list(spawn.call_args_list[1].args)
+        assert retry_args[retry_args.index("--conversation") + 1] == "conv-transient"
+
+        _emit(processes[1], {"event": "init", "conversation_id": "conv-transient"})
+        _emit(
+            processes[1],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "Recovered answer.",
+                },
+            },
+        )
+        _emit(
+            processes[1],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-transient",
+                    "status": "SUCCESS",
+                    "response": "Recovered answer.",
+                    "num_turns": 2,
+                },
+            },
+        )
+
+        events = await _through_completion(queue)
+        assert [e for e in events if e.type == AgentStreamEventType.ERROR] == []
+        status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
+        assert len(status_events) == 1
+        assert status_events[0].payload["provider_status"] == "retrying"
+        assert status_events[0].payload["attempt"] == 1
+        if failure_mode == "mid_turn_eof":
+            tool_completed = [
+                e for e in events if e.type == AgentStreamEventType.TOOL_CALL_COMPLETED
+            ]
+            assert len(tool_completed) == 1
+            assert tool_completed[0].payload["status"] == "failed"
+            assert tailer.active_tool_label is None
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].payload["status"] == "completed"
+        assert not tailer.hard_failed
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_cold_start_retry_before_init_preserves_and_cleans_staged_images(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    native, spawn, processes = persistent_native
+    native_module = importlib.import_module("claude_hub.services.agent_stream.native")
+    image_dir = tmp_path / "cursor-images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(native_module, "_cursor_image_temp_dir", lambda: image_dir)
+
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message(
+            "Inspect this screenshot", [_VALID_PNG], client_turn_id="cold-img-turn"
+        )
+        staged_files = list(image_dir.glob("agy-img-*.png"))
+        assert len(staged_files) == 1
+        assert staged_files[0].exists()
+        first_prompt = json.loads(processes[0].stdin.written[0])["message"]["content"]
+        assert str(staged_files[0]) in first_prompt
+        assert "<claude_hub_instructions>" in first_prompt
+
+        # Attempt 0 fails before init (no conversation_id yet).
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "status": "ERROR",
+                    "error": "UNAVAILABLE (code 503): Service Unavailable",
+                },
+            },
+        )
+        await _wait_until(lambda: len(processes) == 2 and len(processes[1].stdin.written) == 1)
+        # Staged image must still exist on disk for the replayed prompt!
+        assert staged_files[0].exists()
+        assert "--conversation" not in spawn.call_args_list[1].args
+        second_prompt = json.loads(processes[1].stdin.written[0])["message"]["content"]
+        assert second_prompt == first_prompt
+
+        # Retry 1 also fails before init with an abnormal process exit.
+        processes[1].returncode = 1
+        processes[1].stdout.push(b"")
+        await _wait_until(lambda: len(processes) == 3 and len(processes[2].stdin.written) == 1)
+        assert staged_files[0].exists()
+        assert "--conversation" not in spawn.call_args_list[2].args
+        third_prompt = json.loads(processes[2].stdin.written[0])["message"]["content"]
+        assert third_prompt == first_prompt
+
+        # Retry 2 succeeds.
+        _emit(processes[2], {"event": "init", "conversation_id": "conv-cold-ok"})
+        _emit(
+            processes[2],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-cold-ok",
+                    "status": "SUCCESS",
+                    "response": "Screenshot analyzed.",
+                    "num_turns": 1,
+                },
+            },
+        )
+        events = await _through_completion(queue)
+        status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
+        assert [e.payload["attempt"] for e in status_events] == [1, 2]
+        assert all(e.payload["resumed"] is False for e in status_events)
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].payload["status"] == "completed"
+        # Temp image file must be cleaned up once the turn completes.
+        assert not staged_files[0].exists()
+        assert list(image_dir.glob("agy-img-*")) == []
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_exhausting_retry_limit_surfaces_real_error_and_single_completion(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    native, spawn, processes = persistent_native
+    native_module = importlib.import_module("claude_hub.services.agent_stream.native")
+    image_dir = tmp_path / "cursor-images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(native_module, "_cursor_image_temp_dir", lambda: image_dir)
+
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    err_404 = "NOT_FOUND (code 404): Requested entity was not found."
+    try:
+        await tailer.send_message("Analyze with image", [_VALID_PNG], client_turn_id="exhaust-turn")
+        staged_files = list(image_dir.glob("agy-img-*.png"))
+        assert len(staged_files) == 1
+
+        for attempt_idx in range(3):
+            await _wait_until(
+                lambda idx=attempt_idx: (
+                    len(processes) == idx + 1 and len(processes[idx].stdin.written) == 1
+                )
+            )
+            assert staged_files[0].exists()
+            _emit(
+                processes[attempt_idx],
+                {"event": "init", "conversation_id": "conv-exhaust"},
+            )
+            _emit(
+                processes[attempt_idx],
+                _step_usage(attempt_idx + 1, {"input_tokens": 100, "output_tokens": 10}),
+            )
+            _emit(
+                processes[attempt_idx],
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-exhaust",
+                        "status": "ERROR",
+                        "error": err_404,
+                        "num_turns": attempt_idx + 1,
+                    },
+                },
+            )
+            processes[attempt_idx].returncode = 1
+            processes[attempt_idx].stdout.push(b"")
+
+        events = await _through_completion(queue)
+        assert spawn.await_count == 3
+        status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
+        assert [e.payload["attempt"] for e in status_events] == [1, 2]
+        error_events = [e for e in events if e.type == AgentStreamEventType.ERROR]
+        assert len(error_events) == 1
+        assert error_events[0].payload["message"] == err_404
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].turn_id == "exhaust-turn"
+        assert completions[0].payload["status"] == "failed"
+        assert completions[0].payload["usage"]["input"] == 300
+        assert completions[0].payload["usage"]["output"] == 30
+        assert not staged_files[0].exists()
+        assert not tailer.hard_failed
+    finally:
+        await tailer.stop()
+
+
+@pytest.mark.parametrize(
+    ("result_payload", "expected_error_substring"),
+    [
+        (
+            {
+                "status": "ERROR",
+                "error": "Antigravity is not currently available in your location.",
+            },
+            "not currently available in your location",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": "UNAUTHENTICATED (code 401): Request had invalid authentication credentials.",
+            },
+            "UNAUTHENTICATED",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": "timed out after 10s, skipping keyring auth",
+            },
+            "skipping keyring auth",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": "RESOURCE_EXHAUSTED (code 429): Quota exceeded for quota metric",
+            },
+            "RESOURCE_EXHAUSTED",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": "INVALID_ARGUMENT (code 400): model gemini-invalid not found",
+            },
+            "INVALID_ARGUMENT",
+        ),
+        (
+            {
+                "status": "ERROR",
+                "error": "NOT_FOUND (code 404): model gemini-nonexistent was not found",
+            },
+            "model gemini-nonexistent was not found",
+        ),
+        (
+            {
+                "status": "SUCCESS",
+                "response": "",
+                "denied_actions": [{"action": "command", "display_name": "RunCommand"}],
+            },
+            "Solo Mode",
+        ),
+    ],
+)
+async def test_persistent_tailer_non_retryable_errors_fail_immediately_without_retry(
+    persistent_native,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    result_payload: dict[str, Any],
+    expected_error_substring: str,
+) -> None:
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("prompt", [], client_turn_id="non-retryable-turn")
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-nonretry"})
+        _emit(processes[0], {"event": "result", "result": result_payload})
+        processes[0].returncode = 1
+        processes[0].stdout.push(b"")
+
+        events = await _through_completion(queue)
+        assert spawn.await_count == 1
+        assert [e for e in events if e.type == AgentStreamEventType.STATUS] == []
+        error_events = [e for e in events if e.type == AgentStreamEventType.ERROR]
+        assert len(error_events) == 1
+        assert expected_error_substring in error_events[0].payload["message"]
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].payload["status"] == "failed"
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_recovered_turn_result_error_completes_without_spurious_retry(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("question", [], client_turn_id="already-recovered")
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-rec"})
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 1,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "Substantive final answer already delivered by agy.",
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-rec",
+                    "status": "ERROR",
+                    "response": "Substantive final answer already delivered by agy.",
+                    "error": (
+                        "API error (attempt 1): request failed: Post "
+                        '"https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF'
+                    ),
+                    "num_turns": 1,
+                },
+            },
+        )
+
+        events = await _through_completion(queue)
+        assert spawn.await_count == 1
+        assert [e for e in events if e.type == AgentStreamEventType.STATUS] == []
+        assert [e for e in events if e.type == AgentStreamEventType.ERROR] == []
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].payload["status"] == "completed"
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_cancel_and_stop_interrupt_in_flight_retry_backoff_cleanly(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    native, spawn, processes = persistent_native
+    native_module = importlib.import_module("claude_hub.services.agent_stream.native")
+    image_dir = tmp_path / "cursor-images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(native_module, "_cursor_image_temp_dir", lambda: image_dir)
+    # Use a long backoff so cancellation must actively abort the sleep rather
+    # than waiting for it to expire.
+    native._turn_recovery_retry_delays = (10.0, 20.0)
+
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message(
+            "Long retry turn", [_VALID_PNG], client_turn_id="cancel-during-backoff"
+        )
+        staged_files = list(image_dir.glob("agy-img-*.png"))
+        assert len(staged_files) == 1
+
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-cancel-retry"})
+        _emit(processes[0], _tool_step(1, "ACTIVE"))
+        _emit(processes[0], _tool_step(1, "DONE", output="ok"))
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-cancel-retry",
+                    "status": "ERROR",
+                    "error": "NOT_FOUND (code 404): Requested entity was not found.",
+                    "num_turns": 1,
+                },
+            },
+        )
+
+        # Wait until the retrying STATUS event arrives and recovery is sleeping in backoff.
+        await _wait_until(
+            lambda: (
+                native._turn_recovery_task is not None and not native._turn_recovery_task.done()
+            )
+        )
+        assert await asyncio.wait_for(tailer.cancel_turn(), timeout=1.0)
+        events = await _through_completion(queue)
+        assert events[-1].turn_id == "cancel-during-backoff"
+        assert events[-1].payload["status"] == "cancelled"
+
+        await asyncio.wait_for(tailer._await_turn_teardown(), timeout=1.0)
+        assert native._turn_recovery_task is None
+        assert not native.turn_in_flight
+        assert not staged_files[0].exists()
+
+        # Subsequent turn on the same session resumes the conversation cleanly.
+        native._turn_recovery_retry_delays = (0.01, 0.02)
+        await tailer.send_message("Follow-up turn", [], client_turn_id="after-cancel")
+        latest_proc = processes[-1]
+        _emit(latest_proc, {"event": "init", "conversation_id": "conv-cancel-retry"})
+        _emit(
+            latest_proc,
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-cancel-retry",
+                    "status": "SUCCESS",
+                    "response": "Done.",
+                    "num_turns": 2,
+                },
+            },
+        )
+        followup_events = await _through_completion(queue)
+        assert followup_events[-1].turn_id == "after-cancel"
+        assert followup_events[-1].payload["status"] == "completed"
+
+        all_persisted = (await tailer.store.read_since()).events
+        all_completions = [
+            e for e in all_persisted if e.type == AgentStreamEventType.TURN_COMPLETED
+        ]
+        assert [(e.turn_id, e.payload["status"]) for e in all_completions] == [
+            ("cancel-during-backoff", "cancelled"),
+            ("after-cancel", "completed"),
+        ]
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_stop_and_steer_during_retry_backoff_clean_up_without_leaks(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    native, spawn, processes = persistent_native
+    native_module = importlib.import_module("claude_hub.services.agent_stream.native")
+    image_dir = tmp_path / "cursor-images"
+    image_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(native_module, "_cursor_image_temp_dir", lambda: image_dir)
+    native._turn_recovery_retry_delays = (10.0, 20.0)
+
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Initial turn", [_VALID_PNG], client_turn_id="pre-steer-turn")
+        staged_files = list(image_dir.glob("agy-img-*.png"))
+        assert len(staged_files) == 1
+
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-steer-retry"})
+        _emit(processes[0], _tool_step(1, "ACTIVE"))
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-steer-retry",
+                    "status": "ERROR",
+                    "error": "DEADLINE_EXCEEDED: context deadline exceeded",
+                    "num_turns": 1,
+                },
+            },
+        )
+        await _wait_until(
+            lambda: (
+                native._turn_recovery_task is not None and not native._turn_recovery_task.done()
+            )
+        )
+        # Closing the interrupted tool must preserve the announced backoff.
+        while True:
+            event = await asyncio.wait_for(queue.get(), timeout=2)
+            if event.payload.get("provider_status") == "retrying":
+                break
+        assert "main" in tailer._provider_retry_until
+
+        # Fallback steer cancels the in-flight retry backoff and sends the steered turn.
+        native._turn_recovery_retry_delays = (0.01, 0.02)
+        await asyncio.wait_for(
+            tailer.send_message(
+                "Steered replacement",
+                [],
+                client_turn_id="steered-turn",
+                delivery="steer",
+            ),
+            timeout=1.5,
+        )
+        assert not staged_files[0].exists()
+        first_batch = await _through_completion(queue)
+        assert first_batch[-1].turn_id == "pre-steer-turn"
+        assert first_batch[-1].payload["status"] == "cancelled"
+
+        latest_proc = processes[-1]
+        _emit(latest_proc, {"event": "init", "conversation_id": "conv-steer-retry"})
+        _emit(
+            latest_proc,
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 3,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "Steered reply.",
+                },
+            },
+        )
+        _emit(
+            latest_proc,
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-steer-retry",
+                    "status": "SUCCESS",
+                    "response": "Steered reply.",
+                    "num_turns": 2,
+                },
+            },
+        )
+        second_batch = await _through_completion(queue)
+        assert second_batch[-1].turn_id == "steered-turn"
+        assert second_batch[-1].payload["status"] == "completed"
+        assert "main" not in tailer._provider_retry_until
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_exhausting_retries_on_eof_preserves_prior_error_and_usage(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    await tailer.subscribe()
+    try:
+        await tailer.send_message("Work", [], client_turn_id="eof-exhaust-turn")
+        # Attempt 0: fails with 404 result.
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-eof-ex"})
+        _emit(processes[0], _step_usage(1, {"input_tokens": 50, "output_tokens": 5}))
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-eof-ex",
+                    "status": "ERROR",
+                    "error": "NOT_FOUND (code 404): Requested entity was not found.",
+                    "num_turns": 1,
+                },
+            },
+        )
+        await _wait_until(lambda: len(processes) == 2 and len(processes[1].stdin.written) == 1)
+
+        # Retry 1: fails with 503 result.
+        _emit(processes[1], {"event": "init", "conversation_id": "conv-eof-ex"})
+        _emit(processes[1], _step_usage(2, {"input_tokens": 60, "output_tokens": 6}))
+        _emit(
+            processes[1],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-eof-ex",
+                    "status": "ERROR",
+                    "error": "UNAVAILABLE (code 503): Service Unavailable",
+                    "num_turns": 2,
+                },
+            },
+        )
+        await _wait_until(lambda: len(processes) == 3 and len(processes[2].stdin.written) == 1)
+
+        # Retry 2: crashes with EOF after emitting init + step usage.
+        _emit(processes[2], {"event": "init", "conversation_id": "conv-eof-ex"})
+        _emit(processes[2], _step_usage(3, {"input_tokens": 70, "output_tokens": 7}))
+        processes[2].returncode = 1
+        processes[2].stdout.push(b"")
+
+        assert tailer._task is not None
+        await asyncio.wait_for(tailer._task, 2)
+        assert spawn.await_count == 3
+        events = (await tailer.store.read_since()).events
+        status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
+        assert [e.payload["attempt"] for e in status_events] == [1, 2]
+        errors = [e for e in events if e.type == AgentStreamEventType.ERROR]
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(errors) == len(completions) == 1
+        assert "provider exited with code 1" in errors[0].payload["message"]
+        assert "UNAVAILABLE (code 503)" in errors[0].payload["message"]
+        assert completions[0].payload["status"] == "failed"
+        assert completions[0].payload["usage"]["input"] == 180
+        assert completions[0].payload["usage"]["output"] == 18
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_cancel_teardown_race_drops_inflight_retry_status_and_clears_retry_wait(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Reproduce the race between tailer.cancel_turn() (which persists
+    # TURN_COMPLETED(status="cancelled"), clears _active_turn_id=None and
+    # _provider_retry_until, and schedules background _run_turn_teardown) and
+    # an already-queued synthetic retry_status record consumed before
+    # transport.cancel_active_turn() sets _client_requested_stop=True.
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    teardown_proceed = asyncio.Event()
+    real_cancel = native.cancel_active_turn
+
+    async def delayed_cancel_active_turn() -> None:
+        await teardown_proceed.wait()
+        await real_cancel()
+
+    monkeypatch.setattr(native, "cancel_active_turn", delayed_cancel_active_turn)
+    try:
+        await tailer.send_message("Race turn", [], client_turn_id="race-cancel-turn")
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-race-cancel"})
+        _emit(processes[0], _tool_step(1, "ACTIVE"))
+        _emit(processes[0], _tool_step(1, "DONE", output="ok"))
+        while True:
+            ev = await asyncio.wait_for(queue.get(), timeout=2.0)
+            if ev.type == AgentStreamEventType.TOOL_CALL_COMPLETED:
+                break
+
+        # Cancel the turn while holding transport.cancel_active_turn() in background teardown.
+        assert await tailer.cancel_turn()
+        cancelled_events = await _through_completion(queue)
+        assert cancelled_events[-1].turn_id == "race-cancel-turn"
+        assert cancelled_events[-1].payload["status"] == "cancelled"
+        assert tailer._active_turn_id is None
+        assert tailer._turn_completed_seen is True
+        assert tailer._turn_teardown_pending is True
+        assert native._client_requested_stop is False
+
+        # Enqueue a synthetic retry_status record on the current stdout generation
+        # before cancel_active_turn() runs.
+        retry_record = {
+            "event": "retry_status",
+            "retry": {
+                "attempt": 1,
+                "max_attempts": 2,
+                "delay_seconds": 30.0,
+                "error": "NOT_FOUND (code 404): Requested entity was not found.",
+                "resumed": True,
+                "continuation": True,
+            },
+        }
+        assert tailer._note_raw_provider_wait(retry_record) is False
+        assert "main" not in tailer._provider_retry_until
+
+        late_subagent = {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 3,
+                "state": "DONE",
+                "step_type": "subagent",
+                "tool_name": "invoke_subagent",
+                "subagent_info": {"subagents": [{"conversation_id": "cancelled-child"}]},
+            },
+        }
+        await native._stdout_queue.put((native._stdout_generation, late_subagent))
+        await native._stdout_queue.put((native._stdout_generation, retry_record))
+        await _wait_until(lambda: native._stdout_queue.empty())
+        await asyncio.sleep(0.05)
+
+        # No unattributed STATUS(turn_id=None) may be persisted after TURN_COMPLETED,
+        # and _provider_retry_until["main"] must remain empty.
+        persisted = (await tailer.store.read_since()).events
+        assert [e for e in persisted if e.type == AgentStreamEventType.STATUS] == []
+        assert persisted[-1].type == AgentStreamEventType.TURN_COMPLETED
+        assert persisted[-1].payload["status"] == "cancelled"
+        assert "main" not in tailer._provider_retry_until
+
+        assert not tailer._active_subagent_threads
+        teardown_proceed.set()
+        await asyncio.wait_for(tailer._await_turn_teardown(), timeout=1.0)
+    finally:
+        teardown_proceed.set()
+        await tailer.stop()
+
+
+def test_adapter_normalizes_subagent_step_and_manage_subagents_lifecycle() -> None:
+    adapter = AntigravityEventAdapter()
+    ctx = _ctx(turn_id="turn-sub-norm")
+    sub_id = "da558742-f93e-4f18-80f6-a2477f74de82"
+
+    started = adapter.normalize_line(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 306,
+                "state": "ACTIVE",
+                "step_type": "subagent",
+                "tool_name": "invoke_subagent",
+                "subagent_info": {
+                    "subagents": [
+                        {
+                            "type_name": "self",
+                            "role": "Blind MR Reviewer",
+                            "initial_prompt": "Perform a blind review.",
+                        }
+                    ]
+                },
+            },
+        },
+        ctx,
+    )
+    assert len(started) == 1
+    assert started[0].type == AgentStreamEventType.TOOL_CALL_STARTED
+    assert started[0].payload["name"] == "invoke_subagent"
+    assert started[0].payload["args"]["role"] == "Blind MR Reviewer"
+
+    completed = adapter.normalize_line(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 306,
+                "state": "DONE",
+                "step_type": "subagent",
+                "tool_name": "invoke_subagent",
+                "subagent_info": {
+                    "subagents": [
+                        {
+                            "type_name": "self",
+                            "role": "Blind MR Reviewer",
+                            "initial_prompt": "Perform a blind review.",
+                            "conversation_id": sub_id,
+                            "log_uri": f"file:///tmp/{sub_id}/transcript.jsonl",
+                        }
+                    ]
+                },
+            },
+        },
+        ctx,
+    )
+    assert [e.type for e in completed] == [
+        AgentStreamEventType.TOOL_CALL_COMPLETED,
+        AgentStreamEventType.STATUS,
+    ]
+    assert completed[0].payload["status"] == "completed"
+    assert sub_id in completed[0].payload["result"]
+    assert completed[1].payload["provider_status"] == "subagent_lifecycle"
+    assert completed[1].payload["subagent_status"] == "active"
+    assert completed[1].payload["subagent_thread"] == sub_id
+    assert completed[1].payload["subagent_name"] == "Blind MR Reviewer"
+
+    # Killing the subagent via manage_subagents transitions lifecycle to cancelled.
+    killed = adapter.normalize_line(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 351,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "manage_subagents",
+                "tool_info": {
+                    "name": "manage_subagents",
+                    "parameters": {
+                        "Action": '"kill"',
+                        "ConversationIds": [f'"{sub_id}"'],
+                    },
+                    "output": f"Successfully killed 1 subagent(s): [{sub_id}]",
+                },
+            },
+        },
+        ctx,
+    )
+    assert [e.type for e in killed] == [
+        AgentStreamEventType.TOOL_CALL_COMPLETED,
+        AgentStreamEventType.STATUS,
+    ]
+    assert killed[1].payload["provider_status"] == "subagent_lifecycle"
+    assert killed[1].payload["subagent_status"] == "cancelled"
+    assert killed[1].payload["subagent_thread"] == sub_id
+
+    # Reviving via send_message re-activates the subagent lifecycle, and result closes it.
+    revived = adapter.normalize_line(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_index": 352,
+                "state": "DONE",
+                "step_type": "tool",
+                "tool_name": "send_message",
+                "tool_info": {
+                    "name": "send_message",
+                    "parameters": {"Recipient": f'"{sub_id}"', "Message": '"Continue"'},
+                    "output": f'Message sent to "{sub_id}".',
+                },
+            },
+        },
+        ctx,
+    )
+    assert [e.type for e in revived] == [
+        AgentStreamEventType.TOOL_CALL_COMPLETED,
+        AgentStreamEventType.STATUS,
+    ]
+    assert revived[1].payload["subagent_status"] == "active"
+    assert revived[1].payload["subagent_thread"] == sub_id
+
+    final = adapter.normalize_line(
+        {
+            "event": "result",
+            "result": {"status": "SUCCESS", "response": "All done."},
+        },
+        ctx,
+    )
+    lifecycle_events = [
+        e
+        for e in final
+        if e.type == AgentStreamEventType.STATUS
+        and e.payload.get("provider_status") == "subagent_lifecycle"
+    ]
+    assert len(lifecycle_events) == 1
+    assert lifecycle_events[0].payload["subagent_status"] == "completed"
+    assert lifecycle_events[0].payload["subagent_thread"] == sub_id
+    assert final[-1].type == AgentStreamEventType.TURN_COMPLETED
+    assert final[-1].payload["status"] == "completed"
+
+
+async def test_persistent_tailer_suppresses_inactivity_watchdog_while_waiting_on_native_subagent(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reproduce session 3152cd69-1aeb-4d3b-ae91-116801ec4c61: dispatching a
+    native invoke_subagent completes its spawn step immediately, emits an
+    acknowledgement text_delta, and then waits silently (>600s) while the child
+    subagent runs. The inactivity watchdog must NOT reap the turn."""
+    tailer_module = importlib.import_module("claude_hub.services.agent_stream.tailer")
+    monkeypatch.setattr(tailer_module, "POLL_INTERVAL_S", 0.015)
+    monkeypatch.setattr(tailer_module, "STREAM_INACTIVITY_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(tailer_module, "_MIN_TURN_SILENCE_S", 0.02)
+
+    native, spawn, processes = persistent_native
+    normal_spawn = spawn.side_effect
+
+    async def with_open_stderr(*args: Any, **kwargs: Any) -> _PersistentProcess:
+        process = cast(_PersistentProcess, await normal_spawn(*args, **kwargs))
+        process.stderr = _FakeStream()
+        return process
+
+    spawn.side_effect = with_open_stderr
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    conv_id = "e8cd8c0c-327e-456e-abf1-7537daa81c3c"
+    sub_id = "da558742-f93e-4f18-80f6-a2477f74de82"
+    child_transcript = tmp_path / "child_transcript.jsonl"
+    child_transcript.write_text('{"step_index":0,"status":"DONE"}\n', encoding="utf-8")
+
+    try:
+        await tailer.send_message(
+            "找个subagent黑盒盲审一下这个mr 不要给他太多context",
+            [],
+            client_turn_id="turn-subagent-wait",
+        )
+        _emit(processes[0], {"event": "init", "conversation_id": conv_id})
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conv_id,
+                    "step_index": 306,
+                    "state": "ACTIVE",
+                    "step_type": "subagent",
+                    "tool_name": "invoke_subagent",
+                    "subagent_info": {
+                        "subagents": [
+                            {
+                                "type_name": "self",
+                                "role": "Blind MR Reviewer",
+                                "initial_prompt": "Perform blind review.",
+                            }
+                        ]
+                    },
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conv_id,
+                    "step_index": 306,
+                    "state": "DONE",
+                    "step_type": "subagent",
+                    "tool_name": "invoke_subagent",
+                    "subagent_info": {
+                        "subagents": [
+                            {
+                                "type_name": "self",
+                                "role": "Blind MR Reviewer",
+                                "initial_prompt": "Perform blind review.",
+                                "conversation_id": sub_id,
+                                "log_uri": f"file://{child_transcript}",
+                            }
+                        ]
+                    },
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conv_id,
+                    "step_index": 307,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "已派发独立的只读盲审 Subagent，等它回报结果后我会直接汇总给你。\n",
+                },
+            },
+        )
+        processes[0].stderr.push(b"root agent idle; waiting up to 30m0s for 1 background task(s)\n")
+
+        await _wait_until(lambda: sub_id in tailer._active_subagent_threads)
+        assert tailer._active_tool_call_ids == set()
+        assert native.has_pending_background_work() is True
+        assert tailer._waiting_for_external_activity() is True
+
+        # Simulate 15 minutes (>600s) of parent stdout silence while the child runs.
+        stale_stamp = time.monotonic() - 900.0
+        tailer._last_event_at = stale_stamp
+        child_transcript.write_text(
+            '{"step_index":0,"status":"DONE"}\n{"step_index":50,"status":"DONE"}\n',
+            encoding="utf-8",
+        )
+        assert tailer._stream_inactive() is False
+        assert tailer._last_event_at > stale_stamp
+
+        await asyncio.sleep(0.08)
+        assert len(processes) == 1
+        assert native.turn_in_flight is True
+        assert not tailer.hard_failed
+
+        # Child subagent finishes and wakes parent to deliver the final summary.
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": conv_id,
+                    "step_index": 318,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "盲审 Subagent 已完成审查，未发现 P0/P1 阻塞缺陷。",
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "SUCCESS",
+                    "response": "盲审 Subagent 已完成审查，未发现 P0/P1 阻塞缺陷。",
+                    "num_turns": 1,
+                },
+            },
+        )
+
+        events = await _through_completion(queue)
+        assert [e for e in events if e.type == AgentStreamEventType.ERROR] == []
+        lifecycle_statuses = [
+            e.payload.get("subagent_status")
+            for e in events
+            if e.type == AgentStreamEventType.STATUS
+            and e.payload.get("provider_status") == "subagent_lifecycle"
+        ]
+        assert lifecycle_statuses == ["active", "completed"]
+        assert tailer._active_subagent_threads == set()
+        assert native.has_pending_background_work() is False
+        assert events[-1].type == AgentStreamEventType.TURN_COMPLETED
+        assert events[-1].payload["status"] == "completed"
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_stderr_background_task_wait_notice_suppresses_inactivity_watchdog(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When agy prints 'root agent idle; waiting ... for N background task(s)' on
+    stderr (e.g. for a scheduled timer or background command), has_pending_background_work
+    suppresses STREAM_INACTIVITY_TIMEOUT_S until agy resumes."""
+    tailer_module = importlib.import_module("claude_hub.services.agent_stream.tailer")
+    monkeypatch.setattr(tailer_module, "POLL_INTERVAL_S", 0.015)
+    monkeypatch.setattr(tailer_module, "STREAM_INACTIVITY_TIMEOUT_S", 0.0)
+    monkeypatch.setattr(tailer_module, "_MIN_TURN_SILENCE_S", 0.02)
+
+    native, spawn, processes = persistent_native
+    normal_spawn = spawn.side_effect
+
+    async def with_open_stderr(*args: Any, **kwargs: Any) -> _PersistentProcess:
+        process = cast(_PersistentProcess, await normal_spawn(*args, **kwargs))
+        process.stderr = _FakeStream()
+        return process
+
+    spawn.side_effect = with_open_stderr
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Wait on background job", [], client_turn_id="turn-bg-stderr")
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-bg-stderr"})
+        processes[0].stderr.push(b"root agent idle; ")
+        processes[0].stderr.push(b"waiting\n")
+        await _wait_until(lambda: native.has_pending_background_work() is True)
+        assert tailer._waiting_for_external_activity() is True
+
+        tailer._last_event_at = time.monotonic() - 1200.0
+        assert tailer._stream_inactive() is False
+        await asyncio.sleep(0.08)
+        assert len(processes) == 1
+        assert native.turn_in_flight is True
+
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "Background job finished.",
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-bg-stderr",
+                    "status": "SUCCESS",
+                    "response": "Background job finished.",
+                    "num_turns": 1,
+                },
+            },
+        )
+        events = await _through_completion(queue)
+        assert [e for e in events if e.type == AgentStreamEventType.ERROR] == []
+        assert events[-1].payload["status"] == "completed"
+        processes[0].stderr.push(b"old authentication warning\n")
+        await _wait_until(lambda: b"authentication warning" in native._stderr_buffer)
+        assert not native._waiting_for_background_tasks
+
+        await tailer.send_message("Next request", [], client_turn_id="after-bg-stderr")
+        assert len(processes) == 1
+        assert native._stderr_buffer == b""
+        assert native._exit_error is None
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_recovers_genuinely_silent_stream_with_continuation_then_reaps_after_max_retries(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When agy genuinely stalls mid-turn with no active tools or subagents,
+    STREAM_INACTIVITY_TIMEOUT_S triggers bounded in-turn recovery (--conversation
+    continuation) before falling back to 'Turn stopped after the stream went silent.'."""
+    tailer_module = importlib.import_module("claude_hub.services.agent_stream.tailer")
+    monkeypatch.setattr(tailer_module, "POLL_INTERVAL_S", 0.015)
+    monkeypatch.setattr(tailer_module, "STREAM_INACTIVITY_TIMEOUT_S", 0.04)
+    monkeypatch.setattr(tailer_module, "_MIN_TURN_SILENCE_S", 0.02)
+
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    conv_id = "conv-silent-recover"
+
+    try:
+        # 1) Turn 1: stalls after a completed tool step -> recovers in-place and completes!
+        await tailer.send_message("Analyze silent stream", [], client_turn_id="turn-silent-ok")
+        _emit(processes[0], {"event": "init", "conversation_id": conv_id})
+        _emit(processes[0], _tool_step(1, "ACTIVE"))
+        _emit(processes[0], _tool_step(1, "DONE", output="step 1 done"))
+        while True:
+            ev = await asyncio.wait_for(queue.get(), timeout=2.0)
+            if ev.type == AgentStreamEventType.TOOL_CALL_COMPLETED:
+                break
+
+        # Force inactivity expiry with no active tools or subagents.
+        tailer._last_event_at = time.monotonic() - 600.0
+        await _wait_until(lambda: len(processes) == 2 and len(processes[1].stdin.written) == 1)
+
+        retry_args = list(spawn.call_args_list[1].args)
+        assert "--conversation" in retry_args
+        assert retry_args[retry_args.index("--conversation") + 1] == conv_id
+        continuation_msg = json.loads(processes[1].stdin.written[0])["message"]["content"]
+        assert continuation_msg == antigravity_module._RECOVERY_CONTINUE_PROMPT
+
+        _emit(processes[1], {"event": "init", "conversation_id": conv_id})
+        _emit(
+            processes[1],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 2,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "Recovered after silent stream stall.",
+                },
+            },
+        )
+        _emit(
+            processes[1],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "SUCCESS",
+                    "response": "Recovered after silent stream stall.",
+                    "num_turns": 2,
+                },
+            },
+        )
+
+        events_turn1 = await _through_completion(queue)
+        assert [e for e in events_turn1 if e.type == AgentStreamEventType.ERROR] == []
+        retry_statuses = [
+            e
+            for e in events_turn1
+            if e.type == AgentStreamEventType.STATUS
+            and e.payload.get("provider_status") == "retrying"
+        ]
+        assert len(retry_statuses) == 1
+        assert retry_statuses[0].payload["attempt"] == 1
+        assert retry_statuses[0].payload["resumed"] is True
+        assert retry_statuses[0].payload["continuation"] is True
+        assert "stream idle timeout" in retry_statuses[0].payload["text"]
+        assert events_turn1[-1].payload["status"] == "completed"
+
+        # 2) Turn 2: stalls on initial attempt AND both retries -> reaps after 2 retries.
+        await tailer.send_message("Stall forever", [], client_turn_id="turn-silent-exhaust")
+        _emit(processes[1], {"event": "init", "conversation_id": conv_id})
+        _emit(processes[1], _tool_step(3, "ACTIVE"))
+        _emit(processes[1], _tool_step(3, "DONE", output="step 3 done"))
+        while True:
+            ev = await asyncio.wait_for(queue.get(), timeout=2.0)
+            if ev.type == AgentStreamEventType.TOOL_CALL_COMPLETED:
+                break
+
+        # Attempt 0 goes silent -> triggers retry 1/2 (processes[2])
+        tailer._last_event_at = time.monotonic() - 600.0
+        await _wait_until(lambda: len(processes) == 3 and len(processes[2].stdin.written) == 1)
+
+        # Retry 1/2 goes silent -> triggers retry 2/2 (processes[3])
+        tailer._last_event_at = time.monotonic() - 600.0
+        await _wait_until(lambda: len(processes) == 4 and len(processes[3].stdin.written) == 1)
+
+        # Retry 2/2 also goes silent -> retries exhausted -> reaps with inactivity error!
+        tailer._last_event_at = time.monotonic() - 600.0
+        events_turn2 = await _through_completion(queue)
+        retry_statuses_2 = [
+            e
+            for e in events_turn2
+            if e.type == AgentStreamEventType.STATUS
+            and e.payload.get("provider_status") == "retrying"
+        ]
+        assert [e.payload["attempt"] for e in retry_statuses_2] == [1, 2]
+        errors_2 = [e for e in events_turn2 if e.type == AgentStreamEventType.ERROR]
+        assert len(errors_2) == 1
+        assert "Turn stopped after the stream went silent." in errors_2[0].payload["message"]
+        assert events_turn2[-1].type == AgentStreamEventType.TURN_COMPLETED
+        assert events_turn2[-1].payload["status"] == "cancelled"
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_hub_subagents_suppress_inactivity_and_cancel_fences_generation(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Running Hub background subagents (claude-hub agent run --background) suppress
+    STREAM_INACTIVITY_TIMEOUT_S during an active Antigravity turn, and
+    cancel_active_turn() immediately advances _min_valid_stdout_generation = _stdout_generation
+    before awaiting _cancel_turn_recovery()."""
+    subagent_notify = importlib.import_module("claude_hub.services.subagent_parent_notify")
+    running_tabs = {"tab-hub-bg"}
+    monkeypatch.setattr(
+        subagent_notify, "has_running_hub_subagents", lambda tab_id: tab_id in running_tabs
+    )
+
+    native, _spawn, processes = persistent_native
+    native.session.tab_id = "tab-hub-bg"
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    try:
+        await tailer.send_message("Run Hub subagent", [], client_turn_id="turn-hub-bg")
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-hub-bg"})
+        while True:
+            ev = await asyncio.wait_for(queue.get(), timeout=2.0)
+            if ev.type == AgentStreamEventType.TURN_STARTED:
+                break
+
+        assert native.has_pending_background_work() is True
+        assert tailer._waiting_for_external_activity() is True
+        tailer._last_event_at = time.monotonic() - 1200.0
+        assert tailer._stream_inactive() is False
+
+        running_tabs.clear()
+        assert native.has_pending_background_work() is False
+        assert tailer._waiting_for_external_activity() is False
+
+        # Simulate an in-flight recovery where _stdout_generation advanced ahead
+        # of _min_valid_stdout_generation, and verify cancel_active_turn() fences
+        # _min_valid_stdout_generation BEFORE awaiting _cancel_turn_recovery().
+        native._stdout_generation = 5
+        native._min_valid_stdout_generation = 0
+        observed_min_gen_during_cancel: list[int] = []
+        orig_cancel_recovery = native._cancel_turn_recovery
+
+        async def _spy_cancel_recovery() -> None:
+            observed_min_gen_during_cancel.append(native._min_valid_stdout_generation)
+            await orig_cancel_recovery()
+
+        monkeypatch.setattr(native, "_cancel_turn_recovery", _spy_cancel_recovery)
+        await native.cancel_active_turn()
+        assert observed_min_gen_during_cancel[0] == 5
+        assert native._min_valid_stdout_generation >= 5
+    finally:
+        await tailer.stop()

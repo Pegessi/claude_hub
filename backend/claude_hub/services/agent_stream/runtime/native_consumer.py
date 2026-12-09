@@ -8,7 +8,7 @@ import time
 import uuid
 from typing import Any, Dict, Optional
 
-from ....models import AgentStreamEvent, AgentStreamEventType
+from ....models import AgentStreamEvent, AgentStreamEventType, AgentType
 from ..base import NormalizeContext, is_substantive_answer
 from ..native import ProviderSession
 from ..redaction import redact_event
@@ -45,7 +45,10 @@ class NativeConsumerMixin(SessionState):
         return is_substantive_answer(self._final_assistant_text)
 
     async def _adopt_provider_turn_started(
-        self, event: AgentStreamEvent, record: Dict[str, Any], transport: ProviderSession
+        self,
+        event: AgentStreamEvent,
+        record: Dict[str, Any],
+        transport: ProviderSession,
     ) -> None:
         # An already-owned provider start is just acknowledgment. Do not block
         # consumption of its completion behind an in-flight submission RPC.
@@ -254,6 +257,7 @@ class NativeConsumerMixin(SessionState):
             # absolute duration cap.
             if watchdogs_armed and self._stream_inactive():
                 restarted_in_place = False
+                recovered_in_turn = False
                 try:
                     async with self._send_lock:
                         if (
@@ -261,15 +265,25 @@ class NativeConsumerMixin(SessionState):
                             and not self._turn_teardown_pending
                             and self._stream_inactive()
                         ):
-                            restarted_in_place = await self._reap_active_turn_locked(
-                                transport,
-                                self._deps._INACTIVITY_TIMEOUT_MESSAGE,
+                            recover_fn = getattr(
+                                transport, "recover_active_turn_after_inactivity", None
                             )
+                            if callable(recover_fn):
+                                recovered_in_turn = bool(await recover_fn())
+                            if recovered_in_turn:
+                                self._last_event_at = time.monotonic()
+                            else:
+                                restarted_in_place = await self._reap_active_turn_locked(
+                                    transport,
+                                    self._deps._INACTIVITY_TIMEOUT_MESSAGE,
+                                )
                 except Exception:
                     logger.exception(
                         "native stream inactivity reap failed for session %s",
                         self.session_id,
                     )
+                if recovered_in_turn:
+                    continue
                 if not restarted_in_place:
                     break
                 continue
@@ -608,6 +622,23 @@ class NativeConsumerMixin(SessionState):
             # before wait_for resumes this consumer. Recheck at consumption.
             if not transport.accepts_notification(record):
                 continue
+            # A manual Stop (cancel_turn) terminalizes the turn and schedules
+            # background transport teardown before cancel_active_turn() sets
+            # _client_requested_stop. Drop any in-flight Antigravity turn-interior
+            # record (step_update, result, retry_status) so it cannot re-arm
+            # _provider_retry_until / _active_subagent_threads or persist an
+            # unattributed STATUS(turn_id=None) after TURN_COMPLETED.
+            antigravity_turn_record = (
+                session.agent_type == AgentType.ANTIGRAVITY
+                and isinstance(record, dict)
+                and record.get("event") in {"step_update", "result", "retry_status"}
+            )
+            if antigravity_turn_record and (
+                self._active_turn_id is None
+                or self._turn_completed_seen
+                or self._turn_teardown_pending
+            ):
+                continue
             # Accepted record. A non-queue record is real progress and refreshes
             # the model-stream / hard-liveness clocks. A capacity-queue
             # heartbeat is NOT liveness (generation has not started), so it must
@@ -642,6 +673,13 @@ class NativeConsumerMixin(SessionState):
                 )
                 continue
             for event in events:
+                # A preceding event from the same record may have yielded to Stop.
+                if antigravity_turn_record and (
+                    ctx.turn_id != self._active_turn_id
+                    or self._turn_completed_seen
+                    or self._turn_teardown_pending
+                ):
+                    break
                 if event.type == AgentStreamEventType.TURN_STARTED:
                     await self._adopt_provider_turn_started(event, record, transport)
                     continue

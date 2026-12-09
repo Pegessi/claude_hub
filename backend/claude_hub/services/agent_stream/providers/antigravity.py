@@ -4,7 +4,8 @@ A Chat keeps one ``agyx --input-format stream-json --output-format stream-json``
 process and submits one newline-terminated user record per turn. ``result`` ends
 that turn, not the process; keeping stdin open avoids repeating CLI sign-in,
 model discovery and workspace initialization. ``--conversation`` is needed only
-when replacing the process after Stop or a launch-configuration change.
+when replacing the process after Stop, a launch-configuration change, or a
+bounded in-turn transient error recovery.
 
 ``agyx`` is the existing local proxy/TLS wrapper; Hub does not manage its shared
 proxy or read the CLI's credentials or private conversation database.
@@ -17,10 +18,21 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set, Tuple
 
 from ....models import ChatMode, ManagedSession, StreamModeOption
+from ..antigravity_events import (
+    _extract_manage_subagents_changes,
+    _extract_send_message_recipient,
+    _extract_spawned_subagents,
+    _extract_step_tool_output,
+    _has_non_retryable_antigravity_error,
+    _is_recovered_turn_result_error,
+    _is_retryable_antigravity_error,
+)
+from ..base import is_substantive_answer
 from .process import ProcessSession
 
 _IDLE_EXIT_GRACE_SECONDS = 2.0
@@ -32,6 +44,17 @@ _ROTATION_INIT_TIMEOUT_SECONDS = 120.0
 # tailer's send lock, so a 120 s wait would also delay the failure notice and
 # Stop handling.
 _ROTATION_INIT_POLL_SECONDS = 0.1
+
+# Bounded same-turn recovery when agy fails mid-turn on a transient upstream
+# error (HTTP 404 NOT_FOUND, DEADLINE_EXCEEDED/timeout, EOF/connection reset,
+# 5xx UNAVAILABLE/INTERNAL, or non-cancelled abnormal process exit).
+_MAX_TURN_RECOVERY_RETRIES = 2
+_TURN_RECOVERY_RETRY_DELAYS: Tuple[float, ...] = (0.5, 1.0)
+_RECOVERY_CONTINUE_PROMPT = (
+    "Continue from where the interrupted turn left off using the existing "
+    "conversation context and completed tool outputs without repeating "
+    "already completed steps."
+)
 
 
 class AntigravitySession(ProcessSession):
@@ -75,10 +98,207 @@ class AntigravitySession(ProcessSession):
         self._force_fresh_launch = False
         self._staged_images: List[Path] = []
         self._inflight_images: List[Path] = []
+        # Same-turn transient failure recovery state.
+        self._min_valid_stdout_generation = 0
+        self._preserving_turn_stream = False
+        self._max_turn_recovery_retries: int = _MAX_TURN_RECOVERY_RETRIES
+        self._turn_recovery_retry_delays: Optional[Tuple[float, ...]] = None
+        self._turn_recovery_attempts = 0
+        self._turn_recovery_task: Optional[asyncio.Task[bool]] = None
+        self._turn_recovery_generation: Optional[int] = None
+        self._retired_reader_task: Optional[asyncio.Task[None]] = None
+        self._last_recovery_error: Optional[str] = None
+        self._active_turn_prompt_text: str = ""
+        self._active_turn_saw_tool_step = False
+        self._active_turn_result_seen = False
+        self._attempt_saw_record = False
+        self._attempt_saw_tool_step = False
+        self._attempt_post_tool_text = ""
+        self._attempt_saw_error_step = False
+        self._attempt_saw_error_after_response = False
+        self._attempt_last_step_error: Optional[str] = None
+        self._active_subagent_ids: Set[str] = set()
+        self._subagent_log_paths: Dict[str, Path] = {}
+        self._waiting_for_background_tasks = False
+        self._last_background_activity_at: Optional[float] = None
+        self._observed_bg_file_stats: Dict[Path, Tuple[int, int]] = {}
+
+    def _effective_retry_delays(self) -> Tuple[float, ...]:
+        if self._turn_recovery_retry_delays is not None:
+            return self._turn_recovery_retry_delays
+        return _TURN_RECOVERY_RETRY_DELAYS
+
+    def _reset_attempt_tracking(self) -> None:
+        self._attempt_saw_record = False
+        self._attempt_saw_tool_step = False
+        self._attempt_post_tool_text = ""
+        self._attempt_saw_error_step = False
+        self._attempt_saw_error_after_response = False
+        self._attempt_last_step_error = None
+        self._active_subagent_ids.clear()
+        self._subagent_log_paths.clear()
+        self._waiting_for_background_tasks = False
+        self._last_background_activity_at = None
+        self._observed_bg_file_stats.clear()
+
+    def _reset_turn_recovery_state(self, *, prompt_text: str = "") -> None:
+        self._turn_recovery_attempts = 0
+        self._last_recovery_error = None
+        self._active_turn_prompt_text = prompt_text
+        self._active_turn_saw_tool_step = False
+        self._active_turn_result_seen = False
+        self._reset_attempt_tracking()
+
+    def has_pending_background_work(self) -> bool:
+        """True while agy is waiting on native/Hub subagents or background tasks."""
+        if not self._turn_in_flight or self._client_requested_stop:
+            return False
+        if self._active_subagent_ids or self._waiting_for_background_tasks:
+            return True
+        from ...subagent_parent_notify import has_running_hub_subagents
+
+        tab_id = getattr(self.session, "tab_id", "") or ""
+        return bool(tab_id and has_running_hub_subagents(tab_id))
+
+    def latest_background_activity_monotonic(self) -> Optional[float]:
+        """Return monotonic timestamp of latest native subagent/task progress."""
+        if not self.has_pending_background_work():
+            return None
+        candidate_paths: List[Path] = list(self._subagent_log_paths.values())
+        brain_root = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        for sub_id in self._active_subagent_ids:
+            if sub_id not in self._subagent_log_paths and not sub_id.startswith("subagent:"):
+                candidate_paths.append(
+                    brain_root / sub_id / ".system_generated" / "logs" / "transcript.jsonl"
+                )
+        if self._conversation_id and self._waiting_for_background_tasks:
+            tasks_dir = brain_root / self._conversation_id / ".system_generated" / "tasks"
+            try:
+                if tasks_dir.is_dir():
+                    candidate_paths.extend(tasks_dir.glob("*.log"))
+            except OSError:
+                pass
+        progressed = False
+        for path in candidate_paths:
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            sig = (st.st_mtime_ns, st.st_size)
+            prev = self._observed_bg_file_stats.get(path)
+            if prev is None:
+                self._observed_bg_file_stats[path] = sig
+            elif sig != prev:
+                self._observed_bg_file_stats[path] = sig
+                progressed = True
+        if progressed:
+            self._last_background_activity_at = time.monotonic()
+        return self._last_background_activity_at
+
+    def _note_step_background_work(self, step: Dict[str, Any]) -> None:
+        step_type = str(step.get("step_type") or "")
+        step_index = step.get("step_index")
+        idx = step_index if isinstance(step_index, int) and not isinstance(step_index, bool) else 0
+        raw_info = step.get("tool_info")
+        tool_info: Dict[str, Any] = raw_info if isinstance(raw_info, dict) else {}
+        raw_sub = step.get("subagent_info")
+        subagent_info: Dict[str, Any] = raw_sub if isinstance(raw_sub, dict) else {}
+        default_name = "invoke_subagent" if step_type == "subagent" else "tool"
+        tool_name = str(step.get("tool_name") or tool_info.get("name") or default_name)
+        output = _extract_step_tool_output(step_type, tool_info, subagent_info)
+        if output.startswith("Command failed to run"):
+            return
+        if step_type == "subagent" or tool_name == "invoke_subagent":
+            spawned = _extract_spawned_subagents(
+                tool_info=tool_info,
+                subagent_info=subagent_info,
+                output=output,
+                step_index=idx,
+            )
+            for sub_id, _role, log_path in spawned:
+                self._active_subagent_ids.add(sub_id)
+                if log_path is not None:
+                    self._subagent_log_paths[sub_id] = log_path
+            self._last_background_activity_at = time.monotonic()
+            return
+        if tool_name == "send_message":
+            recipient = _extract_send_message_recipient(tool_info, output)
+            if recipient:
+                self._active_subagent_ids.add(recipient)
+                self._last_background_activity_at = time.monotonic()
+            return
+        if tool_name == "manage_subagents":
+            action, target_ids, listed_states = _extract_manage_subagents_changes(tool_info, output)
+            if action == "kill" or "Successfully killed" in output:
+                if target_ids:
+                    for cid in target_ids:
+                        self._active_subagent_ids.discard(cid)
+                        self._subagent_log_paths.pop(cid, None)
+                else:
+                    self._active_subagent_ids.clear()
+                    self._subagent_log_paths.clear()
+            elif listed_states:
+                for cid, state_str, _role in listed_states:
+                    if state_str in {"running", "active", "working"}:
+                        self._active_subagent_ids.add(cid)
+                        self._last_background_activity_at = time.monotonic()
+                    elif state_str in {
+                        "killed",
+                        "cancelled",
+                        "canceled",
+                        "errored",
+                        "failed",
+                    }:
+                        self._active_subagent_ids.discard(cid)
+                        self._subagent_log_paths.pop(cid, None)
+            return
+        if tool_name == "schedule" or "running as a background task with task id:" in output:
+            self._waiting_for_background_tasks = True
+            self._last_background_activity_at = time.monotonic()
+
+    def _invalidate_stdout_stream(self) -> None:
+        super()._invalidate_stdout_stream()
+        if not self._preserving_turn_stream or self._client_requested_stop:
+            self._min_valid_stdout_generation = self._stdout_generation
+
+    async def _terminate_process_preserving_turn_stream(self) -> None:
+        self._preserving_turn_stream = True
+        try:
+            await self._terminate_process()
+        finally:
+            self._preserving_turn_stream = False
+            if not self._turn_in_flight or self._client_requested_stop:
+                self._min_valid_stdout_generation = self._stdout_generation
+
+    async def read_line(self) -> Optional[Dict[str, Any]]:
+        """Await one parsed JSON record from stdout, or ``None`` on EOF.
+
+        During an in-turn retry, ``_stdout_generation`` advances for the
+        replacement process while ``_min_valid_stdout_generation`` stays pinned
+        at the turn's starting generation so already-queued ``init``,
+        ``step_update``, and ``retry_status`` records from the interrupted
+        attempt are still delivered in FIFO order. Cancellation, ``stop()``,
+        and rotation advance ``_min_valid_stdout_generation`` to
+        ``_stdout_generation`` so retired turns' records are discarded.
+        """
+        while True:
+            generation, record = await self._stdout_queue.get()
+            if record is None:
+                if generation == self._stdout_generation:
+                    self._client_requested_stop = False
+                    return None
+                continue
+            if generation >= self._min_valid_stdout_generation:
+                self._client_requested_stop = False
+                return record
 
     def accepts_notification(self, record: Dict[str, Any]) -> bool:
         # The CLI runs one input line at a time and ends it with ``result``;
         # SessionCore keeps the next line gated until that result is consumed.
+        # Once a turn is cancelled or stopped, late turn-interior records that
+        # were already dequeued must be dropped.
+        if record.get("event") in {"step_update", "result", "retry_status"}:
+            return bool(self._turn_in_flight and not self._client_requested_stop)
         return True
 
     def _configuration_fingerprint(self, provider_env: Dict[str, str]) -> str:
@@ -96,6 +316,12 @@ class AntigravitySession(ProcessSession):
         return hashlib.sha256(encoded).hexdigest()
 
     async def start(self) -> None:
+        recovery = self._turn_recovery_task
+        if recovery is not None and not recovery.done() and recovery is not asyncio.current_task():
+            try:
+                await asyncio.shield(recovery)
+            except (asyncio.CancelledError, Exception):
+                pass
         async with self._start_lock:
             if (
                 self._started
@@ -120,6 +346,8 @@ class AntigravitySession(ProcessSession):
             cmd = self._build_command(provider_env)
             self._stderr_buffer = b""
             self._exit_error = None
+            self._active_turn_result_seen = False
+            self._reset_attempt_tracking()
             try:
                 self._process = await self._spawn_subprocess(cmd, provider_env)
             except FileNotFoundError:
@@ -130,6 +358,7 @@ class AntigravitySession(ProcessSession):
                 raise
             # The shared NDJSON reader also handles a persistent stream: its
             # generation changes on process replacement, never at turn end.
+            self._min_valid_stdout_generation = self._stdout_generation
             self._reader_task = asyncio.create_task(
                 self._drain_oneshot_stdout(self._stdout_generation)
             )
@@ -148,8 +377,32 @@ class AntigravitySession(ProcessSession):
                 self._process.pid,
             )
 
+    async def _cancel_turn_recovery(self) -> None:
+        task = self._turn_recovery_task
+        current = asyncio.current_task()
+        if task is not None and task is not current:
+            self._turn_recovery_task = None
+            self._turn_recovery_generation = None
+            if not task.done():
+                task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        retired = self._retired_reader_task
+        if retired is not None and retired is not current:
+            self._retired_reader_task = None
+            if not retired.done():
+                retired.cancel()
+            try:
+                await retired
+            except (asyncio.CancelledError, Exception):
+                pass
+
     async def stop(self) -> None:
+        await self._cancel_turn_recovery()
         async with self._start_lock:
+            await self._cancel_turn_recovery()
             self._started = False
             self._handshake_complete = False
             self._launch_fingerprint = None
@@ -180,7 +433,35 @@ class AntigravitySession(ProcessSession):
         inflight = self._inflight_images
         self._inflight_images = []
         self._cleanup_images(inflight)
+        self._active_turn_prompt_text = ""
+        self._active_turn_saw_tool_step = False
+        self._turn_recovery_attempts = 0
+        self._last_recovery_error = None
+        self._reset_attempt_tracking()
         super()._end_turn()
+
+    async def _drain_stderr(self) -> None:
+        """Bounded stderr capture plus agy background-task wait notice detection."""
+        proc = self._process
+        if proc is None or proc.stderr is None:
+            return
+        marker = b"root agent idle; waiting"
+        try:
+            while True:
+                chunk = await proc.stderr.read(4096)
+                if not chunk:
+                    break
+                window = self._stderr_buffer[-(len(marker) - 1) :] + chunk
+                self._stderr_buffer = (self._stderr_buffer + chunk)[
+                    -self._runtime.stderr_buffer_max() :
+                ]
+                if marker in window:
+                    self._waiting_for_background_tasks = True
+                    self._last_background_activity_at = time.monotonic()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            self._runtime.logger().exception("native transport stderr drain failed")
 
     async def _prepare_for_send(self) -> None:
         if self.turn_in_flight:
@@ -197,7 +478,10 @@ class AntigravitySession(ProcessSession):
             await self.restart_for_recovery()
 
     async def cancel_active_turn(self) -> None:
-        if self.turn_in_flight:
+        if self.turn_in_flight or self._turn_recovery_task is not None:
+            self._client_requested_stop = True
+            self._min_valid_stdout_generation = self._stdout_generation
+            await self._cancel_turn_recovery()
             # Closing stdin waits for the current turn rather than cancelling
             # it. Reuse the shared bounded process-group teardown and resume.
             await self.restart_for_recovery()
@@ -292,6 +576,7 @@ class AntigravitySession(ProcessSession):
     async def _abort_rotation_process(self) -> None:
         # Serialize with start(): the consumer may notice ``_started`` drop and
         # launch a replacement while this teardown is in flight.
+        await self._cancel_turn_recovery()
         async with self._start_lock:
             self._started = False
             self._handshake_complete = False
@@ -398,6 +683,7 @@ class AntigravitySession(ProcessSession):
 
     async def _send_text(self, text: str) -> None:
         try:
+            await self._cancel_turn_recovery()
             await self.start()
             self.check_delivery_admission()
             process = self._process
@@ -408,6 +694,11 @@ class AntigravitySession(ProcessSession):
             if image_paths:
                 text = self._runtime.wrap_image_guidance(text, image_paths)
             self._inflight_images = image_paths
+            if self._turns_on_process:
+                self._stderr_buffer = b""
+                self._exit_error = None
+            self._reset_turn_recovery_state(prompt_text=text)
+            self._min_valid_stdout_generation = self._stdout_generation
             try:
                 # EOF is reserved for shutdown; each complete NDJSON line starts
                 # one turn in the already initialized CLI conversation.
@@ -425,6 +716,516 @@ class AntigravitySession(ProcessSession):
             self._clear_staged_images()
             self._end_turn()
             raise
+
+    def _should_retry_result(self, result: Dict[str, Any]) -> Optional[str]:
+        """Return the transient error reason if ``result`` should be retried in-turn."""
+        if not self._turn_in_flight or self._client_requested_stop:
+            return None
+        status_value = str(result.get("status", "")).upper()
+        if status_value != "ERROR":
+            return None
+        response = result.get("response")
+        response_text = response if isinstance(response, str) else ""
+        denied = result.get("denied_actions")
+        headless_denied = bool(
+            isinstance(denied, list)
+            and any(
+                isinstance(item, dict) and (item.get("display_name") or item.get("action"))
+                for item in denied
+            )
+            and not response_text.strip()
+        )
+        if headless_denied:
+            return None
+        has_substantive_final_reply = is_substantive_answer(
+            self._attempt_post_tool_text
+            if self._attempt_saw_tool_step
+            else (self._attempt_post_tool_text or response_text)
+        )
+        raw_error = result.get("error")
+        error_text = raw_error.strip() if isinstance(raw_error, str) else ""
+        if _is_recovered_turn_result_error(
+            error_text,
+            has_substantive_final_reply=has_substantive_final_reply,
+            saw_error_step=self._attempt_saw_error_step,
+            saw_error_after_response=self._attempt_saw_error_after_response,
+        ):
+            return None
+        reason = error_text or (self._attempt_last_step_error or "").strip()
+        if not _is_retryable_antigravity_error(reason):
+            return None
+        self._last_recovery_error = reason
+        if self._turn_recovery_attempts >= self._max_turn_recovery_retries:
+            return None
+        return reason
+
+    async def _handle_drained_record(self, generation: int, record: Dict[str, Any]) -> bool:
+        """Inspect one stdout record; return True if in-turn recovery replaced this stream."""
+        if generation != self._stdout_generation:
+            return True
+        self._attempt_saw_record = True
+        kind = record.get("event")
+        if kind == "init":
+            self.maybe_capture_conversation_id(record)
+            await self._stdout_queue.put((generation, record))
+            return False
+        if kind == "step_update":
+            self._waiting_for_background_tasks = False
+            step = record.get("step_update")
+            if isinstance(step, dict):
+                step_type = step.get("step_type")
+                state = step.get("state")
+                if step_type in {"tool", "subagent"} and state in {"ACTIVE", "DONE"}:
+                    self._active_turn_saw_tool_step = True
+                    self._attempt_saw_tool_step = True
+                    self._attempt_post_tool_text = ""
+                    self._attempt_saw_error_after_response = False
+                    if state == "DONE":
+                        self._note_step_background_work(step)
+                elif step_type == "agent_response":
+                    text = step.get("text_delta")
+                    if isinstance(text, str) and text:
+                        self._attempt_post_tool_text += text
+                        if is_substantive_answer(self._attempt_post_tool_text):
+                            self._attempt_saw_error_after_response = False
+                elif step_type == "error_message" or state == "ERROR":
+                    self._attempt_saw_error_step = True
+                    self._attempt_saw_error_after_response = True
+                    raw_err = step.get("error") or step.get("message")
+                    if isinstance(raw_err, str) and raw_err.strip():
+                        self._attempt_last_step_error = raw_err.strip()
+            await self._stdout_queue.put((generation, record))
+            return False
+        if kind == "result":
+            self._waiting_for_background_tasks = False
+            self._active_subagent_ids.clear()
+            raw_result = record.get("result")
+            result_dict: Dict[str, Any] = raw_result if isinstance(raw_result, dict) else {}
+            conv_id = result_dict.get("conversation_id")
+            if isinstance(conv_id, str) and conv_id and not self._defer_rotation_persist:
+                self._persist_conversation_id(conv_id)
+            retry_reason = self._should_retry_result(result_dict)
+            if retry_reason is not None:
+                if await self.recover_active_turn(
+                    expected_generation=generation,
+                    reason=retry_reason,
+                    result_record=record,
+                ):
+                    return True
+                if self._stdout_generation != generation:
+                    return True
+            self._active_turn_result_seen = True
+            await self._stdout_queue.put((generation, record))
+            return False
+        await self._stdout_queue.put((generation, record))
+        return False
+
+    async def recover_active_turn_after_inactivity(
+        self,
+        *,
+        reason: str = "stream idle timeout (no output from Antigravity CLI)",
+    ) -> bool:
+        """Start bounded in-turn recovery when the active stream goes silent."""
+        if not self._turn_in_flight or self._client_requested_stop or self._active_turn_result_seen:
+            return False
+        existing = self._turn_recovery_task
+        if existing is not None and not existing.done():
+            return True
+        stderr_text = self._runtime.redact_diagnostic(
+            self._stderr_buffer.decode("utf-8", errors="ignore").strip()
+        )
+        step_err = (self._attempt_last_step_error or "").strip()
+        if _has_non_retryable_antigravity_error(
+            stderr_text
+        ) or _has_non_retryable_antigravity_error(step_err):
+            return False
+        if self._turn_recovery_attempts >= self._max_turn_recovery_retries:
+            if step_err or stderr_text or not self._last_recovery_error:
+                self._last_recovery_error = step_err or reason
+            return False
+        effective_reason = (
+            step_err if (step_err and _is_retryable_antigravity_error(step_err)) else reason
+        )
+        self._last_recovery_error = effective_reason
+        expected_generation = self._stdout_generation
+        self._turn_recovery_generation = expected_generation
+        task = asyncio.create_task(
+            self._run_turn_recovery(
+                expected_generation=expected_generation,
+                reason=effective_reason,
+                result_record=None,
+            )
+        )
+        self._turn_recovery_task = task
+
+        def _clear_task(done_task: asyncio.Task[bool]) -> None:
+            if self._turn_recovery_task is done_task:
+                self._turn_recovery_task = None
+                self._turn_recovery_generation = None
+
+        task.add_done_callback(_clear_task)
+        # Yield once so the recovery task enqueues retry_status and begins
+        # retiring the hung process before the caller releases _send_lock.
+        await asyncio.sleep(0)
+        if task.done():
+            try:
+                return bool(task.result())
+            except (asyncio.CancelledError, Exception):
+                return False
+        return True
+
+    async def _maybe_recover_after_eof(
+        self,
+        *,
+        expected_generation: int,
+        returncode: int,
+        stderr_text: str,
+    ) -> bool:
+        if (
+            not self._turn_in_flight
+            or self._client_requested_stop
+            or self._active_turn_result_seen
+            or self._stdout_generation != expected_generation
+        ):
+            return False
+        stderr_clean = stderr_text.strip()
+        step_err = (self._attempt_last_step_error or "").strip()
+        if _has_non_retryable_antigravity_error(
+            stderr_clean
+        ) or _has_non_retryable_antigravity_error(step_err):
+            return False
+        reason: Optional[str] = None
+        if step_err and _is_retryable_antigravity_error(step_err):
+            reason = step_err
+        elif stderr_clean and _is_retryable_antigravity_error(stderr_clean):
+            reason = self._exit_error or stderr_clean
+        elif returncode not in (None, 0):
+            reason = self._exit_error or f"provider exited with code {returncode}"
+        elif self._attempt_saw_record:
+            reason = step_err or self._exit_error or "stream closed unexpectedly (EOF)"
+        if reason is None:
+            return False
+        if self._turn_recovery_attempts >= self._max_turn_recovery_retries:
+            if step_err or stderr_clean or not self._last_recovery_error:
+                self._last_recovery_error = reason
+            return False
+        self._last_recovery_error = reason
+        return await self.recover_active_turn(
+            expected_generation=expected_generation,
+            reason=reason,
+            result_record=None,
+        )
+
+    async def recover_active_turn(
+        self,
+        *,
+        expected_generation: int,
+        reason: str,
+        result_record: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        existing = self._turn_recovery_task
+        current = asyncio.current_task()
+        if (
+            existing is not None
+            and not existing.done()
+            and existing is not current
+            and expected_generation == self._turn_recovery_generation
+        ):
+            try:
+                return await asyncio.shield(existing)
+            except (asyncio.CancelledError, Exception):
+                return False
+        if (
+            not self._turn_in_flight
+            or self._client_requested_stop
+            or self._active_turn_result_seen
+            or self._stdout_generation != expected_generation
+            or self._turn_recovery_attempts >= self._max_turn_recovery_retries
+        ):
+            return False
+        self._turn_recovery_generation = expected_generation
+        task = asyncio.create_task(
+            self._run_turn_recovery(
+                expected_generation=expected_generation,
+                reason=reason,
+                result_record=result_record,
+            )
+        )
+        self._turn_recovery_task = task
+        try:
+            return await asyncio.shield(task)
+        except (asyncio.CancelledError, Exception):
+            return False
+        finally:
+            if self._turn_recovery_task is task and task.done():
+                self._turn_recovery_task = None
+                self._turn_recovery_generation = None
+
+    async def _run_turn_recovery(
+        self,
+        *,
+        expected_generation: int,
+        reason: str,
+        result_record: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        if (
+            not self._turn_in_flight
+            or self._client_requested_stop
+            or self._active_turn_result_seen
+            or self._stdout_generation != expected_generation
+            or self._turn_recovery_attempts >= self._max_turn_recovery_retries
+        ):
+            return False
+
+        self._turn_recovery_attempts += 1
+        attempt = self._turn_recovery_attempts
+        max_attempts = self._max_turn_recovery_retries
+        delays = self._effective_retry_delays()
+        delay = float(delays[min(attempt - 1, len(delays) - 1)]) if delays else 0.0
+        resumed = bool(self._conversation_id and self._conversation_id_verified)
+        use_continuation = bool(resumed and self._active_turn_saw_tool_step)
+        redacted_reason = self._runtime.redact_diagnostic(reason)
+
+        retry_payload: Dict[str, Any] = {
+            "state": "retrying",
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "delay_seconds": delay,
+            "error": redacted_reason,
+            "resumed": resumed,
+            "continuation": use_continuation,
+        }
+        if self._conversation_id and self._conversation_id_verified:
+            retry_payload["conversation_id"] = self._conversation_id
+        if isinstance(result_record, dict):
+            res_obj = result_record.get("result")
+            if isinstance(res_obj, dict) and isinstance(res_obj.get("usage"), dict):
+                retry_payload["usage"] = res_obj["usage"]
+                if isinstance(res_obj.get("num_turns"), int):
+                    retry_payload["num_turns"] = res_obj["num_turns"]
+
+        await self._stdout_queue.put(
+            (expected_generation, {"event": "retry_status", "retry": retry_payload})
+        )
+        self._runtime.logger().warning(
+            "Antigravity transient failure on session %s (attempt %d/%d, resumed=%s, continuation=%s): %s",
+            self.session.id,
+            attempt,
+            max_attempts,
+            resumed,
+            use_continuation,
+            redacted_reason,
+        )
+
+        owned_generation = expected_generation
+        recovered = False
+        cancelled = False
+        recovery_error: Optional[str] = None
+        try:
+            if self._reader_task is not None and self._stdout_generation == expected_generation:
+                self._retired_reader_task = self._reader_task
+                self._reader_task = None
+            await self._terminate_process_preserving_turn_stream()
+            owned_generation = self._stdout_generation
+
+            if delay > 0:
+                await asyncio.sleep(delay)
+
+            if (
+                not self._turn_in_flight
+                or self._client_requested_stop
+                or self._stdout_generation != owned_generation
+            ):
+                return False
+
+            async with self._start_lock:
+                if (
+                    not self._turn_in_flight
+                    or self._client_requested_stop
+                    or self._stdout_generation != owned_generation
+                ):
+                    return False
+                self.check_delivery_admission()
+                provider_env = await self._build_provider_env()
+                if (
+                    not self._turn_in_flight
+                    or self._client_requested_stop
+                    or self._stdout_generation != owned_generation
+                ):
+                    return False
+                resume = self._resume_arg()
+                self._launch_resume_id = resume[1] if resume else None
+                self._turns_on_process = 0
+                fingerprint = self._configuration_fingerprint(provider_env)
+                cmd = self._build_command(provider_env)
+                self._stderr_buffer = b""
+                self._exit_error = None
+                self._reset_attempt_tracking()
+                proc = await self._spawn_subprocess(cmd, provider_env)
+                if (
+                    not self._turn_in_flight
+                    or self._client_requested_stop
+                    or self._stdout_generation != owned_generation
+                ):
+                    await self._terminate_subprocess(proc, self._process_group)
+                    self._process_group = 0
+                    return False
+                self._process = proc
+                self._reader_task = asyncio.create_task(
+                    self._drain_oneshot_stdout(owned_generation)
+                )
+                self._stderr_task = asyncio.create_task(self._drain_stderr())
+                self._launch_fingerprint = fingerprint
+                self._last_error = None
+                self._started = True
+                self._handshake_complete = True
+
+                prompt_to_send = (
+                    _RECOVERY_CONTINUE_PROMPT
+                    if (
+                        self._conversation_id
+                        and self._conversation_id_verified
+                        and self._active_turn_saw_tool_step
+                    )
+                    else self._active_turn_prompt_text
+                )
+                if proc.stdin is None:
+                    raise RuntimeError("Antigravity CLI stdin is unavailable")
+                proc.stdin.write((self._build_stdin(prompt_to_send) + "\n").encode("utf-8"))
+                await proc.stdin.drain()
+                self._turns_on_process += 1
+                recovered = True
+                return True
+        except asyncio.CancelledError:
+            cancelled = True
+            self._launch_fingerprint = None
+            if self._process is not None and self._stdout_generation == owned_generation:
+                await self._terminate_process()
+            return False
+        except Exception as exc:
+            self._launch_fingerprint = None
+            detail = self._runtime.redact_diagnostic(str(exc).strip())
+            recovery_error = (
+                f"Antigravity turn recovery failed: {detail}"
+                if detail
+                else "Antigravity turn recovery failed"
+            )
+            if self._last_recovery_error:
+                recovery_error = f"{self._last_recovery_error} ({recovery_error})"
+            self._exit_error = recovery_error
+            if self._process is not None and self._stdout_generation == owned_generation:
+                await self._terminate_process_preserving_turn_stream()
+                owned_generation = self._stdout_generation
+            return False
+        finally:
+            self._retired_reader_task = None
+            if (
+                not recovered
+                and not cancelled
+                and self._turn_in_flight
+                and not self._client_requested_stop
+                and self._stdout_generation == owned_generation
+                and self._reader_task is None
+                and self._process is None
+            ):
+                if result_record is not None:
+                    self._active_turn_result_seen = True
+                    await self._stdout_queue.put((owned_generation, result_record))
+                else:
+                    self._exit_error = (
+                        recovery_error
+                        or self._last_recovery_error
+                        or self._exit_error
+                        or "Antigravity turn recovery failed"
+                    )
+                    await self._stdout_queue.put((owned_generation, None))
+
+    async def _drain_oneshot_stdout(self, generation: int) -> None:
+        proc = self._process
+        if proc is None or proc.stdout is None:
+            return
+        cancelled = False
+        buffer = b""
+        try:
+            while True:
+                chunk = await proc.stdout.read(65536)
+                if not chunk:
+                    break
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    text = line.decode("utf-8", errors="ignore").strip()
+                    if not text:
+                        continue
+                    try:
+                        record = json.loads(text)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(record, dict):
+                        if await self._handle_drained_record(generation, record):
+                            return
+            if buffer:
+                text = buffer.decode("utf-8", errors="ignore").strip()
+                if text:
+                    try:
+                        record = json.loads(text)
+                    except json.JSONDecodeError:
+                        record = None
+                    if isinstance(record, dict):
+                        if await self._handle_drained_record(generation, record):
+                            return
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        except Exception:
+            self._runtime.logger().exception("native transport stdout drain failed")
+        finally:
+            if cancelled:
+                await self._stdout_queue.put((generation, None))
+                return
+            if generation != self._stdout_generation:
+                return
+            try:
+                returncode = await proc.wait()
+            except Exception:
+                returncode = -1
+            stderr_task = self._stderr_task
+            if stderr_task is not None:
+                try:
+                    await stderr_task
+                except Exception:
+                    pass
+            stderr_text = self._runtime.redact_diagnostic(
+                self._stderr_buffer.decode("utf-8", errors="ignore").strip()
+            )
+            if returncode != 0:
+                self._exit_error = f"provider exited with code {returncode}" + (
+                    f": {stderr_text}" if stderr_text else ""
+                )
+            if self._active_turn_result_seen:
+                # A terminal result record was already queued for this turn.
+                # agy 1.5.27 exits the process after emitting a turn error
+                # result; do not enqueue a trailing EOF sentinel that would
+                # hard-fail the session or synthesize a duplicate completion.
+                return
+            if await self._maybe_recover_after_eof(
+                expected_generation=generation,
+                returncode=returncode,
+                stderr_text=stderr_text,
+            ):
+                return
+            if self._stdout_generation != generation:
+                return
+            if self._exit_error is None and self._last_recovery_error:
+                self._exit_error = self._last_recovery_error
+            elif (
+                self._exit_error is not None
+                and self._last_recovery_error
+                and not stderr_text
+                and self._last_recovery_error not in self._exit_error
+            ):
+                self._exit_error = f"{self._exit_error} ({self._last_recovery_error})"
+            await self._stdout_queue.put((generation, None))
 
     def _stage_images(self, images: List[bytes]) -> None:
         """Stage images to temp files referenced by path in the next prompt.
