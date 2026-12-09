@@ -260,3 +260,104 @@ def test_running_subagent_review_keeps_liveness_and_discards_stale_result(
         assert manager.tasks["t"].status == WorkspaceTaskStatus.WORKING
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("planned", [True, False])
+async def test_restart_requeues_only_captured_blind_review(
+    delivery_env, monkeypatch, tmp_path, planned
+):
+    from types import SimpleNamespace
+
+    from claude_hub import services
+    from claude_hub.api import agent_stream
+    from claude_hub.models.subagent import SubagentTurnStatus
+    from claude_hub.services import restart_continuation, service_restart
+    from claude_hub.services.cross_reviewer import CrossReviewCandidate
+    from claude_hub.services.workspace_manager import WorkspaceManager, subagent_review
+
+    manager, clock, _ = delivery_env
+    manager.tasks["t"] = manager.tasks["t"].model_copy(update={"review_session_id": None})
+    trigger = AgentReport(
+        id="trigger",
+        task_id="t",
+        workspace_id="w",
+        session_id="worker",
+        state=AgentReportState.COMPLETED,
+        message="done",
+        created_at=clock[0],
+    )
+    manager.reports[trigger.id] = trigger
+    mailbox = service_restart.RestartStore(tmp_path / "restart-test")
+    mailbox.initialize("launcher")
+    monkeypatch.setattr(service_restart, "get_store", lambda: mailbox)
+    monkeypatch.setattr(service_restart, "INSTANCE_ID", "old")
+    monkeypatch.setenv("CLAUDE_HUB_LAUNCHER_ID", "launcher")
+    monkeypatch.setattr(services, "workspace_manager", manager)
+    monkeypatch.setattr(agent_stream, "_tab_tailer_manager", None)
+    monkeypatch.setattr(agent_stream, "_tailer_manager", None)
+    with mailbox.locked() as state:
+        state["operation"] = {
+            "id": "restart",
+            "instance_id": "old",
+            "status": "restarting",
+            "resume_running_chats": planned,
+        }
+    entered = asyncio.Event()
+    calls = []
+
+    async def create(request):
+        calls.append(request.call_id)
+        if len(calls) == 1:
+            return SimpleNamespace(id="original-reviewer"), SimpleNamespace(
+                status=SubagentTurnStatus.RUNNING, turn_id="original-turn"
+            )
+        return SimpleNamespace(id="fresh-reviewer"), SimpleNamespace(
+            status=SubagentTurnStatus.COMPLETED,
+            final_text='<task-review>{"verdict":"review_passed","summary":"ok","findings":[]}</task-review>',
+        )
+
+    async def wait_turn(*args, **kwargs):
+        entered.set()
+        await asyncio.Event().wait()
+
+    close = AsyncMock(side_effect=RuntimeError("transport shutting down"))
+    monkeypatch.setattr(
+        WorkspaceManager,
+        "_get_live_subagent_service",
+        lambda self: SimpleNamespace(create=create, wait_turn=wait_turn, close=close),
+    )
+    monkeypatch.setattr(WorkspaceManager, "_after_review_passed_effects", AsyncMock())
+    monkeypatch.setattr(
+        subagent_review,
+        "select_cross_reviewer_candidates",
+        lambda *args, **kwargs: [CrossReviewCandidate(provider="codex")],
+    )
+    await manager._request_task_review_workspace_report(manager.tasks["t"], trigger)
+    original = manager.tasks["t"]
+    review = manager._subagent_review_tasks["t"]
+    await asyncio.wait_for(entered.wait(), 5)
+    await restart_continuation.capture_interrupted_chats()
+    if not planned:
+        assert not review.cancelling()
+        review.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await review
+    close.assert_awaited_once()
+    if planned:
+        assert "planned restart" in close.await_args.kwargs["reason"]
+    reloaded = WorkspaceManager()
+    monkeypatch.setattr(services, "workspace_manager", reloaded)
+    monkeypatch.setattr(service_restart, "INSTANCE_ID", "new")
+    await asyncio.gather(
+        restart_continuation.continue_interrupted_chats(),
+        restart_continuation.continue_interrupted_chats(),
+    )
+    if planned:
+        await reloaded._subagent_review_tasks["t"]
+        assert len(set(calls)) == len(calls) == 2
+        assert reloaded.tasks["t"].human_acceptance_requested_at
+    else:
+        assert len(calls) == 1
+    assert reloaded.tasks["t"].review_attempts == original.review_attempts
+    assert reloaded.tasks["t"].review_cycle == original.review_cycle
+    assert all(r.state != AgentReportState.REVIEW_NEEDS_INPUT for r in reloaded.reports.values())

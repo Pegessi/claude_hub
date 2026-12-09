@@ -27,6 +27,8 @@ class ChatContinuation(BaseModel):
     continuation_id: str
     goal_id: str | None = Field(default=None, min_length=1)
     goal_control_digest: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    managed_session_id: str | None = None
+    assignment_digest: str | None = None
     goal_deferred: bool = False
     state: Literal["pending", "claimed", "started", "skipped", "failed"] = "pending"
     claimed_by_instance_id: str | None = None
@@ -36,14 +38,27 @@ class ChatContinuation(BaseModel):
     def validate_goal_identity(self) -> Self:
         if (self.goal_id is None) != (self.goal_control_digest is None):
             raise ValueError("Goal recovery requires both identity and control digest")
+        if (self.managed_session_id is None) != (self.assignment_digest is None):
+            raise ValueError("Managed continuation requires assignment identity")
+        if self.managed_session_id is not None and self.goal_id is not None:
+            raise ValueError("Only one owner may continue a turn")
         if self.goal_deferred and self.goal_id is None:
             raise ValueError("Deferred Goal recovery requires a Goal identity")
         return self
 
 
+class ReviewContinuation(BaseModel):
+    task_id: str
+    trigger_id: str
+    cycle: int
+    attempt: int
+    epoch: int
+
+
 class ChatRecovery(BaseModel):
     launcher_id: str = Field(min_length=1)
     captured_at: float = Field(ge=0, allow_inf_nan=False)
+    reviews: list[ReviewContinuation] = Field(default_factory=list)
     targets: list[ChatContinuation] = Field(max_length=1000)
 
 

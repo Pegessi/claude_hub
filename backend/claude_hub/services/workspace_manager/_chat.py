@@ -167,7 +167,12 @@ class _ChatMixin(_WorkspaceManagerBase):
                 if session.session_kind != SessionKind.CHAT:
                     raise ValueError("This endpoint requires a managed Chat session")
                 self._assert_session_seat(session)
-                cancelled = await managed_chat.cancel(session, expected_turn_id=expected_turn_id)
+                from ..restart_continuation import cancel_pending_continuation
+
+                continuation = cancel_pending_continuation(session.tab_id, expected_turn_id)
+                cancelled = await managed_chat.cancel(
+                    session, expected_turn_id=continuation or expected_turn_id
+                )
                 if cancelled:
                     # Re-read after awaiting: a final report may have updated task ownership.
                     session = self.sessions[session_id]

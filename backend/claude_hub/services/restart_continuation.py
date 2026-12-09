@@ -33,6 +33,12 @@ from .service_restart import ChatContinuation, ChatRecovery
 logger = logging.getLogger(__name__)
 CONTINUATION_TEXT = "Please continue."
 MAX_RECOVERY_AGE_SECONDS = 300
+_recovering_workers: set[str] = set()
+
+
+def resuming_worker(session_id: str | None) -> bool:
+    """A startup continuation currently owns the worker's next wake."""
+    return session_id is not None and session_id in _recovering_workers
 
 
 class ContinuationSkipped(RuntimeError):
@@ -200,6 +206,56 @@ def _goal_control_digest(goal: GoalRun, tab: Any, continuation_id: str | None = 
     return hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
 
 
+def _worker_session(session_id: str) -> tuple[Any, str]:
+    from . import managed_chat, workspace_manager
+
+    session = workspace_manager.sessions.get(session_id)
+    task = (
+        workspace_manager.tasks.get(session.current_task_id or session.task_id or "")
+        if session
+        else None
+    )
+    if (
+        session is None
+        or task is None
+        or task.session_id != session.id
+        or task.workspace_id != session.workspace_id
+        or task.execution_control != "workspace"
+        or task.status != "working"
+        or task.execution_released
+        or task.human_acceptance_requested_at
+        or (task.liveness and task.liveness.escalated_at)
+        or session.session_kind != SessionKind.CHAT
+        or session.chat_mode == "plan"
+        or session.status in {"stopped", "needs_input", "error", "done"}
+        or managed_chat.question_input_blocked(session, "restart")
+        or session.archived
+        or session.chat_paused
+        or session.uncertain_call_ids
+        or session.pending_call_ids
+        or not session.agent_session_id_verified
+        or not session.agent_session_id
+    ):
+        raise ContinuationSkipped("The active worker assignment could not be verified")
+    identity = [
+        task.workspace_id,
+        task.id,
+        task.execution_epoch,
+        task.review_cycle,
+        session.id,
+        session.tab_id,
+        session.created_at.isoformat(),
+        session.workspace_path,
+    ]
+    return session, hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def _origins(goal: bool, managed: bool) -> set[str]:
+    if managed:
+        return {"workspace", "workspace_restart"}
+    return {"goal"} if goal else {"web", "restart_continuation"}
+
+
 def _eligible_tab(tab_id: str, *, goal_id: str | None = None) -> Any:
     from . import ttyd_manager, workspace_manager
     from .goal_run import get_goal_manager
@@ -255,9 +311,30 @@ async def capture_interrupted_chats() -> None:
         or "chat_recovery" in operation
     ):
         return
-    targets: list[dict[str, Any]] = []
-    manager = api._tab_tailer_manager
-    for tailer in manager.tailers() if manager is not None else []:
+    from . import workspace_manager
+
+    reviews = workspace_manager.interrupted_blind_reviews()
+    # Persist before cancelling the reviewer coroutine. It can no longer
+    # translate transport shutdown into a review verdict after this point.
+    with restart.get_store().locked() as current:
+        live = current.get("operation") or {}
+        if (
+            live.get("id") != operation["id"]
+            or not _operation_matches(live, capturing=True)
+            or "chat_recovery" in live
+        ):
+            return
+        live["chat_recovery"] = ChatRecovery(
+            launcher_id=launcher_id, captured_at=time.time(), targets=[], reviews=reviews
+        ).model_dump()
+    workspace_manager.park_blind_reviews(reviews)
+    tailers = [
+        (tailer, managed)
+        for manager, managed in ((api._tab_tailer_manager, False), (api._tailer_manager, True))
+        if manager is not None
+        for tailer in manager.tailers()
+    ]
+    for tailer, managed in tailers:
         # Admission is already closed. A send that still owns this lock
         # has uncertain delivery and cannot safely justify a continuation.
         if tailer._send_lock.locked():
@@ -300,23 +377,27 @@ async def capture_interrupted_chats() -> None:
                     goal = None
                     if tailer._goal_protocol_turn:
                         continue
-                tab = _eligible_tab(transport.session.tab_id, goal_id=goal.id if goal else None)
+                assignment = None
+                if managed:
+                    tab, assignment = _worker_session(transport.session.id)
+                    if goal is not None or tab.created_at != transport.session.created_at:
+                        continue
+                else:
+                    tab = _eligible_tab(transport.session.tab_id, goal_id=goal.id if goal else None)
                 if transport._conversation_id != tab.agent_session_id:
                     continue
                 goal_digest = _goal_control_digest(goal, tab) if goal else None
                 turn = await tailer.store.find_turn_start(turn_id)
-                origins = (
-                    {"goal"}
-                    if goal is not None and not goal_deferred
-                    else {"web", "restart_continuation"}
-                )
+                origins = _origins(goal is not None and not goal_deferred, managed)
                 if turn is None:
                     continue
                 metadata = turn.payload.get("metadata", {})
                 if not isinstance(metadata, dict) or metadata.get("origin", "web") not in origins:
                     continue
                 target = ChatContinuation(
-                    tab_id=tab.id,
+                    tab_id=transport.session.tab_id,
+                    managed_session_id=tab.id if managed else None,
+                    assignment_digest=assignment,
                     turn_id=turn_id,
                     start_sequence=turn.stream_sequence,
                     conversation_id=tab.agent_session_id,
@@ -331,28 +412,24 @@ async def capture_interrupted_chats() -> None:
                         )
                     ),
                 )
-                targets.append(target.model_dump())
+                # Commit each verified target before inspecting the next stream.
+                # A slow store or a later capture timeout cannot discard earlier rows.
+                with restart.get_store().locked() as current:
+                    live = current.get("operation") or {}
+                    if live.get("id") != operation["id"] or not _operation_matches(
+                        live, capturing=True
+                    ):
+                        return
+                    rows = live["chat_recovery"]["targets"]
+                    if (
+                        target.tab_id not in live.get("chat_recovery_vetoes", [])
+                        and len(rows) < 1000
+                    ):
+                        rows.append(target.model_dump())
             except ContinuationSkipped:
                 continue
-    with restart.get_store().locked() as current:
-        live = current.get("operation")
-        if (
-            isinstance(live, dict)
-            and _operation_matches(live, capturing=True)
-            and live["id"] == operation["id"]
-        ):
-            live.setdefault(
-                "chat_recovery",
-                ChatRecovery(
-                    launcher_id=launcher_id,
-                    captured_at=time.time(),
-                    targets=[
-                        ChatContinuation.model_validate(row)
-                        for row in targets
-                        if row["tab_id"] not in live.get("chat_recovery_vetoes", [])
-                    ],
-                ).model_dump(),
-            )
+            except Exception:
+                logger.exception("Could not capture interrupted turn %s", turn_id)
 
 
 def _change_target(
@@ -435,10 +512,9 @@ async def _verify_interruption(store: Any, target: ChatContinuation) -> None:
     ):
         raise ContinuationSkipped("The original turn was completed, stopped, or superseded")
     metadata = latest_start.payload.get("metadata", {})
-    origins = (
-        {"goal"}
-        if target.goal_id is not None and not target.goal_deferred
-        else {"web", "restart_continuation"}
+    origins = _origins(
+        target.goal_id is not None and not target.goal_deferred,
+        target.managed_session_id is not None,
     )
     if not isinstance(metadata, dict) or metadata.get("origin", "web") not in origins:
         raise ContinuationSkipped("The interrupted turn belongs to a different recovery owner")
@@ -507,7 +583,12 @@ async def _continue_chat(operation_id: str, target: ChatContinuation) -> None:
                         or tailer.native_transport is not transport
                     ):
                         raise ContinuationSkipped("The Chat runtime was replaced")
-                    tab = _eligible_tab(target.tab_id, goal_id=target.goal_id)
+                    if target.managed_session_id:
+                        tab, assignment = _worker_session(target.managed_session_id)
+                        if assignment != target.assignment_digest or tab.tab_id != target.tab_id:
+                            raise ContinuationSkipped("Worker assignment changed")
+                    else:
+                        tab = _eligible_tab(target.tab_id, goal_id=target.goal_id)
                     if target.goal_id is not None:
                         _validate_goal(target, tab)
                     if (
@@ -526,10 +607,14 @@ async def _continue_chat(operation_id: str, target: ChatContinuation) -> None:
                             )
                     _assert_claim(operation_id, target)
 
-                session = api._terminal_tab_session_or_404(target.tab_id)
+                if target.managed_session_id:
+                    session, _ = _worker_session(target.managed_session_id)
+                    manager = api._get_tailer_manager()
+                else:
+                    session = api._terminal_tab_session_or_404(target.tab_id)
+                    manager = api._get_tab_tailer_manager()
                 store = AgentStreamStore(session.workspace_id, session.id)
                 await validate()
-                manager = api._get_tab_tailer_manager()
                 tailer = await manager.ensure_started(
                     session, required_conversation_id=target.conversation_id
                 )
@@ -543,7 +628,9 @@ async def _continue_chat(operation_id: str, target: ChatContinuation) -> None:
                 transport.check_resumed_conversation()
                 await validate()
                 metadata = {
-                    "origin": "restart_continuation",
+                    "origin": (
+                        "workspace_restart" if target.managed_session_id else "restart_continuation"
+                    ),
                     "restart_id": operation_id,
                     "interrupted_turn_id": target.turn_id,
                 }
@@ -604,6 +691,7 @@ async def _continue_chat(operation_id: str, target: ChatContinuation) -> None:
                         before_send=validate,
                         before_delivery=validate_identity,
                         turn_metadata=metadata,
+                        allow_question_answer=False,
                     )
                     handed_off = True
                     transport.require_resumed_conversation(None)
@@ -678,15 +766,46 @@ async def continue_interrupted_chats() -> None:
                     "Automatic continuation expired; check the Chat before continuing",
                 )
         return
+    if recovery.reviews:
+        from . import workspace_manager
+
+        with restart.get_store().locked() as current:
+            live = current.get("operation") or {}
+            if live.get("id") != operation["id"] or not _operation_matches(live, capturing=False):
+                return
+            # Consume before dispatch. A crash after this write cannot replay a review.
+            pending = live["chat_recovery"].pop("reviews", [])
+        for ticket in recovery.reviews:
+            if ticket.model_dump() in pending:
+                workspace_manager.resume_blind_review(ticket, operation["id"])
+
     semaphore = asyncio.Semaphore(4)
 
     async def attempt(target: ChatContinuation) -> None:
-        async with semaphore:
-            if _change_target(operation["id"], target, "claimed"):
-                await _continue_chat(operation["id"], target)
+        try:
+            async with semaphore:
+                if _change_target(operation["id"], target, "claimed"):
+                    async with asyncio.timeout(60 if target.managed_session_id else None):
+                        await _continue_chat(operation["id"], target)
+        except TimeoutError:
+            logger.warning("Timed out resuming worker %s", target.managed_session_id)
+        finally:
+            if target.managed_session_id:
+                _recovering_workers.discard(target.managed_session_id)
 
     targets = [target for target in recovery.targets if target.state == "pending"]
-    await asyncio.gather(*(attempt(target) for target in targets))
+    workers = {t.managed_session_id for t in targets if t.managed_session_id} - _recovering_workers
+    _recovering_workers.update(workers)
+    try:
+        await asyncio.gather(
+            *(
+                attempt(t)
+                for t in targets
+                if not t.managed_session_id or t.managed_session_id in workers
+            )
+        )
+    finally:
+        _recovering_workers.difference_update(workers)
 
 
 def cancel_pending_continuation(

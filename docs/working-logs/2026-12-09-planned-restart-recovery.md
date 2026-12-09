@@ -23,3 +23,19 @@ hook waits indefinitely. It records the durable ticket when its deadline
 expires. The replacement resumes the verified conversation once and a second
 replacement sends nothing. The test also checks that a turn awaiting approval
 receives no input.
+
+## Workspace tasks and blind reviews
+
+Capture uses each session's own stream manager. A working task must still own
+the same Chat, execution epoch, review cycle and verified provider conversation
+at delivery. The replacement sends one continuation with a durable claim.
+User stops can revoke the claim. Liveness checks defer to a worker's pending
+restart wake. Missing interruption evidence or uncertain delivery leaves the
+task available for inspection.
+
+A running blind review records its triggering report, task, epoch, cycle and
+attempt in the private restart mailbox before cancellation. Startup consumes
+that ticket before it dispatches the reviewer with a fresh restart-specific
+call ID. The ordinary verdict path still owns acceptance and rework. Neither a
+platform interruption nor a failure to close the old reviewer creates a review
+verdict. A crash without a captured restart ticket cannot authorize a retry.

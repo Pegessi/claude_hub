@@ -106,11 +106,15 @@ class _WorkspacesMixin(
             return
         self._monitor_task = asyncio.create_task(self._background_monitor_loop())
 
+    def quiesce_background_monitor(self) -> None:
+        if self._monitor_task and not self._monitor_task.cancelling():
+            self._monitor_task.cancel()
+
     async def stop_background_monitor(self) -> None:
         if not self._monitor_task:
             await self._stop_feedback_automation()
             return
-        self._monitor_task.cancel()
+        self.quiesce_background_monitor()
         try:
             await self._monitor_task
         except asyncio.CancelledError:
