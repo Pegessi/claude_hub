@@ -34,10 +34,13 @@ logger = logging.getLogger(__name__)
 
 
 class InboxError(Exception):
-    def __init__(self, status: int, detail: str) -> None:
+    def __init__(self, status: int, detail: str, *, unaccepted: bool = False) -> None:
         super().__init__(detail)
         self.status = status
         self.detail = detail
+        # True only when the transport proved that the input never reached the
+        # provider, so the durable submission fence may be safely cleared.
+        self.unaccepted = unaccepted
 
 
 @dataclass(frozen=True)
@@ -122,7 +125,18 @@ class ChatMessageInbox:
         self._restart_recovery: set[str] = set()
         self._retry_handles: dict[str, asyncio.TimerHandle] = {}
         self._pump_tasks: dict[str, asyncio.Task[None]] = {}
+        # Turn-guard readiness: the runtime listener and turn completions bump
+        # this per-tab sequence, and a probe parked on a busy turn keeps
+        # retrying with bounded backoff until the guard is released. A bump
+        # also cancels any pending backoff so the handoff is immediate.
+        self._ready_seq: dict[str, int] = {}
+        self._ready_handles: dict[str, asyncio.TimerHandle] = {}
+        self._probe_attempts: dict[str, int] = {}
         self.redrain_seconds = 3.0
+        # Short first probes: the runtime listener normally wakes the inbox the
+        # instant a turn guard is released; these only cover the rare window
+        # where that release raced a still-unwinding submission.
+        self.probe_delays = (0.1, 0.2, 0.4, 0.8, 1.6)
         self._closing = False
         self._committed = ""
         if document_exists(path):
@@ -220,6 +234,8 @@ class ChatMessageInbox:
         item.waiting_reason = reason if state == "waiting" else None
         item.error = reason if state in {"failed", "uncertain"} else None
         self._save()
+        if state in TERMINAL_STATES:
+            self._clear_readiness(item.tab_id)
         if state in TERMINAL_STATES and self.on_terminal:
             try:
                 self.on_terminal(item)
@@ -293,6 +309,10 @@ class ChatMessageInbox:
         call_id: str,
         message: str,
         label: str,
+        status: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        summary: str | None = None,
     ) -> ChatMessageReceipt:
         from .subagent_parent_notify import format_coalesced_subagent_wakeup
 
@@ -307,6 +327,14 @@ class ChatMessageInbox:
             "label": label,
             "message": message,
         }
+        for key, value in (
+            ("status", status),
+            ("provider", provider),
+            ("model", model),
+            ("summary", summary),
+        ):
+            if isinstance(value, str) and value:
+                entry[key] = value
         turn_metadata: dict[str, Any] = {
             "origin": "hub_message",
             "hub_message": {
@@ -314,6 +342,10 @@ class ChatMessageInbox:
                 "source_tab_id": source_tab_id,
                 "subagent_id": subagent_id,
                 "subagent_turn_id": turn_id,
+                # Even a single result carries the structured list so the
+                # timeline can render one fused card instead of parsing the
+                # provider prompt.
+                "subagent_results": [dict(entry)],
             },
         }
         async with self._lock:
@@ -779,6 +811,43 @@ class ChatMessageInbox:
     def wake(self) -> None:
         self._wakeup.set()
 
+    def note_runtime_ready(self, tab_id: str) -> None:
+        """Record a released turn guard and retry that tab immediately.
+
+        Called by the runtime's turn-guard listener and by ``completed``. Safe
+        from any synchronous callback: it only bumps a counter, drops a pending
+        backoff and sets the coordinator event.
+        """
+        if self._closing:
+            return
+        self._ready_seq[tab_id] = self._ready_seq.get(tab_id, 0) + 1
+        self._probe_attempts.pop(tab_id, None)
+        handle = self._ready_handles.pop(tab_id, None)
+        if handle is not None:
+            handle.cancel()
+        self.wake()
+
+    def _schedule_ready_probe(self, tab_id: str) -> None:
+        """Bounded backoff while a parked intent waits for a turn guard."""
+        if self._closing or self._runner is None or tab_id in self._ready_handles:
+            return
+        attempt = self._probe_attempts.get(tab_id, 0)
+        delay = self.probe_delays[min(attempt, len(self.probe_delays) - 1)]
+        self._probe_attempts[tab_id] = attempt + 1
+        loop = asyncio.get_running_loop()
+
+        def probe() -> None:
+            self._ready_handles.pop(tab_id, None)
+            self.wake()
+
+        self._ready_handles[tab_id] = loop.call_later(min(delay, self.redrain_seconds), probe)
+
+    def _clear_readiness(self, tab_id: str) -> None:
+        handle = self._ready_handles.pop(tab_id, None)
+        if handle is not None:
+            handle.cancel()
+        self._probe_attempts.pop(tab_id, None)
+
     def retry_after(self, tab_id: str, seconds: float) -> None:
         """Bounded delayed wakeup for standalone embeddings; coordinator owns live retry."""
         if self._runner is not None:
@@ -819,8 +888,12 @@ class ChatMessageInbox:
                     )
                     self._change(item.message_id, state)
                     break
+        # A release is the exact moment a parked background result can hand
+        # off; retry that tab now instead of waiting for the periodic pass.
+        # A steered completion is a boundary, not a release: its successor turn
+        # already owns the guard.
         if not steered:
-            self.wake()
+            self.note_runtime_ready(tab_id)
 
     def _before_delivery(self, message_id: str) -> None:
         # Synchronous event-loop callback: no writer can interleave this write.
@@ -1053,6 +1126,7 @@ class ChatMessageInbox:
                         return
                     item.attempts += 1
                     self._change(item.message_id, "dispatching")
+                ready_before = self._ready_seq.get(tab_id, 0)
                 try:
                     await self.submit(
                         item.model_copy(deep=True), lambda: self._before_delivery(item.message_id)
@@ -1061,6 +1135,12 @@ class ChatMessageInbox:
                     async with self._lock:
                         live = self.messages[item.message_id]
                         if live.state not in TERMINAL_STATES:
+                            if live.submission_started and getattr(exc, "unaccepted", False):
+                                # The transport proved nothing reached the provider
+                                # (a pre-write guard or a rolled-back rejection), so
+                                # the at-most-once fence is safe to reopen.
+                                live.submission_started = False
+                                self._save()
                             if live.submission_started:
                                 self._change(
                                     item.message_id,
@@ -1101,10 +1181,18 @@ class ChatMessageInbox:
                     if isinstance(exc, asyncio.CancelledError):
                         raise
                     logger.debug("Chat inbox submit deferred", exc_info=True)
+                    if self.messages[item.message_id].state == "waiting":
+                        if self._ready_seq.get(tab_id, 0) != ready_before:
+                            # The turn guard was released while this submission
+                            # was unwinding; retry now instead of waiting out a
+                            # backoff that no longer describes reality.
+                            continue
+                        self._schedule_ready_probe(tab_id)
                     return
                 async with self._lock:
                     if self.messages[item.message_id].state == "dispatching":
                         self._change(item.message_id, "accepted")
+                self._clear_readiness(tab_id)
                 return
 
     async def claim_answer(
@@ -1303,6 +1391,9 @@ class ChatMessageInbox:
         for handle in self._retry_handles.values():
             handle.cancel()
         self._retry_handles.clear()
+        for handle in self._ready_handles.values():
+            handle.cancel()
+        self._ready_handles.clear()
         self.wake()
         if self._runner:
             await self._runner  # do not cancel provider submission

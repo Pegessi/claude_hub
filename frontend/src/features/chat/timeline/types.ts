@@ -71,11 +71,23 @@ export interface TimelineAttachment {
 
 export type TimelineTurnOrigin = 'feishu' | 'web' | 'hub_message' | 'unknown'
 
+export interface TimelineHubSubagentResult {
+  subagentId: string | null
+  subagentName: string
+  turnId: string | null
+  status: string | null
+  provider: string | null
+  model: string | null
+  summary: string | null
+}
+
 export interface TimelineHubMessageProvenance {
   messageId: string
   actor: string
   /** Caller-supplied, unverified routing hint; never an authenticated identity. */
   sourceTabId: string | null
+  /** Background child results folded into this turn, display-only. */
+  subagentResults: TimelineHubSubagentResult[]
 }
 
 export interface TimelineFeishuProvenance {

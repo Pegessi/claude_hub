@@ -16,10 +16,14 @@ from ..models.subagent import (
 PARENT_WAKEUP_RESULT_MAX_CHARS = 12_000
 _COALESCED_TOTAL_MAX_CHARS = 42_000
 _COALESCED_MIN_ITEM_CHARS = 800
+_SUMMARY_MAX_CHARS = 240
 _CLOSING_INSTRUCTION_SINGLE = "Integrate this result and continue the task or reply to the user."
 _CLOSING_INSTRUCTION_BATCH = (
     "Integrate these sub-agent results and continue the task or reply to the user."
 )
+# Envelope-only fields: the provider prompt body never needs to be duplicated
+# into every persisted timeline turn event.
+_ENVELOPE_ONLY_ENTRY_KEYS = ("message", "fingerprint")
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -186,6 +190,28 @@ def format_coalesced_subagent_wakeup(
         shown_names += f" +{count - 3} more"
     combined_label = f"Sub-agent results ({count}): {shown_names}"[:200]
     return combined_message, combined_label
+
+
+def strip_subagent_prompt_bodies(turn_metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Copy ``turn_metadata`` without the bulky per-entry provider prompts.
+
+    The envelope keeps the full text so a retry can rebuild the exact prompt;
+    the published turn event keeps only identity and display fields.
+    """
+    if not isinstance(turn_metadata, dict):
+        return {}
+    hub = turn_metadata.get("hub_message")
+    if not isinstance(hub, dict):
+        return dict(turn_metadata)
+    results = hub.get("subagent_results")
+    if not isinstance(results, list) or not results:
+        return dict(turn_metadata)
+    trimmed: List[Dict[str, Any]] = []
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        trimmed.append({k: v for k, v in entry.items() if k not in _ENVELOPE_ONLY_ENTRY_KEYS})
+    return {**turn_metadata, "hub_message": {**hub, "subagent_results": trimmed}}
 
 
 def refresh_subagent_wakeup_message(
@@ -369,22 +395,30 @@ async def auto_notify_parent_after_grace(
     *,
     error_text_fn: Any,
 ) -> None:
-    """Wait ``service.notify_grace_seconds`` and deliver unless synchronously collected."""
+    """Deliver an ``auto`` parent wakeup with no idle waiting.
+
+    The grace period exists only so a blocking CLI caller can collect the
+    result first and suppress the duplicate wakeup. When the parent has no
+    turn in flight no such caller can exist, so the result is delivered at
+    once; only a busy parent keeps a short settle window.
+    """
     import asyncio
 
-    if service.notify_grace_seconds > 0:
-        await asyncio.sleep(service.notify_grace_seconds)
     if service._shutting_down or not record.parent_tab_id:
         return
+    try:
+        parent_busy = await service.runtime.is_tab_busy(record.parent_tab_id)
+    except Exception as exc:
+        turn.parent_notify_status = "failed"
+        turn.parent_notify_error = error_text_fn(exc)
+        await service._save()
+        return
+    if parent_busy and service.notify_grace_seconds > 0:
+        await asyncio.sleep(service.notify_grace_seconds)
+        if service._shutting_down or not record.parent_tab_id:
+            return
     async with service._keyed(f"notify:{turn.turn_id}"):
         if turn.parent_notify_status != "pending":
-            return
-        try:
-            parent_busy = await service.runtime.is_tab_busy(record.parent_tab_id)
-        except Exception as exc:
-            turn.parent_notify_status = "failed"
-            turn.parent_notify_error = error_text_fn(exc)
-            await service._save()
             return
         if turn.caller_collected_at is not None and parent_busy:
             turn.parent_notify_status = "skipped"
@@ -415,6 +449,7 @@ async def deliver_parent_notification(
         sibling_status = format_sibling_subagent_status(
             record.parent_tab_id, exclude_subagent_ids={record.id}
         )
+        summary = subagent_summary_text(turn.final_text or turn.error) or turn.status.value
         message_id = await service.runtime.notify_parent_tab(
             record.parent_tab_id,
             subagent_id=record.id,
@@ -424,6 +459,10 @@ async def deliver_parent_notification(
             call_id=call_id or f"subagent-result:{record.id}:{turn.turn_id}",
             message=format_parent_wakeup_message(record, turn, sibling_status_text=sibling_status),
             label=f"Sub-agent result: {record.name}",
+            status=turn.status.value,
+            provider=record.agent_type.value,
+            model=record.model,
+            summary=summary[:_SUMMARY_MAX_CHARS],
         )
     except Exception as exc:
         raw_status = getattr(exc, "status", getattr(exc, "status_code", None))
@@ -635,6 +674,10 @@ async def default_notify_parent_tab(
     call_id: str,
     message: str,
     label: str,
+    status: Optional[str] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    summary: Optional[str] = None,
 ) -> str:
     """Validate an active native parent Chat and enqueue a subagent-result wakeup."""
     from ..api import agent_stream
@@ -654,6 +697,16 @@ async def default_notify_parent_tab(
         or not agent_stream._is_chat_native(session)
     ):
         raise SubagentError(409, "Parent tab is not a native Chat")
+    extra = {
+        key: value
+        for key, value in (
+            ("status", status),
+            ("provider", provider),
+            ("model", model),
+            ("summary", summary),
+        )
+        if value is not None
+    }
     receipt = await messages.get_inbox().enqueue_subagent_result(
         parent_tab_id,
         subagent_id=subagent_id,
@@ -663,5 +716,6 @@ async def default_notify_parent_tab(
         call_id=call_id,
         message=message,
         label=label,
+        **extra,
     )
     return receipt.message_id

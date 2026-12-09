@@ -235,7 +235,7 @@ class SubagentService:
         runtime: SubagentRuntime,
         *,
         archive_grace_seconds: float = _ARCHIVE_GRACE_SECONDS,
-        notify_grace_seconds: float = 2.0,
+        notify_grace_seconds: float = 0.25,
     ) -> None:
         self.path = path
         self.runtime = runtime

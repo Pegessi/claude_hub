@@ -23,7 +23,7 @@ from ..providers.spec import ApprovalChannel, Surface, get_spec
 from ..redaction import redact_event
 from ..transcript_fork import hash_provider_text
 from .session_state import SessionState
-from .values import StructuredSourceUnavailable, _PendingApproval
+from .values import NativeSteerUnavailable, StructuredSourceUnavailable, _PendingApproval
 
 logger = logging.getLogger("claude_hub.services.agent_stream.tailer")
 
@@ -166,6 +166,28 @@ class InputMixin(SessionState):
             getattr(transport, "supports_active_steering", False)
             and callable(getattr(transport, "steer_active_turn", None))
         )
+
+    def can_inject_active_turn_in_place(self) -> bool:
+        """True only when a background result can join the active turn losslessly.
+
+        Stricter than :meth:`can_steer_active_turn_in_place`: a turn parked on
+        a user approval or question keeps producing tool/assistant records, so
+        folding an unrelated result into it would interleave two conversations
+        and absorb the answer slot. Those turns always take the turn-end handoff
+        instead. The extra MASO confirmation check closes the case where a
+        still-running child agent made the provider consider itself steerable
+        while a confirmation card is open to the user.
+        """
+        if not self.can_steer_active_turn_in_place():
+            return False
+        if self._blocking_approval_call_ids:
+            return False
+        if self.has_pending_question():
+            return False
+        transport = self._native_transport
+        if transport is not None and getattr(transport, "_pending_confirmations", None):
+            return False
+        return True
 
     def accepts_question_followup(
         self,
@@ -375,7 +397,18 @@ class InputMixin(SessionState):
                         )
                     )
                     incoming_origin = (turn_metadata or {}).get("origin")
-                    if delivery == "steer" or (is_bg_active and incoming_origin == "feishu"):
+                    if delivery == "inject":
+                        # A background result must never cancel, replace or
+                        # interrupt in-flight provider work. It either joins the
+                        # active turn losslessly right now, or it is parked for
+                        # the turn-end handoff — never a cancel fallback.
+                        if is_bg_active or not self.can_inject_active_turn_in_place():
+                            raise NativeSteerUnavailable(
+                                "the active turn cannot accept a lossless in-place injection",
+                                authoritative_unaccepted=True,
+                            )
+                        use_active_steering = True
+                    elif delivery == "steer" or (is_bg_active and incoming_origin == "feishu"):
                         # Providers with supports_active_steering (Codex turn/steer,
                         # Claude persistent stream-json stdin) steer the active turn
                         # in place when possible, smoothly falling back to
@@ -499,6 +532,52 @@ class InputMixin(SessionState):
                             )
                     raise
 
+                # Provider submission bookkeeping, kept above the publish step so
+                # an in-place injection can write first and publish afterwards.
+                prior_delivery_uncertain = bool(getattr(transport, "_delivery_uncertain", False))
+                if hasattr(transport, "_submission_delivery_uncertain"):
+                    transport._submission_delivery_uncertain = False
+                if hasattr(transport, "_submission_outcome_uncertain"):
+                    transport._submission_outcome_uncertain = False
+                before_delivery_called = False
+
+                def mark_before_delivery() -> None:
+                    nonlocal before_delivery_called
+                    if getattr(transport, "adapter_id", None) == "cursor-native":
+                        setattr(transport, "_cursor_unsubmitted_turn_id", None)
+                    if hasattr(transport, "_quarantined_turn_id"):
+                        transport._quarantined_turn_id = client_turn_id
+                    if before_delivery is not None and not before_delivery_called:
+                        before_delivery_called = True
+                        before_delivery()
+
+                # Steer-First injection: the provider write happens before any
+                # Hub event is published, so a rejection publishes nothing and
+                # leaves the superseded turn, its epoch and the adapter state
+                # exactly as they were. Nothing on this path may cancel.
+                inject_accepted = False
+                if delivery == "inject" and transport.turn_in_flight:
+
+                    def inject_admission() -> None:
+                        if delivery_guard is not None:
+                            delivery_guard()
+                        mark_before_delivery()
+
+                    if hasattr(transport, "delivery_admission"):
+                        with transport.delivery_admission(inject_admission):
+                            if delivery_guard is not None:
+                                delivery_guard()
+                            inject_accepted = await transport.steer_active_turn(text, [])
+                    else:
+                        inject_admission()
+                        inject_accepted = await transport.steer_active_turn(text, [])
+                    if not inject_accepted:
+                        raise NativeSteerUnavailable(
+                            "the active turn rejected in-place injection; "
+                            "wait for its next turn boundary",
+                            authoritative_unaccepted=True,
+                        )
+
                 # 5. Authoritative turn start: publish the user's message before
                 #    the provider does anything.
                 superseded_turn_id: Optional[str] = None
@@ -514,7 +593,15 @@ class InputMixin(SessionState):
                             turn_id=superseded_turn_id,
                             run_epoch=superseded_epoch,
                             status="cancelled",
-                            extra_payload={"steered": True},
+                            extra_payload=(
+                                {
+                                    "steered": True,
+                                    "injected": True,
+                                    "superseded_by_turn_id": client_turn_id,
+                                }
+                                if inject_accepted
+                                else {"steered": True}
+                            ),
                         )
                         self._notify_post_persist(superseded_completed)
                     except Exception:
@@ -616,23 +703,6 @@ class InputMixin(SessionState):
                 self._native_terminal_status = None
 
                 # 6. Deliver to the provider.
-                prior_delivery_uncertain = bool(getattr(transport, "_delivery_uncertain", False))
-                if hasattr(transport, "_submission_delivery_uncertain"):
-                    transport._submission_delivery_uncertain = False
-                if hasattr(transport, "_submission_outcome_uncertain"):
-                    transport._submission_outcome_uncertain = False
-                before_delivery_called = False
-
-                def mark_before_delivery() -> None:
-                    nonlocal before_delivery_called
-                    if getattr(transport, "adapter_id", None) == "cursor-native":
-                        setattr(transport, "_cursor_unsubmitted_turn_id", None)
-                    if hasattr(transport, "_quarantined_turn_id"):
-                        transport._quarantined_turn_id = client_turn_id
-                    if before_delivery is not None and not before_delivery_called:
-                        before_delivery_called = True
-                        before_delivery()
-
                 uses_provider_prepare = (
                     getattr(type(transport), "send_message", None) is ProviderSession.send_message
                     and "send_message" not in getattr(transport, "__dict__", {})
@@ -644,6 +714,10 @@ class InputMixin(SessionState):
                         raise NativeInputNotSubmittedError(
                             "service is shutting down; try again after it reconnects"
                         )
+                    if inject_accepted:
+                        # The provider already consumed this input before the Hub
+                        # turn boundary was published; never write it twice.
+                        return
                     if use_active_steering and transport.turn_in_flight:
 
                         def steer_admission() -> None:

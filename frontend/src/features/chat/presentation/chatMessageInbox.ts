@@ -1,8 +1,22 @@
+export type PendingReceiptState = 'queued' | 'waiting' | 'dispatching' | 'uncertain'
+
 export interface PendingMessageReceipt {
   message_id: string
-  state: 'queued' | 'waiting' | 'dispatching' | 'uncertain'
+  state: PendingReceiptState
   label: string | null
   waiting_reason: string | null
+  /** A background child result is shown as a titled pill, not a queue row. */
+  kind: 'message' | 'question_answer' | 'subagent_result'
+  subagent_id: string | null
+  subagent_name: string | null
+}
+
+export type DeliveryTone = 'active' | 'ready' | 'queued' | 'warning'
+
+export interface DeliveryPresentation {
+  title: string
+  status: string
+  tone: DeliveryTone
 }
 
 export function messageInboxReadError(status: number | undefined, timedOut: boolean): string {
@@ -16,6 +30,10 @@ export function messageInboxReadError(status: number | undefined, timedOut: bool
   return 'Could not reach Hub. Check your network connection.'
 }
 
+function text(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null
+}
+
 /** Receipts are operational status, never synthetic transcript turns. */
 export function pendingMessageReceipts(value: unknown): PendingMessageReceipt[] {
   if (!value || typeof value !== 'object' || Array.isArray(value) || !('messages' in value) || !Array.isArray(value.messages)) {
@@ -27,8 +45,51 @@ export function pendingMessageReceipts(value: unknown): PendingMessageReceipt[] 
     const state = receipt.state
     if (typeof receipt.message_id !== 'string' || !receipt.message_id ||
       (state !== 'queued' && state !== 'waiting' && state !== 'dispatching' && state !== 'uncertain')) return []
-    return [{ message_id: receipt.message_id, state,
-      label: typeof receipt.label === 'string' && receipt.label.trim() ? receipt.label.trim() : null,
-      waiting_reason: typeof receipt.waiting_reason === 'string' ? receipt.waiting_reason : null }]
+    const kind = receipt.kind === 'subagent_result'
+      ? 'subagent_result' as const
+      : receipt.kind === 'question_answer' ? 'question_answer' as const : 'message' as const
+    return [{
+      message_id: receipt.message_id,
+      state,
+      label: text(receipt.label),
+      waiting_reason: typeof receipt.waiting_reason === 'string' ? receipt.waiting_reason : null,
+      kind,
+      subagent_id: kind === 'subagent_result' ? text(receipt.subagent_id) : null,
+      subagent_name: kind === 'subagent_result' ? text(receipt.subagent_name) : null,
+    }]
   }).slice(0, 100)
+}
+
+/**
+ * Clean status line for one pending delivery.
+ *
+ * A steerable parent absorbs the result inside its current turn, so the pill
+ * says "Delivering…". A provider that cannot steer in place keeps the result
+ * ready and hands it over at the next turn boundary, which is what the second
+ * wording promises — no queue jargon.
+ */
+export function deliveryPresentation(receipt: PendingMessageReceipt): DeliveryPresentation {
+  const isSubagent = receipt.kind === 'subagent_result'
+  const title = (isSubagent && (receipt.subagent_name || receipt.label)) ||
+    receipt.label || `Hub message ${receipt.message_id.slice(0, 8)}`
+  const reason = (receipt.waiting_reason ?? '').trim()
+  if (receipt.state === 'dispatching') {
+    return { title, status: 'Delivering to active turn…', tone: 'active' }
+  }
+  if (receipt.state === 'uncertain') {
+    return { title, status: 'Delivery uncertain · check status before resending', tone: 'warning' }
+  }
+  if (receipt.state === 'queued') {
+    return { title, status: 'Queued', tone: 'queued' }
+  }
+  if (!reason || /current Chat turn/i.test(reason)) {
+    return { title, status: 'Ready · delivers after current step', tone: 'ready' }
+  }
+  if (/question answer/i.test(reason)) {
+    return { title, status: 'Ready · delivers after the open question', tone: 'ready' }
+  }
+  if (/runtime/i.test(reason)) {
+    return { title, status: 'Ready · waiting for this Chat to start', tone: 'ready' }
+  }
+  return { title, status: `Waiting · ${reason.replace(/^Waiting for /i, '')}`, tone: 'ready' }
 }

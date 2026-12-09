@@ -198,7 +198,10 @@ class EditResendMixin(ManagerState):
         # attachment work, tailer stop, snapshot or truncation.  Their provider
         # text is not the user's message, so resending it as one would rewrite
         # server-owned history (and falsify the Goal/workspace protocol).
-        if original_metadata.get("origin") in HUB_AUTHORED_TURN_ORIGINS:
+        if original_metadata.get("origin") in HUB_AUTHORED_TURN_ORIGINS or (
+            isinstance(original_metadata.get("hub_message"), dict)
+            and original_metadata["hub_message"].get("subagent_results")
+        ):
             raise TranscriptForkError(_HUB_AUTHORED_EDIT_REFUSAL)
 
         recorded_digest = original_metadata.get("provider_text_sha256")

@@ -32,13 +32,14 @@
     </div>
     <div
       v-else-if="notice.pendingDeliveries.length"
-      class="waiting-line"
+      class="waiting-line waiting-pill"
     >
       <span
-        class="waiting-orb"
+        class="waiting-orb waiting-orb--ready"
         aria-hidden="true"
       />
-      <span>Sub-agent finished · preparing result for this chat…</span>
+      <span>Sub-agent result ready</span>
+      <span class="waiting-clock">delivering to this chat…</span>
     </div>
     <div
       v-for="chip in visibleFailedDeliveries"
@@ -135,7 +136,9 @@ async function deliver(chip: SubagentJumpChip) {
 <style scoped>
 .subagent-waiting { max-width: 100%; padding: 2px 8px; color: var(--ch-color-text-muted); font-size: 12.5px; }
 .waiting-line { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; line-height: 20px; overflow-wrap: anywhere; }
+.waiting-pill { padding: 2px 8px; border: 1px solid var(--ch-color-border); border-radius: 999px; background: var(--ch-color-surface-subtle, var(--ch-color-surface)); font-size: 12px; }
 .waiting-orb { flex: none; width: 7px; height: 7px; border-radius: 50%; box-shadow: inset 0 0 0 1px var(--ch-color-text-subtle); }
+.waiting-orb--ready { background: var(--ch-color-accent); box-shadow: none; }
 .waiting-hint { padding-left: 15px; color: var(--ch-color-text-subtle); font-size: 11.5px; }
 .waiting-clock { color: var(--ch-color-text-subtle); font-variant-numeric: tabular-nums; }
 .waiting-failure { color: var(--ch-color-warning-strong, var(--ch-color-text)); }
