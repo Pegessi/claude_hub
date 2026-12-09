@@ -1248,6 +1248,11 @@ class AgentStreamStore:
             await _complete_io(restore_rows)
             self._history.reset()
 
+    async def find_turn_start(self, turn_id: str) -> AgentStreamEvent | None:
+        """Read one start event without materializing this Chat's turn history."""
+        rows = await _complete_io(self._read_rows, -1, 1, turn_id, None, "turn_started")
+        return rows[0] if rows else None
+
     async def find_turn(self, turn_id: str) -> Optional[Tuple[int, int, str, List[Dict[str, Any]]]]:
         """Locate a turn while preserving the established four-field contract."""
 
