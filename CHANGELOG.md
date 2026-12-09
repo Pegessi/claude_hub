@@ -7,6 +7,10 @@
 
 ## Released
 
+### fix: capture interrupted work before planned restart drains
+
+- Save eligible Chat turns as soon as input admission closes. Bound component shutdown times so a slow monitor or WebSocket connection leaves time for stream teardown. See the [restart recovery notes](docs/working-logs/2026-12-09-planned-restart-recovery.md).
+
 ### feat(antigravity): add bounded in-turn transient error recovery and conversation continuation
 
 - Add bounded in-turn retry and `--conversation <id>` continuation (`_MAX_TURN_RECOVERY_RETRIES = 2`, `_TURN_RECOVERY_RETRY_DELAYS = (0.5, 1.0)`) in `backend/claude_hub/services/agent_stream/providers/antigravity.py` and `antigravity_events.py` for transient upstream HTTP `404` (`NOT_FOUND`), timeouts (`DEADLINE_EXCEEDED` / `stream idle timeout`), stream/connection drops (`EOF` / `connection reset` / proxy EOF / `5xx` `UNAVAILABLE` / `INTERNAL`), and non-cancelled abnormal process exits, while strictly excluding authentication, location/eligibility, Solo Mode permission, quota (`429`), invalid model/argument, and TLS certificate errors.

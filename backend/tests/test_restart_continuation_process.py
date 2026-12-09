@@ -20,7 +20,7 @@ def test_planned_restart_continues_once_across_backend_processes(
     runtime.mkdir()
     fixture = tmp_path / "server.py"
     fixture.write_text(dedent("""
-        import json, os
+        import asyncio, json, os
         from datetime import datetime
         from pathlib import Path
         from types import SimpleNamespace
@@ -58,7 +58,21 @@ def test_planned_restart_continues_once_across_backend_processes(
         workspace_manager.scheduled_task_runs = {}
         feishu_bot_websocket.prewarm_lark_sdk = lambda: None
         feishu_bot.start_feishu_websockets = AsyncMock()
-        feishu_bot.quiesce_feishu_websockets = AsyncMock()
+        main._PRODUCER_STOP_SECONDS = 0.1
+
+        async def slow_quiesce():
+            state = Path(os.environ["CLAUDE_HUB_HOME"]) / "restart" / "state.json"
+            operation = json.loads(state.read_text()).get("operation", {})
+            if operation.get("status") == "restarting":
+                targets = operation["chat_recovery"]["targets"]
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    (Path(os.environ["EVIDENCE"]) / "capture-before-drain").write_text(
+                        json.dumps([row["tab_id"] for row in targets])
+                    )
+
+        feishu_bot.quiesce_feishu_websockets = slow_quiesce
 
         async def stop_feishu_websockets(*, drain_timeout_seconds=None):
             manager = api._tab_tailer_manager
@@ -152,6 +166,7 @@ def test_planned_restart_continues_once_across_backend_processes(
         }
         post("/api/system/restart", request, restart=True)
         launcher.restart()
+        assert json.loads((tmp_path / "capture-before-drain").read_text()) == ["working"]
         assert shutdowns() == [
             {
                 "drain_timeout_seconds": 0,
