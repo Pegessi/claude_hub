@@ -268,7 +268,7 @@ async def test_archive_veto_before_capture_publication_is_private_and_effective(
     h = setup
     await start_goal(h)
     store = h.api._tab_tailer_manager.get_tailer(f"terminal-tab-{h.tab.id}").store
-    find = store.find_turn_with_metadata
+    find = store.find_turn_start
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def blocked_find(turn_id):
@@ -276,7 +276,7 @@ async def test_archive_veto_before_capture_publication_is_private_and_effective(
         await release.wait()
         return await find(turn_id)
 
-    h.monkeypatch.setattr(store, "find_turn_with_metadata", blocked_find)
+    h.monkeypatch.setattr(store, "find_turn_start", blocked_find)
     capture = asyncio.create_task(recovery.capture_interrupted_chats())
     try:
         await asyncio.wait_for(entered.wait(), 2)

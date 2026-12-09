@@ -304,18 +304,21 @@ async def capture_interrupted_chats() -> None:
                 if transport._conversation_id != tab.agent_session_id:
                     continue
                 goal_digest = _goal_control_digest(goal, tab) if goal else None
-                turn = await tailer.store.find_turn_with_metadata(turn_id)
+                turn = await tailer.store.find_turn_start(turn_id)
                 origins = (
                     {"goal"}
                     if goal is not None and not goal_deferred
                     else {"web", "restart_continuation"}
                 )
-                if turn is None or turn[4].get("origin", "web") not in origins:
+                if turn is None:
+                    continue
+                metadata = turn.payload.get("metadata", {})
+                if not isinstance(metadata, dict) or metadata.get("origin", "web") not in origins:
                     continue
                 target = ChatContinuation(
                     tab_id=tab.id,
                     turn_id=turn_id,
-                    start_sequence=turn[0],
+                    start_sequence=turn.stream_sequence,
                     conversation_id=tab.agent_session_id,
                     config_digest=_config_digest(tab),
                     goal_id=goal.id if goal else None,
