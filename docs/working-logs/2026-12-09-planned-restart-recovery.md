@@ -39,3 +39,9 @@ that ticket before it dispatches the reviewer with a fresh restart-specific
 call ID. The ordinary verdict path still owns acceptance and rework. Neither a
 platform interruption nor a failure to close the old reviewer creates a review
 verdict. A crash without a captured restart ticket cannot authorize a retry.
+
+A managed worker may finish its local turn while background child agents
+continue. Both task monitoring and worker retirement check the parent tab for
+live child turns and pending or queued result notifications. Closing the child
+tab does not finish its notification. A terminal inbox receipt releases that
+wait once the parent has no other outstanding children or notifications.

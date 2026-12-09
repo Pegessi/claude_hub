@@ -1255,3 +1255,77 @@ async def test_unused_chat_legacy_startup_receipt_converges_through_real_mailbox
     assert manager.tasks[task.id].liveness.attempts == 0
     await tick(manager)
     assert retired == ([replacement.id] if outcome == "completed" else [])
+
+
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
+def test_background_children_and_result_delivery_hold_parent_liveness(
+    delivery_env, monkeypatch, tmp_path, terminal
+):
+    from unittest.mock import Mock
+
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services import subagents
+
+    manager, clock, _ = delivery_env
+    task, session = as_worker(manager)
+    service = subagents.SubagentService(tmp_path / "children.json", Mock())
+    monkeypatch.setattr(subagents, "_service", service)
+    monkeypatch.setattr(managed_chat, "runtime_status", lambda s: AgentRuntimeStatus.IDLE)
+    monkeypatch.setattr(managed_chat, "is_turn_running", lambda s: False)
+    monkeypatch.setattr(managed_chat, "has_pending_question", lambda s: False)
+    monkeypatch.setattr(managed_chat, "question_input_blocked", lambda *a: False)
+    send = AsyncMock()
+    monkeypatch.setattr(manager, "send_session_message", send)
+
+    for index in range(5):
+        tid = f"turn-{index}"
+        record = Subagent(
+            id=f"child-{index}",
+            name="Child",
+            cwd=str(tmp_path),
+            agent_type=session.agent_type,
+            parent_tab_id=session.tab_id if index < 4 else "another-parent",
+            created_at=clock[0],
+            turns=[
+                SubagentTurn(
+                    turn_id=tid,
+                    notify_parent="always",
+                    status=SubagentTurnStatus.RUNNING,
+                    started_at=clock[0],
+                    timeout_seconds=600,
+                )
+            ],
+        )
+        service._subagents[record.id] = record
+        service._tasks[tid] = Mock()
+
+    def assert_waiting():
+        for _ in range(3):
+            clock[0] += timedelta(minutes=3)
+            asyncio.run(tick(manager))
+        facts = asyncio.run(manager._liveness_facts(task))
+        assert facts.active and not facts.blocked
+        assert not manager._liveness_worker_idle(session)
+        assert manager.tasks[task.id].liveness.attempts == 0
+        assert manager.tasks[task.id].liveness.escalated_at is None
+        send.assert_not_awaited()
+
+    assert_waiting()
+    for record in service._subagents.values():
+        if record.parent_tab_id == session.tab_id:
+            turn = record.turns[0]
+            del service._tasks[turn.turn_id]
+            turn.status = SubagentTurnStatus.COMPLETED
+            turn.parent_notify_status = "pending"
+            record.closed = True
+    assert_waiting()
+    for record in service._subagents.values():
+        if record.parent_tab_id == session.tab_id:
+            record.turns[0].parent_notify_status = "queued"
+            record.turns[0].parent_notify_message_id = "batch"
+    assert_waiting()
+    service.observe_parent_notification_terminal("batch", terminal)
+    assert not asyncio.run(manager._liveness_facts(task)).active
+    assert manager._liveness_worker_idle(session)
+    asyncio.run(tick(manager))
+    send.assert_awaited_once()

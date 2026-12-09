@@ -552,6 +552,21 @@ def has_running_hub_subagents(tab_id: str) -> bool:
     return bool(service.has_running_for_parent(tab_id))
 
 
+def parent_has_outstanding_subagent_work(tab_id: str) -> bool:
+    """Include result delivery after the child turn ends or its tab closes."""
+    from . import subagents as subagents_module
+
+    service = subagents_module._service
+    if not tab_id or service is None or service._shutting_down:
+        return False
+    return service.has_running_for_parent(tab_id) or any(
+        turn.parent_notify_status in {"pending", "queued"}
+        for record in service._subagents.values()
+        if record.parent_tab_id == tab_id
+        for turn in record.turns
+    )
+
+
 def active_parent_wait_by_tab() -> Dict[str, Tuple[str, datetime]]:
     """Read-only map of parent tabs waiting on auto-notifying Hub subagents."""
     from . import subagents as subagents_module

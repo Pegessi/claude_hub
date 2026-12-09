@@ -18,6 +18,7 @@ from claude_hub.models.schemas import (
 from claude_hub.models.task_mailbox import TaskActorRole, TaskEvent, TaskEventType
 from claude_hub.services.agent_stream.base import NativeInputNotSubmittedError
 from claude_hub.services.restart_continuation import resuming_worker
+from claude_hub.services.subagent_parent_notify import parent_has_outstanding_subagent_work
 from claude_hub.services.task_graph import task_supervisor_consumer_key
 from claude_hub.services.task_lifecycle import (
     NOTIFY_PHASES,
@@ -325,6 +326,8 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                     blocked = "Message delivery is uncertain; automatic replay is held."
                 elif any(c != ignore_call_id for c in session.pending_call_ids):
                     blocked = "A pending message has not reached its executor; inspect the mailbox."
+                elif session.session_kind == SessionKind.CHAT:
+                    active = parent_has_outstanding_subagent_work(session.tab_id)
                 elif session.session_kind == SessionKind.TERMINAL:
                     try:
                         output = await asyncio.wait_for(
@@ -973,20 +976,19 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
             await self._liveness_retire_worker(self.tasks.get(task.id), dead_session)
 
     def _liveness_worker_idle(self, session: ManagedSession) -> bool:
-        return bool(
-            self.sessions.get(session.id) == session
-            and session.status != ManagedSessionStatus.SPAWNING
-            and session.runtime_status != AgentRuntimeStatus.WORKING
-            and not session.chat_paused
-            and (
-                session.session_kind != SessionKind.CHAT
-                or not (
-                    managed_chat.is_turn_running(session)
-                    or managed_chat.runtime_status(session) == AgentRuntimeStatus.WORKING
-                    or managed_chat.has_pending_question(session)
-                    or managed_chat.question_input_blocked(session, "liveness")
-                )
-            )
+        if (
+            self.sessions.get(session.id) != session
+            or session.status == ManagedSessionStatus.SPAWNING
+            or session.runtime_status == AgentRuntimeStatus.WORKING
+            or session.chat_paused
+        ):
+            return False
+        return session.session_kind != SessionKind.CHAT or not (
+            parent_has_outstanding_subagent_work(session.tab_id)
+            or managed_chat.is_turn_running(session)
+            or managed_chat.runtime_status(session) == AgentRuntimeStatus.WORKING
+            or managed_chat.has_pending_question(session)
+            or managed_chat.question_input_blocked(session, "liveness")
         )
 
     async def _liveness_retire_worker(

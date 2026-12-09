@@ -9,6 +9,7 @@
 
 ### fix: capture interrupted work before planned restart drains
 
+- Treat an idle managed Chat as active while its child agents run or their result notifications await delivery. This preserves the task recovery budget and protects the waiting worker from retirement.
 - Resume verified working task Chats once and requeue interrupted blind reviews in the same review round when the operator opts into planned restart recovery.
 - Save eligible Chat turns as soon as input admission closes. Bound component shutdown times so a slow monitor or WebSocket connection leaves time for stream teardown. See the [restart recovery notes](docs/working-logs/2026-12-09-planned-restart-recovery.md).
 
