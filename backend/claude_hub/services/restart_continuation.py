@@ -821,8 +821,10 @@ async def stop_worker_continuation(
 
     state = restart.get_store().read()
     operation = state.get("operation")
-    if not _operation_matches(operation, capturing=False):
+    if _operation_matches(operation, capturing=True):
         return cancel_pending_continuation(session.tab_id, expected_turn_id), False
+    if not _operation_matches(operation, capturing=False):
+        return None, False
     recovery = _recovery(operation)
     if (
         recovery is None
