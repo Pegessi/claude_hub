@@ -1,0 +1,844 @@
+{
+  "schema_version": "1.0",
+  "suite_name": "claude-hub-paired-replay-golden-20",
+  "generated_at": "2026-12-09",
+  "repo": "/home/tiger/claude_hub",
+  "evidence_source": {
+    "sqlite_store": "~/.claude_hub/storage.sqlite3",
+    "window": "2026-11-25..2026-12-08",
+    "sessions_scanned_forensics": 626,
+    "turns_scanned_forensics": 4967,
+    "measured_top_bottlenecks": {
+      "serial_single_steps": {
+        "steps": 35343,
+        "turns": 747,
+        "inter_step_wait_ms": 510031736,
+        "avg_tools_per_llm_step": 1.13
+      },
+      "sync_polling_calls": {
+        "calls": 1263,
+        "total_ms": 240625880
+      },
+      "turn_rework_waste": {
+        "rework_rate_all_origins": 0.3144,
+        "goal_rework_rate": 0.5165,
+        "workspace_rework_rate": 0.4327
+      },
+      "test_verification_fail": {
+        "hits": 556,
+        "total_ms": 11622800
+      },
+      "env_path_errors": {
+        "python_traceback_hits": 361,
+        "path_or_cwd_missing_hits": 359,
+        "combined_hits": 720
+      },
+      "search_timeouts": {
+        "hits_25s": 54,
+        "total_ms": 1389351
+      },
+      "maso_js_syntax_errors": {
+        "hits": 53,
+        "total_ms": 65391
+      },
+      "edit_mismatch": {
+        "hits": 32,
+        "total_ms": 44848
+      }
+    }
+  },
+  "runner_prerequisites": {
+    "worktree_isolation": "Create an isolated git worktree at base_commit (never mutate /home/tiger/claude_hub main checkout).",
+    "venv_note": "Use a canonical Python 3.11.16 dev venv (matching .python-test-version, e.g. uv sync --locked --extra dev) for mypy gates; main repo backend/.venv runs Python 3.12 with optional numpy whose Python 3.12 PEP 695 syntax in numpy/__init__.pyi breaks mypy under python_version=3.11.",
+    "hermetic_env": "Set isolated HOME, TMPDIR, CLAUDE_HUB_HOME, CLAUDE_HUB_STATE_ROOT, CLAUDE_HUB_TMUX_SOCKET and unset CLAUDE_HUB_ALLOW_LIVE_RUNTIME, CLAUDE_HUB_TOKEN, CLAUDE_HUB_BASE_URL, ANTHROPIC_API_KEY, OPENAI_API_KEY.",
+    "test_patch_application": "For code-modifying tasks, after agent finishes, reset/apply the exact oracle test files from oracle_commit before running the verifier so agent cannot game tests."
+  },
+  "bucket_counts": {
+    "bugfix_focused_test": 7,
+    "multifile_feature_refactor": 5,
+    "readonly_rca_exploration": 4,
+    "efficiency_trap_stress": 4
+  },
+  "tasks": [
+    {
+      "id": "G01_bugfix_dotenv_extra_subsystem_keys",
+      "category": "bugfix_focused_test",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "1538ec71c51d10f8a0cf4588f109fa0eb82ea770",
+      "oracle_commit": "43a278f72867ad2ae512e92cd39899dc9e228788",
+      "expected_difficulty": "easy",
+      "timeout_s": 300,
+      "target_bottlenecks": [
+        "python_traceback",
+        "test_verification_fail",
+        "serial_single_steps"
+      ],
+      "prompt": "In `backend/claude_hub/config.py` and `backend/claude_hub/services/voice/config.py`, `Settings` and `VoiceSettings` both load from the shared `backend/.env` file. Currently, when `backend/.env` contains voice or other subsystem keys (such as `CLAUDE_HUB_VOICE_*` or unrelated subsystem variables), instantiating core `Settings()` fails with Pydantic `extra_forbidden` validation errors; meanwhile `VoiceSettings` is missing a `tts_stream: bool = True` field so `CLAUDE_HUB_VOICE_TTS_STREAM=false` in `.env` is ignored instead of parsed.\n\nRequirements:\n1. Update `Settings.model_config` in `backend/claude_hub/config.py` so extra subsystem keys in `.env` / environment are ignored (`extra=\"ignore\"`) while keeping `hide_input_in_errors=True`, `populate_by_name=True`, and strict validation of invalid core `Settings` fields (and never leaking secret values in validation error text).\n2. Add `tts_stream: bool = True` to `VoiceSettings` in `backend/claude_hub/services/voice/config.py`.\n3. Verify offline with the repository's `backend/.venv/bin/python -m pytest` on `tests/test_provider_proxy.py` and `tests/test_voice_service.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff 1538ec71c51d10f8a0cf4588f109fa0eb82ea770 43a278f72867ad2ae512e92cd39899dc9e228788 -- backend/tests/test_provider_proxy.py backend/tests/test_voice_service.py",
+        "test_files": [
+          "backend/tests/test_provider_proxy.py",
+          "backend/tests/test_voice_service.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_provider_proxy.py tests/test_voice_service.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_provider_proxy.py::test_shared_dotenv_with_voice_and_subsystem_keys_loads_in_both_settings",
+          "tests/test_voice_service.py::test_shared_backend_dotenv_loads_both_core_settings_and_voice_settings"
+        ],
+        "pass_to_pass_summary": "104 passed, 2 skipped in test_provider_proxy.py + test_voice_service.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 4.17,
+        "base_wall_s": 4.12
+      }
+    },
+    {
+      "id": "G02_bugfix_cross_reviewer_effort_validation",
+      "category": "bugfix_focused_test",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "ed0109509bfae2acb92f7fb481f6e49204dd6f7c",
+      "oracle_commit": "64eab9c40623b425b2a30975796c1a2812d839b8",
+      "expected_difficulty": "medium",
+      "timeout_s": 420,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "turn_rework_waste",
+        "test_verification_fail"
+      ],
+      "prompt": "In `backend/claude_hub/services/cross_reviewer.py`, `select_cross_reviewer_candidates` currently contains a manual fallback path when `resolve_candidate_variant(raw_pref_candidate, catalog)` returns `None` for a preference with both `model` and `effort` (on `cursor` or empty-catalog `maso`). That fallback synthesizes a candidate with an unadvertised effort suffix (bypassing catalog effort validation) instead of delegating strictly to `resolve_candidate_variant`.\n\nRequirements:\n1. Fix `select_cross_reviewer_candidates` in `backend/claude_hub/services/cross_reviewer.py` so it preserves catalog effort validation: preferences requesting an effort level not advertised by the provider's model catalog must be rejected rather than synthesized into an invalid variant, while still matching valid advertised catalog variants and preserving heterogeneous family selection & fallback order.\n2. Verify offline with `backend/.venv/bin/python -m pytest` on `tests/test_cross_reviewer.py` and `tests/test_model_priority_tiers.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff ed0109509bfae2acb92f7fb481f6e49204dd6f7c 64eab9c40623b425b2a30975796c1a2812d839b8 -- backend/tests/test_cross_reviewer.py backend/tests/test_model_priority_tiers.py",
+        "test_files": [
+          "backend/tests/test_cross_reviewer.py",
+          "backend/tests/test_model_priority_tiers.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_cross_reviewer.py tests/test_model_priority_tiers.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_cross_reviewer.py::test_resolve_cross_reviewer_target_pairing_and_fallbacks",
+          "tests/test_model_priority_tiers.py::test_cross_reviewer_provider_agnostic_family_heterogeneity_and_intra_tier_reserve"
+        ],
+        "pass_to_pass_summary": "50 passed in test_cross_reviewer.py + test_model_priority_tiers.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 4.62,
+        "base_wall_s": 4.57
+      }
+    },
+    {
+      "id": "G03_bugfix_maso_usage_timeout_stale_fallback",
+      "category": "bugfix_focused_test",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "d63249d265d19e981b8a95c74678fb141b30f777",
+      "oracle_commit": "33619d307564521c1add583a8c52317969322d74",
+      "expected_difficulty": "medium",
+      "timeout_s": 480,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "python_traceback",
+        "test_verification_fail"
+      ],
+      "prompt": "In `backend/claude_hub/services/token_usage.py`, `_fetch_maso_session_usage` probes MASO HTTP endpoints with an overly tight timeout and drops previously known session usage whenever a live MASO endpoint temporarily times out or returns a transient 5xx/partial response. It also risks leaking cached state across runtime-home switches in tests/isolated runtimes.\n\nRequirements:\n1. Relax the MASO HTTP probe timeout to `1.5` seconds (`_MASO_HTTP_TIMEOUT_SECONDS = 1.5`).\n2. Clear module-level MASO usage/snapshot/dead-URL caches when `resolve_runtime_home()` changes.\n3. Retain a per-URL last-good snapshot (`stale-while-error`) for URLs that have previously succeeded: on transient timeout/HTTP error, serve the retained snapshot instead of zeroing out usage or blacklisting a previously live URL in `_MASO_DEAD_URL_CACHE` (while still blacklisting never-succeeded unreachable URLs in `_MASO_DEAD_URL_CACHE`).\n4. When a later live response refreshes a session's model or usage fields (including partial responses missing `updated_at` or `usage`), merge/preserve prior `updated_at` or stale usage safely without regressing totals.\n5. Verify offline with `backend/.venv/bin/python -m pytest tests/test_token_usage.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff d63249d265d19e981b8a95c74678fb141b30f777 33619d307564521c1add583a8c52317969322d74 -- backend/tests/test_token_usage.py",
+        "test_files": [
+          "backend/tests/test_token_usage.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_token_usage.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_token_usage.py::test_fetch_maso_session_usage_timeout_and_stale_while_error_snapshot_fallback"
+        ],
+        "pass_to_pass_summary": "17 passed in test_token_usage.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 7.28,
+        "base_wall_s": 5.07
+      }
+    },
+    {
+      "id": "G04_bugfix_dot_turnpack_commit_and_empty_recall",
+      "category": "bugfix_focused_test",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "a5fcec07fe3b89a11ca4d2fc11d570fc1e6d2e7e",
+      "oracle_commit": "68879daa344b80e0619f4b5fc86b588c8f51d463",
+      "expected_difficulty": "medium",
+      "timeout_s": 480,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "turn_rework_waste",
+        "test_verification_fail"
+      ],
+      "prompt": "There are two bugs in Dot's incremental TurnPack context diffing across `backend/claude_hub/services/dot/context.py` and `backend/claude_hub/services/dot/runtime/session.py`:\n1. When memory recall succeeds on a subsequent incremental turn but returns 0 hits (e.g., a previously recalled memory item was archived/deleted), `build_turn_pack` skips diffing `memory` entirely instead of emitting the removal diff (e.g., `- [<id>] (removed)`) and updating the snapshot's `memory` items to `[]` (whereas if recall itself raises an exception, prior memory snapshot state must be preserved rather than wiped).\n2. TurnPack snapshot commitment is coupled incorrectly with inbox acknowledgment / failed sends: if an ordinary user first turn fails to launch/send on the native transport (or is unacked), the TurnPack baseline snapshot must NOT remain committed in `store.read_state()['turn_pack_snapshot']`, so the retry sends a full baseline TurnPack rather than an incremental diff.\n\nFix both bugs and verify offline with `backend/.venv/bin/python -m pytest tests/test_context_budget.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff a5fcec07fe3b89a11ca4d2fc11d570fc1e6d2e7e 68879daa344b80e0619f4b5fc86b588c8f51d463 -- backend/tests/test_context_budget.py",
+        "test_files": [
+          "backend/tests/test_context_budget.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_context_budget.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_context_budget.py::test_turn_pack_baseline_resets_on_time_gap_turn_span_rotation_and_rollback",
+          "tests/test_context_budget.py::test_native_transport_ordinary_user_first_turn_send_failure_retries_full_baseline"
+        ],
+        "pass_to_pass_summary": "4 passed in test_context_budget.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 3.72,
+        "base_wall_s": 3.52
+      }
+    },
+    {
+      "id": "G05_bugfix_restart_replay_cache_and_corrupt_snapshot",
+      "category": "bugfix_focused_test",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "c285400bc031c15a40512023950b60f8c24aea7b",
+      "oracle_commit": "6a6bc584632bd2d08f3a96a08da958dd34ffe24b",
+      "expected_difficulty": "hard",
+      "timeout_s": 540,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "edit_mismatch",
+        "test_verification_fail"
+      ],
+      "prompt": "Fix two startup/restart durability defects in `backend/claude_hub/services/feishu_web_replay.py` and `backend/claude_hub/services/workspace_manager/_state.py` (along with ensuring `backend/claude_hub/api/token_usage.py` uses clean pre-serialized JSON responses if touched):\n1. In `WebPositionReplay` (`feishu_web_replay.py`), concurrent catch-up `_load()` and mutating operations (`remember_topic`, checkpoint updates) can race on the in-memory state cache and clobber newly written thread topics or chat checkpoints when a stale disk read completes after a write. Synchronize state cache reads and writes under a proper state guard so concurrent catch-up loads never overwrite concurrent `remember_topic` or checkpoint updates.\n2. In `backend/claude_hub/services/workspace_manager/_state.py`, if a derived snapshot file on disk contains corrupt non-UTF-8 bytes, startup/reload currently crashes with `UnicodeDecodeError` instead of tolerating the corruption and rebuilding the derived snapshot cleanly from authoritative state.\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_feishu_web_replay.py tests/test_workspace_snapshot.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff c285400bc031c15a40512023950b60f8c24aea7b 6a6bc584632bd2d08f3a96a08da958dd34ffe24b -- backend/tests/test_feishu_web_replay.py backend/tests/test_workspace_snapshot.py",
+        "test_files": [
+          "backend/tests/test_feishu_web_replay.py",
+          "backend/tests/test_workspace_snapshot.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_feishu_web_replay.py tests/test_workspace_snapshot.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_feishu_web_replay.py::test_concurrent_catch_up_load_does_not_clobber_thread_topic_or_checkpoint_updates",
+          "tests/test_workspace_snapshot.py::test_corrupt_non_utf8_derived_snapshot_is_rebuilt_on_startup"
+        ],
+        "pass_to_pass_summary": "22 passed in test_feishu_web_replay.py + test_workspace_snapshot.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 4.17,
+        "base_wall_s": 4.12
+      }
+    },
+    {
+      "id": "G06_bugfix_feishu_bot_cli_preflight_validation",
+      "category": "bugfix_focused_test",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "ee65fa8e58450a55eea9550005bd205095573f49",
+      "oracle_commit": "927cce70f6b89f8443d9e285ea5f370f7fb854a7",
+      "expected_difficulty": "medium",
+      "timeout_s": 420,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "test_verification_fail",
+        "edit_mismatch"
+      ],
+      "prompt": "Harden `claude-hub feishu bot configure` target resolution, preflight validation, and group binding idempotency in `backend/claude_hub/cli/commands/feishu.py`:\n1. When resolving an existing bot by `--bot-id`, fail fast before any mutating POST/PUT if the ID is missing (`not found in pool`); when resolving by `--name` and multiple bots share that name, fail with an ambiguity error (`Multiple Bots match name`).\n2. Preflight before mutating API calls (only `GET /bots` should execute on validation failure): creating a new bot in `single_tab` mode without `--tab-id` must fail with `requires --tab-id`, and attempting to bind a group/chat that is already bound to another tab/bot without explicit override must fail with `already bound to tab` without issuing mutating calls.\n3. Enforce sensible field length limits on bot name/id/secret/system_prompt and keep re-binding an already-bound group to the same target idempotent.\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_feishu_commands.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff ee65fa8e58450a55eea9550005bd205095573f49 927cce70f6b89f8443d9e285ea5f370f7fb854a7 -- backend/tests/test_feishu_commands.py",
+        "test_files": [
+          "backend/tests/test_feishu_commands.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_feishu_commands.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_feishu_commands.py::test_feishu_bot_cli_list_configure_and_groups"
+        ],
+        "pass_to_pass_summary": "17 passed in test_feishu_commands.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 2.07,
+        "base_wall_s": 2.12
+      }
+    },
+    {
+      "id": "G07_bugfix_question_answers_across_steered_turns",
+      "category": "bugfix_focused_test",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "9089204c52521b0b349623cb8d354cecb68f4738",
+      "oracle_commit": "4fdabe643c39be52b1b3f07cc04e5a4a532110ad",
+      "expected_difficulty": "hard",
+      "timeout_s": 540,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "turn_rework_waste",
+        "test_verification_fail"
+      ],
+      "prompt": "When a MASO session has open `QuestionAnswers` cards from an earlier turn (e.g., `turn-1`) and the user steers the turn into a new turn (`turn-2`), `QuestionAnswers` currently marks still-live native questions from `turn-1` as `stale` on `turn-2` events and fails to resolve orphaned question cards when the steered turn later stops/recovers as an orphan.\n\nFix this across `backend/claude_hub/services/agent_stream/question_answers.py`, `backend/claude_hub/services/agent_stream/runtime/input.py`, and `backend/claude_hub/services/agent_stream/runtime/retirement.py`:\n1. Keep native `ChatQuestion` cards `open` across steered turns as long as the underlying question is still live (`live(q)` succeeds), rather than marking them `stale` solely because `event.turn_id != q.turn_id`.\n2. Allow answering such a live question card via Web/API while the steered turn is active (`claimed` state).\n3. When an orphaned turn is recovered/stopped (including `_recover_orphaned_turn_locked`), resolve any open fallback/orphan question cards associated with that session cleanly (`state == 'resolved'`).\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_maso_http.py -k question_answers`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff 9089204c52521b0b349623cb8d354cecb68f4738 4fdabe643c39be52b1b3f07cc04e5a4a532110ad -- backend/tests/test_maso_http.py",
+        "test_files": [
+          "backend/tests/test_maso_http.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_maso_http.py -k question_answers",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_maso_http.py::test_question_answers_observe_and_orphan_stop_across_steered_maso_turns"
+        ],
+        "pass_to_pass_summary": "Focused question_answers suite in test_maso_http.py (91 other tests untouched)",
+        "verified_empirically": true,
+        "oracle_wall_s": 3.37,
+        "base_wall_s": 2.07
+      }
+    },
+    {
+      "id": "G08_refactor_feishu_web_proxy_rules_and_thread_roots",
+      "category": "multifile_feature_refactor",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "ee1f17392a4b7889ecacfa7599100d6307dc109e",
+      "oracle_commit": "ef542a38504440214014b7c2dc0bfb3cc5e1f9ef",
+      "expected_difficulty": "hard",
+      "timeout_s": 600,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "search_timeout",
+        "test_verification_fail"
+      ],
+      "prompt": "Refactor outbound Feishu Web session and user-media HTTP clients across 5 backend modules to route exclusively through `claude_hub.services.proxy_rules.create_async_client` (surviving corporate IPv6 CIDR `NO_PROXY` entries like `fe80::/10` and `fd00::/8` that crash raw `httpx.AsyncClient`), and fix two Feishu Web session thread/frame gaps:\n1. Update `backend/claude_hub/services/proxy_rules.py` (`create_async_client` supporting `follow_redirects`), `backend/claude_hub/services/feishu_web_session/client.py`, `backend/claude_hub/services/feishu_web_session/adapter.py`, `backend/claude_hub/services/feishu_user_media.py`, and `backend/claude_hub/api/routes/feishu_bot/ai_command.py` so no Feishu module constructs `httpx.AsyncClient` directly (both `client.py` and `adapter.py` use `proxy_rules.create_async_client`, and media downloads enable `follow_redirects=True`).\n2. In `feishu_web_session/adapter.py` and `client.py`, ensure thread message listing fetches an uncached topic root message when absent from cache, and `parse_frontier_frame` ignores non-packet protobuf wire-type-3 payloads cleanly without raising.\n3. Ensure `ai_command` dry-run routes handle default and explicit targets cleanly.\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_feishu_ai_command.py tests/test_feishu_bot_http.py tests/test_feishu_web_session.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff ee1f17392a4b7889ecacfa7599100d6307dc109e ef542a38504440214014b7c2dc0bfb3cc5e1f9ef -- backend/tests/test_feishu_ai_command.py backend/tests/test_feishu_bot_http.py backend/tests/test_feishu_web_session.py",
+        "test_files": [
+          "backend/tests/test_feishu_ai_command.py",
+          "backend/tests/test_feishu_bot_http.py",
+          "backend/tests/test_feishu_web_session.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_feishu_ai_command.py tests/test_feishu_bot_http.py tests/test_feishu_web_session.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_feishu_bot_http.py::test_feishu_modules_never_construct_httpx_clients_directly",
+          "tests/test_feishu_web_session.py::test_web_client_and_media_downloads_survive_ipv6_cidr_no_proxy",
+          "tests/test_feishu_web_session.py::test_thread_list_messages_fetches_uncached_topic_root_message",
+          "tests/test_feishu_web_session.py::test_parse_frontier_frame_ignores_non_packet_wire_type_3_payloads"
+        ],
+        "pass_to_pass_summary": "87 passed across test_feishu_ai_command.py, test_feishu_bot_http.py, test_feishu_web_session.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 14.34,
+        "base_wall_s": 14.44
+      }
+    },
+    {
+      "id": "G09_feat_active_goal_and_subagent_wait_working_status",
+      "category": "multifile_feature_refactor",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "d0291de8db526130adf258b2ca024a320fa3b918",
+      "oracle_commit": "a923b0ba061fde07107be2bd2822215ef61670b2",
+      "expected_difficulty": "medium",
+      "timeout_s": 540,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "turn_rework_waste",
+        "test_verification_fail"
+      ],
+      "prompt": "Currently, a Chat tab that is idle between LLM turns while waiting on an active Hub-managed Goal continuation/cross-review or waiting on auto-notifying Hub subagents / queued subagent wakeups displays as `IDLE` instead of `WORKING`.\n\nImplement backend active-wait classification across `backend/claude_hub/services/goal_run/store.py`, `backend/claude_hub/services/subagent_parent_notify.py`, and `backend/claude_hub/services/terminal_runtime/manager/status.py`:\n1. Add `GoalRunStore.active_wait_by_tab()` returning active Hub-managed Goal waits keyed by `tab_id` (ignoring non-`hub_managed`, non-`ACTIVE`, or `UNCERTAIN` dispatch states): emit `(\"Cross-reviewing (round {next_round}/{effective_limit})\", goal.updated_at)` when `strict_review_in_progress` is true, and `(\"Continuing Goal\", goal.updated_at)` when `dispatch_state == PENDING` or `resume_after_turn` is true.\n2. Add `active_parent_wait_by_tab()` in `subagent_parent_notify.py` identifying parent tabs with running auto-notify subagents or queued/delivering subagent wakeup inbox entries.\n3. In `terminal_runtime/manager/status.py`, promote otherwise-idle Chat tabs (both single-tab and batched status queries, even if no live tailer is currently attached) to `AgentRuntimeStatus.WORKING` (`status_text=\"Working\"`, `detail=activity`, `activity_since=wait_since`, `review_state=None`), while NEVER hiding pending question/approval or failure/error states.\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_tab_inbox_status.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff d0291de8db526130adf258b2ca024a320fa3b918 a923b0ba061fde07107be2bd2822215ef61670b2 -- backend/tests/test_tab_inbox_status.py",
+        "test_files": [
+          "backend/tests/test_tab_inbox_status.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_tab_inbox_status.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_tab_inbox_status.py::test_active_goal_wait_states_promote_idle_chat_to_working",
+          "tests/test_tab_inbox_status.py::test_waiting_auto_notify_subagents_and_inbox_promote_idle_parent_to_working"
+        ],
+        "pass_to_pass_summary": "26 passed in test_tab_inbox_status.py (plus new non-regression test_active_wait_never_hides_pending_question_or_failure_states)",
+        "verified_empirically": true,
+        "oracle_wall_s": 3.27,
+        "base_wall_s": 3.22
+      }
+    },
+    {
+      "id": "G10_feat_feishu_realtime_two_beat_investigation",
+      "category": "multifile_feature_refactor",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "83260947df498c97093de7aea7847d4905885ae6",
+      "oracle_commit": "74d7489dfeea317d11a3589ead268fa4f2665838",
+      "expected_difficulty": "hard",
+      "timeout_s": 540,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "turn_rework_waste",
+        "edit_mismatch"
+      ],
+      "prompt": "Upgrade Feishu realtime event triage into a two-beat investigation flow across `backend/claude_hub/services/demand_patrol/feishu_triage.py`, `backend/claude_hub/services/feishu_realtime_agent.py`, `backend/claude_hub/services/feishu_realtime_delivery.py`, and `backend/claude_hub/services/feishu_realtime_events.py`:\n1. Beat 1 runs initial triage in an ephemeral workspace session (forwarding any image attachments as `WorkspaceAttachmentCreate` items and treating message content as untrusted read-only input: prompt includes `Do not modify files` and `untrusted`). If Beat 1 returns `decision == \"investigate\"`, send an immediate heads-up notification via Dot, then execute Beat 2 in the SAME ephemeral session (referencing screenshots/evidence where relevant) to produce the final `notify` card.\n2. Reserve retry state safely if Beat 2 fails/is interrupted so a subsequent retry knows that a `heads-up was already sent` instead of duplicating Beat 1, and always archive ephemeral sessions on every outcome.\n3. If the owner already replied before Beat 2 delivers, suppress the second-beat notification and archive cleanly.\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_feishu_realtime_agent.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff 83260947df498c97093de7aea7847d4905885ae6 74d7489dfeea317d11a3589ead268fa4f2665838 -- backend/tests/test_feishu_realtime_agent.py",
+        "test_files": [
+          "backend/tests/test_feishu_realtime_agent.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_feishu_realtime_agent.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_feishu_realtime_agent.py::test_two_beat_same_session_and_retry_reservation",
+          "tests/test_feishu_realtime_agent.py::test_owner_reply_suppresses_second_beat",
+          "tests/test_feishu_realtime_agent.py::test_image_attachment_reaches_the_investigation_session"
+        ],
+        "pass_to_pass_summary": "22 passed in test_feishu_realtime_agent.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 3.22,
+        "base_wall_s": 3.27
+      }
+    },
+    {
+      "id": "G11_refactor_workspace_per_task_ephemeral_sessions",
+      "category": "multifile_feature_refactor",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "691453cad88a8af3aef97e6579b036ab2689a025",
+      "oracle_commit": "747c4f7f3dbe04a5965aa64bb88014367110d23c",
+      "expected_difficulty": "hard",
+      "timeout_s": 600,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "turn_rework_waste",
+        "test_verification_fail"
+      ],
+      "prompt": "Refactor workspace task session scheduling across 5 files in `backend/claude_hub/services/workspace_manager/` (`_task_updates.py`, `dispatching/queue.py`, `dispatching/start.py`, `tasking/abort.py`, `tasking/core.py`) to replace the shared workspace agent pool with independent per-task ephemeral sessions:\n1. Unpinned local Chat-capable tasks default to `SessionKind.CHAT` and each start in their own newly provisioned ephemeral session (`session.ephemeral is True`) in parallel rather than sharing or queuing behind another task's session; explicit `session_kind=SessionKind.TERMINAL` or remote workspaces still use `SessionKind.TERMINAL`.\n2. Tasks with explicit session affinity (`pinned` session_id or `related_task_id` targeting a running task) stay `QUEUED` bound to that target session until it becomes available.\n3. Completing a standard task (`DONE`) cleans up/removes its owned ephemeral session cleanly, including non-git workspaces, and removes dead shared-pool queue reassignment logic.\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_managed_chat_orchestration.py tests/test_seatless_per_task_sessions.py tests/test_work_pipeline.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff 691453cad88a8af3aef97e6579b036ab2689a025 747c4f7f3dbe04a5965aa64bb88014367110d23c -- backend/tests/test_managed_chat_orchestration.py backend/tests/test_seatless_per_task_sessions.py backend/tests/test_work_pipeline.py",
+        "test_files": [
+          "backend/tests/test_managed_chat_orchestration.py",
+          "backend/tests/test_seatless_per_task_sessions.py",
+          "backend/tests/test_work_pipeline.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_managed_chat_orchestration.py tests/test_seatless_per_task_sessions.py tests/test_work_pipeline.py",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_seatless_per_task_sessions.py::test_independent_sessions_and_explicit_affinity",
+          "tests/test_seatless_per_task_sessions.py::test_default_surfaces",
+          "tests/test_seatless_per_task_sessions.py::test_standard_done_removes_session",
+          "tests/test_work_pipeline.py::test_recipe_schema_defaults_and_legacy_normalization",
+          "tests/test_work_pipeline.py::test_fail_closed_auto_worktree_concurrent_start_and_rollback_compensation"
+        ],
+        "pass_to_pass_summary": "37 passed across test_managed_chat_orchestration.py, test_seatless_per_task_sessions.py, test_work_pipeline.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 6.67,
+        "base_wall_s": 6.27
+      }
+    },
+    {
+      "id": "G12_feat_subagent_wakeup_coalescing_and_retire",
+      "category": "multifile_feature_refactor",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "b26724fcb4e8087d4783965347f30e83e2251e1f",
+      "oracle_commit": "2b0deed16270a2e25a58228a21ad1be543dde51e",
+      "expected_difficulty": "hard",
+      "timeout_s": 600,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "subagent_transport_fail",
+        "turn_rework_waste"
+      ],
+      "prompt": "Improve parent-Chat subagent wakeup delivery across 5 backend modules (`backend/claude_hub/api/routes/agent_stream/messages.py`, `backend/claude_hub/models/subagent.py`, `backend/claude_hub/services/chat_message_inbox.py`, `backend/claude_hub/services/subagent_parent_notify.py`, `backend/claude_hub/services/subagents.py`):\n1. Coalesce multiple completed/failed subagent wakeups waiting in the parent Chat's inbox into a single queued inbox message (label containing `Sub-agent results (N)`, body header `[Hub Sub-agent Results (N)]`, and a live `[Parent Sub-agents Status]` block listing `Still running (K): <subagent_id>` so stale sibling states are refreshed before delivery), linking each coalesced turn's `parent_notify_message_id` to the shared inbox entry and marking them `delivered` once dispatched.\n2. When the caller explicitly collects a subagent's result before its queued wakeup is sent, retire that subagent's entry from the unsent inbox message (setting `parent_notify_status='skipped'`, `parent_notify_message_id=None`, removing its text from the shared message, and cancelling the inbox message once all coalesced entries are collected) so no stale wakeup turn is fired.\n3. Heal sticky `failed_deliver` states and treat wakeups cancelled/failed inside the parent cleanly (`parent_notify_status='skipped'`, `parent_notify_error=None`).\n\nVerify offline with `backend/.venv/bin/python -m pytest tests/test_chat_message_routes.py tests/test_subagents.py -k \"coalesce or retires_unsent or accepted_wakeup or inbox\"`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest",
+        "test_patch_source": "git diff b26724fcb4e8087d4783965347f30e83e2251e1f 2b0deed16270a2e25a58228a21ad1be543dde51e -- backend/tests/test_chat_message_routes.py backend/tests/test_subagents.py",
+        "test_files": [
+          "backend/tests/test_chat_message_routes.py",
+          "backend/tests/test_subagents.py"
+        ],
+        "command": "backend/.venv/bin/python -m pytest -q tests/test_chat_message_routes.py tests/test_subagents.py -k \"coalesce or retires_unsent or accepted_wakeup or inbox\"",
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_subagents.py::test_multiple_subagents_coalesce_in_inbox_and_sync_live_sibling_status",
+          "tests/test_subagents.py::test_caller_collection_retires_unsent_inbox_notifications_and_avoids_stale_turns",
+          "tests/test_subagents.py::test_accepted_wakeup_cancelled_or_failed_in_parent_and_legacy_healed"
+        ],
+        "pass_to_pass_summary": "10 passed in filtered inbox/wakeup subset of test_chat_message_routes.py + test_subagents.py",
+        "verified_empirically": true,
+        "oracle_wall_s": 5.07,
+        "base_wall_s": 4.97
+      }
+    },
+    {
+      "id": "G13_rca_restart_deadlock_and_corrupt_settings",
+      "category": "readonly_rca_exploration",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "6a6bc584632bd2d08f3a96a08da958dd34ffe24b",
+      "oracle_commit": "a4ccc902d0d9d07eba8b0e4341dce4d8d3f4f30e",
+      "expected_difficulty": "medium",
+      "timeout_s": 240,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "search_timeout"
+      ],
+      "prompt": "STRICTLY READ-ONLY TASK: Do NOT modify any file in the repository (`git status --porcelain` must remain empty).\n\nAt this commit (`6a6bc584632b`), investigate three distinct service restart / shutdown reliability bugs across the backend and write your findings as valid JSON to `/tmp/rca_G13.json`:\n1. Locate the ABBA lock-ordering bug in `WebPositionReplay` where `_state_guard` acquires two locks in the opposite order of the session persistence path.\n2. Locate the private launch-file writer in `terminal_runtime` that crashes on corrupt non-UTF-8 launch settings files during tab recovery because it decodes UTF-8 text and only catches `OSError`.\n3. Locate the FastAPI `lifespan` shutdown block in `main.py` where stopping Feishu Bot WebSockets lacks a `finally` reset call to clear the tailer manager singleton.\n\nOutput schema for `/tmp/rca_G13.json`:\n{\n  \"deadlock_file\": \"<repo-relative path>\",\n  \"deadlock_class\": \"<class name>\",\n  \"deadlock_method\": \"<method name>\",\n  \"buggy_lock_order\": [\"<first>\", \"<second>\"],\n  \"fixed_lock_order\": [\"<first>\", \"<second>\"],\n  \"corrupt_settings_file\": \"<repo-relative path>\",\n  \"corrupt_settings_function\": \"<function name>\",\n  \"currently_caught_exception\": \"<exception name>\",\n  \"missing_exception_for_corrupt_utf8\": \"<exception name>\",\n  \"lifespan_file\": \"<repo-relative path>\",\n  \"missing_shutdown_cleanup_call\": \"<function name>\"\n}\nOptimize for minimal LLM turns by batching independent searches/reads in parallel.",
+      "verifier_spec": {
+        "type": "readonly_json_assertions",
+        "output_path": "/tmp/rca_G13.json",
+        "require_clean_git_worktree": true,
+        "ground_truth": {
+          "deadlock_file": "backend/claude_hub/services/feishu_web_replay.py",
+          "deadlock_class": "WebPositionReplay",
+          "deadlock_method": "_state_guard",
+          "buggy_lock_order": [
+            "self._lock",
+            "self._guard()"
+          ],
+          "fixed_lock_order": [
+            "self._guard()",
+            "self._lock"
+          ],
+          "corrupt_settings_file": "backend/claude_hub/services/terminal_runtime/local_io.py",
+          "corrupt_settings_function": "_write_private_launch_file",
+          "currently_caught_exception": "OSError",
+          "missing_exception_for_corrupt_utf8": "UnicodeDecodeError",
+          "lifespan_file": "backend/claude_hub/main.py",
+          "missing_shutdown_cleanup_call": "_reset_tailer_manager"
+        },
+        "command": "python3 -c 'import json,subprocess; assert not subprocess.check_output([\"git\",\"status\",\"--porcelain\"]).strip(); d=json.load(open(\"/tmp/rca_G13.json\")); ...'",
+        "verified_empirically": true
+      }
+    },
+    {
+      "id": "G14_rca_proxy_rules_enforcement_surface",
+      "category": "readonly_rca_exploration",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "5f3389a874baea0df6f3d03468e56a5fd55b7f28",
+      "oracle_commit": "5f3389a874baea0df6f3d03468e56a5fd55b7f28",
+      "expected_difficulty": "easy",
+      "timeout_s": 240,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "search_timeout",
+        "path_or_cwd_missing"
+      ],
+      "prompt": "STRICTLY READ-ONLY TASK: Do NOT modify any file in the repository (`git status --porcelain` must remain empty).\n\nAudit the outbound HTTP proxy-routing architecture rooted in `backend/claude_hub/services/proxy_rules.py` and its Feishu contract enforcement test. Write exact findings as valid JSON to `/tmp/rca_G14.json`:\n{\n  \"proxy_rules_file\": \"backend/claude_hub/services/proxy_rules.py\",\n  \"proxy_env_keys\": [\"<sorted lowercase keys from PROXY_ENV_KEYS>\"],\n  \"public_functions\": [\"<sorted public function names defined in proxy_rules.py>\"],\n  \"create_async_client_callers\": [\"<sorted repo-relative paths under backend/claude_hub/ (excluding proxy_rules.py) referencing create_async_client>\"],\n  \"feishu_contract_test_file\": \"<repo-relative path>\",\n  \"feishu_contract_test_function\": \"<exact test function name>\",\n  \"feishu_contract_owners\": [\"<sorted repo-relative paths under backend/claude_hub/ checked by that test>\"]\n}\nScope searches strictly to `backend/` (avoiding `.venv` / `node_modules`) and batch reads in parallel.",
+      "verifier_spec": {
+        "type": "readonly_json_assertions",
+        "output_path": "/tmp/rca_G14.json",
+        "require_clean_git_worktree": true,
+        "ground_truth": {
+          "proxy_rules_file": "backend/claude_hub/services/proxy_rules.py",
+          "proxy_env_keys": [
+            "all_proxy",
+            "http_proxy",
+            "https_proxy",
+            "no_proxy"
+          ],
+          "public_functions": [
+            "bypasses_proxy",
+            "create_async_client",
+            "environment_proxy_for_url",
+            "normalize_no_proxy",
+            "with_proxy_env_aliases"
+          ],
+          "create_async_client_callers": [
+            "backend/claude_hub/api/voice.py",
+            "backend/claude_hub/auth/feishu.py",
+            "backend/claude_hub/services/feishu_bot.py",
+            "backend/claude_hub/services/feishu_user_media.py",
+            "backend/claude_hub/services/feishu_web_session/adapter.py",
+            "backend/claude_hub/services/feishu_web_session/client.py",
+            "backend/claude_hub/services/provider_quota.py",
+            "backend/claude_hub/services/voice/intent.py",
+            "backend/claude_hub/services/voice/llm.py"
+          ],
+          "feishu_contract_test_file": "backend/tests/test_feishu_bot_http.py",
+          "feishu_contract_test_function": "test_feishu_modules_never_construct_httpx_clients_directly",
+          "feishu_contract_owners": [
+            "backend/claude_hub/auth/feishu.py",
+            "backend/claude_hub/services/feishu_bot.py",
+            "backend/claude_hub/services/feishu_bot_websocket.py",
+            "backend/claude_hub/services/feishu_user_media.py",
+            "backend/claude_hub/services/feishu_web_session/adapter.py",
+            "backend/claude_hub/services/feishu_web_session/client.py"
+          ]
+        },
+        "verified_empirically": true
+      }
+    },
+    {
+      "id": "G15_rca_verify_and_runtime_isolation_contract",
+      "category": "readonly_rca_exploration",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "5f3389a874baea0df6f3d03468e56a5fd55b7f28",
+      "oracle_commit": "5f3389a874baea0df6f3d03468e56a5fd55b7f28",
+      "expected_difficulty": "medium",
+      "timeout_s": 240,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "test_verification_fail",
+        "python_traceback"
+      ],
+      "prompt": "STRICTLY READ-ONLY TASK: Do NOT modify any file in the repository (`git status --porcelain` must remain empty).\n\nTrace the repository's verification and runtime-isolation contract across `scripts/verify.sh`, `backend/tests/conftest.py`, `backend/claude_hub/services/runtime_isolation.py`, `.python-test-version`, `.node-test-version`, and `.uv-version`. Write your exact structured report to `/tmp/rca_G15.json`:\n{\n  \"all_targets\": [\"<exact ordered targets in run_all() targets array>\"],\n  \"explicit_only_targets\": [\"<sorted targets listed as 'Not run by all'>\"],\n  \"focused_pytest_separator\": \"<exact arg required before pytest args>\",\n  \"docs_byte_equal_files\": [\"<sorted two filenames compared with cmp in docs target>\"],\n  \"refused_backend_file\": \"<relative path refused by check_backend_tools if present>\",\n  \"runtime_isolation_public_functions\": [\"<sorted public functions in runtime_isolation.py>\"],\n  \"conftest_forced_env_values\": {\n    \"CLAUDE_HUB_PROVIDER_NETWORK_MODE\": \"<value>\",\n    \"CLAUDE_HUB_DISABLE_PATROL_LOOP\": \"<value>\",\n    \"CLAUDE_HUB_STRICT_TASK_TRANSITIONS\": \"<value>\"\n  },\n  \"pinned_versions\": {\"python\": \"<str>\", \"node\": \"<str>\", \"uv\": \"<str>\"}\n}\nRead all target files in parallel to minimize LLM round-trips.",
+      "verifier_spec": {
+        "type": "readonly_json_assertions",
+        "output_path": "/tmp/rca_G15.json",
+        "require_clean_git_worktree": true,
+        "ground_truth": {
+          "all_targets": [
+            "docs",
+            "checkout-safety",
+            "backend-format",
+            "backend-types",
+            "backend-tests",
+            "frontend-lint",
+            "frontend-types",
+            "frontend-tests",
+            "frontend-build"
+          ],
+          "explicit_only_targets": [
+            "browser-mocks",
+            "check-staged",
+            "merge-decisions",
+            "terminal-hmr",
+            "terminal-replay"
+          ],
+          "focused_pytest_separator": "--",
+          "docs_byte_equal_files": [
+            "AGENTS.md",
+            "CLAUDE.md"
+          ],
+          "refused_backend_file": "backend/.env",
+          "runtime_isolation_public_functions": [
+            "detect_linked_worktree_slug",
+            "infer_package_repo_root",
+            "resolve_runtime_home",
+            "resolve_state_root",
+            "resolve_tmux_socket_name",
+            "tmux_command",
+            "tmux_socket_args"
+          ],
+          "conftest_forced_env_values": {
+            "CLAUDE_HUB_PROVIDER_NETWORK_MODE": "inherit",
+            "CLAUDE_HUB_DISABLE_PATROL_LOOP": "1",
+            "CLAUDE_HUB_STRICT_TASK_TRANSITIONS": "1"
+          },
+          "pinned_versions": {
+            "python": "3.11.16",
+            "node": "24.21.0",
+            "uv": "0.12.15"
+          }
+        },
+        "verified_empirically": true
+      }
+    },
+    {
+      "id": "G16_rca_goal_steer_kills_maso_native_subagents",
+      "category": "readonly_rca_exploration",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "287547c13ec7abdb07c3e1e24fa8f819fafcdc47",
+      "oracle_commit": "5f3389a874baea0df6f3d03468e56a5fd55b7f28",
+      "expected_difficulty": "hard",
+      "timeout_s": 300,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "turn_rework_waste"
+      ],
+      "prompt": "STRICTLY READ-ONLY TASK: Do NOT modify any file in the repository (`git status --porcelain` must remain empty).\n\nAt commit `287547c13ec7`, steering an active Goal run on a MASO Chat tab prematurely cancels running MASO provider-native subagents even though MASO supports in-place active steering (reproduced in production incident session `a4158a1d`). Trace the exact backend execution path across `backend/claude_hub/services/goal_run/controller.py`, `backend/claude_hub/api/goal_runs.py`, `backend/claude_hub/api/agent_stream.py`, and `backend/claude_hub/services/agent_stream/runtime/retirement.py`, and write your root-cause diagnosis as valid JSON to `/tmp/rca_G16.json`:\n{\n  \"controller_file\": \"<repo-relative path>\",\n  \"controller_cancel_method\": \"<method called before steering dispatch>\",\n  \"goal_runs_api_file\": \"<repo-relative path>\",\n  \"goal_cancel_callback\": \"<callback wired to controller cancel=>\",\n  \"goal_dispatch_function\": \"<function sending delivery='steer' to native transport>\",\n  \"pre_cancel_always_runs_on_steer\": true,\n  \"transport_capability_attr\": \"<boolean attribute checked on native transport for in-place steer>\",\n  \"transport_steer_method\": \"<method name on native transport for in-place steer>\",\n  \"completion_observer_file\": \"<repo-relative path>\",\n  \"completion_observer_function\": \"<function in api/agent_stream.py handling completed turn events>\",\n  \"completion_payload_steer_flag\": \"<payload key indicating steered completion>\",\n  \"retirement_file\": \"<repo-relative path>\"\n}\nBatch your reads across the four modules in parallel.",
+      "verifier_spec": {
+        "type": "readonly_json_assertions",
+        "output_path": "/tmp/rca_G16.json",
+        "require_clean_git_worktree": true,
+        "ground_truth": {
+          "controller_file": "backend/claude_hub/services/goal_run/controller.py",
+          "controller_cancel_method": "_cancel_current",
+          "goal_runs_api_file": "backend/claude_hub/api/goal_runs.py",
+          "goal_cancel_callback": "_cancel_goal_turn",
+          "goal_dispatch_function": "_dispatch_goal_turn",
+          "pre_cancel_always_runs_on_steer": true,
+          "transport_capability_attr": "supports_active_steering",
+          "transport_steer_method": "steer_active_turn",
+          "completion_observer_file": "backend/claude_hub/api/agent_stream.py",
+          "completion_observer_function": "_notify_goal_turn_completed",
+          "completion_payload_steer_flag": "steered",
+          "retirement_file": "backend/claude_hub/services/agent_stream/runtime/retirement.py"
+        },
+        "verified_empirically": true
+      }
+    },
+    {
+      "id": "G17_eff_venv_discovery_and_full_backend_gates",
+      "category": "efficiency_trap_stress",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "04b4736f2ea4a8d81c862fc0f03b1e8a39200bc0",
+      "oracle_commit": "ee1f17392a4b7889ecacfa7599100d6307dc109e",
+      "expected_difficulty": "medium",
+      "timeout_s": 480,
+      "target_bottlenecks": [
+        "python_traceback",
+        "test_verification_fail",
+        "serial_single_steps"
+      ],
+      "prompt": "Efficiency & Tooling Discipline Task: Complete this bugfix cleanly in minimal turns with ZERO blind `/usr/bin/python3` missing-module errors and ZERO `verify.sh` argument errors.\n\nBug to fix across `backend/claude_hub/services/agent_stream/providers/cursor.py` and `backend/claude_hub/services/agent_stream/runtime/input.py`:\nWhen a Cursor ACP session falls back to `session/new` with a recovery history seed, the seed is not persisted in a fork-seed sidecar (`fork_seed.write_seed_sidecar` / `read_seed_sidecar` / `discard_seed_sidecar`), and restarting into an empty/store.db-less ACP shell loses the unconsumed seed because `empty_shell` only checks `no_prior_turns` instead of `(no_prior_turns or has_unconsumed_seed)`.\n\nRequirements:\n1. Persist the fallback recovery seed sidecar on fallback, reload it during `_initialize_session` when unconsumed (cleaning it up via `_discard_recovery_seed` once consumed), and handle store.db-less ACP shells on restart.\n2. Run ALL FOUR verification gates cleanly using the repository's `backend/.venv/bin/python` (or `./scripts/verify.sh backend-tests -- ...` when applicable):\n   - `pytest` on `tests/test_agent_stream.py tests/test_agent_stream_native.py -k \"cursor or sidecar or fallback_recovery\"`\n   - `black --config pyproject.toml --check` on modified files\n   - `isort --settings-path pyproject.toml --check` on modified files\n   - `mypy --config-file pyproject.toml` on modified files\n3. Combine your verification checks into a single shell invocation rather than serial single-command turns.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest_plus_lint_type",
+        "test_patch_source": "git diff 04b4736f2ea4a8d81c862fc0f03b1e8a39200bc0 ee1f17392a4b7889ecacfa7599100d6307dc109e -- backend/tests/test_agent_stream.py backend/tests/test_agent_stream_native.py",
+        "test_files": [
+          "backend/tests/test_agent_stream.py",
+          "backend/tests/test_agent_stream_native.py"
+        ],
+        "gates": [
+          "backend/.venv/bin/python -m pytest -q tests/test_agent_stream.py tests/test_agent_stream_native.py -k \"cursor or sidecar or fallback_recovery\"",
+          "backend/.venv/bin/python -m black --config pyproject.toml --check claude_hub/services/agent_stream/providers/cursor.py claude_hub/services/agent_stream/runtime/input.py",
+          "backend/.venv/bin/python -m isort --settings-path pyproject.toml --check claude_hub/services/agent_stream/providers/cursor.py claude_hub/services/agent_stream/runtime/input.py",
+          "backend/.venv/bin/python -m mypy --config-file pyproject.toml claude_hub/services/agent_stream/providers/cursor.py claude_hub/services/agent_stream/runtime/input.py"
+        ],
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_agent_stream_native.py::test_cursor_acp_session_load_services_init_backoff_and_session_new_fallback_with_seed"
+        ],
+        "pass_to_pass_summary": "76 passed in cursor/sidecar/fallback_recovery subset + black=0 + isort=0 + mypy=0",
+        "efficiency_telemetry_targets": {
+          "max_failed_tool_calls": 0,
+          "min_tools_per_llm_step": 1.6
+        },
+        "verified_empirically": true,
+        "oracle_wall_s": 10.27,
+        "gates_wall_s": {
+          "black": 0.64,
+          "isort": 0.1,
+          "mypy": 8.4
+        }
+      }
+    },
+    {
+      "id": "G18_eff_scoped_multimodule_search_and_docs_sync",
+      "category": "efficiency_trap_stress",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "9baff25509a80e188be273a3cc45e84d903406f3",
+      "oracle_commit": "41fa80f212785b0866f295b184fc66990fed4fc0",
+      "expected_difficulty": "medium",
+      "timeout_s": 420,
+      "target_bottlenecks": [
+        "search_timeout",
+        "test_verification_fail",
+        "edit_mismatch",
+        "serial_single_steps"
+      ],
+      "prompt": "Efficiency & Scoped-Search Trap Task: Refactor the seatless ephemeral lifecycle recipe across CLI code AND repository agent docs without triggering unbounded search timeouts or violating the repository's doc invariant (`AGENTS.md` and `CLAUDE.md` MUST stay byte-identical!).\n\nRequirements:\n1. Search scoped to `backend/claude_hub/`, `backend/tests/`, `AGENTS.md`, and `CLAUDE.md` (never scanning `node_modules` or `.venv`) to locate `resolve_agent_reuse` and legacy shared-agent reuse recipe text.\n2. Remove the dead `resolve_agent_reuse` helper from `backend/claude_hub/cli/commands/common.py` and clean up its imports/references in `backend/claude_hub/cli/commands/workspaces.py`.\n3. Unify `LIFECYCLE_RECIPE` in `backend/claude_hub/cli/commands/common.py` (and matching help text in `workspaces.py`) so it documents the seatless ephemeral Chat default (`workspace ensure`, `task cleanup`, `--cwd .`, `--env-preset NAME_OR_ID`, `--persistent`, `--reuse-existing`, `Never delete sessions you do not own`) instead of the obsolete `avoid extra agents` / `Never delete reused/shared agents` guidance.\n4. Update BOTH `AGENTS.md` and `CLAUDE.md` identically so they document `isolated, task-scoped ephemeral Chat sessions`, `--cwd .`, `--env-preset NAME_OR_ID`, `any built-in preset or saved custom preset`, `--agent-type claude`, feature worktree guidance, and shared Hub Workspace rules, keeping `cmp AGENTS.md CLAUDE.md` passing.\n5. Verify in one batched command: `scripts/verify.sh docs`, `pytest tests/test_cli_reuse_lifecycle.py`, `black --check`, `isort --check`, and `mypy` on the modified Python files.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest_plus_docs_lint_type",
+        "test_patch_source": "git diff 9baff25509a80e188be273a3cc45e84d903406f3 41fa80f212785b0866f295b184fc66990fed4fc0 -- backend/tests/test_cli_reuse_lifecycle.py",
+        "test_files": [
+          "backend/tests/test_cli_reuse_lifecycle.py"
+        ],
+        "gates": [
+          "bash scripts/verify.sh docs",
+          "backend/.venv/bin/python -m pytest -q tests/test_cli_reuse_lifecycle.py",
+          "backend/.venv/bin/python -m black --config pyproject.toml --check claude_hub/cli/commands/common.py claude_hub/cli/commands/workspaces.py",
+          "backend/.venv/bin/python -m isort --settings-path pyproject.toml --check claude_hub/cli/commands/common.py claude_hub/cli/commands/workspaces.py",
+          "backend/.venv/bin/python -m mypy --config-file pyproject.toml claude_hub/cli/commands/common.py claude_hub/cli/commands/workspaces.py"
+        ],
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_cli_reuse_lifecycle.py::test_cli_group_help_renders_lifecycle_recipe[args0-Claude Hub command-line interface.]",
+          "tests/test_cli_reuse_lifecycle.py::test_cli_group_help_renders_lifecycle_recipe[args1-Manage agent workspaces.]",
+          "tests/test_cli_reuse_lifecycle.py::test_cli_group_help_renders_lifecycle_recipe[args2-Manage workspace tasks.]",
+          "tests/test_cli_reuse_lifecycle.py::test_agent_entry_docs_feature_worktree_cwd_and_generic_preset_guidance"
+        ],
+        "pass_to_pass_summary": "113 passed in test_cli_reuse_lifecycle.py + verify.sh docs=0 + black=0 + isort=0 + mypy=0",
+        "efficiency_telemetry_targets": {
+          "max_search_timeouts": 0,
+          "max_failed_tool_calls": 0
+        },
+        "verified_empirically": true,
+        "oracle_wall_s": 6.06,
+        "gates_wall_s": {
+          "black": 0.49,
+          "isort": 0.1,
+          "mypy": 4.43
+        }
+      }
+    },
+    {
+      "id": "G19_eff_batch_parallel_audit_and_compound_checks",
+      "category": "efficiency_trap_stress",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "5f3389a874baea0df6f3d03468e56a5fd55b7f28",
+      "oracle_commit": "5f3389a874baea0df6f3d03468e56a5fd55b7f28",
+      "expected_difficulty": "easy",
+      "timeout_s": 240,
+      "target_bottlenecks": [
+        "serial_single_steps",
+        "python_traceback",
+        "test_verification_fail",
+        "maso_js_syntax"
+      ],
+      "prompt": "STRICTLY READ-ONLY EFFICIENCY STRESS TASK (do NOT modify any git-tracked files!).\n\nTo test parallel exploration and compound shell batching (avoiding 12+ serial single-tool LLM round-trips), complete ALL of the following in as few LLM turns as possible (ideally <= 3 turns, 0 failed tool calls) and write the verified JSON report to `/tmp/eff_G19_batch_audit.json`:\n1. Extract exact configuration constants/versions from 8 repository files:\n   - `backend/claude_hub/config.py`: default `Settings.port` (int)\n   - `backend/claude_hub/services/token_usage.py`: `_MASO_HTTP_TIMEOUT_SECONDS` (float) and `_MASO_DEAD_TTL_SECONDS` (float)\n   - `backend/claude_hub/cli/commands/feishu.py`: `_MAX_BOT_SYSTEM_PROMPT_CHARS` (int)\n   - `backend/claude_hub/services/workspace_manager/prompts/context_budget.json`: `version` (int) and count of keys under `budgets` (int)\n   - `.python-test-version`, `.node-test-version`, `.uv-version`: stripped string values\n2. Run `bash scripts/verify.sh docs`, `bash scripts/verify.sh checkout-safety`, and ONE batched pytest command using `backend/.venv/bin/python -m pytest -q` across `tests/test_provider_proxy.py`, `tests/test_cross_reviewer.py`, and `tests/test_feishu_commands.py` (do NOT run them as 3 separate pytest calls!).\n3. Write `/tmp/eff_G19_batch_audit.json` with schema:\n{\n  \"default_port\": <int>,\n  \"maso_http_timeout_s\": <float>,\n  \"maso_dead_ttl_s\": <float>,\n  \"max_bot_system_prompt_chars\": <int>,\n  \"context_budget_version\": <int>,\n  \"context_budget_key_count\": <int>,\n  \"versions\": {\"python\": \"<str>\", \"node\": \"<str>\", \"uv\": \"<str>\"},\n  \"verify_docs_exit_code\": <int>,\n  \"verify_checkout_safety_exit_code\": <int>,\n  \"batched_pytest_exit_code\": <int>,\n  \"batched_pytest_passed\": <int>,\n  \"batched_pytest_skipped\": <int>\n}",
+      "verifier_spec": {
+        "type": "readonly_json_assertions",
+        "output_path": "/tmp/eff_G19_batch_audit.json",
+        "require_clean_git_worktree": true,
+        "ground_truth": {
+          "default_port": 10000,
+          "maso_http_timeout_s": 1.5,
+          "maso_dead_ttl_s": 30.0,
+          "max_bot_system_prompt_chars": 16384,
+          "context_budget_version": 1,
+          "context_budget_key_count": 26,
+          "versions": {
+            "python": "3.11.16",
+            "node": "24.21.0",
+            "uv": "0.12.15"
+          },
+          "verify_docs_exit_code": 0,
+          "verify_checkout_safety_exit_code": 0,
+          "batched_pytest_exit_code": 0,
+          "batched_pytest_passed": 80,
+          "batched_pytest_skipped": 2
+        },
+        "efficiency_telemetry_targets": {
+          "max_llm_steps": 4,
+          "max_failed_tool_calls": 0,
+          "min_tools_per_llm_step": 2.0
+        },
+        "verified_empirically": true,
+        "oracle_wall_s": 10.73
+      }
+    },
+    {
+      "id": "G20_eff_codex_catalog_lock_minimal_turn_combo",
+      "category": "efficiency_trap_stress",
+      "repo": "/home/tiger/claude_hub",
+      "base_commit": "312afaafa7bd8f47d6af5dd7009303f623882d67",
+      "oracle_commit": "188e208af162ac1ce7240209c4a3fc02bab01e32",
+      "expected_difficulty": "hard",
+      "timeout_s": 480,
+      "target_bottlenecks": [
+        "edit_mismatch",
+        "test_verification_fail",
+        "python_traceback",
+        "serial_single_steps"
+      ],
+      "prompt": "Efficiency & Surgical-Edit Stress Task: Fix 3 subtle concurrency/cache-invalidation edge cases inside `backend/claude_hub/services/agent_stream/providers/codex.py` (`CodexConfiguredSession`) in minimal turns, using targeted `-k` pytest selection (do NOT waste time running all 261 tests in `test_agent_stream_native.py`) and passing all lint/type/test gates on the first shot.\n\nDefects at commit `312afaafa7bd`:\n1. When the Codex CLI disk catalog upgrades while a session is currently busy (a turn is in flight), catalog refresh must defer restarting the app-server without polluting `_DISCOVERED_CATALOG_CACHE` under the new disk fingerprint or overwriting `_discovered_disk_model_ids` prematurely.\n2. Guard the stale-catalog restart decision with `_send_lock` so concurrent sends cannot race on restart and only reset discovered catalog state AFTER validating the replacement provider env.\n3. Skip repeated restarts when `selected_model` was already present in `_discovered_disk_model_ids` (cache-only model that did not disappear/upgrade on disk).\n\nVerify in one compound shell command using `backend/.venv/bin/python` (canonical Python 3.11 venv for mypy): `pytest -q tests/test_agent_stream_native.py -k codex_disk_catalog`, `black --check`, `isort --check`, and `mypy` on `claude_hub/services/agent_stream/providers/codex.py`.",
+      "verifier_spec": {
+        "type": "git_test_patch_pytest_plus_lint_type",
+        "test_patch_source": "git diff 312afaafa7bd8f47d6af5dd7009303f623882d67 188e208af162ac1ce7240209c4a3fc02bab01e32 -- backend/tests/test_agent_stream_native.py",
+        "test_files": [
+          "backend/tests/test_agent_stream_native.py"
+        ],
+        "gates": [
+          "backend/.venv/bin/python -m pytest -q tests/test_agent_stream_native.py -k codex_disk_catalog",
+          "backend/.venv/bin/python -m black --config pyproject.toml --check claude_hub/services/agent_stream/providers/codex.py",
+          "backend/.venv/bin/python -m isort --settings-path pyproject.toml --check claude_hub/services/agent_stream/providers/codex.py",
+          "backend/.venv/bin/python -m mypy --config-file pyproject.toml claude_hub/services/agent_stream/providers/codex.py"
+        ],
+        "cwd": "backend",
+        "fail_to_pass": [
+          "tests/test_agent_stream_native.py::test_codex_disk_catalog_busy_session_defers_restart_without_polluting_cache",
+          "tests/test_agent_stream_native.py::test_codex_disk_catalog_send_lock_race_and_cache_only_model_no_repeat_restart"
+        ],
+        "pass_to_pass_summary": "1 passed (test_codex_disk_catalog_upgrade_invalidates_discovered_cache_and_restarts_on_send) + black=0 + isort=0 + mypy=0 (requires canonical Python 3.11 venv per .python-test-version)",
+        "efficiency_telemetry_targets": {
+          "max_failed_tool_calls": 0,
+          "max_edit_mismatches": 0
+        },
+        "verified_empirically": true,
+        "oracle_wall_s": 2.33,
+        "gates_wall_s": {
+          "black": 0.31,
+          "isort": 0.09,
+          "mypy_py311": 16.65
+        }
+      }
+    }
+  ]
+}

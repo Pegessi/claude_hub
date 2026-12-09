@@ -9,6 +9,8 @@ const systemApiTarget = process.env.VITE_SYSTEM_API_TARGET || apiTarget
 // to come from the main Hub. Production leaves this unset and uses apiTarget.
 const sidebarPreferencesApiTarget =
   process.env.VITE_SIDEBAR_PREFERENCES_API_TARGET || apiTarget
+const timingApiTarget = process.env.VITE_TIMING_API_TARGET || apiTarget
+const tokenUsageApiTarget = process.env.VITE_TOKEN_USAGE_API_TARGET || apiTarget
 const devPort = Number(process.env.VITE_PORT || process.env.PORT || 5173)
 const buildOutDir = process.env.CLAUDE_HUB_FRONTEND_OUT_DIR || 'dist'
 
@@ -21,6 +23,35 @@ const buildOutDir = process.env.CLAUDE_HUB_FRONTEND_OUT_DIR || 'dist'
 const proxyHeaders = (target: string): Record<string, string> => ({
   Origin: new URL(target).origin,
 })
+
+const apiProxy = {
+  '/api/tabs/sidebar-preferences': {
+    target: sidebarPreferencesApiTarget,
+    changeOrigin: true,
+    headers: proxyHeaders(sidebarPreferencesApiTarget),
+  },
+  '/api/timing': {
+    target: timingApiTarget,
+    changeOrigin: true,
+    headers: proxyHeaders(timingApiTarget),
+  },
+  '/api/token-usage': {
+    target: tokenUsageApiTarget,
+    changeOrigin: true,
+    headers: proxyHeaders(tokenUsageApiTarget),
+  },
+  '/api/system': {
+    target: systemApiTarget,
+    changeOrigin: true,
+    headers: proxyHeaders(systemApiTarget),
+  },
+  '/api': {
+    target: apiTarget,
+    changeOrigin: true,
+    ws: true,
+    headers: proxyHeaders(apiTarget),
+  },
+}
 
 /**
  * SharedArrayBuffer (used by the terminal input fast path) requires the
@@ -66,23 +97,13 @@ export default defineConfig({
     port: devPort,
     strictPort: true,
     allowedHosts: true,
-    proxy: {
-      '/api/tabs/sidebar-preferences': {
-        target: sidebarPreferencesApiTarget,
-        changeOrigin: true,
-        headers: proxyHeaders(sidebarPreferencesApiTarget),
-      },
-      '/api/system': {
-        target: systemApiTarget,
-        changeOrigin: true,
-        headers: proxyHeaders(systemApiTarget),
-      },
-      '/api': {
-        target: apiTarget,
-        changeOrigin: true,
-        ws: true,
-        headers: proxyHeaders(apiTarget),
-      },
-    },
+    proxy: apiProxy,
+  },
+  preview: {
+    host: '0.0.0.0',
+    port: devPort,
+    strictPort: true,
+    allowedHosts: true,
+    proxy: apiProxy,
   },
 })

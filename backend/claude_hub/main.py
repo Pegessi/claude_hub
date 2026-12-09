@@ -98,10 +98,14 @@ async def _backend_runtime_ownership() -> AsyncIterator[None]:
     ):
         from .services.feishu_web_session.client import close_pooled_feishu_http_clients
         from .services.maso_session_archive import maso_session_archives
+        from .services.session_timing_worker import shutdown_analytics_workers
 
         try:
             async with ttyd_manager.cleanup_task_lifetime(), maso_session_archives.lifetime():
-                yield
+                try:
+                    yield
+                finally:
+                    await shutdown_analytics_workers()
         finally:
             await close_pooled_feishu_http_clients()
 

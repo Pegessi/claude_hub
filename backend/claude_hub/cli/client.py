@@ -725,3 +725,34 @@ class HubClient:
 
     def close_subagent(self, subagent_id: str) -> Any:
         return self._request("POST", f"/api/subagents/{subagent_id}/close")
+
+    # -- Timing & Bottleneck Analytics (claude-hub timing) -------------------
+
+    def get_timing_overview(self, params: Optional[Dict[str, Any]] = None) -> Any:
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        return self._request("GET", "/api/timing/overview", params=clean or None, timeout=60.0)
+
+    def get_session_timing(
+        self, session_or_tab_id: str, params: Optional[Dict[str, Any]] = None
+    ) -> Any:
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        return self._request(
+            "GET",
+            f"/api/timing/sessions/{session_or_tab_id}",
+            params=clean or None,
+            timeout=60.0,
+        )
+
+    def get_task_timing(self, task_id: str, params: Optional[Dict[str, Any]] = None) -> Any:
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        return self._request(
+            "GET", f"/api/timing/tasks/{task_id}", params=clean or None, timeout=60.0
+        )
+
+    def get_timing_insights(self, params: Optional[Dict[str, Any]] = None) -> Any:
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        return self._request("GET", "/api/timing/insights", params=clean or None, timeout=60.0)
+
+    def get_timing_compare(self, params: Optional[Dict[str, Any]] = None) -> Any:
+        clean = {k: v for k, v in (params or {}).items() if v is not None}
+        return self._request("GET", "/api/timing/compare", params=clean or None, timeout=90.0)

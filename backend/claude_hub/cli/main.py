@@ -210,6 +210,7 @@ def _register() -> None:
     from claude_hub.cli.commands.sessions import session
     from claude_hub.cli.commands.subagents import agent
     from claude_hub.cli.commands.tasks import task
+    from claude_hub.cli.commands.timing import timing
     from claude_hub.cli.commands.workspaces import workspace
 
     cli.add_command(workspace)
@@ -222,6 +223,7 @@ def _register() -> None:
     cli.add_command(tab)
     cli.add_command(feishu)
     cli.add_command(quota)
+    cli.add_command(timing)
     cli.add_command(remote)
     cli.add_command(auth)
     cli.add_command(api)
