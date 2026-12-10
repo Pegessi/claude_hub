@@ -447,7 +447,7 @@ export const useTerminalStore = defineStore('terminal', () => {
 
   const FORK_TIMEOUT_MS = 30000
 
-  async function forkTab(tabId: string, ordinal: number) {
+  async function forkTab(tabId: string, ordinal: number, turnId?: string | null) {
     isLoading.value = true
     // Capture the source tab BEFORE the await. The fork is a background job:
     // if the user switches to another tab/pane while it is in flight, we must
@@ -462,7 +462,10 @@ export const useTerminalStore = defineStore('terminal', () => {
       const response = await fetch(`${API_BASE}/tabs/${tabId}/fork`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ordinal }),
+        // ``turn_id`` lets the Hub resolve the conversation-wide turn position.
+        // A pane that hydrated only the newest slice of a long transcript knows
+        // the turn, not its absolute ordinal.
+        body: JSON.stringify(turnId ? { ordinal, turn_id: turnId } : { ordinal }),
         signal: controller.signal,
       })
       if (!response.ok) throw await tabRequestError(response, 'Failed to fork tab')

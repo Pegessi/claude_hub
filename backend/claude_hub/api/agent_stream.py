@@ -637,6 +637,8 @@ async def _stream_events_for(
     turn_id: Optional[str] = None,
     through_sequence: Optional[int] = None,
     persisted_only: bool = False,
+    direction: Literal["forward", "backward"] = "forward",
+    before_sequence: Optional[int] = None,
 ) -> AgentStreamEventPage:
     return await observation.stream_events_for(
         session,
@@ -650,6 +652,8 @@ async def _stream_events_for(
         turn_id,
         through_sequence,
         persisted_only,
+        direction=direction,
+        before_sequence=before_sequence,
     )
 
 

@@ -40,6 +40,8 @@ export type StreamSource = 'managed-session' | 'terminal-tab'
 const HYDRATION_FETCH_TIMEOUT_MS = 15_000
 /** Large enough to avoid hundreds of serial round trips for delta-heavy history. */
 const HYDRATION_PAGE_LIMIT = 5_000
+const HYDRATION_TAIL_LIMIT = 800
+const OLDER_PAGE_LIMIT = 800
 /**
  * The authoritative ``/wait`` long-poll tolerates transient transport blips
  * (a proxy 502, a brief backend reload during a long queue) instead of failing
@@ -56,6 +58,13 @@ const LONG_POLL_RETRY_MAX_MS = 5_000
 const HYDRATION_MAX_RETRIES = 4
 const HYDRATION_RETRY_BASE_MS = 1_000
 const HYDRATION_RETRY_MAX_MS = 8_000
+const SSE_RECONNECT_MAX_ATTEMPTS = 8
+/** A connection that survived this long earns a fresh reconnect budget. */
+const SSE_STABLE_CONNECTION_MS = 10_000
+/** Bounded recovery when the newest page holds only hidden rows. */
+const HYDRATION_TAIL_RECOVERY_LIMIT = 3
+const SSE_RECONNECT_BASE_MS = 1_000
+const SSE_RECONNECT_MAX_MS = 15_000
 
 class StreamWaitError extends Error {
   constructor(readonly status: number, detail?: string) {
@@ -89,8 +98,12 @@ export interface UseAgentStreamApi {
   errorMessage: Ref<string | null>
   /** Durable history can be shown before runtime controls are ready. */
   historyReady: Ref<boolean>
+  /** True when older conversation pages remain before the hydrated tail window. */
+  hasOlderHistory: Ref<boolean>
   /** Start (or restart) a managed-session or direct Chat-tab stream. */
   start: (sourceId: string, source?: StreamSource) => Promise<void>
+  /** Prepend one older conversation page before the oldest known sequence. */
+  loadOlderHistory: () => Promise<boolean>
   /** Fetch a folded historical turn's full process without advancing the live cursor. */
   loadHistoryDetail: (turnId: string) => Promise<void>
   /** Recover failed observation without preempting hydration or replacing the provider. */
@@ -150,6 +163,8 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
   const connectionState = ref<StreamConnectionState>('idle')
   const errorMessage = ref<string | null>(null)
   const historyReady = ref(false)
+  const hasOlderHistory = ref(false)
+  let oldestSequence = -1
   let capabilitiesRevision = 0
 
   const stateMachine = new StreamConnectionStateMachine()
@@ -157,6 +172,8 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
   let currentSessionId: string | null = null
   let currentStreamPath: string | null = null
   let eventSource: EventSource | null = null
+  let sseReconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let sseReconnectAttempts = 0
   let longPollAbort: AbortController | null = null
   /**
    * Aborts ONLY the in-flight ``/wait`` request without stopping the loop, so
@@ -172,6 +189,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
   /** Latest-wins owner for requests that replace active capabilities. */
   let capabilitiesUpdateAbort: AbortController | null = null
   let pendingCapabilitiesUpdate: Promise<void> | null = null
+  let olderHistoryAbort: AbortController | null = null
   let nextHistoryDetailRequestId = 1
   const historyDetailRequests = new Map<
     string,
@@ -208,6 +226,20 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     batcher.enqueue(committed)
   }
 
+  function inferOldestSequence(list: readonly AgentStreamEvent[]): number {
+    for (const event of list) {
+      if (event.stream_sequence >= 0) return event.stream_sequence
+    }
+    return -1
+  }
+
+  function abortOlderHistory() {
+    if (olderHistoryAbort) {
+      olderHistoryAbort.abort()
+      olderHistoryAbort = null
+    }
+  }
+
   function abortHistoryDetailRequests() {
     for (const request of historyDetailRequests.values()) request.abort.abort()
     historyDetailRequests.clear()
@@ -217,9 +249,17 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     // Flush any pending events before clearing so they are not lost.
     batcher.flushAndCancel()
     if (!snapshot && currentStreamPath) agentStreamHistoryCache.delete(currentStreamPath)
+    abortOlderHistory()
     abortHistoryDetailRequests()
+    abortCapabilitiesUpdate()
     capabilitiesRevision += 1
     historyReady.value = Boolean(snapshot)
+    hasOlderHistory.value = snapshot?.hasOlderHistory ?? false
+    oldestSequence = snapshot
+      ? (typeof snapshot.oldestSequence === 'number'
+        ? snapshot.oldestSequence
+        : inferOldestSequence(snapshot.events))
+      : -1
     capabilities.value = snapshot?.capabilities ?? null
     events.value = snapshot?.events ?? []
     historyDetails.value = snapshot?.historyDetails
@@ -237,6 +277,8 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
       capabilities: capabilities.value,
       events: events.value,
       cursor: sequenceBuffer.cursor,
+      hasOlderHistory: hasOlderHistory.value,
+      oldestSequence,
       historyDetails: normalizeHistoryDetailsForCache(historyDetails.value),
       attributedToolIds: new Set(attributedToolIds.value),
       detailRevision: historyDetailRevision.value,
@@ -249,7 +291,15 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     agentStreamHistoryCache.set(currentStreamPath, snapshot)
   }
 
+  function clearSseReconnectTimer() {
+    if (sseReconnectTimer !== null) {
+      clearTimeout(sseReconnectTimer)
+      sseReconnectTimer = null
+    }
+  }
+
   function closeSse() {
+    clearSseReconnectTimer()
     if (eventSource) {
       eventSource.close()
       eventSource = null
@@ -425,6 +475,33 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     if (changed) attributedToolIds.value = next
   }
 
+  function loadedDetailRanges(): { first: number; last: number }[] {
+    const ranges: { first: number; last: number }[] = []
+    for (const entry of Object.values(historyDetails.value)) {
+      if (entry.status !== 'loaded') continue
+      const { first_sequence: first, last_sequence: last } = entry.descriptor
+      if (typeof first === 'number' && typeof last === 'number') ranges.push({ first, last })
+    }
+    return ranges
+  }
+
+  function insideDetailRange(sequence: number, ranges: { first: number; last: number }[]): boolean {
+    return ranges.some(({ first, last }) => sequence >= first && sequence <= last)
+  }
+
+  function applyBackwardPaginationBounds(page: AgentStreamEventPage) {
+    const firstSeq = inferOldestSequence(page.events)
+    if (typeof page.previous_sequence === 'number') {
+      oldestSequence = page.previous_sequence
+    } else if (firstSeq >= 0) {
+      oldestSequence = oldestSequence >= 0 ? Math.min(oldestSequence, firstSeq) : firstSeq
+    }
+    const nextHasOlder = typeof page.has_older === 'boolean'
+      ? page.has_older
+      : Boolean(page.has_more)
+    hasOlderHistory.value = nextHasOlder && oldestSequence >= 0
+  }
+
   function applyCompactedHistoryPage(page: AgentStreamEventPage, generationId: number) {
     if (!stateMachine.isCurrent(generationId)) return
     recordHistoryDetails(page.history_details)
@@ -495,6 +572,30 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     if (options.view) params.set('view', options.view)
     if (options.turnId) params.set('turn_id', options.turnId)
     if (options.throughSequence !== undefined) params.set('through_sequence', String(options.throughSequence))
+    const res = await fetchWithTimeout(
+      `${streamPath}/events?${params.toString()}`,
+      { signal },
+      HYDRATION_FETCH_TIMEOUT_MS,
+    )
+    if (!res.ok) throw new StreamHydrationError('events', res.status)
+    return (await res.json()) as AgentStreamEventPage
+  }
+
+  async function fetchBackwardEvents(
+    streamPath: string,
+    signal: AbortSignal,
+    options: { limit: number; beforeSequence?: number },
+  ): Promise<AgentStreamEventPage> {
+    const params = new URLSearchParams({
+      view: 'conversation',
+      direction: 'backward',
+      limit: String(options.limit),
+      compact: 'true',
+      persisted_only: 'true',
+    })
+    if (options.beforeSequence !== undefined) {
+      params.set('before_sequence', String(options.beforeSequence))
+    }
     const res = await fetchWithTimeout(
       `${streamPath}/events?${params.toString()}`,
       { signal },
@@ -593,13 +694,17 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
   }
 
   function startSse(sourceId: string, streamPath: string, generationId: number) {
+    closeSse()
     const url = `${streamPath}/live?since_sequence=${sequenceBuffer.cursor}`
-    eventSource = new EventSource(url)
+    const source = new EventSource(url)
+    eventSource = source
+    const openedAt = Date.now()
     const helloRevision = capabilitiesRevision
     const helloConfiguration = configuration()
 
     eventSource.addEventListener('hello', (ev: MessageEvent) => {
-      if (!stateMachine.isCurrent(generationId) || capabilitiesRevision !== helloRevision) return
+      if (eventSource !== source || !stateMachine.isCurrent(generationId)) return
+      if (capabilitiesRevision !== helloRevision) return
       if (configuration() !== helloConfiguration) return
       try {
         const caps = JSON.parse(ev.data) as StreamCapabilities
@@ -623,7 +728,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     })
 
     eventSource.addEventListener('agent-stream', (ev: MessageEvent) => {
-      if (!stateMachine.isCurrent(generationId)) return
+      if (eventSource !== source || !stateMachine.isCurrent(generationId)) return
       try {
         const evt = JSON.parse(ev.data) as AgentStreamEvent
         const committed = sequenceBuffer.push([evt])
@@ -634,10 +739,9 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     })
 
     eventSource.addEventListener('error', (ev: MessageEvent) => {
-      if (stopped || currentSessionId !== sourceId || !stateMachine.isCurrent(generationId)) return
-      // Long-poll remains authoritative. Retire a broken SSE connection rather
-      // than waiting for a browser/proxy reconnect that may stay silently
-      // buffered; the wait loop will surface a real session failure.
+      if (eventSource !== source || stopped || currentSessionId !== sourceId || !stateMachine.isCurrent(generationId)) return
+      // Long-poll remains authoritative. Retire a broken SSE connection and
+      // reopen from the current sequence cursor with bounded backoff.
       const data = (ev as MessageEvent).data
       if (data) {
         try {
@@ -648,6 +752,28 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
         }
       }
       closeSse()
+      // Only a connection that actually stayed up earns a fresh budget. A server
+      // that greets and closes (restart, or a proxy dropping after the first
+      // frame) would otherwise retry every second forever.
+      if (Date.now() - openedAt >= SSE_STABLE_CONNECTION_MS) sseReconnectAttempts = 0
+      if (sseReconnectAttempts >= SSE_RECONNECT_MAX_ATTEMPTS || typeof EventSource === 'undefined') return
+      const delay = Math.min(
+        SSE_RECONNECT_BASE_MS * 2 ** sseReconnectAttempts,
+        SSE_RECONNECT_MAX_MS,
+      )
+      sseReconnectAttempts += 1
+      sseReconnectTimer = setTimeout(() => {
+        sseReconnectTimer = null
+        if (
+          stopped ||
+          currentSessionId !== sourceId ||
+          currentStreamPath !== streamPath ||
+          !stateMachine.isCurrent(generationId) ||
+          connectionState.value !== 'live' ||
+          typeof EventSource === 'undefined'
+        ) return
+        startSse(sourceId, streamPath, generationId)
+      }, delay)
     })
   }
 
@@ -666,6 +792,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     if (previousError) errorMessage.value = previousError
 
     const generationId = stateMachine.start()
+    sseReconnectAttempts = 0
     // Cached history is immediately renderable. Keep input disabled while a
     // background capabilities check and incremental catch-up reconcile it.
     connectionState.value = cached ? 'reconciling' : 'hydrating'
@@ -691,28 +818,60 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
 
     let supersededBySettings = false
     try {
-      // A cold mount pulls full history. A remount resumes at the cached
-      // contiguous cursor and fetches only events published while hidden.
+      // A cold mount pulls the newest tail page in one backward request. A
+      // remount resumes at the cached contiguous cursor and fetches only
+      // events published while hidden.
       let since = sequenceBuffer.cursor
 
-      while (true) {
-        if (stopped || !stateMachine.isCurrent(generationId)) return
-        const page = await fetchEvents(streamPath, since, signal, { view: 'conversation' })
-        if (stopped || !stateMachine.isCurrent(generationId)) return
-        applyCompactedHistoryPage(page, generationId)
-        since = page.next_sequence
-        if (!page.has_more) break
+      if (since < 0) {
+        if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
+        let latest = await fetchBackwardEvents(streamPath, signal, { limit: HYDRATION_TAIL_LIMIT })
+        if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
+        applyCompactedHistoryPage(latest, generationId)
+        applyBackwardPaginationBounds(latest)
+        // A subagent-heavy newest turn can fill a whole page with hidden rows
+        // and return no conversation events at all. Walk back a bounded number
+        // of times so the pane never opens on an empty transcript that has one.
+        for (let attempt = 0; attempt < HYDRATION_TAIL_RECOVERY_LIMIT; attempt += 1) {
+          if (latest.events.length > 0 || !hasOlderHistory.value || oldestSequence < 0) break
+          const before = oldestSequence
+          const older = await fetchBackwardEvents(streamPath, signal, {
+            limit: HYDRATION_TAIL_LIMIT,
+            beforeSequence: before,
+          })
+          if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
+          applyCompactedHistoryPage(older, generationId)
+          applyBackwardPaginationBounds(older)
+          if (older.events.length === 0 && oldestSequence >= before) {
+            hasOlderHistory.value = false
+            break
+          }
+          latest = older
+        }
+        since = latest.next_sequence
+      } else {
+        while (true) {
+          if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
+          const page = await fetchEvents(streamPath, since, signal, { view: 'conversation' })
+          if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
+          applyCompactedHistoryPage(page, generationId)
+          since = page.next_sequence
+          if (!page.has_more) break
+        }
       }
 
-      if (stopped || !stateMachine.isCurrent(generationId)) return
+      if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
 
       // The activation gate may reveal immediately on live. Commit the final
       // delta-only page before that transition, even with rAF suspended.
       batcher.flushAndCancel()
+      if (oldestSequence < 0 && events.value.length > 0) {
+        oldestSequence = inferOldestSequence(events.value)
+      }
       historyReady.value = true
       connectionState.value = 'reconciling'
       const result = await prepared
-      if (stopped || !stateMachine.isCurrent(generationId)) return
+      if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
       if (configuration() !== requestConfiguration) {
         await start(sourceId, source)
         return
@@ -727,7 +886,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
         } catch (error) {
           if (pending === pendingCapabilitiesUpdate) throw error
         }
-        if (stopped || !stateMachine.isCurrent(generationId)) return
+        if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
         if (pending === pendingCapabilitiesUpdate) break
         pending = pendingCapabilitiesUpdate
       }
@@ -749,17 +908,20 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
       if (!cachedCapabilities && events.value.length === 0) {
         while (true) {
           const page = await fetchEvents(streamPath, since, signal, { view: 'conversation' })
-          if (stopped || !stateMachine.isCurrent(generationId)) return
+          if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
           applyCompactedHistoryPage(page, generationId)
           since = page.next_sequence
           if (!page.has_more) break
         }
         batcher.flushAndCancel()
+        if (oldestSequence < 0 && events.value.length > 0) {
+          oldestSequence = inferOldestSequence(events.value)
+        }
       }
-      if (stateMachine.success(generationId)) {
-        errorMessage.value = null
-        connectionState.value = 'live'
-      }
+      if (!stateMachine.success(generationId)) return
+      errorMessage.value = null
+      connectionState.value = 'live'
+      cacheCurrentHistory()
 
       // Long-poll is the correctness path and wakes as soon as the backend
       // tailer publishes an event. SSE runs alongside it when available for
@@ -787,6 +949,92 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
           }, delay)
         }
       }
+    }
+  }
+
+  async function loadOlderHistory(): Promise<boolean> {
+    const sourceId = currentSessionId
+    const streamPath = currentStreamPath
+    if (
+      stopped ||
+      !sourceId ||
+      !streamPath ||
+      olderHistoryAbort !== null ||
+      !hasOlderHistory.value ||
+      oldestSequence < 0
+    ) {
+      return false
+    }
+
+    const generationId = stateMachine.getGeneration()
+    const controller = new AbortController()
+    olderHistoryAbort = controller
+    try {
+      // Recover once if a backward window contains only non-conversation rows
+      // (empty events with has_older still true and an older cursor).
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (
+          stopped ||
+          currentSessionId !== sourceId ||
+          currentStreamPath !== streamPath ||
+          !stateMachine.isCurrent(generationId) ||
+          olderHistoryAbort !== controller ||
+          controller.signal.aborted ||
+          !hasOlderHistory.value ||
+          oldestSequence < 0
+        ) {
+          return false
+        }
+        const beforeSequence = oldestSequence
+        const page = await fetchBackwardEvents(streamPath, controller.signal, {
+          limit: OLDER_PAGE_LIMIT,
+          beforeSequence,
+        })
+        if (
+          stopped ||
+          currentSessionId !== sourceId ||
+          currentStreamPath !== streamPath ||
+          !stateMachine.isCurrent(generationId) ||
+          olderHistoryAbort !== controller ||
+          controller.signal.aborted
+        ) {
+          return false
+        }
+        recordHistoryDetails(page.history_details)
+        recordAttributedToolIds(page.attributed_tool_ids)
+        applyBackwardPaginationBounds(page)
+
+        const existingSequences = new Set(events.value.map(event => event.stream_sequence))
+        const detailRanges = loadedDetailRanges()
+        const prepended: AgentStreamEvent[] = []
+        for (const event of page.events) {
+          if (existingSequences.has(event.stream_sequence)) continue
+          // An expanded turn's detail already owns its whole sequence range,
+          // including rows below the backward cursor. Re-adding a compacted
+          // delta from inside that range would duplicate text and break order.
+          if (insideDetailRange(event.stream_sequence, detailRanges)) continue
+          existingSequences.add(event.stream_sequence)
+          prepended.push(event)
+        }
+        if (prepended.length > 0) {
+          // Older pages and expanded details can interleave, so the merged
+          // transcript is ordered as a whole rather than by batch.
+          events.value = [...prepended, ...events.value]
+            .sort((left, right) => left.stream_sequence - right.stream_sequence)
+          if (capabilities.value?.structured && historyReady.value) cacheCurrentHistory()
+          return true
+        }
+        if (!hasOlderHistory.value || oldestSequence < 0 || oldestSequence >= beforeSequence) {
+          hasOlderHistory.value = false
+          break
+        }
+      }
+      if (capabilities.value?.structured && historyReady.value) cacheCurrentHistory()
+      return false
+    } catch {
+      return false
+    } finally {
+      if (olderHistoryAbort === controller) olderHistoryAbort = null
     }
   }
 
@@ -925,6 +1173,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
 
     abortCapabilitiesUpdate()
     capabilitiesRevision += 1
+    const requestRevision = capabilitiesRevision
     agentStreamCapabilitiesCache.delete(streamPath)
     const generationId = stateMachine.getGeneration()
     const requestConfiguration = configuration()
@@ -935,6 +1184,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
       if (
         stopped || currentSessionId !== sourceId || currentStreamPath !== streamPath
         || !stateMachine.isCurrent(generationId) || capabilitiesUpdateAbort !== controller
+        || capabilitiesRevision !== requestRevision
         || controller.signal.aborted || configuration() !== requestConfiguration
       ) return
       capabilities.value = nextCapabilities
@@ -993,7 +1243,9 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
   }
 
   function stop() {
-    cacheCurrentHistory()
+    // Caching an unhydrated surface would make the next visit paint an empty
+    // conversation as if it were cached history.
+    if (historyReady.value) cacheCurrentHistory()
     stopped = true
     currentSessionId = null
     currentStreamPath = null
@@ -1001,6 +1253,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     abortLongPoll()
     abortHydration()
     abortCapabilitiesUpdate()
+    abortOlderHistory()
     abortHistoryDetailRequests()
     stateMachine.stop()
     connectionState.value = 'idle'
@@ -1019,7 +1272,9 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     connectionState,
     errorMessage,
     historyReady,
+    hasOlderHistory,
     start,
+    loadOlderHistory,
     loadHistoryDetail,
     reconnect,
     retry,

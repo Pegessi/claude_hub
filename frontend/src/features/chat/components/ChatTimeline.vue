@@ -14,7 +14,7 @@
       class="structured-timeline-content"
     >
       <button
-        v-if="historyWindowStart > 0"
+        v-if="historyWindowStart > 0 || hasOlderHistory"
         type="button"
         class="structured-load-earlier"
         :disabled="isLoadingEarlier"
@@ -68,7 +68,7 @@ import type { TimelineTurn } from '../timeline/types'
 import ChatPendingTurn from './ChatPendingTurn.vue'
 import GoalCrossReviewCard from './GoalCrossReviewCard.vue'
 import ChatSubagentWaitingFooter from './ChatSubagentWaitingFooter.vue'
-const { latestTurnKey, timelineEl, timelinePhase, timelineLoadingMessage, handleTimelineScroll, timelineContentEl, historyWindowStart, isLoadingEarlier, loadEarlierTurns, turns, visibleTurns, turnFoldSignature, expandedToolGroups } = requireChatOwner(chatTimelineKey)
+const { latestTurnKey, timelineEl, timelinePhase, timelineLoadingMessage, handleTimelineScroll, timelineContentEl, historyWindowStart, hasOlderHistory, isLoadingEarlier, loadEarlierTurns, turns, visibleTurns, turnFoldSignature, expandedToolGroups } = requireChatOwner(chatTimelineKey)
 const { pendingDirectTurns, pendingTurns, turnInFlight } = requireChatOwner(chatDeliveryKey)
 const { erroredAttachments, erroredAgentImages } = requireChatOwner(chatImagesKey)
 const { turnApprovalSignature } = requireChatOwner(chatComposerKey)

@@ -125,7 +125,7 @@ const stubs = {
   'composables/useAgentStream.ts': `
     import { ref } from 'vue'
     export function useAgentStream() {
-      const events = ref([]), connectionState = ref('idle'), errorMessage = ref(null), historyReady = ref(false)
+      const events = ref([]), connectionState = ref('idle'), errorMessage = ref(null), historyReady = ref(false), hasOlderHistory = ref(false)
       const historyDetails = ref({}), historyDetailRevision = ref(0), attributedToolIds = ref(new Set())
       const capabilities = ref({ available_models: [], current_model: null, current_reasoning_effort: null, available_modes: [], current_mode: null, supports_images: true, supports_goals: true })
       const start = async (id, source) => { globalThis.__chatLifecycleTest.calls.push(['start', id, source]); historyReady.value = true; connectionState.value = 'live' }
@@ -139,7 +139,8 @@ const stubs = {
           historyDetails.value = { ...historyDetails.value, [id]: { ...entry, status: 'loaded' } }
         }
       }
-      const stream = { events, historyReady, historyDetails, historyDetailRevision, attributedToolIds, connectionState, errorMessage, capabilities, start, stop, loadHistoryDetail, reconnect: start, retry: async (...args) => { globalThis.__chatLifecycleTest.calls.push(['retry', ...args]); await start(...args) }, refreshCapabilities: async () => { globalThis.__chatLifecycleTest.calls.push(['refreshCapabilities']) }, setMode: async () => {}, nudge() {}, reset() {} }
+      const loadOlderHistory = async () => { globalThis.__chatLifecycleTest.calls.push(['loadOlderHistory']); return Boolean(stream.onLoadOlderHistory && await stream.onLoadOlderHistory()) }
+      const stream = { events, historyReady, hasOlderHistory, historyDetails, historyDetailRevision, attributedToolIds, connectionState, errorMessage, capabilities, start, stop, loadOlderHistory, loadHistoryDetail, onLoadOlderHistory: null, reconnect: start, retry: async (...args) => { globalThis.__chatLifecycleTest.calls.push(['retry', ...args]); await start(...args) }, refreshCapabilities: async () => { globalThis.__chatLifecycleTest.calls.push(['refreshCapabilities']) }, setMode: async () => {}, nudge() {}, reset() {} }
       globalThis.__chatLifecycleTest.streams.push(stream)
       return stream
     }
@@ -953,4 +954,97 @@ test('reconciling banner stays quiet during brief catch-up unless Stop is armed'
   stream.connectionState.value = 'live'
   await flush()
   assert.equal(timeline.timelineLoadingMessage.value, '')
+})
+
+test('ChatTimeline shows Load earlier messages when hasOlderHistory is true and loadEarlierTurns awaits loadOlderHistory', async t => {
+  const h = await mount(t)
+  const stream = h.state.streams[0]
+  const timeline = h.owner(h.keys.chatTimelineKey)
+  const mkTurnEvent = (seq, turnId, summary) => ({
+    stream_sequence: seq,
+    type: 'turn_started',
+    payload: { summary },
+    session_id: 's',
+    tab_id: 'one',
+    turn_id: turnId,
+    agent_type: 'codex',
+    created_at: '2026-10-16T10:00:00Z',
+    redacted: false,
+  })
+  stream.events.value = [mkTurnEvent(10, 'turn-10', 'newest turn')]
+  stream.hasOlderHistory.value = true
+  await flush()
+
+  const findLoadEarlier = node => node?.props?.class === 'structured-load-earlier'
+    ? node
+    : (node?.children ?? []).map(findLoadEarlier).find(Boolean)
+  assert.equal(timeline.historyWindowStart.value, 0)
+  assert.ok(findLoadEarlier(h.vm.$.subTree.el), 'Load earlier button must remain visible when hasOlderHistory is true at window start 0')
+
+  stream.onLoadOlderHistory = async () => {
+    stream.events.value = [mkTurnEvent(1, 'turn-1', 'older turn'), ...stream.events.value]
+    stream.hasOlderHistory.value = false
+    return true
+  }
+  const loadingPromise = timeline.loadEarlierTurns()
+  for (const fn of h.frames.values()) fn()
+  h.frames.clear()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await loadingPromise
+  await flush()
+
+  assert.equal(h.state.calls.filter(([name]) => name === 'loadOlderHistory').length, 1)
+  assert.deepEqual(timeline.visibleTurns.value.map(item => item.turn.turnId), ['turn-1', 'turn-10'])
+  assert.equal(timeline.hasOlderHistory.value, false)
+  assert.equal(findLoadEarlier(h.vm.$.subTree.el), undefined, 'Load earlier button hides once both historyWindowStart is 0 and hasOlderHistory is false')
+})
+
+test('loadEarlierTurns widens a windowed transcript by one page after loading older history', async t => {
+  const h = await mount(t)
+  const stream = h.state.streams[0]
+  const timeline = h.owner(h.keys.chatTimelineKey)
+  const mkTurn = (seq, turnId) => ({
+    stream_sequence: seq,
+    type: 'turn_started',
+    payload: { summary: turnId },
+    session_id: 's',
+    tab_id: 'one',
+    turn_id: turnId,
+    agent_type: 'codex',
+    created_at: '2026-10-16T10:00:00Z',
+    redacted: false,
+  })
+  // A tail-hydrated conversation larger than one render page: the window starts
+  // at the newest 40 turns and the loaded slice is exactly those 40.
+  stream.events.value = Array.from({ length: 40 }, (_, index) => mkTurn(100 + index, `tail-${index}`))
+  stream.hasOlderHistory.value = true
+  await flush()
+  assert.equal(timeline.turns.value.length, 40)
+  assert.equal(timeline.historyWindowStart.value, 0)
+  assert.equal(timeline.visibleTurns.value.length, 40)
+
+  // Loading an older page prepends 40 more turns; the window must keep the
+  // reader on the turns they were looking at (start shifts by the added turns),
+  // then widen one page above them.
+  stream.onLoadOlderHistory = async () => {
+    stream.events.value = [
+      ...Array.from({ length: 40 }, (_, index) => mkTurn(index, `older-${index}`)),
+      ...stream.events.value,
+    ]
+    return true
+  }
+  const loading = timeline.loadEarlierTurns()
+  for (const fn of h.frames.values()) fn()
+  h.frames.clear()
+  await new Promise(resolve => setTimeout(resolve, 10))
+  await loading
+  await flush()
+
+  assert.equal(timeline.turns.value.length, 80)
+  assert.equal(timeline.visibleTurns.value.length, 80, 'the older page is rendered')
+  assert.deepEqual(
+    timeline.visibleTurns.value.slice(0, 2).map(item => item.turn.turnId),
+    ['older-0', 'older-1'],
+  )
+  assert.equal(timeline.historyWindowStart.value, 0)
 })

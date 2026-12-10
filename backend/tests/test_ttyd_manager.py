@@ -5518,6 +5518,18 @@ async def test_fork_tab_copies_history_up_to_ordinal(
     assert page.events[0].turn_id == "turn-a"
     assert page.events[0].tab_id == forked.id
 
+    # A client that hydrated only the newest slice of a long conversation
+    # cannot compute a conversation-wide ordinal, so it names the turn instead.
+    named = await manager.fork_tab(source.id, 0, "turn-b")
+    assert named is not None
+    assert named.forked_from_ordinal == 1
+    named_page = await AgentStreamStore("terminal-tabs", f"terminal-tab-{named.id}").read_since(
+        -1, limit=100
+    )
+    assert [event.turn_id for event in named_page.events] == ["turn-a", "turn-b"]
+    with pytest.raises(ValueError):
+        await manager.fork_tab(source.id, 0, "turn-missing")
+
     # Out-of-range ordinal raises ValueError; missing source returns None.
     with pytest.raises(ValueError):
         await manager.fork_tab(source.id, 99)

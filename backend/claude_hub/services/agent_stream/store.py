@@ -1013,6 +1013,27 @@ class AgentStreamStore:
                 page = self._history.conversation_page(self._path, since_sequence, limit)
         return page
 
+    def _read_conversation_tail_page(
+        self, before_sequence: Optional[int], limit: int
+    ) -> AgentStreamEventPage:
+        if self._path.exists() and not self.has_events():
+            # A legacy JSONL that never imported is the one case where an empty
+            # projection is not the truth. ``has_events`` performs that one-time
+            # import, so a cold open cannot report an empty conversation.
+            with self._read_database() as (_db, _name):
+                pass
+        return self._history.conversation_tail_page(self._path, before_sequence, limit)
+
+    @staticmethod
+    def _compact_page(page: AgentStreamEventPage) -> AgentStreamEventPage:
+        events = []
+        for _, run in groupby(
+            enumerate(page.events),
+            lambda item: item[1].stream_sequence - item[0],
+        ):
+            events.extend(compact_history_events([event for _, event in run]))
+        return page.model_copy(update={"events": events})
+
     async def read_conversation(
         self, since_sequence: int = -1, limit: int = 500, *, compact: bool = False
     ) -> AgentStreamEventPage:
@@ -1022,15 +1043,28 @@ class AgentStreamStore:
                 since_sequence,
                 max(1, limit),
             )
-            if compact:
-                events = []
-                for _, run in groupby(
-                    enumerate(page.events),
-                    lambda item: item[1].stream_sequence - item[0],
-                ):
-                    events.extend(compact_history_events([event for _, event in run]))
-                page = page.model_copy(update={"events": events})
-            return page
+            return self._compact_page(page) if compact else page
+
+    async def read_conversation_tail(
+        self,
+        before_sequence: Optional[int] = None,
+        limit: int = 500,
+        *,
+        compact: bool = False,
+    ) -> AgentStreamEventPage:
+        """Newest conversation page below ``before_sequence`` (``None`` = tail).
+
+        Bounds tail-first hydration to one read: a 250k-event stream answers
+        with its newest turns instead of requiring one forward page per chunk
+        of transcript before the reader sees anything.
+        """
+        async with self._read_lock:
+            page = await _complete_io(
+                self._read_conversation_tail_page,
+                before_sequence,
+                max(1, limit),
+            )
+            return self._compact_page(page) if compact else page
 
     async def read_turn_since(
         self,

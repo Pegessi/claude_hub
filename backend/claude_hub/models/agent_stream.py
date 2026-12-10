@@ -408,10 +408,19 @@ class AgentStreamHistoryDetail(BaseModel):
 
 
 class AgentStreamEventPage(BaseModel):
-    """A page of events; ``since_sequence`` is exclusive on reads."""
+    """A page of events; ``since_sequence`` is exclusive on reads.
+
+    A backward page (``view=conversation`` opened from the tail) fills the same
+    fields with the opposite direction: ``events`` are still ascending,
+    ``next_sequence`` is the stream tail a live client resumes from, ``has_more``
+    /``has_older`` report whether an older page exists, and ``previous_sequence``
+    is the exclusive ``before_sequence`` cursor for that older page.
+    """
 
     events: List[AgentStreamEvent]
     next_sequence: int
     has_more: bool
+    has_older: bool = False
+    previous_sequence: int = -1
     history_details: List[AgentStreamHistoryDetail] = Field(default_factory=list)
     attributed_tool_ids: List[str] = Field(default_factory=list)

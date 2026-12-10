@@ -132,6 +132,8 @@ async def stream_events_for(
     turn_id: Optional[str] = None,
     through_sequence: Optional[int] = None,
     persisted_only: bool = False,
+    direction: Literal["forward", "backward"] = "forward",
+    before_sequence: Optional[int] = None,
 ) -> AgentStreamEventPage:
     if (turn_id is None) != (through_sequence is None):
         raise HTTPException(
@@ -139,7 +141,18 @@ async def stream_events_for(
         )
     if view == "conversation" and turn_id is not None:
         raise HTTPException(status_code=400, detail="conversation view cannot filter one turn")
+    if direction == "backward" and view != "conversation":
+        raise HTTPException(
+            status_code=400, detail="backward paging is only available for the conversation view"
+        )
+    if direction != "backward" and before_sequence is not None:
+        raise HTTPException(status_code=400, detail="before_sequence requires direction=backward")
     store = manager.get_store(session.workspace_id, session.id)
+    if direction == "backward":
+        # A backward page is durable history only: it never needs the provider
+        # handshake or a running tailer, so a cold open of an archived or
+        # unstarted session reads the tail directly.
+        return await store.read_conversation_tail(before_sequence, limit, compact=compact)
     # History reads do not depend on a provider handshake. Check the beginning,
     # not the requested cursor: an exhausted page still belongs to this history.
     has_history = not (persisted_only or session.archived) and bool(
@@ -563,6 +576,8 @@ def register_observation_routes(
         view: Literal["raw", "conversation"] = Query("raw"),
         turn_id: Optional[str] = Query(None, min_length=1),
         through_sequence: Optional[int] = Query(None, ge=0),
+        direction: Literal["forward", "backward"] = "forward",
+        before_sequence: Optional[int] = None,
         current_user: User = Depends(get_current_user),
         persisted_only: bool = False,
     ) -> AgentStreamEventPage:
@@ -580,6 +595,8 @@ def register_observation_routes(
                 turn_id=turn_id,
                 through_sequence=through_sequence,
                 persisted_only=True,
+                direction=direction,
+                before_sequence=before_sequence,
             )
             bindings.require_current_managed_session(session, manager)
             return page
@@ -594,6 +611,8 @@ def register_observation_routes(
                 turn_id=turn_id,
                 through_sequence=through_sequence,
                 persisted_only=False,
+                direction=direction,
+                before_sequence=before_sequence,
             )
         bindings.require_current_managed_session(session, manager)
         return page
@@ -610,6 +629,8 @@ def register_observation_routes(
         view: Literal["raw", "conversation"] = Query("raw"),
         turn_id: Optional[str] = Query(None, min_length=1),
         through_sequence: Optional[int] = Query(None, ge=0),
+        direction: Literal["forward", "backward"] = "forward",
+        before_sequence: Optional[int] = None,
         current_user: User = Depends(get_current_user),
         persisted_only: bool = False,
     ) -> AgentStreamEventPage:
@@ -625,6 +646,8 @@ def register_observation_routes(
             turn_id=turn_id,
             through_sequence=through_sequence,
             persisted_only=persisted_only,
+            direction=direction,
+            before_sequence=before_sequence,
         )
 
     @router.post(

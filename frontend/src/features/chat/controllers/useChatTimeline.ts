@@ -16,10 +16,12 @@ import { isTurnProcessExpanded, presentTurnParts, turnProcessFoldSignature } fro
 
 interface Dependencies {
   historyReady: Ref<boolean>
+  hasOlderHistory: Ref<boolean>
   connectionState: Ref<'idle' | 'hydrating' | 'live' | 'reconciling' | 'failed'>
   events: Ref<AgentStreamEvent[]>
   historyDetails: Ref<Record<string, AgentStreamHistoryDetailEntry>>
   historyDetailRevision: Ref<number>
+  loadOlderHistory: () => Promise<boolean>
   /** Read a turn's detail. ``force`` re-reads a range that is already loaded,
    *  which only a gap repair has a reason to do. */
   loadHistoryDetail: (turnId: string, options?: { force?: boolean }) => Promise<void>
@@ -73,6 +75,8 @@ export function useChatTimeline(deps: Dependencies) {
   const visibleHistoryStart = ref<number | null>(null)
 
   const isLoadingEarlier = ref(false)
+
+  const hasOlderHistory = computed(() => Boolean(deps.hasOlderHistory?.value))
 
   const historyWindowStart = computed(() => timelineWindowStart(turns.value.length, visibleHistoryStart.value))
 
@@ -516,7 +520,7 @@ export function useChatTimeline(deps: Dependencies) {
 
   async function loadEarlierTurns() {
     const viewport = timelineEl.value
-    if (!viewport || isLoadingEarlier.value || historyWindowStart.value === 0) return
+    if (!viewport || isLoadingEarlier.value || (historyWindowStart.value === 0 && !hasOlderHistory.value)) return
     detachFromTail()
     cancelScheduledTimelineScroll()
     const visit = timelineVisit
@@ -531,6 +535,18 @@ export function useChatTimeline(deps: Dependencies) {
       // Let the disabled loading affordance paint before mounting the next page.
       await new Promise<void>(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)))
       if (timelineDisposed || visit !== timelineVisit) return
+      if (historyWindowStart.value === 0 && hasOlderHistory.value) {
+        const previousTurnCount = turns.value.length
+        const loaded = await deps.loadOlderHistory()
+        if (timelineDisposed || visit !== timelineVisit) return
+        // Clicking "Latest" while the older page is in flight re-arms the tail.
+        // Widening the window then would yank the reader back up to the anchor.
+        if (isFollowingLatest.value || visibleHistoryStart.value === null) return
+        if (loaded && visibleHistoryStart.value !== null) {
+          const addedTurns = Math.max(0, turns.value.length - previousTurnCount)
+          visibleHistoryStart.value += addedTurns
+        }
+      }
       visibleHistoryStart.value = Math.max(0, historyWindowStart.value - TIMELINE_PAGE_SIZE)
       await nextTick()
       if (timelineDisposed || visit !== timelineVisit) return
@@ -781,6 +797,7 @@ export function useChatTimeline(deps: Dependencies) {
     turns,
     visibleHistoryStart,
     isLoadingEarlier,
+    hasOlderHistory,
     historyWindowStart,
     visibleTurns,
     timelineEl,

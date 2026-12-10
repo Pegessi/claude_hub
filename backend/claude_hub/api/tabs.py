@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager, suppress
-from typing import AsyncIterator, List
+from typing import AsyncIterator, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
@@ -168,9 +168,16 @@ class LegacyBrowserPinsMigration(BaseModel):
 
 
 class ForkTabRequest(BaseModel):
-    """Body for forking a tab from a specific turn."""
+    """Body for forking a tab from a specific turn.
+
+    ``turn_id`` names the provider turn directly. A client that only holds the
+    newest slice of a long transcript cannot compute a conversation-wide
+    ordinal, so the Hub resolves it from the durable stream instead of slicing
+    at a tail-local index.
+    """
 
     ordinal: int
+    turn_id: Optional[str] = None
 
 
 def _is_subagent_tab(tab: TerminalTab) -> bool:
@@ -315,10 +322,19 @@ async def update_tab_order(
 
 
 def _valid_pinnable_tab_ids() -> set[str]:
+    """Ids this user may pin: plain Chat tabs, live or archived.
+
+    The pin list only needs four identity fields, so read the runtime records
+    directly instead of materializing a full ``TerminalTab`` schema per tab.
+    The schema path cost ~230 ms for a 2.6k-tab Hub on an endpoint the Chat
+    sidebar polls, which is pure validation work for fields nobody reads.
+    """
     return {
-        tab.id
-        for tab in [*ttyd_manager.list_tabs(), *ttyd_manager.list_archived_tabs()]
-        if tab.session_kind.value == "chat" and not tab.workspace_id and not _is_subagent_tab(tab)
+        process.tab_id
+        for process in ttyd_manager.processes.values()
+        if process.session_kind.value == "chat"
+        and not process.workspace_id
+        and not (process.subagent_id or process.parent_tab_id)
     }
 
 
@@ -418,7 +434,7 @@ async def fork_tab(
     logger.info(f"Forking tab {tab_id} at ordinal {req.ordinal}, user={current_user.email}")
     _reject_managed_chat_tab_mutation(tab_id)
     try:
-        tab = await ttyd_manager.fork_tab(tab_id, req.ordinal)
+        tab = await ttyd_manager.fork_tab(tab_id, req.ordinal, req.turn_id)
     except TabLimitExceededError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
     except ValueError as exc:
