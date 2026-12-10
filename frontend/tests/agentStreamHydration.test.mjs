@@ -1668,3 +1668,124 @@ test('SSE reconnect stops after the bounded attempt budget when the connection n
   assert.ok(sources.length <= 9, `reconnects stay bounded, got ${sources.length}`)
   assert.equal(stream.connectionState.value, 'live', 'long-poll keeps the surface live')
 })
+
+test('cold-start tail recovery keeps the cursor of the page that was actually scanned', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: `turn-${seq}`,
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  const waitPayloads = []
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const before = new URL(url, 'http://local').searchParams.get('before_sequence')
+      if (before === null) {
+        // Empty newest page; the stream tail is 1000 at this read.
+        return { ok: true, json: async () => ({ events: [], next_sequence: 1000, has_more: true, has_older: true, previous_sequence: 900 }) }
+      }
+      // The recovery read happens after live events 1001..1010 were appended, so
+      // this response reports a NEWER tail than the page actually scanned.
+      return { ok: true, json: async () => ({ events: [mkEvent(500, 'recovered answer')], next_sequence: 1010, has_more: false, has_older: false, previous_sequence: -1 }) }
+    }
+    if (url.endsWith('/wait')) {
+      waitPayloads.push(JSON.parse(options.body))
+      return pendingUntilAbort(options)
+    }
+    throw new Error(`unexpected ${url}`)
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('tail-recovery-cursor', 'terminal-tab')
+  await nextImmediate()
+  assert.deepEqual(stream.events.value.map(event => event.stream_sequence), [500])
+  assert.deepEqual(
+    waitPayloads.map(payload => payload.since_sequence),
+    [1000],
+    'the live cursor stays on the scanned tail so appended events 1001..1010 are still delivered',
+  )
+})
+
+test('older pages keep rows of interleaved turns inside an expanded detail span', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, turnId, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: turnId,
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const params = new URL(url, 'http://local').searchParams
+      if (params.get('direction') === 'backward') {
+        if (params.get('before_sequence') === null) {
+          return {
+            ok: true,
+            json: async () => ({
+              events: [mkEvent(60, 'turn-a', 'tail-a')],
+              next_sequence: 60,
+              has_more: true,
+              has_older: true,
+              previous_sequence: 60,
+              history_details: [{ turn_id: 'turn-a', first_sequence: 10, last_sequence: 40, event_count: 20 }],
+            }),
+          }
+        }
+        // Older page: turn-a rows inside its own loaded span (dropped) plus
+        // rows of an interleaved turn and a turn-less row (must be kept).
+        return {
+          ok: true,
+          json: async () => ({
+            events: [
+              mkEvent(12, 'turn-a', 'detail-owned-a'),
+              mkEvent(20, 'turn-b', 'interleaved-b'),
+              mkEvent(30, null, 'session-level notice'),
+              mkEvent(35, 'turn-b', 'interleaved-b-2'),
+            ],
+            next_sequence: 60,
+            has_more: false,
+            has_older: false,
+            previous_sequence: -1,
+          }),
+        }
+      }
+      // Detail read for turn-a only.
+      return {
+        ok: true,
+        json: async () => ({
+          events: [mkEvent(12, 'turn-a', 'detail-a-12'), mkEvent(40, 'turn-a', 'detail-a-40')],
+          next_sequence: 60,
+          has_more: false,
+        }),
+      }
+    }
+    return pendingUntilAbort()
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('interleaved-turns', 'terminal-tab')
+  await stream.loadHistoryDetail('turn-a')
+  assert.equal(await stream.loadOlderHistory(), true)
+  const bySequence = new Map(stream.events.value.map(event => [event.stream_sequence, event]))
+  assert.equal(bySequence.get(12)?.payload.text, 'detail-a-12', 'the expanded turn keeps its detail rows')
+  assert.equal(bySequence.get(20)?.payload.text, 'interleaved-b', 'another turn inside the span is kept')
+  assert.equal(bySequence.get(30)?.payload.text, 'session-level notice', 'a turn-less row inside the span is kept')
+  assert.equal(bySequence.get(35)?.payload.text, 'interleaved-b-2', 'every interleaved row is kept')
+  const sequences = stream.events.value.map(event => event.stream_sequence)
+  assert.deepEqual(sequences, [...sequences].sort((a, b) => a - b))
+})

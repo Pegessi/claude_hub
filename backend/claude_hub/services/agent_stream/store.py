@@ -1016,13 +1016,17 @@ class AgentStreamStore:
     def _read_conversation_tail_page(
         self, before_sequence: Optional[int], limit: int
     ) -> AgentStreamEventPage:
-        if self._path.exists() and not self.has_events():
-            # A legacy JSONL that never imported is the one case where an empty
-            # projection is not the truth. ``has_events`` performs that one-time
-            # import, so a cold open cannot report an empty conversation.
-            with self._read_database() as (_db, _name):
-                pass
-        return self._history.conversation_tail_page(self._path, before_sequence, limit)
+        page = self._history.conversation_tail_page(self._path, before_sequence, limit)
+        if page.next_sequence < 0 and self._path.exists():
+            # An existing stream always reports its tail above, so an empty
+            # projection here means the stream row is absent: import the one-time
+            # legacy JSONL and read again. Probing before the read would pay an
+            # extra connection on every backward page of a stream that kept one.
+            with self._read_database() as (_db, name):
+                imported = name >= 0
+            if imported:
+                page = self._history.conversation_tail_page(self._path, before_sequence, limit)
+        return page
 
     @staticmethod
     def _compact_page(page: AgentStreamEventPage) -> AgentStreamEventPage:

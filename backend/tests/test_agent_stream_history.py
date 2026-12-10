@@ -937,3 +937,38 @@ def test_backward_paging_requires_the_conversation_view(history_client: Any) -> 
         params={"direction": "backward", "limit": 10},
     )
     assert response.status_code == 400
+
+
+def test_conversation_tail_imports_a_legacy_jsonl_once(
+    store: AgentStreamStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def run() -> None:
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        legacy = [
+            event("turn_started", summary="Question").model_copy(update={"stream_sequence": 0}),
+            event("text_delta", text="Answer").model_copy(update={"stream_sequence": 1}),
+        ]
+        store.path.write_text(
+            "".join(item.model_dump_json() + "\n" for item in legacy), encoding="utf-8"
+        )
+        page = await store.read_conversation_tail(None, 10)
+        assert [item.stream_sequence for item in page.events] == [0, 1]
+
+        # The stream row now exists, so a later backward read must answer from it
+        # directly. A pre-read existence probe would open a second connection on
+        # every page of a stream that retains its legacy JSONL.
+        probes: list[int] = []
+        original_has_events = AgentStreamStore.has_events
+
+        def counting_has_events(self: AgentStreamStore) -> bool:
+            probes.append(1)
+            return original_has_events(self)
+
+        monkeypatch.setattr(AgentStreamStore, "has_events", counting_has_events)
+        again = await store.read_conversation_tail(None, 10)
+        assert [item.stream_sequence for item in again.events] == [0, 1]
+        older = await store.read_conversation_tail(again.previous_sequence, 10)
+        assert older.events == []
+        assert probes == []
+
+    asyncio.run(run())
