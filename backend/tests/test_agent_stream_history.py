@@ -703,3 +703,237 @@ def test_managed_history_checks_current_session_after_read(
         "/api/workspaces/sessions/session/stream/events", params={"view": "conversation"}
     )
     assert response.status_code == 409
+
+
+def _multi_turn_source(hidden_per_turn: int = 0) -> list[AgentStreamEvent]:
+    source: list[AgentStreamEvent] = []
+    for index in range(3):
+        source.append(event("turn_started", f"turn{index}", summary=f"Question {index}"))
+        for step in range(2):
+            if hidden_per_turn:
+                source.append(event("thinking_delta", f"turn{index}", text=f"step {index}.{step}"))
+            source.append(event("text_delta", f"turn{index}", text=f"answer {index}.{step}"))
+    return source
+
+
+def test_conversation_tail_page_is_transcript_ordered_and_whole_turn(
+    store: AgentStreamStore,
+) -> None:
+    async def run() -> None:
+        await store.replace_all(_multi_turn_source())
+        tail = await store.read_conversation_tail(None, 2)
+        # Newest turn first read, oldest turn in the page kept whole.
+        assert [item.stream_sequence for item in tail.events] == [6, 7, 8]
+        assert tail.has_older and tail.has_more
+        assert tail.next_sequence == 8
+        assert tail.previous_sequence == 6
+        middle = await store.read_conversation_tail(tail.previous_sequence, 2)
+        assert [item.stream_sequence for item in middle.events] == [3, 4, 5]
+        assert middle.has_older and middle.previous_sequence == 3
+        assert middle.next_sequence == 8
+        oldest = await store.read_conversation_tail(middle.previous_sequence, 2)
+        assert [item.stream_sequence for item in oldest.events] == [0, 1, 2]
+        assert not oldest.has_older and not oldest.has_more
+        assert oldest.previous_sequence == -1
+
+    asyncio.run(run())
+
+
+def test_conversation_tail_pages_partition_forward_history(store: AgentStreamStore) -> None:
+    async def run() -> None:
+        await store.replace_all(_multi_turn_source(hidden_per_turn=1))
+        forward: list[int] = []
+        since = -1
+        while True:
+            page = await store.read_conversation(since, 2)
+            forward.extend(item.stream_sequence for item in page.events)
+            since = page.next_sequence
+            if not page.has_more:
+                break
+        backward: list[int] = []
+        before: Optional[int] = None
+        while True:
+            page = await store.read_conversation_tail(before, 2)
+            backward = [item.stream_sequence for item in page.events] + backward
+            if not page.has_older:
+                break
+            before = page.previous_sequence
+        # Paging backwards must reach the same transcript, once per event, in
+        # ascending order: any duplicate or hole would double-render or drop a
+        # turn when a reader scrolls back through a tail-hydrated conversation.
+        assert sorted(backward) == sorted(forward)
+        assert len(backward) == len(set(backward))
+        assert backward == sorted(backward)
+
+    asyncio.run(run())
+
+
+def test_conversation_tail_page_reports_empty_stream(store: AgentStreamStore) -> None:
+    async def run() -> None:
+        page = await store.read_conversation_tail(None, 50)
+        assert page.events == []
+        assert page.next_sequence == -1
+        assert not page.has_older and page.previous_sequence == -1
+
+    asyncio.run(run())
+
+
+def test_conversation_tail_page_compacts_like_forward_history(store: AgentStreamStore) -> None:
+    async def run() -> None:
+        await store.replace_all(
+            [
+                event("turn_started", summary="Question"),
+                event("text_delta", text="one"),
+                event("text_delta", text="two"),
+                event("text_delta", text="three"),
+            ]
+        )
+        page = await store.read_conversation_tail(None, 10, compact=True)
+        sequences = [item.stream_sequence for item in page.events]
+        # Same folding as a forward page: the delta run becomes one event.
+        assert sequences == [0, 1]
+        assert page.next_sequence == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("path", ["tabs/tab", "sessions/session"])
+def test_history_backward_http_contract(
+    store: AgentStreamStore, history_client: Any, path: str
+) -> None:
+    client, _, manager = history_client
+    asyncio.run(store.replace_all(_multi_turn_source()))
+    endpoint = f"/api/workspaces/{path}/stream/events"
+    response = client.get(
+        endpoint,
+        params={
+            "view": "conversation",
+            "direction": "backward",
+            "compact": "true",
+            "limit": 4,
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    # Compacted backward page: two whole turns, deltas folded, newest last.
+    sequences = [item["stream_sequence"] for item in body["events"]]
+    assert sequences == [3, 4, 6, 7]
+    assert body["has_older"] is True
+    assert body["previous_sequence"] == 3
+    assert body["next_sequence"] == 8
+    older = client.get(
+        endpoint,
+        params={
+            "view": "conversation",
+            "direction": "backward",
+            "compact": "true",
+            "before_sequence": body["previous_sequence"],
+            "limit": 4,
+        },
+    )
+    assert older.status_code == 200
+    assert [item["stream_sequence"] for item in older.json()["events"]] == [0, 1]
+    assert older.json()["has_older"] is False
+    assert older.json()["previous_sequence"] == -1
+    # A backward page is durable history only: it must not start or probe a
+    # provider transport for a session the reader only wants to scroll.
+    manager.ensure_started.assert_not_awaited()
+
+
+def test_conversation_tail_matches_forward_when_a_tool_id_is_reused(
+    store: AgentStreamStore,
+) -> None:
+    async def run() -> None:
+        # A hidden process completion followed by a visible subagent start that
+        # reuses the same tool_call_id. A descending scan sees the start first, so
+        # any order-dependent visibility memo would leak the hidden completion
+        # into the transcript the reader is scrolling.
+        await store.replace_all(
+            [
+                event("turn_started", "reused", summary="Followup"),
+                event(
+                    "tool_call_completed",
+                    "reused",
+                    tool_call_id="reused-in-turn",
+                    status="completed",
+                    result="ordinary completion before later subagent start",
+                ),
+                event(
+                    "tool_call_started",
+                    "reused",
+                    tool_call_id="reused-in-turn",
+                    name="spawnAgent",
+                    args={"prompt": "Inspect auth", "receiverThreadIds": ["thread-01"]},
+                ),
+                event("text_delta", "reused", text="Answer"),
+            ]
+        )
+        forward = await store.read_conversation(-1, 50)
+        backward = await store.read_conversation_tail(None, 50)
+        assert [item.stream_sequence for item in forward.events] == [0, 2, 3]
+        assert [item.stream_sequence for item in backward.events] == [0, 2, 3]
+
+    asyncio.run(run())
+
+
+def test_conversation_tail_bounds_hidden_turn_scanning(store: AgentStreamStore) -> None:
+    async def run() -> None:
+        # Twenty turns whose only row is a hidden process completion: no visible
+        # event ever fills the page, so only a turn cap can stop the scan.
+        await store.replace_all(
+            [
+                event(
+                    "tool_call_completed",
+                    f"turn{index}",
+                    tool_call_id=f"call-{index}",
+                    result="hidden process result",
+                )
+                for index in range(20)
+            ]
+        )
+        forward = await store.read_conversation(-1, 2)
+        backward = await store.read_conversation_tail(None, 2)
+        # Both directions stop after a bounded number of turns instead of
+        # walking a hidden-heavy history to its beginning.
+        assert forward.events == [] and backward.events == []
+        assert forward.has_more and backward.has_older
+        assert len(forward.history_details) <= 2 and len(backward.history_details) <= 2
+        assert forward.attributed_tool_ids and len(backward.attributed_tool_ids) <= 2
+
+    asyncio.run(run())
+
+
+def test_backward_page_never_starts_a_provider_for_an_empty_session(
+    store: AgentStreamStore, history_client: Any
+) -> None:
+    client, _, manager = history_client
+    # No durable history at all: a forward read would need capabilities and a
+    # provider handshake, a backward read must answer from storage regardless.
+    response = client.get(
+        "/api/workspaces/sessions/session/stream/events",
+        params={"view": "conversation", "direction": "backward", "limit": 10},
+    )
+    assert response.status_code == 200
+    assert response.json()["events"] == []
+    assert response.json()["has_older"] is False
+    manager.ensure_started.assert_not_awaited()
+    manager.get_store.assert_called_with("workspace", "session")
+
+
+def test_before_sequence_requires_backward_direction(history_client: Any) -> None:
+    client, _, _ = history_client
+    response = client.get(
+        "/api/workspaces/tabs/tab/stream/events",
+        params={"view": "conversation", "before_sequence": 10, "limit": 10},
+    )
+    assert response.status_code == 400
+    assert "before_sequence requires direction=backward" in response.json()["detail"]
+
+
+def test_backward_paging_requires_the_conversation_view(history_client: Any) -> None:
+    client, _, _ = history_client
+    response = client.get(
+        "/api/workspaces/tabs/tab/stream/events",
+        params={"direction": "backward", "limit": 10},
+    )
+    assert response.status_code == 400

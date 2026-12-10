@@ -272,15 +272,21 @@ class ManagerTabsMixin(ManagerHost):
             self._save_state()
 
     def list_tabs(self) -> list[TerminalTab]:
-        # Return tabs in saved order
+        # Return tabs in saved order. Membership is tested against a set: the
+        # saved order holds every tab the Hub ever created, so probing it as a
+        # list per runtime record made this scan quadratic (millions of string
+        # comparisons for a multi-thousand-tab Hub) on the endpoint the sidebar
+        # polls.
+        ordered_ids = set(self._tab_order)
         ordered_tabs: list[TerminalTab] = []
         # First add tabs in the saved order
         for tab_id in self._tab_order:
-            if tab_id in self.processes and not self.processes[tab_id].archived:
-                ordered_tabs.append(self.processes[tab_id].to_schema())
+            process = self.processes.get(tab_id)
+            if process is not None and not process.archived:
+                ordered_tabs.append(process.to_schema())
         # Then add any tabs not in the order list
         for process in self.processes.values():
-            if process.tab_id not in self._tab_order and not process.archived:
+            if process.tab_id not in ordered_ids and not process.archived:
                 ordered_tabs.append(process.to_schema())
         logger.debug("list_tabs returning %d active tabs", len(ordered_tabs))
         return ordered_tabs

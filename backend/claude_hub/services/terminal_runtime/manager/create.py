@@ -390,9 +390,15 @@ class ManagerCreateMixin(ManagerHost):
             locks[source_tab_id] = lock
         return lock
 
-    async def fork_tab(self, tab_id: str, ordinal: int) -> Optional[TerminalTab]:
+    async def fork_tab(
+        self, tab_id: str, ordinal: int, turn_id: Optional[str] = None
+    ) -> Optional[TerminalTab]:
         """Create a new tab by deep-copying the source tab's structured history
         up to and including turn ``ordinal`` (0-based).
+
+        ``turn_id`` overrides ``ordinal`` when the caller knows which provider
+        turn to keep but not its conversation-wide position, which is the case
+        for a client that only hydrated the newest slice of a long transcript.
 
         The forked tab carries the source's launch configuration but a fresh
         provider conversation; the structured pane shows the copied history so
@@ -440,6 +446,14 @@ class ManagerCreateMixin(ManagerHost):
             # ordinals [0,1,0]; fork at ordinal 1 keeps all three events).
             ordinals = self._runtime._event_turn_ordinals(events)
             num_turns = (max(ordinals) + 1) if ordinals else 0
+            if turn_id is not None:
+                named = next(
+                    (position for position, event in enumerate(events) if event.turn_id == turn_id),
+                    None,
+                )
+                if named is None:
+                    raise ValueError(f"turn {turn_id} is not part of this conversation")
+                ordinal = ordinals[named]
             if ordinal < 0 or ordinal >= num_turns:
                 raise ValueError(
                     f"ordinal {ordinal} out of range (conversation has " f"{num_turns} turns)"

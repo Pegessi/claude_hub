@@ -7,6 +7,7 @@ import uuid
 from contextlib import suppress
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable
 
 import pytest
@@ -403,20 +404,34 @@ async def test_update_tab_order_route_not_shadowed(
     assert captured_order == []
 
 
-def _sidebar_tab(
-    tab_id: str, *, session_kind: SessionKind = SessionKind.CHAT, workspace_id: str | None = None
-) -> TerminalTab:
-    return TerminalTab(
-        id=tab_id,
-        name=tab_id,
-        cwd="/tmp",
-        agent_type=AgentType.CODEX if session_kind == SessionKind.CHAT else AgentType.TERMINAL,
+def _sidebar_process(
+    tab_id: str,
+    *,
+    session_kind: SessionKind = SessionKind.CHAT,
+    workspace_id: str | None = None,
+    subagent_id: str | None = None,
+    parent_tab_id: str | None = None,
+    archived: bool = False,
+) -> SimpleNamespace:
+    """The Chat-pin filter reads runtime records, not full tab schemas.
+
+    ``archived`` is carried even though the filter does not branch on it: a pin
+    has to survive archiving, and the record is where that fact lives.
+    """
+    return SimpleNamespace(
+        tab_id=tab_id,
         session_kind=session_kind,
-        port=12345,
-        created_at=datetime.now(),
-        is_active=True,
         workspace_id=workspace_id,
+        subagent_id=subagent_id,
+        parent_tab_id=parent_tab_id,
+        archived=archived,
     )
+
+
+def _patch_sidebar_processes(
+    monkeypatch: MonkeyPatch, processes: dict[str, SimpleNamespace]
+) -> None:
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.processes", processes)
 
 
 @pytest.mark.asyncio
@@ -425,13 +440,12 @@ async def test_sidebar_preferences_pin_is_server_persisted_and_filtered(
 ) -> None:
     store = ChatSidebarPreferencesStore(tmp_path)
     tabs = [
-        _sidebar_tab("chat"),
-        _sidebar_tab("terminal", session_kind=SessionKind.TERMINAL),
-        _sidebar_tab("managed", workspace_id="workspace"),
+        _sidebar_process("chat"),
+        _sidebar_process("terminal", session_kind=SessionKind.TERMINAL),
+        _sidebar_process("managed", workspace_id="workspace"),
     ]
     monkeypatch.setattr("claude_hub.api.tabs.chat_sidebar_preferences.get_store", lambda: store)
-    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_tabs", lambda: tabs)
-    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_archived_tabs", lambda: [])
+    _patch_sidebar_processes(monkeypatch, {tab.tab_id: tab for tab in tabs})
 
     pinned = await client.put("/api/tabs/sidebar-preferences/pins/chat", json={"pinned": True})
     assert pinned.status_code == 200
@@ -457,11 +471,12 @@ async def test_sidebar_preferences_keep_archived_pins_and_migrate_browser_once(
     client: AsyncClient, monkeypatch: MonkeyPatch, tmp_path: Path
 ) -> None:
     store = ChatSidebarPreferencesStore(tmp_path)
-    active = [_sidebar_tab("active")]
-    archived = [_sidebar_tab("archived")]
+    processes = [
+        _sidebar_process("active"),
+        _sidebar_process("archived", archived=True),
+    ]
     monkeypatch.setattr("claude_hub.api.tabs.chat_sidebar_preferences.get_store", lambda: store)
-    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_tabs", lambda: active)
-    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_archived_tabs", lambda: archived)
+    _patch_sidebar_processes(monkeypatch, {tab.tab_id: tab for tab in processes})
 
     migrated = await client.post(
         "/api/tabs/sidebar-preferences/migrate-browser-pins",
@@ -924,12 +939,11 @@ async def test_sidebar_pins_reject_and_drop_subagent_tabs(
     store = ChatSidebarPreferencesStore(tmp_path)
     monkeypatch.setattr("claude_hub.api.tabs.chat_sidebar_preferences.get_store", lambda: store)
     live_tabs = [
-        _make_route_tab("manual-chat"),
-        _make_route_tab("unattributed-sub", subagent_id="sa-unattributed"),
-        _make_route_tab("parent-only-sub", parent_tab_id="manual-chat"),
+        _sidebar_process("manual-chat"),
+        _sidebar_process("unattributed-sub", subagent_id="sa-unattributed"),
+        _sidebar_process("parent-only-sub", parent_tab_id="manual-chat"),
     ]
-    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_tabs", lambda: list(live_tabs))
-    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.list_archived_tabs", lambda: [])
+    _patch_sidebar_processes(monkeypatch, {tab.tab_id: tab for tab in live_tabs})
 
     rejected = await client.put(
         "/api/tabs/sidebar-preferences/pins/unattributed-sub",

@@ -106,11 +106,11 @@ export function useChatActions(deps: Dependencies) {
     }
   }
 
-  async function forkFromTurn(ordinal: number) {
+  async function forkFromTurn(ordinal: number, turnId?: string | null) {
     if (deps.isManagedChat.value || forkingOrdinal.value !== null) return
     forkingOrdinal.value = ordinal
     try {
-      await deps.terminalStore.forkTab(deps.props.tabId, ordinal)
+      await deps.terminalStore.forkTab(deps.props.tabId, ordinal, turnId)
     } finally {
       forkingOrdinal.value = null
     }

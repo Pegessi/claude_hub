@@ -61,6 +61,8 @@ class AgentStreamRouteBindings(Protocol):
         turn_id: Optional[str] = None,
         through_sequence: Optional[int] = None,
         persisted_only: bool = False,
+        direction: Literal["forward", "backward"] = "forward",
+        before_sequence: Optional[int] = None,
     ) -> AgentStreamEventPage: ...
 
     async def wait_stream_events_for(self, *args: Any, **kwargs: Any) -> AgentStreamEventPage: ...

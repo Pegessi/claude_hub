@@ -10,6 +10,8 @@ export interface AgentStreamHistorySnapshot {
   capabilities: StreamCapabilities | null
   events: AgentStreamEvent[]
   cursor: number
+  hasOlderHistory: boolean
+  oldestSequence: number
   historyDetails?: Record<string, AgentStreamHistoryDetailEntry>
   attributedToolIds?: ReadonlySet<string>
   detailRevision?: number

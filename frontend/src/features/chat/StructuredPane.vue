@@ -194,6 +194,7 @@ const {
   errorMessage,
   capabilities,
   start,
+  loadOlderHistory,
   loadHistoryDetail,
   reconnect,
   retry: retryStream,
@@ -203,6 +204,7 @@ const {
   nudge,
   reset: resetStream,
   historyReady,
+  hasOlderHistory,
 } = useAgentStream(() => capabilityConfiguration.value)
 const isHistoryVisible = computed(() => historyReady.value)
 function startStream() {
@@ -320,10 +322,12 @@ const composer = useChatComposer({
 })
 const timeline = useChatTimeline({
   get historyReady() { return historyReady },
+  get hasOlderHistory() { return hasOlderHistory },
   get connectionState() { return connectionState },
   get events() { return events },
   get historyDetails() { return historyDetails },
   get historyDetailRevision() { return historyDetailRevision },
+  get loadOlderHistory() { return loadOlderHistory },
   get loadHistoryDetail() { return loadHistoryDetail },
   get isApprovalResolved() { return composer.isApprovalResolved },
   get isEditingTurn() { return actions.isEditingTurn },

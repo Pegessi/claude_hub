@@ -241,16 +241,38 @@ def _raw_payload_visible_in_conversation(
 class ConversationHistoryIndex:
     """Project the durable SQLite index without a second in-memory event index."""
 
+    # A backward page keeps consuming the oldest turn it touched so the reader
+    # never lands mid-turn. That extension stays bounded: one pathological turn
+    # must not turn a 200-event request into a whole-transcript response.
+    _BACKWARD_TURN_OVERLAP_FACTOR = 2
+
     def reset(self) -> None:
         # Retained for callers that invalidate lifecycle projections. Reads use
         # a fresh SQLite snapshot, so no derived per-session cache needs repair.
         pass
 
     def conversation_page(self, path: Path, since: int, limit: int) -> AgentStreamEventPage:
+        """Forward page: the events after ``since``, for live catch-up."""
+        return self._conversation_slice(path, since=since, before=None, backward=False, limit=limit)
+
+    def conversation_tail_page(
+        self, path: Path, before: Optional[int], limit: int
+    ) -> AgentStreamEventPage:
+        """Backward page: the newest events below ``before`` (``None`` = the tail).
+
+        Walking backwards from the tail is what makes a cold open of a long
+        conversation one round trip instead of one per forward page, and it
+        starts on the newest turn the reader actually wants to see.
+        """
+        return self._conversation_slice(path, since=-1, before=before, backward=True, limit=limit)
+
+    def _conversation_slice(
+        self, path: Path, *, since: int, before: Optional[int], backward: bool, limit: int
+    ) -> AgentStreamEventPage:
         _, logical_name = storage_location(path)
         with connection(path) as db:
             db.execute("BEGIN")
-            if since >= 0:
+            if not backward and since >= 0:
                 has_newer = db.execute(
                     "SELECT 1 FROM streams s WHERE s.name=? AND EXISTS ("
                     "SELECT 1 FROM stream_events e WHERE e.name=s.id AND e.sequence>?)",
@@ -264,16 +286,44 @@ class ConversationHistoryIndex:
             if stream is None:
                 return AgentStreamEventPage(events=[], next_sequence=since, has_more=False)
             name, dictionary = stream
+            # Descriptors cover a turn's whole range up to the newest state of
+            # the stream, so a turn split across two backward pages keeps one
+            # stable descriptor instead of retiring and refetching its detail.
+            upper_bound = since
+            if backward:
+                upper_bound = int(
+                    db.execute(
+                        "SELECT coalesce(max(sequence),-1) FROM stream_events WHERE name=?",
+                        (name,),
+                    ).fetchone()[0]
+                )
+            if backward:
+                query = (
+                    "SELECT sequence,turn_id,visible,identity,kind,"
+                    "CASE WHEN visible OR kind IN ('status','tool_call_started') THEN body END "
+                    "FROM stream_events WHERE name=?"
+                )
+                args: tuple = (name,)
+                if before is not None:
+                    query += " AND sequence<?"
+                    args = (name, before)
+                query += " ORDER BY sequence DESC"
+            else:
+                query = (
+                    "SELECT sequence,turn_id,visible,identity,kind,"
+                    "CASE WHEN visible OR kind IN ('status','tool_call_started') THEN body END "
+                    "FROM stream_events WHERE name=? AND sequence>? ORDER BY sequence"
+                )
+                args = (name, since)
             events: List[AgentStreamEvent] = []
             touched: Dict[str, None] = {}
             attributed: Dict[str, None] = {}
             checked_tool_starts: Dict[tuple[str, str], bool] = {}
             next_sequence = since
             has_more = False
-            for sequence, turn_id, visible, identity, kind, body in db.execute(
-                "SELECT sequence,turn_id,visible,identity,kind,CASE WHEN visible OR kind IN ('status','tool_call_started') THEN body END FROM stream_events WHERE name=? AND sequence>? ORDER BY sequence",
-                (name, since),
-            ):
+            lowest_scanned: Optional[int] = None
+            overlap_limit = limit * self._BACKWARD_TURN_OVERLAP_FACTOR
+            for sequence, turn_id, visible, identity, kind, body in db.execute(query, args):
                 tool_identity = identity if turn_id else None
                 candidate: Optional[AgentStreamEvent] = None
                 is_visible = bool(visible)
@@ -292,11 +342,16 @@ class ConversationHistoryIndex:
                             if conversation_event_visible(ev):
                                 candidate = ev
                                 is_visible = True
-                        if tool_identity:
+                        if tool_identity and not backward:
+                            # Only an ascending scan sees a start before the
+                            # completions it explains. Descending order would
+                            # let a later start that reuses the same tool_call_id
+                            # answer for an earlier completion, so a backward
+                            # slice always resolves through the indexed lookup.
                             checked_tool_starts[(turn_id, tool_identity)] = is_visible
                     elif kind == "tool_call_completed" and tool_identity:
                         key = (turn_id, tool_identity)
-                        start_visible = checked_tool_starts.get(key)
+                        start_visible = None if backward else checked_tool_starts.get(key)
                         if start_visible is None:
                             start_row = db.execute(
                                 "SELECT visible,body FROM stream_events WHERE name=? AND turn_id=? AND identity=? AND kind='tool_call_started' AND sequence<? ORDER BY sequence DESC LIMIT 1",
@@ -330,7 +385,8 @@ class ConversationHistoryIndex:
                                     start_visible = False
                             else:
                                 start_visible = False
-                            checked_tool_starts[key] = start_visible
+                            if not backward:
+                                checked_tool_starts[key] = start_visible
                         if start_visible:
                             row = db.execute(
                                 "SELECT body FROM stream_events WHERE name=? AND sequence=?",
@@ -341,9 +397,36 @@ class ConversationHistoryIndex:
                                     unpack(row[0], dictionary)
                                 )
                                 is_visible = True
-                elif is_visible and kind == "tool_call_started" and turn_id and tool_identity:
+                elif (
+                    is_visible
+                    and kind == "tool_call_started"
+                    and turn_id
+                    and tool_identity
+                    and not backward
+                ):
                     checked_tool_starts[(turn_id, tool_identity)] = True
-                if (
+                if backward:
+                    # Descending scan: once the page is full, keep consuming the
+                    # oldest turn already in it so the reader never lands on a
+                    # turn whose opening message arrived on the next page. The
+                    # turn/attribution caps bound a run of invisible rows: without
+                    # them a hidden-heavy tail would scan the whole stream.
+                    if len(events) >= overlap_limit or (
+                        len(events) >= limit and (turn_id is None or turn_id not in touched)
+                    ):
+                        has_more = True
+                        break
+                    if turn_id is not None and turn_id not in touched and len(touched) >= limit:
+                        has_more = True
+                        break
+                    if (
+                        tool_identity is not None
+                        and tool_identity not in attributed
+                        and len(attributed) >= limit
+                    ):
+                        has_more = True
+                        break
+                elif (
                     len(events) >= limit
                     or (turn_id is not None and turn_id not in touched and len(touched) >= limit)
                     or (
@@ -365,7 +448,9 @@ class ConversationHistoryIndex:
                 if tool_identity is not None:
                     attributed[tool_identity] = None
                 next_sequence = sequence
+                lowest_scanned = sequence
             details = []
+            details_bound = upper_bound if backward else next_sequence
             touched_ids = list(touched)
             stats_by_turn: Dict[str, tuple[int, int, int, int]] = {}
             for offset in range(0, len(touched_ids), 500):
@@ -373,7 +458,7 @@ class ConversationHistoryIndex:
                 placeholders = ",".join("?" for _ in chunk)
                 for row_turn_id, first, last, count, hidden in db.execute(
                     f"SELECT turn_id,min(sequence),max(sequence),count(*),sum(visible=0) FROM stream_events WHERE name=? AND sequence<=? AND turn_id IN ({placeholders}) GROUP BY turn_id",
-                    (name, next_sequence, *chunk),
+                    (name, details_bound, *chunk),
                 ):
                     stats_by_turn[str(row_turn_id)] = (first, last, count, hidden)
             for turn_id in touched_ids:
@@ -387,6 +472,20 @@ class ConversationHistoryIndex:
                             event_count=stats[2],
                         )
                     )
+            if backward:
+                # A descending scan reverses the list back into transcript order.
+                events.reverse()
+                return AgentStreamEventPage(
+                    events=events,
+                    next_sequence=upper_bound,
+                    has_more=has_more,
+                    has_older=has_more,
+                    previous_sequence=(
+                        lowest_scanned if has_more and lowest_scanned is not None else -1
+                    ),
+                    history_details=details,
+                    attributed_tool_ids=list(attributed),
+                )
             return AgentStreamEventPage(
                 events=events,
                 next_sequence=next_sequence,

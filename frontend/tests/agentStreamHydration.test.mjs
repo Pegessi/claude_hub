@@ -579,7 +579,8 @@ test('failed retry preserves same-source history and cursor for the next recover
       return { ok: true, json: async () => ({ structured: capabilitiesAvailable, unavailable_reason: capabilitiesAvailable ? null : 'offline' }) }
     }
     if (url.includes('/events?')) {
-      const since = Number(new URL(url, 'http://test').searchParams.get('since_sequence'))
+      const params = new URL(url, 'http://test').searchParams
+      const since = params.get('direction') === 'backward' ? -1 : Number(params.get('since_sequence'))
       historySince.push(since)
       return { ok: true, json: async () => since < 0
         ? { events: [event], next_sequence: 7, has_more: false, history_details: [descriptor] }
@@ -913,7 +914,8 @@ test('start performs bounded automatic retry with backoff on transient capabilit
       return { ok: true, json: async () => ({ structured: true }) }
     }
     if (url.includes('/events?')) {
-      const since = Number(new URL(url, 'http://test').searchParams.get('since_sequence'))
+      const params = new URL(url, 'http://test').searchParams
+      const since = params.get('direction') === 'backward' ? -1 : Number(params.get('since_sequence'))
       return {
         ok: true,
         json: async () => since < 0
@@ -992,7 +994,8 @@ test('observation reconnect coalesces backoff and preserves unprepared history a
     }
     if (url.includes('/events?')) {
       if (holdHistory) return new Promise(resolve => { finishHistory = resolve })
-      const since = Number(new URL(url, 'http://test').searchParams.get('since_sequence'))
+      const params = new URL(url, 'http://test').searchParams
+      const since = params.get('direction') === 'backward' ? -1 : Number(params.get('since_sequence'))
       return Response.json({ events: since < 0 ? [event] : [], next_sequence: 0, has_more: false })
     }
     return pendingUntilAbort(options)
@@ -1111,4 +1114,557 @@ test('cached capabilities populate immediately during history catch-up and refre
   second.stream.stop()
 })
 
+test('cold start issues exactly one backward tail request and paints before capabilities resolve', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const tailEvent = {
+    stream_sequence: 249_900,
+    type: 'text_delta',
+    turn_id: 'turn-tail',
+    payload: { text: 'newest tail answer' },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  }
+  const eventUrls = []
+  const waitPayloads = []
+  let releaseCapabilities
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) {
+      return new Promise(resolve => {
+        releaseCapabilities = () => resolve({ ok: true, json: async () => ({ structured: true }) })
+      })
+    }
+    if (url.includes('/events?')) {
+      eventUrls.push(url)
+      return {
+        ok: true,
+        json: async () => ({
+          events: [tailEvent],
+          next_sequence: 250_000,
+          has_more: true,
+          has_older: true,
+          previous_sequence: 249_200,
+        }),
+      }
+    }
+    if (url.endsWith('/wait')) {
+      waitPayloads.push(JSON.parse(options.body))
+      return pendingUntilAbort(options)
+    }
+    throw new Error(`unexpected ${url}`)
+  })
 
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  const starting = stream.start('cold-tail-only', 'terminal-tab')
+  await nextImmediate()
+
+  assert.equal(eventUrls.length, 1, 'cold start must issue exactly one backward tail request even when has_more/has_older is true')
+  const params = new URL(eventUrls[0], 'http://local').searchParams
+  assert.equal(params.get('view'), 'conversation')
+  assert.equal(params.get('direction'), 'backward')
+  assert.equal(params.get('limit'), '800')
+  assert.equal(params.get('compact'), 'true')
+  assert.equal(params.get('persisted_only'), 'true')
+  assert.equal(params.get('before_sequence'), null)
+  assert.equal(params.get('since_sequence'), null)
+  assert.equal(stream.historyReady.value, true, 'tail page must paint before capabilities resolve')
+  assert.equal(stream.connectionState.value, 'reconciling')
+  assert.equal(stream.hasOlderHistory.value, true)
+  assert.deepEqual(stream.events.value, [tailEvent])
+
+  releaseCapabilities()
+  await starting
+  assert.equal(stream.connectionState.value, 'live')
+  assert.equal(eventUrls.length, 1)
+  assert.deepEqual(waitPayloads.map(p => p.since_sequence), [250_000])
+})
+
+test('loadOlderHistory prepends in ascending order, deduplicates, recovers from one empty page, and stops at exhaustion', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: `turn-${seq}`,
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  const backwardCalls = []
+  const waitPayloads = []
+  let releaseFirstOlder
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const params = new URL(url, 'http://local').searchParams
+      if (params.get('direction') === 'backward') {
+        const before = params.get('before_sequence')
+        backwardCalls.push({ before, limit: params.get('limit') })
+        if (before === null) {
+          return {
+            ok: true,
+            json: async () => ({
+              events: [mkEvent(100, 't100'), mkEvent(101, 't101')],
+              next_sequence: 105,
+              has_more: true,
+              has_older: true,
+              previous_sequence: 100,
+            }),
+          }
+        }
+        if (before === '100') {
+          return new Promise(resolve => {
+            releaseFirstOlder = () => resolve({
+              ok: true,
+              json: async () => ({
+                // Out-of-order + duplicate sequence 100 to verify ascending sort + dedupe.
+                events: [mkEvent(60, 't60'), mkEvent(50, 't50'), mkEvent(100, 'dup100')],
+                next_sequence: 105,
+                has_more: true,
+                has_older: true,
+                previous_sequence: 50,
+              }),
+            })
+          })
+        }
+        if (before === '50') {
+          // Empty-but-has_older page: loadOlderHistory should recover by continuing once.
+          return {
+            ok: true,
+            json: async () => ({
+              events: [],
+              next_sequence: 105,
+              has_more: true,
+              has_older: true,
+              previous_sequence: 20,
+            }),
+          }
+        }
+        if (before === '20') {
+          return {
+            ok: true,
+            json: async () => ({
+              events: [mkEvent(10, 't10')],
+              next_sequence: 105,
+              has_more: false,
+              has_older: false,
+              previous_sequence: -1,
+            }),
+          }
+        }
+      }
+      return { ok: true, json: async () => ({ events: [], next_sequence: 105, has_more: false }) }
+    }
+    if (url.endsWith('/wait')) {
+      waitPayloads.push(JSON.parse(options.body))
+      return pendingUntilAbort(options)
+    }
+    throw new Error(`unexpected ${url}`)
+  })
+
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('older-pagination', 'terminal-tab')
+  assert.equal(stream.hasOlderHistory.value, true)
+  assert.deepEqual(stream.events.value.map(e => e.stream_sequence), [100, 101])
+
+  // In-flight guard: a concurrent call while one is in flight is a no-op returning false.
+  const firstLoad = stream.loadOlderHistory()
+  await nextImmediate()
+  assert.equal(await stream.loadOlderHistory(), false)
+  assert.equal(backwardCalls.length, 2)
+  releaseFirstOlder()
+  assert.equal(await firstLoad, true)
+  assert.deepEqual(stream.events.value.map(e => e.stream_sequence), [50, 60, 100, 101])
+  assert.equal(stream.events.value[2].payload.text, 't100')
+  assert.equal(stream.hasOlderHistory.value, true)
+
+  // Cached snapshot preserves hasOlderHistory and oldestSequence across a warm remount.
+  stream.stop()
+  await stream.start('older-pagination', 'terminal-tab')
+  assert.equal(stream.hasOlderHistory.value, true)
+  assert.deepEqual(stream.events.value.map(e => e.stream_sequence), [50, 60, 100, 101])
+
+  // Empty-but-has_older page at before_sequence=50 recovers once to before_sequence=20 and exhausts.
+  assert.equal(await stream.loadOlderHistory(), true)
+  assert.deepEqual(backwardCalls.map(c => c.before), [null, '100', '50', '20'])
+  assert.ok(backwardCalls.every(c => c.limit === '800'))
+  assert.deepEqual(stream.events.value.map(e => e.stream_sequence), [10, 50, 60, 100, 101])
+  assert.equal(stream.hasOlderHistory.value, false)
+
+  // Exhausted: no-op returning false without another fetch.
+  assert.equal(await stream.loadOlderHistory(), false)
+  assert.equal(backwardCalls.length, 4)
+  assert.ok(waitPayloads.every(p => p.since_sequence === 105), 'older-page loads must never move the live cursor backwards')
+})
+
+test('stale older-page response is discarded after a tab switch', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, tabId, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: `${tabId}-${seq}`,
+    payload: { text },
+    session_id: 's',
+    tab_id: tabId,
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  let olderSignal
+  let resolveStaleOlder
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const parsed = new URL(url, 'http://local')
+      const before = parsed.searchParams.get('before_sequence')
+      if (url.includes('/tabs/tab-a/stream') && before === '50') {
+        olderSignal = options.signal
+        return new Promise(resolve => {
+          resolveStaleOlder = () => resolve({
+            ok: true,
+            json: async () => ({
+              events: [mkEvent(10, 'tab-a', 'stale-older-from-a')],
+              next_sequence: 50,
+              has_more: false,
+              has_older: false,
+              previous_sequence: -1,
+            }),
+          })
+        })
+      }
+      if (url.includes('/tabs/tab-a/stream')) {
+        return {
+          ok: true,
+          json: async () => ({
+            events: [mkEvent(50, 'tab-a', 'tail-a')],
+            next_sequence: 50,
+            has_more: true,
+            has_older: true,
+            previous_sequence: 50,
+          }),
+        }
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          events: [mkEvent(5, 'tab-b', 'tail-b')],
+          next_sequence: 5,
+          has_more: false,
+          has_older: false,
+          previous_sequence: -1,
+        }),
+      }
+    }
+    return pendingUntilAbort(options)
+  })
+
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('tab-a', 'terminal-tab')
+  const staleLoad = stream.loadOlderHistory()
+  await nextImmediate()
+  assert.ok(olderSignal)
+  assert.equal(olderSignal.aborted, false)
+
+  await stream.start('tab-b', 'terminal-tab')
+  assert.equal(olderSignal.aborted, true, 'switching tabs must abort the in-flight older-page request')
+  resolveStaleOlder()
+  assert.equal(await staleLoad, false)
+  assert.deepEqual(stream.events.value.map(e => e.payload.text), ['tail-b'])
+  assert.deepEqual(
+    agentStreamHistoryCache.get('/api/workspaces/tabs/tab-a/stream')?.events.map(e => e.payload.text),
+    ['tail-a'],
+  )
+})
+
+test('SSE re-open resumes from the current cursor with bounded backoff and resets on hello', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const sources = []
+  class FakeEventSource {
+    constructor(url) {
+      this.url = url
+      this.listeners = new Map()
+      this.closed = false
+      sources.push(this)
+    }
+    addEventListener(type, listener) {
+      const list = this.listeners.get(type) ?? []
+      list.push(listener)
+      this.listeners.set(type, list)
+    }
+    emit(type, data) {
+      for (const listener of this.listeners.get(type) ?? []) listener({ data })
+    }
+    close() {
+      this.closed = true
+    }
+  }
+  const previousEventSource = globalThis.EventSource
+  globalThis.EventSource = FakeEventSource
+  t.after(() => {
+    if (previousEventSource === undefined) delete globalThis.EventSource
+    else globalThis.EventSource = previousEventSource
+  })
+
+  let waitCalls = 0
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      return {
+        ok: true,
+        json: async () => ({
+          events: [],
+          next_sequence: 10,
+          has_more: false,
+          has_older: false,
+          previous_sequence: -1,
+        }),
+      }
+    }
+    if (url.endsWith('/wait')) {
+      waitCalls += 1
+      if (waitCalls === 1) {
+        return {
+          ok: true,
+          json: async () => ({
+            events: [
+              {
+                stream_sequence: 11,
+                type: 'text_delta',
+                turn_id: 'turn-1',
+                payload: { text: 'live-11' },
+                session_id: 's',
+                tab_id: 't',
+                agent_type: 'codex',
+                created_at: 'now',
+                redacted: false,
+              },
+              {
+                stream_sequence: 12,
+                type: 'text_delta',
+                turn_id: 'turn-1',
+                payload: { text: 'live-12' },
+                session_id: 's',
+                tab_id: 't',
+                agent_type: 'codex',
+                created_at: 'now',
+                redacted: false,
+              },
+            ],
+            next_sequence: 12,
+            has_more: false,
+          }),
+        }
+      }
+      return pendingUntilAbort(options)
+    }
+    throw new Error(`unexpected ${url}`)
+  })
+
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('sse-reopen', 'terminal-tab')
+  await nextImmediate()
+  assert.equal(sources.length, 1)
+  assert.match(sources[0].url, /since_sequence=10$/)
+
+  // First SSE error closes the broken EventSource while keeping the stream live.
+  sources[0].emit('error', {})  
+  assert.equal(sources[0].closed, true)
+  assert.equal(stream.connectionState.value, 'live')
+
+  // After 1s backoff, SSE re-opens from the current sequenceBuffer.cursor (12).
+  t.mock.timers.tick(1_000)
+  await nextImmediate()
+  assert.equal(sources.length, 2)
+  assert.match(sources[1].url, /since_sequence=12$/)
+
+  // A second error before hello backs off to 2s.
+  sources[1].emit('error', {})
+  t.mock.timers.tick(1_000)
+  await nextImmediate()
+  assert.equal(sources.length, 2, '2s backoff must not fire at 1s')
+  t.mock.timers.tick(1_000)
+  await nextImmediate()
+  assert.equal(sources.length, 3)
+
+  // A greeting from a connection that dies immediately must not refresh the
+  // budget, or a restarting server would be retried every second forever.
+  sources[2].emit('hello', JSON.stringify({ structured: true }))
+  sources[2].emit('error', {})
+  t.mock.timers.tick(1_000)
+  await nextImmediate()
+  assert.equal(sources.length, 3, 'a flapping hello must not reset the backoff')
+  t.mock.timers.tick(8_000)
+  await nextImmediate()
+  assert.equal(sources.length, 4, 'the third failure backs off to 8s')
+
+  // stop() cancels any pending SSE reconnect timer.
+  sources[3].emit('error', {})
+  stream.stop()
+  t.mock.timers.tick(30_000)
+  await nextImmediate()
+  assert.equal(sources.length, 4)
+})
+
+
+
+test('cold start recovers from a newest page that holds only hidden rows', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: `turn-${seq}`,
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  const backwards = []
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const before = new URL(url, 'http://local').searchParams.get('before_sequence')
+      backwards.push(before)
+      if (before === null) {
+        // A subagent-heavy tail: no conversation events, but older history exists.
+        return { ok: true, json: async () => ({ events: [], next_sequence: 900, has_more: true, has_older: true, previous_sequence: 800 }) }
+      }
+      return { ok: true, json: async () => ({ events: [mkEvent(100, 'older answer')], next_sequence: 900, has_more: false, has_older: false, previous_sequence: -1 }) }
+    }
+    return pendingUntilAbort()
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('hidden-tail', 'terminal-tab')
+  assert.deepEqual(backwards, [null, '800'])
+  assert.deepEqual(stream.events.value.map(event => event.stream_sequence), [100])
+  assert.equal(stream.historyReady.value, true)
+  assert.equal(stream.hasOlderHistory.value, false)
+})
+
+test('loadOlderHistory keeps the transcript ordered when an expanded detail already owns lower sequences', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: 'turn-a',
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const params = new URL(url, 'http://local').searchParams
+      if (params.get('direction') === 'backward') {
+        if (params.get('before_sequence') === null) {
+          return {
+            ok: true,
+            json: async () => ({
+              events: [mkEvent(50, 'tail')],
+              next_sequence: 50,
+              has_more: true,
+              has_older: true,
+              previous_sequence: 50,
+              history_details: [{ turn_id: 'turn-a', first_sequence: 10, last_sequence: 40, event_count: 12 }],
+            }),
+          }
+        }
+        // Includes a sequence already owned by the expanded detail (12).
+        return {
+          ok: true,
+          json: async () => ({
+            events: [mkEvent(9, 'older'), mkEvent(12, 'duplicate of loaded detail'), mkEvent(30, 'between')],
+            next_sequence: 50,
+            has_more: false,
+            has_older: false,
+            previous_sequence: -1,
+          }),
+        }
+      }
+      // Detail read for the folded turn: covers 10..40.
+      return {
+        ok: true,
+        json: async () => ({
+          events: [mkEvent(10, 'detail-10'), mkEvent(12, 'detail-12'), mkEvent(40, 'detail-40')],
+          next_sequence: 50,
+          has_more: false,
+          history_details: [{ turn_id: 'turn-a', first_sequence: 10, last_sequence: 40, event_count: 12 }],
+        }),
+      }
+    }
+    return pendingUntilAbort()
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('detail-then-older', 'terminal-tab')
+  await stream.loadHistoryDetail('turn-a')
+  const sequences = stream.events.value.map(event => event.stream_sequence)
+  assert.ok(sequences.includes(12), 'detail read inserts the loaded range')
+  assert.equal(await stream.loadOlderHistory(), true)
+  const merged = stream.events.value.map(event => event.stream_sequence)
+  assert.deepEqual(merged, [...merged].sort((a, b) => a - b), 'merged transcript stays ordered')
+  assert.equal(new Set(merged).size, merged.length, 'no sequence is inserted twice')
+  // The expanded detail owns 10..40, so rows inside it are not re-added; rows
+  // below it (9) still arrive and the whole transcript stays ordered.
+  assert.deepEqual(merged, [9, 10, 12, 40, 50])
+})
+
+test('SSE reconnect stops after the bounded attempt budget when the connection never stays up', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const sources = []
+  class FakeEventSource {
+    constructor(url) { this.url = url; this.listeners = new Map(); this.closed = false; sources.push(this) }
+    addEventListener(type, listener) {
+      const list = this.listeners.get(type) ?? []
+      list.push(listener)
+      this.listeners.set(type, list)
+    }
+    emit(type, data) { for (const listener of this.listeners.get(type) ?? []) listener({ data }) }
+    close() { this.closed = true }
+  }
+  const previous = globalThis.EventSource
+  globalThis.EventSource = FakeEventSource
+  t.after(() => { if (previous === undefined) delete globalThis.EventSource; else globalThis.EventSource = previous })
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) return { ok: true, json: async () => ({ events: [], next_sequence: 5, has_more: false, has_older: false, previous_sequence: -1 }) }
+    return pendingUntilAbort(options)
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('sse-flap', 'terminal-tab')
+  await nextImmediate()
+  assert.equal(sources.length, 1)
+  // Every connection greets and then closes immediately, like a restarting server.
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    const current = sources[sources.length - 1]
+    current.emit('hello', JSON.stringify({ structured: true }))
+    current.emit('error', {})
+    t.mock.timers.tick(20_000)
+    await nextImmediate()
+  }
+  assert.ok(sources.length <= 9, `reconnects stay bounded, got ${sources.length}`)
+  assert.equal(stream.connectionState.value, 'live', 'long-poll keeps the surface live')
+})

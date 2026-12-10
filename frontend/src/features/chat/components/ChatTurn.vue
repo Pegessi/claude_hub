@@ -132,12 +132,12 @@
         {{ implementingPlanKey === turn.key ? 'Starting…' : 'Implement plan' }}
       </button>
       <button
-        v-if="!isManagedChat"
+        v-if="!isManagedChat && canForkFromTurn"
         type="button"
         class="turn-fork-button"
         :disabled="forkingOrdinal !== null"
         title="Fork a new chat from this turn"
-        @click="forkFromTurn(ordinal)"
+        @click="forkFromTurn(ordinal, turn.turnId)"
       >
         {{ forkingOrdinal === ordinal ? 'Forking…' : 'Fork from here' }}
       </button>
@@ -157,7 +157,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick } from 'vue'
+import { computed, nextTick } from 'vue'
 import { requireChatOwner, chatActionsKey, chatComposerKey, chatDeliveryKey, chatGoalKey, chatTimelineKey, chatIdentityKey } from '../owners'
 import { messageClockLabel, turnClockLabel } from '../timeline/turnProcess'
 import ChatUserMessage from './ChatUserMessage.vue'
@@ -173,7 +173,7 @@ import type { TimelineTurn } from '../timeline/types'
 const { isEditingTurn, startEdit, editReason, turnCopyText, copyFeedbackLabel, copyTurnButtonLabel, copyTurn, copyFeedbackState, completedPlanText, implementingPlanKey, implementPlan, forkingOrdinal, forkFromTurn } = requireChatOwner(chatActionsKey)
 const { turnInFlight, isSending, submit, draftMessage } = requireChatOwner(chatDeliveryKey)
 const { goalComposerLocked, goalComposerReason, goal } = requireChatOwner(chatGoalKey)
-const { turnPartsFor, latestTurnKey } = requireChatOwner(chatTimelineKey)
+const { turnPartsFor, latestTurnKey, hasOlderHistory } = requireChatOwner(chatTimelineKey)
 const { composerTextareaEl, syncComposerTextareaHeight } = requireChatOwner(chatComposerKey)
 const { supportsEditResend, isManagedChat } = requireChatOwner(chatIdentityKey)
 /** Whether the history-rewrite editor may be offered for this turn.
@@ -250,10 +250,19 @@ function revisePlan() {
   })
 }
 
-defineProps<{
+const props = defineProps<{
   turn: TimelineTurn & { awaitingAgentActivity?: boolean }
   ordinal: number
 }>()
+
+/** Fork needs a conversation-wide turn position.
+ *
+ *  ``ordinal`` is the index inside the loaded slice, which only equals the
+ *  conversation-wide ordinal once the whole transcript is hydrated. A named
+ *  provider turn is resolved by the Hub from the durable stream, so it stays
+ *  exact either way; without one, a partially hydrated transcript has to keep
+ *  the action closed rather than fork the wrong turn. */
+const canForkFromTurn = computed(() => !hasOlderHistory.value || Boolean(props.turn.turnId))
 </script>
 
 <style scoped>

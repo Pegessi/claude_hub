@@ -368,6 +368,8 @@ export interface AgentStreamEventPage {
   events: AgentStreamEvent[]
   next_sequence: number
   has_more: boolean
+  has_older?: boolean
+  previous_sequence?: number
   history_details?: AgentStreamHistoryDetail[]
   attributed_tool_ids?: string[]
 }
