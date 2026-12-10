@@ -332,10 +332,13 @@ async def main(argv=None):
         print(f"workspace snapshot (Step-1 on-demand read): {snapshot_note}")
 
     print()
-    print("Caps: inline lessons chars=%d; worker preferences bytes=%d" % (
-        INLINE_LESSONS_MAX_CHARS,
-        _WORKER_PREF_MAX_BYTES,
-    ))
+    print(
+        "Caps: inline lessons chars=%d; worker preferences bytes=%d"
+        % (
+            INLINE_LESSONS_MAX_CHARS,
+            _WORKER_PREF_MAX_BYTES,
+        )
+    )
     print(
         "Hub-owned Turn-1 text (guidance + assignment + summary) is the sum of the blocks above;"
         " provider system prompt, MCP/tool schemas and skill indexes are provider-owned and not rendered here."

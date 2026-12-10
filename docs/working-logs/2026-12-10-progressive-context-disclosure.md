@@ -34,7 +34,15 @@ entirely in bootstrap prompts.
 The derived `snapshot.md` keeps its heading, committed `Source SHA-256`, ownership,
 blockers, latest report state, next step and `--brief` pointers, but renders 10 tasks
 instead of 32, 12 agents instead of 24, uses shorter excerpts and enforces a 24 KB hard
-ceiling with counted omissions. The board, Feishu cards and CLI still read the same path.
+ceiling. When the ceiling binds, agent lines are trimmed before task sections so active
+work keeps priority, the `Tasks shown`/`Agents shown` headers count the sections actually
+rendered, and an explicit notice says how many active tasks the size budget omitted. A
+multi-byte (CJK) regression test and a randomized render check assert the ceiling, the
+counts and the active-first order. The board, Feishu cards and CLI still read the same path.
+A review round caught that the first version under-counted the `\n\n` separators and never
+reserved the footer or omission notice, so a crowded multi-byte workspace could still exceed
+24 KB; the renderer now re-renders and drops sections until the exact ceiling holds, and the
+CJK regression test fails without that loop.
 
 ### Crisp runtime guidance
 
@@ -87,7 +95,7 @@ Step-1 workspace context:
 ## Validation
 
 - `./scripts/verify.sh all`: 9/9 targets pass (docs, checkout-safety, backend-format,
-  backend-types, backend-tests 9,060 tests, frontend-lint, frontend-types,
+  backend-types, backend-tests 9,065 tests, frontend-lint, frontend-types,
   frontend-tests, frontend-build). `./scripts/verify.sh check-staged`: pass.
 - Two shell-environment artifacts of the authoring host had to be neutralized; neither is
   repository state, and each failure reproduces identically on the pre-change commit:

@@ -39,6 +39,45 @@ def patch_get_client(
     return captured
 
 
+def test_session_report_accepts_repeatable_acked_call_ids_and_payload_json(monkeypatch):
+    """The ACK contract must be usable from the CLI, not only via raw JSON."""
+    captured = patch_get_client(
+        monkeypatch,
+        lambda request: httpx.Response(200, json={"ok": True}),
+    )
+    runner = CliRunner()
+    result = runner.invoke(
+        cli,
+        [
+            "session",
+            "report",
+            "claude-hub-agent-1",
+            "--state",
+            "working",
+            "--message",
+            "Progress",
+            "--task-id",
+            "task-1",
+            "--call-id",
+            "task-1-working-cycle-1-attempt-1",
+            "--acked-call-id",
+            "chat:first",
+            "--acked-call-id",
+            "chat:second",
+            "--payload-json",
+            '{"changed_files": ["backend/feature.py"]}',
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert len(captured) == 1
+    assert captured[0].url.path.endswith("/api/workspaces/sessions/claude-hub-agent-1/reports")
+    body = json.loads(captured[0].content)
+    assert body["acked_call_ids"] == ["chat:first", "chat:second"]
+    assert body["changed_files"] == ["backend/feature.py"]
+    assert body["call_id"] == "task-1-working-cycle-1-attempt-1"
+    assert body["state"] == "working" and body["message"] == "Progress"
+
+
 def test_help_lists_groups():
     runner = CliRunner()
     result = runner.invoke(cli, ["--help"])

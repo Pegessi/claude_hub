@@ -122,6 +122,22 @@ def test_runtime_contract_uses_actual_capabilities_and_model_evidence(agent_type
     assert "only for actual delegations" in block
 
 
+@pytest.mark.parametrize(
+    "complexity,expected,forbidden",
+    [
+        (WorkspaceTaskExecutionComplexity.SIMPLE, "Execution (simple)", "Execution (auto)"),
+        (WorkspaceTaskExecutionComplexity.AUTO, "Execution (auto)", "Execution (simple)"),
+        (WorkspaceTaskExecutionComplexity.COMPLEX, "Execution (complex)", "Execution (auto)"),
+    ],
+)
+def test_orchestrator_strategy_matches_declared_complexity(complexity, expected, forbidden):
+    """A detached branch must not overwrite the strategy chosen for the task."""
+    task = _make_task(mode=WorkspaceTaskMode.AUTONOMOUS, complexity=complexity)
+    block = workspace_manager._orchestrator_contract_block(task, AgentType.CLAUDE)
+    assert expected in block
+    assert forbidden not in block
+
+
 def test_observability_retains_evidence_backed_blockers():
     task = _make_task(
         mode=WorkspaceTaskMode.AUTONOMOUS,
@@ -529,6 +545,7 @@ def test_generated_task_lifecycle_preserves_strategy_and_independent_gate(
         message="Candidate for independent evaluation",
         changed_files=["backend/feature.py"],
         validation="pytest tests/test_feature.py => passed",
+        call_id="worker-handoff-call-1",
         created_at=now,
     )
     monkeypatch.setattr(workspace_manager, "workspaces", {workspace.id: workspace})
@@ -577,6 +594,7 @@ def test_generated_task_lifecycle_preserves_strategy_and_independent_gate(
         assert "independent Hub evaluator remains mandatory" in prompt
     assert "reuse its call_id only for the same report" in resumed
     assert "do not turn ready_for_review into completed" in cold_recovery
+    assert "call_id=worker-handoff-call-1" in cold_recovery
     if complexity == WorkspaceTaskExecutionComplexity.SIMPLE:
         assert "Start implementation directly" in assignment
         assert "subtask-envelope" not in assignment
