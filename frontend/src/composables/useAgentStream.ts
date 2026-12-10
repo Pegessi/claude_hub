@@ -469,9 +469,14 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
    * can reach above the sequences this client has scanned. Trusting that would
    * make ``loadHistoryDetail`` fetch sequences ``/wait`` is about to deliver and
    * show them twice, so a newly discovered turn is clamped to the scanned
-   * cursor. A turn the pane already knows keeps its range widened rather than
-   * retired: a bounded page only reveals older rows, and retiring there would
-   * collapse an expanded process into a lazy fold.
+   * cursor.
+   *
+   * A turn the pane already knows is left untouched. Its descriptor already
+   * carries the turn's true first sequence (the server aggregates min/max over
+   * the whole stream) and the live suffix above the cursor arrives with its own
+   * events, so a bounded page cannot add anything the reader needs — while
+   * rewriting the entry would invalidate an in-flight detail read and strand it
+   * at ``loading``.
    */
   function recordBackwardHistoryDetails(
     details: AgentStreamHistoryDetail[] | undefined,
@@ -488,26 +493,8 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
       const bounded = upper === descriptor.last_sequence
         ? descriptor
         : { ...descriptor, last_sequence: upper, event_count: Math.min(descriptor.event_count, upper - descriptor.first_sequence + 1) }
-      const existing = next[descriptor.turn_id]
-      if (!existing) {
-        next[descriptor.turn_id] = { descriptor: bounded, status: 'idle' }
-        changed = true
-        continue
-      }
-      const first = Math.min(existing.descriptor.first_sequence, bounded.first_sequence)
-      const last = Math.max(existing.descriptor.last_sequence, bounded.last_sequence)
-      if (first === existing.descriptor.first_sequence && last === existing.descriptor.last_sequence) {
-        continue
-      }
-      next[descriptor.turn_id] = {
-        ...existing,
-        descriptor: {
-          ...existing.descriptor,
-          first_sequence: first,
-          last_sequence: last,
-          event_count: Math.max(existing.descriptor.event_count, bounded.event_count),
-        },
-      }
+      if (next[descriptor.turn_id]) continue
+      next[descriptor.turn_id] = { descriptor: bounded, status: 'idle' }
       changed = true
     }
     if (changed) historyDetails.value = next
