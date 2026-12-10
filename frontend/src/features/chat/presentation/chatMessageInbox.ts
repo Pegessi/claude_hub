@@ -24,14 +24,17 @@ export interface DeliveryPresentation {
 /**
  * Dismiss releases this card's queue ownership without replaying it: the user
  * accepts that an uncertain intent may already have reached the provider.
+ * Question answers and background child results are owned by their own cards:
+ * the receipt API cannot settle them without corrupting that ownership.
  */
 export function canDismissReceipt(receipt: PendingMessageReceipt): boolean {
+  if (receipt.kind !== 'message') return false
   return receipt.state === 'queued' || receipt.state === 'waiting' || receipt.state === 'uncertain'
 }
 
 /** Retry replays only an ambiguous card; queued and waiting cards already are. */
 export function canRetryReceipt(receipt: PendingMessageReceipt): boolean {
-  return receipt.state === 'uncertain'
+  return receipt.kind === 'message' && receipt.state === 'uncertain'
 }
 
 export function messageInboxReadError(status: number | undefined, timedOut: boolean): string {

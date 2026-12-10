@@ -11,7 +11,11 @@ from unittest.mock import Mock
 import pytest
 from pydantic import ValidationError
 
-from claude_hub.models.chat_message import ChatMessageCreate, utc_now
+from claude_hub.models.chat_message import (
+    ChatMessageCreate,
+    ChatMessageState,
+    utc_now,
+)
 from claude_hub.services.chat_message_inbox import (
     ChatMessageInbox,
     InboxError,
@@ -910,6 +914,17 @@ async def test_inspect_chat_delivery_separates_rejection_from_ambiguous_delivery
     await append("late-completion", AgentStreamEventType.TURN_COMPLETED, {"status": "completed"})
     assert (await inspect_chat_delivery("t", "late-completion")).state == "completed"
 
+    # A later attempt for the same turn id outranks an older tombstone.
+    await append("retried", AgentStreamEventType.TURN_STARTED, {"summary": "first"})
+    await append(
+        "retried",
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "failed", "delivery_rejected": True},
+    )
+    assert (await inspect_chat_delivery("t", "retried")).state == "rejected"
+    await append("retried", AgentStreamEventType.TURN_STARTED, {"summary": "second"})
+    assert (await inspect_chat_delivery("t", "retried")).state == "started"
+
 
 @pytest.mark.asyncio
 async def test_inspect_tab_turn_activity_requires_a_newer_real_completion(
@@ -977,6 +992,111 @@ async def test_inspect_tab_turn_activity_requires_a_newer_real_completion(
     activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=10_000)
     assert activity.idle and not activity.newer_turn
 
+    # A receipt with no durable sequence borrows no historical turn as proof.
+    activity = await inspect_tab_turn_activity("t", turn_id="absent", after_sequence=-1)
+    assert activity.idle and not activity.newer_turn
+
     await append("running", AgentStreamEventType.TURN_STARTED, {"summary": "running"})
     activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=mine_end)
     assert not activity.idle and not activity.newer_turn
+
+
+@pytest.mark.asyncio
+async def test_live_ambiguous_receipt_ignores_the_release_window(tmp_path: Path) -> None:
+    """A running turn keeps the fence no matter how long it has been running."""
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    await h.enqueue("next")
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("live")
+    await h.inbox.reconcile(now=utc_now() + timedelta(seconds=601))
+    receipt = await h.inbox.get("tab", row.message_id, "actor")
+    assert receipt.state == "uncertain"
+    assert receipt.queue_released is False
+    assert h.calls == ["call-1"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stale_state", ["dispatching", "accepted"])
+async def test_rejection_normalizes_a_recovered_receipt_before_releasing(
+    tmp_path: Path, stale_state: ChatMessageState
+) -> None:
+    """A restart leaves dispatching/accepted behind; a rejection must settle it."""
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    later = await h.enqueue("next")
+    h.inbox._change(row.message_id, stale_state)
+    h.proof = InboxEvidence("rejected")
+    await h.inbox.reconcile(restarting=True)
+    receipt = await h.inbox.get("tab", row.message_id, "actor")
+    assert receipt.state == "uncertain", "a rejected recovery is ambiguous, not in flight"
+    assert receipt.queue_released is True
+    h.mode = "ok"
+    await h.inbox.pump("tab")
+    assert (await h.inbox.get("tab", later.message_id, "actor")).state == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_terminal_settlement_clears_the_released_fence(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("rejected")
+    await h.inbox.reconcile()
+    assert (await h.inbox.get("tab", row.message_id, "actor")).queue_released is True
+    await h.inbox.completed("tab", row.turn_id, "completed")
+    settled = await h.inbox.get("tab", row.message_id, "actor")
+    assert settled.state == "completed"
+    assert settled.queue_released is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proof", [InboxEvidence("live"), InboxEvidence("completed")])
+async def test_actions_refuse_a_live_or_finished_turn(tmp_path: Path, proof: InboxEvidence) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = proof
+    for call in (
+        lambda: h.inbox.retry("tab", row.message_id, "actor"),
+        lambda: h.inbox.dismiss("tab", row.message_id, "actor"),
+    ):
+        with pytest.raises(InboxError) as exc:
+            await call()
+        assert exc.value.status == 409
+    assert h.inbox.messages[row.message_id].turn_id == row.turn_id
+
+
+@pytest.mark.asyncio
+async def test_actions_refuse_a_question_answer_receipt(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.inbox.messages[row.message_id].kind = "question_answer"
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.cancel("tab", row.message_id, "actor")
+    assert exc.value.status == 409
+    h.inbox._change(row.message_id, "uncertain", "question answer uncertainty")
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.dismiss("tab", row.message_id, "actor")
+    assert exc.value.status == 409
+
+
+@pytest.mark.asyncio
+async def test_restart_recovery_preserves_a_released_receipt(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("rejected")
+    await h.inbox.reconcile()
+    before = await h.inbox.get("tab", row.message_id, "actor")
+    h.proof = InboxEvidence("started")
+    await h.inbox.reconcile(restarting=True)
+    after = await h.inbox.get("tab", row.message_id, "actor")
+    assert after.queue_released is True
+    assert after.state == "uncertain"
+    assert after.error == before.error
+    assert after.updated_at == before.updated_at
