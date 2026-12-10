@@ -2,6 +2,7 @@
 
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
+from claude_hub.services.workspace_manager.monitoring.slices import save_workspace_rows
 
 
 class _StatusRefreshMixin(_WorkspaceManagerBase):
@@ -69,19 +70,26 @@ class _StatusRefreshMixin(_WorkspaceManagerBase):
         session: ManagedSession,
         statuses: dict[str, Any],
     ) -> bool:
-        """Refresh one session. Returns whether persisted state changed.
+        """Refresh one session. Returns whether whole-state saving is still due.
 
         This is the per-item body of ``_refresh_session_statuses`` (same
         ordering and arguments). Keeping it a separate coroutine lets the
         background monitor time out one hung session without cancelling the
         rest of the round.
+
+        A status observation changes one Session row, so the row is committed
+        here at a cost bounded by the record, not the board. The caller therefore
+        has nothing left to save and the return value is ``False``.
         """
         changed = False
         session_id = session.id
         if session.status in {ManagedSessionStatus.DONE, ManagedSessionStatus.ERROR}:
             return changed
         if session.session_kind == SessionKind.CHAT:
-            return self._refresh_chat_session_status(session) or changed
+            if not self._refresh_chat_session_status(session):
+                return changed
+            self._commit_session_row(session_id)
+            return changed
         status = statuses.get(session.tab_id)
         if not status:
             return changed
@@ -114,7 +122,15 @@ class _StatusRefreshMixin(_WorkspaceManagerBase):
             update["last_activity_at"] = status.last_changed_at
 
         self.sessions[session_id] = session.model_copy(update=update)
-        return True
+        self._commit_session_row(session_id)
+        return changed
+
+    def _commit_session_row(self, session_id: str) -> None:
+        """Persist one observation row; a whole-state fallback is already durable."""
+        live = self.sessions.get(session_id)
+        if live is None:
+            return
+        save_workspace_rows(self, live.workspace_id, sessions=[live])
 
     def _current_monitor_entities(
         self,

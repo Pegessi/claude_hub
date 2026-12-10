@@ -31,6 +31,7 @@ from claude_hub.services.task_lifecycle import (
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
+from claude_hub.services.workspace_manager.monitoring import slices
 
 # A phase must hold this long before it is announced, so a momentary state
 # does not page anyone.
@@ -481,7 +482,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
             if decision.action == "wait":
                 if state != task.liveness:
                     self.tasks[task_id] = task.model_copy(update={"liveness": state})
-                    self._save_workspace_state(task.workspace_id)
+                    slices.save_task_rows(self, task.workspace_id, [task_id])
                 return
             if decision.action in {"fail", "escalate"}:
                 self._liveness_escalate(task, state, decision, facts.now)
@@ -509,7 +510,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                     }
                 )
             self.tasks[task_id] = task.model_copy(update={"liveness": state})
-            self._save_workspace_state(task.workspace_id)
+            slices.save_task_rows(self, task.workspace_id, [task_id])
             task = self.tasks[task_id]
         await self._execute_liveness_action(task, facts, state)
 
@@ -618,8 +619,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
             },
             persist=False,
         )
-        self._save_workspace_state(task.workspace_id)
-        self.task_mailbox.wake_events([event])
+        slices.save_tasks_and_mailbox(self, task.workspace_id, [task.id], wake=[event])
         self._notify_dot_task_committed(self.tasks.get(task.id))
 
     def _liveness_delivery_current(self, session: ManagedSession, call_id: str) -> bool:
@@ -725,7 +725,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                     }
                 )
             self.tasks[task.id] = task.model_copy(update=task_update)
-        self._save_workspace_state(session.workspace_id)
+        slices.save_task_session(self, session.workspace_id, task.id if task else None, session_id)
 
     async def _execute_liveness_action(
         self, task: WorkspaceTask, facts: LivenessFacts, state: TaskLiveness
@@ -809,7 +809,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                 self.tasks[task.id] = live.model_copy(
                     update={"liveness": live.liveness.model_copy(update={"action_finished": True})}
                 )
-                self._save_workspace_state(task.workspace_id)
+                slices.save_task_rows(self, task.workspace_id, [task.id])
 
     async def _cancel_liveness_claim(self, task: WorkspaceTask, state: TaskLiveness) -> None:
         """A pre-effect fence proves this claim did nothing; release its budget."""
@@ -827,7 +827,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                     }
                 )
                 self.tasks[task.id] = live.model_copy(update={"liveness": cancelled})
-                self._save_workspace_state(task.workspace_id)
+                slices.save_task_rows(self, task.workspace_id, [task.id])
 
     async def _liveness_replace_reviewer(self, task: WorkspaceTask, now: datetime) -> None:
         if not task.session_id:
@@ -916,7 +916,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                     }
                     state = current.liveness.model_copy(update={"retiring_sessions": retiring})
                     self.tasks[task.id] = current.model_copy(update={"liveness": state})
-                    self._save_workspace_state(task.workspace_id)
+                    slices.save_task_session(self, task.workspace_id, task.id, new_session.id)
                 if task.liveness is not None:
                     await self._cancel_liveness_claim(task, task.liveness)
                 await self._liveness_retire_unused_replacements(task.id)
@@ -1077,7 +1077,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                         remaining.pop(session_id)
                         state = live.liveness.model_copy(update={"retiring_sessions": remaining})
                         self.tasks[task_id] = live.model_copy(update={"liveness": state})
-                        self._save_workspace_state(task.workspace_id)
+                        slices.save_task_rows(self, task.workspace_id, [task.id])
 
     async def _liveness_replacement_current(
         self, task: WorkspaceTask, session: ManagedSession | None
@@ -1211,7 +1211,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
         if not tasks:
             return 0
         now = self._runtime_now()
-        changes = 0
+        stamped: list[WorkspaceTask] = []
         events: list[TaskEvent] = []
         for task_id, lifecycle in self.task_lifecycles(tasks).items():
             task = self.tasks.get(task_id)
@@ -1243,7 +1243,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                 last_notice_at=previous.last_notice_at if previous else None,
             )
             self.tasks[task_id] = task.model_copy(update={"lifecycle_mark": mark})
-            changes += 1
+            stamped.append(self.tasks[task_id])
             if stale or (previous is None and lifecycle.phase in TERMINAL_PHASES):
                 continue
             event, _created = self.task_mailbox.append_event(
@@ -1266,10 +1266,9 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
                 persist=False,
             )
             events.append(event)
-        if changes:
-            self._save_workspace_state(workspace_id)
-            self.task_mailbox.wake_events(events)
-        return changes
+        if stamped:
+            slices.save_tasks_and_mailbox(self, workspace_id, [t.id for t in stamped], wake=events)
+        return len(stamped)
 
     def _workspace_agents_all_lost(self, workspace_id: str) -> bool:
         agents = [
@@ -1376,7 +1375,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
             delivered += outcome == "sent"
             async with self.workspace_mutation_lock(workspace_id):
                 if self._record_notice_outcome(task_id, outcome, token, kind):
-                    self._save_workspace_state(workspace_id)
+                    slices.save_task_rows(self, workspace_id, [task_id])
         return delivered
 
     def _next_task_notice(
@@ -1407,7 +1406,7 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
             ):
                 # A sampled condition flapped back; it was just announced.
                 self._record_notice_outcome(task_id, "unroutable", token, "attention")
-                self._save_workspace_state(task.workspace_id)
+                slices.save_task_rows(self, task.workspace_id, [task.id])
                 return None
             notice = attention_notice(
                 task, mark.phase, mark.reason, self._task_notice_detail(task, mark)

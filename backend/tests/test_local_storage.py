@@ -592,3 +592,132 @@ def test_pre_import_and_delta_sync_legacy_sources(
         # Re-running sync when nothing changed writes 0 stream rows.
         noop_summary = storage_maintenance.sync_legacy_sources(sources)
         assert noop_summary["stream_rows_written"] == 0
+
+
+def _row_digests(path: Path) -> dict[str, bytes]:
+    database, name = storage.storage_location(path)
+    import sqlite3
+
+    with sqlite3.connect(database) as db:
+        return dict(db.execute("SELECT key,digest FROM document_rows WHERE name=?", (name,)))
+
+
+def test_slice_updates_one_row_and_leaves_the_rest_untouched(tmp_path: Path) -> None:
+    path = tmp_path / "inbox.json"
+    payload: dict[str, Any] = {
+        "version": 2,
+        "messages": [{"id": f"m{index}", "body": "x" * 50} for index in range(50)],
+        "conversations": {"tab": "conversation"},
+        "epochs": {"tab": 1},
+    }
+    storage.write_document(path, payload)
+    before = _row_digests(path)
+
+    storage.write_document_slice(
+        path,
+        items={"messages": {"m7": {"id": "m7", "body": "changed"}}},
+    )
+
+    updated: dict[str, Any] = storage.read_document(path)
+    messages: list[Any] = updated["messages"]
+    assert messages[7] == {"id": "m7", "body": "changed"}
+    assert messages[:7] == payload["messages"][:7]
+    assert messages[8:] == payload["messages"][8:]
+    after = _row_digests(path)
+    changed = {key for key in before if before[key] != after[key]}
+    assert len(changed) == 1, changed
+    assert json.loads(next(iter(changed))) == ["messages", "m7"]
+
+
+def test_slice_replaces_fields_removes_stale_rows_and_appends(tmp_path: Path) -> None:
+    path = tmp_path / "doc.json"
+    storage.write_document(
+        path,
+        {
+            "version": 1,
+            "messages": [{"id": "a"}],
+            "questions": [{"ref": "q1"}, {"ref": "q2"}],
+            "epochs": {"tab": 1},
+        },
+    )
+
+    storage.write_document_slice(
+        path,
+        replace={"version": 2, "questions": [{"ref": "q2"}], "epochs": {"tab": 2}},
+        append={"messages": [{"id": "b"}, {"id": "c"}]},
+    )
+
+    assert storage.read_document(path) == {
+        "version": 2,
+        "messages": [{"id": "a"}, {"id": "b"}, {"id": "c"}],
+        "questions": [{"ref": "q2"}],
+        "epochs": {"tab": 2},
+    }
+    assert storage.document_collection_size(path, "messages") == 3
+    assert storage.document_collection_size(path, "questions") == 1
+    assert storage.document_collection_size(path, "missing") is None
+
+
+def test_slice_rejects_unknown_shapes_without_touching_the_document(tmp_path: Path) -> None:
+    path = tmp_path / "doc.json"
+    storage.write_document(path, {"messages": [{"id": "a"}]})
+    with pytest.raises(storage.DocumentNotSliceable):
+        storage.write_document_slice(path, items={"messages": {"missing": {"id": "missing"}}})
+    with pytest.raises(storage.DocumentNotSliceable):
+        storage.write_document_slice(path, append={"missing": [{"id": "b"}]})
+    assert storage.read_document(path) == {"messages": [{"id": "a"}]}
+
+
+def test_slice_requires_an_existing_object_document(tmp_path: Path) -> None:
+    path = tmp_path / "doc.json"
+    with pytest.raises(storage.DocumentNotSliceable):
+        storage.write_document_slice(path, items={"messages": {"a": {"id": "a"}}})
+    storage.write_document(path, ["root", "list"])
+    with pytest.raises(storage.DocumentNotSliceable):
+        storage.write_document_slice(path, items={"messages": {"a": {"id": "a"}}})
+
+
+def test_slice_addresses_a_repeated_identity_through_its_first_occurrence(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "doc.json"
+    storage.write_document(path, {"items": [{"id": "same", "v": 1}, {"id": "same", "v": 2}]})
+    # A full write keys the first occurrence by identity and later ones by
+    # position, so a slice resolves the identity the same way.
+    storage.write_document_slice(path, items={"items": {"same": {"id": "same", "v": 3}}})
+    assert storage.read_document(path)["items"] == [{"id": "same", "v": 3}, {"id": "same", "v": 2}]
+
+
+def test_slice_rolls_back_when_the_payload_cannot_serialize(tmp_path: Path) -> None:
+    path = tmp_path / "doc.json"
+    storage.write_document(path, {"messages": [{"id": "a"}]})
+    with pytest.raises(TypeError):
+        storage.write_document_slice(path, items={"messages": {"a": object()}})
+    assert storage.read_document(path) == {"messages": [{"id": "a"}]}
+
+
+def test_slice_serializes_only_the_records_it_touches(tmp_path: Path) -> None:
+    """The cost of one row update must not follow the document size."""
+    path = tmp_path / "doc.json"
+    storage.write_document(
+        path, {"messages": [{"id": f"m{index}", "body": "x" * 200} for index in range(400)]}
+    )
+    calls = 0
+    original = storage._json_bytes
+
+    def counting(value: Any) -> bytes:
+        nonlocal calls
+        calls += 1
+        return original(value)
+
+    storage._json_bytes = counting  # type: ignore[assignment]
+    try:
+        storage.write_document_slice(path, items={"messages": {"m3": {"id": "m3", "body": "new"}}})
+        incremental = calls
+        calls = 0
+        storage.write_document(path, storage.read_document(path))
+        full = calls
+    finally:
+        storage._json_bytes = original  # type: ignore[assignment]
+    assert incremental < 10, incremental
+    assert full > 400, full

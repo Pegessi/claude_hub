@@ -3,6 +3,7 @@
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
+from claude_hub.services.workspace_manager.monitoring.slices import save_task_rows
 
 
 class _ReportReconciliationMixin(_WorkspaceManagerBase):
@@ -71,7 +72,7 @@ class _ReportReconciliationMixin(_WorkspaceManagerBase):
         return latest_terminal or latest_any
 
     def _reconcile_task_report_statuses(self, workspace_id: str) -> None:
-        changed = False
+        changed_task_ids: list[str] = []
         reports_by_task: dict[str, AgentReport] = {}
         for report in self.reports_for_workspace(workspace_id):
             if report.task_id:
@@ -118,10 +119,10 @@ class _ReportReconciliationMixin(_WorkspaceManagerBase):
                 },
                 cause="reconcile",
             )
-            changed = True
+            changed_task_ids.append(task_id)
 
-        if changed:
-            self._save_state()
+        if changed_task_ids:
+            save_task_rows(self, workspace_id, changed_task_ids)
 
     def _latest_report_state(self, task_id: str) -> AgentReportState | None:
         reports = sorted(

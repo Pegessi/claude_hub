@@ -13,16 +13,18 @@ from pydantic import ValidationError
 
 from claude_hub.models.chat_message import (
     ChatMessageCreate,
+    ChatMessageEnvelope,
     ChatMessageState,
     utc_now,
 )
+from claude_hub.services import local_storage
 from claude_hub.services.chat_message_inbox import (
     ChatMessageInbox,
     InboxError,
     InboxEvidence,
     InboxTarget,
 )
-from claude_hub.services.local_storage import read_document
+from claude_hub.services.local_storage import DocumentNotSliceable, read_document
 
 
 class Harness:
@@ -230,7 +232,7 @@ async def test_target_fences(tmp_path, change, expected):
 async def test_save_failure_does_not_ack_and_fails_closed(tmp_path, monkeypatch):
     h = Harness(tmp_path / "store.json")
     monkeypatch.setattr(
-        "claude_hub.services.chat_message_inbox.write_document",
+        "claude_hub.services.chat_message_inbox_persistence.write_document",
         Mock(side_effect=OSError("disk full")),
     )
     with pytest.raises(OSError):
@@ -1100,3 +1102,201 @@ async def test_restart_recovery_preserves_a_released_receipt(tmp_path: Path) -> 
     assert after.state == "uncertain"
     assert after.error == before.error
     assert after.updated_at == before.updated_at
+
+
+def _stored_message_rows(path: Path) -> dict[str, bytes]:
+    import sqlite3
+
+    from claude_hub.services.local_storage import storage_location
+
+    database, name = storage_location(path)
+    with sqlite3.connect(database) as db:
+        return {
+            key: digest
+            for key, digest in db.execute(
+                "SELECT key,digest FROM document_rows WHERE name=?", (name,)
+            )
+            if json.loads(key)[0] == "messages"
+        }
+
+
+@pytest.mark.asyncio
+async def test_waiting_retry_keeps_updated_at_and_writes_nothing(tmp_path, monkeypatch):
+    """A re-probed parked intent must not look like progress or cost a commit."""
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    h.target_value = InboxTarget("inc-1", "conversation-1", "goal_active")
+    await h.inbox.pump("tab")
+    parked = h.inbox.messages[r.message_id]
+    assert (parked.state, parked.waiting_reason) == ("waiting", "goal_active")
+    stamp = parked.updated_at
+    rows = _stored_message_rows(h.inbox.path)
+
+    commits: list[int] = []
+    original = h.inbox._save
+
+    def counting(dirty=None):
+        commits.append(1)
+        return original(dirty)
+
+    monkeypatch.setattr(h.inbox, "_save", counting)
+    await h.inbox.pump("tab")
+
+    assert commits == [], "an unchanged waiting retry must not commit"
+    assert h.inbox.messages[r.message_id].updated_at == stamp
+    assert _stored_message_rows(h.inbox.path) == rows
+
+
+@pytest.mark.asyncio
+async def test_incremental_commit_rewrites_only_the_changed_envelope(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    receipts = [await h.enqueue(f"call-{index}") for index in range(4)]
+    before = _stored_message_rows(h.inbox.path)
+
+    await h.inbox.cancel("tab", receipts[1].message_id, "actor")
+
+    after = _stored_message_rows(h.inbox.path)
+    changed = {key for key in before if before[key] != after[key]}
+    assert len(changed) == 1, changed
+    assert json.loads(next(iter(changed)))[0] == "messages"
+    clone = Harness(h.inbox.path)
+    assert (await clone.inbox.get("tab", receipts[1].message_id, "actor")).state == "cancelled"
+    for index in (0, 2, 3):
+        assert (await clone.inbox.get("tab", receipts[index].message_id, "actor")).state == "queued"
+    assert read_document(h.inbox.path) == h.inbox._payload()
+
+
+@pytest.mark.asyncio
+async def test_appends_and_updates_keep_the_document_authoritative(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    first = await h.enqueue("call-1")
+    h.target_value = InboxTarget("inc-1", "conversation-1", "goal_active")
+    await h.inbox.pump("tab")
+    second = await h.enqueue("call-2", text="second")
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("completed")
+    await h.inbox.reconcile()
+
+    stored = read_document(h.inbox.path)
+    assert stored == h.inbox._payload()
+    assert [item["message_id"] for item in stored["messages"]] == [
+        first.message_id,
+        second.message_id,
+    ]
+    clone = Harness(h.inbox.path)
+    assert (await clone.inbox.get("tab", first.message_id, "actor")).state == "waiting"
+    assert (await clone.inbox.get("tab", second.message_id, "actor")).state == "queued"
+
+
+@pytest.mark.asyncio
+async def test_full_dump_path_stays_available_for_shared_container_mutation(tmp_path):
+    """Callers that edit questions/receipts directly still get a full write."""
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    h.inbox.messages[r.message_id].turn_metadata = {"origin": "external"}
+    h.inbox._save()
+    assert read_document(h.inbox.path)["messages"][0]["turn_metadata"] == {"origin": "external"}
+
+
+@pytest.mark.asyncio
+async def test_commit_serializes_one_envelope_not_the_inbox(tmp_path, monkeypatch):
+    """Commit cost must follow the change, not the inbox size."""
+    h = Harness(tmp_path / "store.json")
+    receipts = [await h.enqueue(f"call-{index}") for index in range(60)]
+    calls = 0
+    original = local_storage._json_bytes
+
+    def counting(value):
+        nonlocal calls
+        calls += 1
+        return original(value)
+
+    monkeypatch.setattr(local_storage, "_json_bytes", counting)
+    dumps = 0
+    original_dump = ChatMessageEnvelope.model_dump
+
+    def counting_dump(self, *args, **kwargs):
+        nonlocal dumps
+        dumps += 1
+        return original_dump(self, *args, **kwargs)
+
+    monkeypatch.setattr(ChatMessageEnvelope, "model_dump", counting_dump)
+    await h.inbox.cancel("tab", receipts[0].message_id, "actor")
+    incremental = calls
+    assert dumps < 10, dumps
+
+    calls = 0
+    dumps = 0
+    monkeypatch.setattr(local_storage, "_json_bytes", original)
+    h.inbox._save()
+    full = dumps
+    assert full >= 60, full
+
+
+@pytest.mark.asyncio
+async def test_unloadable_row_shape_falls_back_to_a_full_write(tmp_path, monkeypatch):
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    monkeypatch.setattr(
+        "claude_hub.services.chat_message_inbox_persistence.write_document_slice",
+        Mock(side_effect=DocumentNotSliceable("imported layout")),
+    )
+    await h.inbox.cancel("tab", r.message_id, "actor")
+    assert read_document(h.inbox.path)["messages"][0]["state"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_failed_incremental_commit_rolls_memory_back(tmp_path, monkeypatch):
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    monkeypatch.setattr(
+        "claude_hub.services.chat_message_inbox_persistence.write_document_slice",
+        Mock(side_effect=OSError("disk full")),
+    )
+    with pytest.raises(OSError):
+        await h.inbox.cancel("tab", r.message_id, "actor")
+    assert h.inbox.messages[r.message_id].state == "queued"
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.cancel("tab", r.message_id, "actor")
+    assert exc.value.status == 503
+
+
+@pytest.mark.asyncio
+async def test_expired_tombstones_are_compacted_to_their_replay_guard(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    await h.inbox.completed("tab", r.turn_id, "completed")
+    item = h.inbox.messages[r.message_id]
+    item.updated_at = utc_now() - timedelta(days=31)
+    item.turn_metadata = {"origin": "hub_message", "hub_message": {"label": "x" * 400}}
+    item.error = "kept until compaction"
+    await h.inbox.reconcile()
+    await h.inbox.reconcile()
+
+    assert item.expired is True
+    assert item.turn_metadata == {}
+    assert item.error is None
+    stored = read_document(h.inbox.path)["messages"][0]
+    assert stored["turn_metadata"] == {}
+    assert stored["expired"] is True
+    clone = Harness(h.inbox.path)
+    with pytest.raises(InboxError) as exc:
+        await clone.enqueue()
+    assert exc.value.status == 410
+
+
+@pytest.mark.asyncio
+async def test_restart_restores_the_incrementally_written_state(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    first = await h.enqueue("call-1")
+    second = await h.enqueue("call-2", text="second")
+    await h.inbox.cancel("tab", first.message_id, "actor")
+    h.target_value = InboxTarget("inc-1", "conversation-1", "goal_active")
+    await h.inbox.pump("tab")
+
+    clone = Harness(h.inbox.path)
+    assert clone.inbox.messages[first.message_id].state == "cancelled"
+    assert clone.inbox.messages[second.message_id].state == "waiting"
+    assert clone.inbox.conversations == h.inbox.conversations
+    assert clone.inbox.epochs == h.inbox.epochs

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Literal, cast
+from typing import Any, Awaitable, Callable, Iterable, Literal, cast
 
 from ..models.chat_message import (
     TERMINAL_STATES,
@@ -28,11 +28,12 @@ from ..models.chat_message import (
     QuestionAnswerCreate,
     utc_now,
 )
+from . import chat_message_inbox_persistence as inbox_persistence
 from .chat_delivery_evidence import InboxEvidence, inspect_chat_delivery
 from .chat_message_inbox_actions import ChatInboxActions, InboxError
+from .local_storage import document_exists, read_document
 
 RELEASE_REJECTED = "Provider rejected delivery before confirmation; dismiss or retry"
-from .local_storage import document_exists, read_document, write_document
 
 logger = logging.getLogger(__name__)
 
@@ -99,31 +100,37 @@ class ChatMessageInbox(ChatInboxActions):
         # where that release raced a still-unwinding submission.
         self.probe_delays = (0.1, 0.2, 0.4, 0.8, 1.6)
         self._closing = False
-        self._committed = ""
+        # Row-level durability: the additive fields below are small enough to
+        # rewrite on every commit, while envelopes are written individually.
+        # ``_pending`` holds envelopes whose in-place mutation was suppressed
+        # because it carried no new state; the next material commit flushes them.
+        self._pending: set[str] = set()
+        self._persisted_messages = 0
         if document_exists(path):
-            original = json.dumps(read_document(path))
-            self._restore(original)
-            if json.loads(original).get("version") == 1:
-                self._committed = self._dump()
+            stored = read_document(path)
+            self._restore(stored)
+            self._persisted_messages = len(self.messages)
+            if stored.get("version") == 1:
                 self._save()
-        self._committed = self._dump()
 
-    def _dump(self) -> str:
-        return json.dumps(
-            {
-                "version": 2,
-                "questions": [q.model_dump(mode="json") for q in self.questions.values()],
-                "callback_receipts": self.callback_receipts,
-                "callback_nonces": self.callback_nonces,
-                "messages": [m.model_dump(mode="json") for m in self.messages.values()],
-                "conversations": self.conversations,
-                "epochs": self.epochs,
-            },
-            ensure_ascii=False,
-        )
+    def _small_fields(self) -> dict[str, Any]:
+        """Top-level fields rewritten whole: bounded by receipts and tabs, not envelopes."""
+        return {
+            "version": 2,
+            "questions": [q.model_dump(mode="json") for q in self.questions.values()],
+            "callback_receipts": self.callback_receipts,
+            "callback_nonces": self.callback_nonces,
+            "conversations": self.conversations,
+            "epochs": self.epochs,
+        }
 
-    def _restore(self, payload: str) -> None:
-        data = json.loads(payload)
+    def _payload(self) -> dict[str, Any]:
+        payload = self._small_fields()
+        payload["messages"] = [m.model_dump(mode="json") for m in self.messages.values()]
+        return payload
+
+    def _restore(self, payload: str | dict[str, Any]) -> None:
+        data = json.loads(payload) if isinstance(payload, str) else payload
         if data.get("version") not in {1, 2}:
             raise RuntimeError("unsupported Chat inbox version")
         rows = [ChatMessageEnvelope.model_validate(m) for m in data["messages"]]
@@ -175,28 +182,39 @@ class ChatMessageInbox(ChatInboxActions):
         self.conversations = dict(data["conversations"])
         self.epochs = dict(data.get("epochs", {}))
 
-    def _save(self) -> None:
-        payload = self._dump()
-        try:
-            write_document(self.path, json.loads(payload))
-        except BaseException:
-            # A failed commit may leave outcome uncertain. Fail closed until
-            # process recovery, rather than ack/retry from divergent memory.
-            self._closing = True
-            self._restore(self._committed)
-            raise
-        self._committed = payload
+    def _save(self, dirty: Iterable[str] | None = None) -> None:
+        """Commit inbox state.
+
+        ``dirty`` names the envelopes this caller changed. With it the commit
+        writes those rows (and only the rows whose bytes actually changed)
+        instead of re-serializing and diffing the whole inbox; callers that
+        mutated shared containers directly keep the authoritative full write by
+        omitting it.
+        """
+        inbox_persistence.commit(self, dirty)
 
     def _change(self, message_id: str, state: ChatMessageState, reason: str | None = None) -> None:
         if self._closing:
             raise InboxError(503, "Chat inbox unavailable")
         item = self.messages[message_id]
+        waiting_reason = reason if state == "waiting" else None
+        error = reason if state in {"failed", "uncertain"} else None
+        unchanged = (item.state, item.waiting_reason, item.error) == (state, waiting_reason, error)
+        # A released receipt still owes its fence reset, so only an uncertain or
+        # already-unreleased row may take the no-op path.
+        if unchanged and (state == "uncertain" or not item.queue_released):
+            # Re-probing a parked intent reports the same waiting reason on
+            # every pass. That carries no new durable state, so keep
+            # ``updated_at`` (timeouts must measure real progress) and defer any
+            # in-place counter the caller just adjusted to the next commit.
+            self._pending.add(message_id)
+            return
         item.state, item.updated_at = state, utc_now()
-        item.waiting_reason = reason if state == "waiting" else None
-        item.error = reason if state in {"failed", "uncertain"} else None
+        item.waiting_reason = waiting_reason
+        item.error = error
         if state != "uncertain":
             item.queue_released = False
-        self._save()
+        self._save(dirty=(message_id,))
         if state in TERMINAL_STATES:
             self._clear_readiness(item.tab_id)
         if state in TERMINAL_STATES and self.on_terminal:
@@ -231,7 +249,7 @@ class ChatMessageInbox(ChatInboxActions):
         ):
             raise InboxError(429, "Chat inbox backlog limit reached")
         self.messages[item.message_id] = item
-        self._save()
+        self._save(dirty=(item.message_id,))
         self.wake()
         return item
 
@@ -412,7 +430,7 @@ class ChatMessageInbox(ChatInboxActions):
                     existing.label = combined_label
                     existing.actor = hub_meta["actor"]
                     existing.updated_at = utc_now()
-                    self._save()
+                    self._save(dirty=(existing.message_id,))
                     self.wake()
                 return existing.receipt()
             message_id, now = str(uuid.uuid4()), utc_now()
@@ -439,7 +457,7 @@ class ChatMessageInbox(ChatInboxActions):
                 sequence=max((m.sequence for m in self.messages.values()), default=0) + 1,
             )
             self.messages[message_id] = item
-            self._save()
+            self._save(dirty=(message_id,))
             self.wake()
             return item.receipt()
 
@@ -531,7 +549,7 @@ class ChatMessageInbox(ChatInboxActions):
                 item.call_id = str(last.get("call_id") or item.call_id)
                 item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
                 item.updated_at = utc_now()
-                self._save()
+                self._save(dirty=(item.message_id,))
                 self.wake()
                 return True
             return False
@@ -633,7 +651,7 @@ class ChatMessageInbox(ChatInboxActions):
                 item.call_id = str(last.get("call_id") or item.call_id)
                 item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
                 item.updated_at = utc_now()
-                self._save()
+                self._save(dirty=(message_id,))
                 self.wake()
                 partially_absorbed.extend(removed)
         return partially_absorbed
@@ -721,7 +739,7 @@ class ChatMessageInbox(ChatInboxActions):
                 sequence=max((m.sequence for m in self.messages.values()), default=0) + 1,
             )
             self.messages[message_id] = item
-            self._save()
+            self._save(dirty=(message_id,))
             self.wake()
             return item.receipt()
 
@@ -846,7 +864,7 @@ class ChatMessageInbox(ChatInboxActions):
             if current.incarnation != item.incarnation or current.waiting_reason:
                 raise InboxError(409, "Chat target changed before submission")
         item.submission_started = True
-        self._save()
+        self._save(dirty=(message_id,))
 
     def _release_queue(self, item: ChatMessageEnvelope, reason: str) -> None:
         """Stop an ambiguous receipt owning the tab; never replay it (idempotent)."""
@@ -896,7 +914,7 @@ class ChatMessageInbox(ChatInboxActions):
                     )
                     if old.question_ref in self.questions:
                         self.questions[old.question_ref].state = "uncertain"
-                        self._save()
+                        self._save(dirty=())
                 continue
             if old.scheduled_run_id and old.state == "uncertain":
                 continue  # scheduler uncertainty is terminal history, not a direct-send fence
@@ -1037,27 +1055,36 @@ class ChatMessageInbox(ChatInboxActions):
                                 "Provider delivery needs reconciliation; no automatic replay",
                             )
         async with self._lock:
-            changed = False
+            now = utc_now()
+            expired: list[str] = []
+            questions_changed = False
             for item in self.messages.values():
+                if item.expired:
+                    # A tombstone must stay (dropping the row would make an old
+                    # call_id replayable) but its payload is history. Compaction
+                    # bounds the document against years of terminal receipts.
+                    if item.turn_metadata or item.status_url or item.label or item.error:
+                        item.turn_metadata = {}
+                        item.status_url = ""
+                        item.label = None
+                        item.error = None
+                        expired.append(item.message_id)
+                    continue
                 if (
-                    (
-                        item.state in TERMINAL_STATES
-                        or (item.scheduled_run_id and item.state == "uncertain")
-                    )
-                    and not item.expired
-                    and utc_now() - item.updated_at > timedelta(days=30)
-                ):
+                    item.state in TERMINAL_STATES
+                    or (item.scheduled_run_id and item.state == "uncertain")
+                ) and now - item.updated_at > timedelta(days=30):
                     # Full receipts expire, but compact arbitrary-key tombstones
                     # remain so expiry cannot make an old call replayable.
                     item.message, item.expired = "", True
                     item.source_tab_id = None
                     item.principal_email = None
                     item.actor = ""
-                    changed = True
+                    expired.append(item.message_id)
             for q in self.questions.values():
                 answer = self.messages.get(q.answer_id or "")
                 stamp = answer.updated_at if answer is not None else q.created_at
-                if q.state in {"resolved", "stale"} and utc_now() - stamp > timedelta(days=30):
+                if q.state in {"resolved", "stale"} and now - stamp > timedelta(days=30):
                     if (
                         q.prompt
                         or q.options
@@ -1067,9 +1094,9 @@ class ChatMessageInbox(ChatInboxActions):
                         q.prompt, q.options, q.reply_text = "", [], ""
                         if q.mirror:
                             q.mirror.action_digests.clear()
-                        changed = True
-            if changed:
-                self._save()
+                        questions_changed = True
+            if expired or questions_changed:
+                self._save(dirty=tuple(expired))
 
     async def pump(self, tab_id: str) -> None:
         async with self._pump_locks.setdefault(tab_id, asyncio.Lock()):
@@ -1123,7 +1150,7 @@ class ChatMessageInbox(ChatInboxActions):
                         continue
                     if item.scheduled_run_id and not item.incarnation:
                         item.incarnation = target.incarnation
-                        self._save()
+                        self._save(dirty=(item.message_id,))
                     if target.incarnation != item.incarnation:
                         self._change(item.message_id, "failed", "Chat incarnation/backend changed")
                         continue
@@ -1146,7 +1173,7 @@ class ChatMessageInbox(ChatInboxActions):
                                 # (a pre-write guard or a rolled-back rejection), so
                                 # the at-most-once fence is safe to reopen.
                                 live.submission_started = False
-                                self._save()
+                                self._save(dirty=(item.message_id,))
                             if live.submission_started:
                                 self._change(
                                     item.message_id,
@@ -1290,7 +1317,7 @@ class ChatMessageInbox(ChatInboxActions):
                 }
             q.state, q.answer_id = "claimed", answer_id
             self.messages[answer_id] = item
-            self._save()
+            self._save(dirty=(answer_id,))
             self.wake()
             return item.receipt()
 
@@ -1332,7 +1359,7 @@ class ChatMessageInbox(ChatInboxActions):
                     if item.state == "completed"
                     else "uncertain" if item.state == "uncertain" else "stale"
                 )
-                self._save()
+                self._save(dirty=(answer_id,))
         finally:
             self._answer_tasks.pop(answer_id, None)
 

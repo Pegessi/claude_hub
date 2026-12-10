@@ -686,6 +686,16 @@ async def test_refresh_one_session_status_saves_only_when_meaningful_fields_chan
         sampled_at=t0 + timedelta(seconds=5),
     )
 
+    # An observation commits its own Session row; a whole-state save is only the
+    # fallback the monitor still owns.
+    row_commits: list[str] = []
+
+    def record_row_commit(_manager, workspace_id: str, **_kwargs) -> bool:
+        row_commits.append(workspace_id)
+        return False
+
+    monkeypatch.setattr(refresh_module, "save_workspace_rows", record_row_commit)
+
     sessions: dict[str, ManagedSession] = {session.id: session}
     fake = SimpleNamespace(
         sessions=sessions,
@@ -700,12 +710,14 @@ async def test_refresh_one_session_status_saves_only_when_meaningful_fields_chan
         _save_state=lambda: saves.append("saved"),
     )
     fake._refresh_one_session_status = _StatusRefreshMixin._refresh_one_session_status.__get__(fake)
+    fake._commit_session_row = _StatusRefreshMixin._commit_session_row.__get__(fake)
     fake._refresh_session_statuses = _StatusRefreshMixin._refresh_session_statuses.__get__(fake)
 
     # Unchanged status/runtime_status/current_task_id/last_activity_at (even with newer sampled_at)
-    # must return False, keep the existing model instance, and skip _save_state().
+    # must return False, keep the existing model instance, and write nothing.
     await fake._refresh_session_statuses()
     assert saves == []
+    assert row_commits == []
     assert fake.sessions[session.id] is session
 
     # None last_changed_at also leaves last_activity_at unchanged.
@@ -735,7 +747,8 @@ async def test_refresh_one_session_status_saves_only_when_meaningful_fields_chan
     )
     fake._collect_session_agent_statuses = AsyncMock(return_value={"tab-1": changed_sample})
     await fake._refresh_session_statuses()
-    assert saves == ["saved"]
+    assert row_commits == ["ws-1"]
+    assert saves == []
     updated = fake.sessions[session.id]
     assert updated.status == ManagedSessionStatus.WORKING
     assert updated.runtime_status == AgentRuntimeStatus.WORKING
