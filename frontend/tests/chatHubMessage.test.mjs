@@ -7,7 +7,7 @@ import { loadChatFeature, loadChatUtility } from './chatPresentationTestHarness.
 
 const { groupEventsIntoTurns } = await loadChatUtility('agentStreamTimeline')
 const { messageSourceLabel, isSubagentDeliveryTurn, subagentDeliveryHeading, subagentDeliveryBody, subagentResultsFromMetadata } = await loadChatFeature('timeline/eventValues')
-const { pendingMessageReceipts, messageInboxReadError, deliveryPresentation } = await loadChatFeature('presentation/chatMessageInbox')
+const { pendingMessageReceipts, messageInboxReadError, deliveryPresentation, canDismissReceipt, canRetryReceipt } = await loadChatFeature('presentation/chatMessageInbox')
 const { default: Inbox } = await createSidebarLoader()('features/chat/components/ChatMessageInbox.vue')
 const event = metadata => ({ stream_sequence: 1, session_id: 's', tab_id: 't', agent_type: 'codex',
   type: 'turn_started', payload: { summary: 'hello', metadata }, created_at: '2026-10-20T00:00:00Z',
@@ -314,4 +314,108 @@ test('ChatTurn renders the fused card and keeps hub bubbles for ordinary message
   const card = await readFile(new URL('../src/features/chat/components/ChatSubagentDeliveryCard.vue', import.meta.url), 'utf8')
   assert.match(card, /data-testid="subagent-delivery-card"/)
   assert.match(card, /subagentDeliveryBody\(props.turn.userText\)/)
+})
+
+test('receipt actions follow the pending delivery state', () => {
+  const receipt = state => ({ message_id: `m-${state}`, state, waiting_reason: null, kind: 'message' })
+  for (const state of ['queued', 'waiting', 'uncertain']) {
+    assert.equal(canDismissReceipt(receipt(state)), true, `${state} cards can be dismissed`)
+  }
+  for (const state of ['dispatching']) {
+    assert.equal(canDismissReceipt(receipt(state)), false, 'an in-flight submission cannot be cancelled')
+  }
+  assert.deepEqual(
+    ['queued', 'waiting', 'dispatching', 'uncertain'].filter(state => canRetryReceipt(receipt(state))),
+    ['uncertain'],
+    'only an ambiguous card is retried; queued and waiting cards are already pending',
+  )
+  assert.equal(deliveryPresentation(receipt('uncertain')).status, 'Delivery uncertain · open to dismiss or retry')
+  assert.equal(
+    deliveryPresentation({ ...receipt('uncertain'), queue_released: true }).status,
+    'Delivery uncertain · later messages continue',
+    'a released card still warns but explains the queue moved on',
+  )
+})
+
+test('uncertain receipt card dismisses or retries through the receipt API', async t => {
+  const calls = []
+  let listed = [{ message_id: 'm-1', state: 'uncertain', waiting_reason: null }]
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    calls.push({ url, method: options.method ?? 'GET' })
+    if (options.method === 'DELETE' || options.method === 'POST') {
+      return Response.json({ message_id: 'm-1', state: 'cancelled' })
+    }
+    return Response.json({ messages: listed })
+  })
+  const root = { children: [] }
+  const nodes = node => [node, ...(node.children ?? []).flatMap(nodes)]
+  const action = testId => nodes(root).find(node => node.attributes?.['data-testid'] === testId)
+  const app = makeRenderer().createApp(Inbox, { tabId: 'tab-actions' })
+  app.mount(root)
+  t.after(() => app.unmount())
+  await setImmediate()
+  assert.ok(action('inbox-message-pill'), 'the uncertain receipt renders as a pending card')
+
+  // Cards expand in place; the controls live in that detail block.
+  assert.equal(action('inbox-dismiss'), undefined)
+  const main = nodes(action('inbox-message-pill')).find(node => node.attributes?.['aria-expanded'] !== undefined)
+  main.attributes.onClick()
+  await setImmediate()
+  assert.ok(action('inbox-dismiss'), 'an uncertain card can be dismissed')
+  assert.ok(action('inbox-retry-message'), 'an uncertain card can be retried')
+
+  action('inbox-dismiss').attributes.onClick()
+  await setImmediate()
+  assert.deepEqual(
+    calls.filter(call => call.method === 'DELETE'),
+    [],
+    'an ambiguous card never uses the unsent-only DELETE contract',
+  )
+  assert.deepEqual(
+    calls.filter(call => call.method === 'POST'),
+    [{ url: '/api/workspaces/tabs/tab-actions/messages/m-1/dismiss', method: 'POST' }],
+  )
+  assert.ok(calls.filter(call => call.method === 'GET').length >= 2, 'the card refreshes after the action')
+
+  action('inbox-retry-message').attributes.onClick()
+  await setImmediate()
+  assert.deepEqual(
+    calls.filter(call => call.method === 'POST'),
+    [
+      { url: '/api/workspaces/tabs/tab-actions/messages/m-1/dismiss', method: 'POST' },
+      { url: '/api/workspaces/tabs/tab-actions/messages/m-1/retry', method: 'POST' },
+    ],
+  )
+  listed = [{ message_id: 'm-1', state: 'queued', waiting_reason: null }]
+  await setImmediate()
+})
+
+test('queued receipt card offers cancellation but no retry', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    calls.push({ url, method: options.method ?? 'GET' })
+    return options.method === 'DELETE'
+      ? Response.json({ message_id: 'm-2', state: 'cancelled' })
+      : Response.json({ messages: [{ message_id: 'm-2', state: 'queued', waiting_reason: null }] })
+  })
+  const root = { children: [] }
+  const nodes = node => [node, ...(node.children ?? []).flatMap(nodes)]
+  const action = testId => nodes(root).find(node => node.attributes?.['data-testid'] === testId)
+  const app = makeRenderer().createApp(Inbox, { tabId: 'tab-cancel' })
+  app.mount(root)
+  t.after(() => app.unmount())
+  await setImmediate()
+  nodes(action('inbox-message-pill')).find(node => node.attributes?.['aria-expanded'] !== undefined)
+    .attributes.onClick()
+  await setImmediate()
+  const dismiss = action('inbox-dismiss')
+  assert.ok(dismiss, 'a queued card can be cancelled')
+  assert.ok(nodes(root).some(node => node.text === 'Cancel message'), 'the queued card names the action')
+  assert.equal(action('inbox-retry-message'), undefined)
+  dismiss.attributes.onClick()
+  await setImmediate()
+  assert.deepEqual(
+    calls.filter(call => call.method === 'DELETE'),
+    [{ url: '/api/workspaces/tabs/tab-cancel/messages/m-2', method: 'DELETE' }],
+  )
 })

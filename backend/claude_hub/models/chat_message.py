@@ -53,6 +53,10 @@ class ChatMessageReceipt(BaseModel):
     kind: Literal["message", "question_answer", "subagent_result"] = "message"
     subagent_id: str | None = None
     subagent_name: str | None = None
+    # An ambiguous receipt stopped owning the tab FIFO after durable evidence
+    # proved the submission cannot still own it. It stays visible so the user
+    # can dismiss or explicitly retry; nothing is replayed automatically.
+    queue_released: bool = False
 
 
 class ChatMessageEnvelope(ChatMessageReceipt):
@@ -67,6 +71,9 @@ class ChatMessageEnvelope(ChatMessageReceipt):
     attempts: int = 0
     submission_started: bool = False
     expired: bool = False
+    # Monotonic explicit-retry count. Every retry mints a fresh turn id from it
+    # so a replay is never read as the previous attempt's own outcome.
+    retry_count: int = 0
 
     # Trusted internal fields; absent from the strict public create contract.
     kind: Literal["message", "question_answer", "subagent_result"] = "message"

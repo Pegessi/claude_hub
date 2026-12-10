@@ -16,6 +16,7 @@ from ....models.chat_message import (
     ChatMessageEnvelope,
     ChatMessageReceipt,
 )
+from ....services.chat_delivery_evidence import inspect_tab_turn_activity
 from ....services.chat_message_inbox import (
     ChatMessageInbox,
     InboxError,
@@ -393,14 +394,34 @@ async def _evidence(item: ChatMessageEnvelope) -> InboxEvidence:
         item.turn_id,
         legacy_errors_terminal=bool(item.scheduled_run_id and item.legacy_recovery),
     )
-    if proof.state in {"completed", "failed", "cancelled"}:
+    if proof.state in {"completed", "failed", "cancelled", "rejected"}:
         return proof
-    if stream._tab_tailer_manager is not None:
-        tailer = stream._tab_tailer_manager.get_tailer(f"terminal-tab-{item.tab_id}")
-        if tailer and tailer.native_transport and tailer.native_transport.turn_in_flight:
-            session = stream._terminal_tab_stream_session(item.tab_id)
-            if session and await stream._tab_tailer_manager.active_turn_id(session) == item.turn_id:
-                return InboxEvidence("live")
+    manager = stream._tab_tailer_manager
+    tailer = manager.get_tailer(f"terminal-tab-{item.tab_id}") if manager is not None else None
+    transport = getattr(tailer, "native_transport", None) if tailer is not None else None
+    if transport is not None and transport.turn_in_flight:
+        session = stream._terminal_tab_stream_session(item.tab_id)
+        if (
+            manager is not None
+            and session
+            and await manager.active_turn_id(session) == item.turn_id
+        ):
+            return InboxEvidence("live", last_sequence=proof.last_sequence)
+    if item.scheduled_run_id is None and item.state == "uncertain":
+        # An ambiguous direct receipt leaves the queue only on durable proof
+        # that the provider moved on: no turn is in flight and a *different*
+        # newer turn already finished after this receipt lost contact. The
+        # runtime turn guard is the second half of that authority, so a busy
+        # provider is never mistaken for an idle one.
+        runtime_idle = transport is None or not transport.turn_in_flight
+        activity = await inspect_tab_turn_activity(
+            item.tab_id, turn_id=item.turn_id, after_sequence=proof.last_sequence
+        )
+        return InboxEvidence(
+            proof.state,
+            provider_idle=bool(activity.idle and runtime_idle),
+            newer_turn=activity.newer_turn,
+        )
     return proof
 
 
@@ -506,5 +527,31 @@ def register_message_routes(router: APIRouter) -> None:
     ) -> ChatMessageReceipt:
         try:
             return await inbox().cancel(tab_id, message_id, user.open_id)
+        except InboxError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
+
+    @router.post(
+        "/tabs/{tab_id}/messages/{message_id}/dismiss",
+        response_model=ChatMessageReceipt,
+        status_code=200,
+    )
+    async def dismiss(
+        tab_id: str, message_id: str, user: User = Depends(get_current_user)
+    ) -> ChatMessageReceipt:
+        try:
+            return await inbox().dismiss(tab_id, message_id, user.open_id)
+        except InboxError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
+
+    @router.post(
+        "/tabs/{tab_id}/messages/{message_id}/retry",
+        response_model=ChatMessageReceipt,
+        status_code=202,
+    )
+    async def retry(
+        tab_id: str, message_id: str, user: User = Depends(get_current_user)
+    ) -> ChatMessageReceipt:
+        try:
+            return await inbox().retry(tab_id, message_id, user.open_id)
         except InboxError as exc:
             raise HTTPException(exc.status, exc.detail) from exc

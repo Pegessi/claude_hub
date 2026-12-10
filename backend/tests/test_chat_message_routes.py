@@ -76,6 +76,45 @@ async def test_receipt_enqueue_status_cancel_and_privacy(setup):
         assert (await client.get(url)).json() == {"messages": []}
 
 
+async def test_receipt_dismiss_and_retry_routes(setup):
+    app, inbox = setup
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        url = "/api/workspaces/tabs/t/messages"
+        receipt = (await client.post(url, json={"message": "hello", "call_id": "retry-me"})).json()
+        status = receipt["status_url"]
+
+        # A plain cancel still refuses a submitted intent (dismiss is the
+        # explicit path for ambiguity).
+        inbox._change(receipt["message_id"], "uncertain", "Submission may have reached provider")
+        assert (await client.delete(status)).status_code == 409
+
+        # Dismissal is the explicit acknowledgement path for ambiguity.
+        dismissed = await client.post(f"{status}/dismiss")
+        assert dismissed.status_code == 200
+        assert dismissed.json()["state"] == "cancelled"
+
+        # An explicit retry reopens it under a fresh turn id.
+        retried = await client.post(f"{status}/retry")
+        assert retried.status_code == 202
+        reopened = retried.json()
+        assert reopened["state"] == "queued"
+        assert reopened["turn_id"] == f"hub-message-{receipt['message_id']}-r1"
+        assert reopened["queue_released"] is False
+        assert reopened["error"] is None
+        assert (await client.post(f"{status}/retry")).status_code == 409
+        assert (await client.post(f"{status}/dismiss")).status_code == 409
+        assert (await client.post(f"{url}/missing/retry")).status_code == 404
+        assert (await client.post(f"{url}/missing/dismiss")).status_code == 404
+
+        app.dependency_overrides[get_current_user] = lambda: User(
+            open_id="bob", name="Bob", email="b@example.test"
+        )
+        assert (await client.post(f"{status}/retry")).status_code == 404
+        assert (await client.post(f"{status}/dismiss")).status_code == 404
+
+
 @pytest.mark.parametrize(
     "extra", ["origin", "delivery", "turn_metadata", "question_call_id", "interval"]
 )
@@ -315,7 +354,10 @@ async def test_evidence_synthetic_rejection_not_provider_completion(setup, monke
                 payload=payload,
             )
         )
-    assert (await messages._evidence(inbox.messages[row.message_id])).state == "started"
+    # A rejection without `delivery_uncertain` means the submit failed before a
+    # provider write was confirmed; it is not proof of non-delivery, but a later
+    # real completion still wins over the tombstone.
+    assert (await messages._evidence(inbox.messages[row.message_id])).state == "rejected"
     await store.append(
         AgentStreamEvent(
             stream_sequence=0,

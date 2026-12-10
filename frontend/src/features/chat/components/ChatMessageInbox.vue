@@ -83,7 +83,42 @@
             {{ receipt.waiting_reason }}
           </p>
           <p v-if="receipt.state === 'uncertain'">
-            Delivery uncertain; check status before retrying.
+            <template v-if="receipt.queue_released">
+              Delivery uncertain: this message may already have reached the provider. It no
+              longer blocks later Hub messages; dismiss it or retry to send it again.
+            </template>
+            <template v-else>
+              Delivery uncertain: this message may already have reached the provider. Dismiss it
+              to release this Chat's queue, or retry to send it again.
+            </template>
+          </p>
+          <div
+            v-if="canDismissReceipt(receipt) || canRetryReceipt(receipt)"
+            class="message-inbox__actions"
+          >
+            <button
+              v-if="canDismissReceipt(receipt)"
+              type="button"
+              data-testid="inbox-dismiss"
+              @click="dismiss(receipt)"
+            >
+              {{ receipt.state === 'uncertain' ? 'Dismiss uncertainty' : 'Cancel message' }}
+            </button>
+            <button
+              v-if="canRetryReceipt(receipt)"
+              type="button"
+              data-testid="inbox-retry-message"
+              @click="resend(receipt)"
+            >
+              Retry delivery
+            </button>
+          </div>
+          <p
+            v-if="actionError[receipt.message_id]"
+            role="alert"
+            class="message-inbox__action-error"
+          >
+            {{ actionError[receipt.message_id] }}
           </p>
         </div>
       </li>
@@ -94,6 +129,8 @@
 <script setup lang="ts">
 import { onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import {
+  canDismissReceipt,
+  canRetryReceipt,
   deliveryPresentation,
   messageInboxReadError,
   pendingMessageReceipts,
@@ -107,6 +144,8 @@ const emit = defineEmits<{ retry: []; recovered: [] }>()
 const receipts = ref<PendingMessageReceipt[]>([])
 const error = ref('')
 const expanded = reactive<Record<string, boolean>>({})
+const actionError = reactive<Record<string, string>>({})
+const acting = reactive<Record<string, boolean>>({})
 const dock = useSubagentDock()
 const nativeDock = useNativeSubagentDock()
 let timer: ReturnType<typeof setTimeout> | undefined
@@ -121,6 +160,53 @@ function dockChip(receipt: PendingMessageReceipt) {
 
 function toggle(receipt: PendingMessageReceipt) {
   expanded[receipt.message_id] = !expanded[receipt.message_id]
+}
+
+/** One owner per card action: a second click waits for the first receipt. */
+async function actOnReceipt(
+  receipt: PendingMessageReceipt,
+  path: string,
+  init: { method: 'DELETE' | 'POST' },
+  failure: string,
+) {
+  if (acting[receipt.message_id]) return
+  acting[receipt.message_id] = true
+  actionError[receipt.message_id] = ''
+  try {
+    const response = await fetch(
+      `/api/workspaces/tabs/${encodeURIComponent(props.tabId)}/messages/${encodeURIComponent(receipt.message_id)}${path}`,
+      { credentials: 'same-origin', ...init },
+    )
+    if (!response.ok) {
+      actionError[receipt.message_id] = `${failure} (HTTP ${response.status}).`
+      return
+    }
+    if (polling) await refresh()
+  } catch {
+    actionError[receipt.message_id] =
+      `${failure}. Check the connection, then refresh this page.`
+  } finally {
+    acting[receipt.message_id] = false
+  }
+}
+
+function dismiss(receipt: PendingMessageReceipt) {
+  // A submitted intent cannot be cancelled through the public DELETE; an
+  // ambiguous card is acknowledged explicitly through its dismiss endpoint.
+  if (receipt.state === 'uncertain') {
+    void actOnReceipt(
+      receipt,
+      '/dismiss',
+      { method: 'POST' },
+      'Dismissing the uncertain message failed',
+    )
+    return
+  }
+  void actOnReceipt(receipt, '', { method: 'DELETE' }, 'Cancelling the message failed')
+}
+
+function resend(receipt: PendingMessageReceipt) {
+  void actOnReceipt(receipt, '/retry', { method: 'POST' }, 'Retrying the message failed')
 }
 
 function openSubagent(receipt: PendingMessageReceipt, event: Event) {
@@ -139,6 +225,9 @@ async function refresh() {
   const identity = generation
   const controller = new AbortController()
   request = controller
+  // A status request already owns the next poll: user actions and manual
+  // retries must not stack a second timer chain on top of it.
+  clearTimeout(timer)
   const timeout = setTimeout(() => controller.abort(), 10000)
   let responseStatus: number | undefined
   let stopPolling = false
@@ -194,6 +283,8 @@ watch(() => props.tabId, () => {
   consecutiveFailures = 0
   receipts.value = []
   error.value = ''
+  for (const messageId of Object.keys(actionError)) delete actionError[messageId]
+  for (const messageId of Object.keys(acting)) delete acting[messageId]
   start()
 })
 watch(() => props.active, isActive => {
@@ -307,6 +398,22 @@ onUnmounted(stop)
   padding: 2px 4px 4px 14px;
   color: var(--ch-color-text-subtle);
 }
+.message-inbox__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+.message-inbox__actions button {
+  min-height: 28px;
+  padding: 2px 8px;
+  color: var(--ch-color-text);
+  background: var(--ch-color-surface);
+  border: 1px solid var(--ch-color-border);
+  border-radius: var(--ch-radius-sm);
+  font: inherit;
+}
+.message-inbox__action-error { color: var(--ch-color-warning-strong, var(--ch-color-text)); }
 @keyframes message-inbox-breath {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }

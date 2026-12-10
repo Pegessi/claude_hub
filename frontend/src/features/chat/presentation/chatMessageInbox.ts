@@ -9,6 +9,8 @@ export interface PendingMessageReceipt {
   kind: 'message' | 'question_answer' | 'subagent_result'
   subagent_id: string | null
   subagent_name: string | null
+  /** An ambiguous card that no longer owns the tab's queue; still actionable. */
+  queue_released: boolean
 }
 
 export type DeliveryTone = 'active' | 'ready' | 'queued' | 'warning'
@@ -17,6 +19,19 @@ export interface DeliveryPresentation {
   title: string
   status: string
   tone: DeliveryTone
+}
+
+/**
+ * Dismiss releases this card's queue ownership without replaying it: the user
+ * accepts that an uncertain intent may already have reached the provider.
+ */
+export function canDismissReceipt(receipt: PendingMessageReceipt): boolean {
+  return receipt.state === 'queued' || receipt.state === 'waiting' || receipt.state === 'uncertain'
+}
+
+/** Retry replays only an ambiguous card; queued and waiting cards already are. */
+export function canRetryReceipt(receipt: PendingMessageReceipt): boolean {
+  return receipt.state === 'uncertain'
 }
 
 export function messageInboxReadError(status: number | undefined, timedOut: boolean): string {
@@ -56,6 +71,7 @@ export function pendingMessageReceipts(value: unknown): PendingMessageReceipt[] 
       kind,
       subagent_id: kind === 'subagent_result' ? text(receipt.subagent_id) : null,
       subagent_name: kind === 'subagent_result' ? text(receipt.subagent_name) : null,
+      queue_released: receipt.queue_released === true,
     }]
   }).slice(0, 100)
 }
@@ -77,7 +93,13 @@ export function deliveryPresentation(receipt: PendingMessageReceipt): DeliveryPr
     return { title, status: 'Delivering to active turn…', tone: 'active' }
   }
   if (receipt.state === 'uncertain') {
-    return { title, status: 'Delivery uncertain · check status before resending', tone: 'warning' }
+    return {
+      title,
+      status: receipt.queue_released
+        ? 'Delivery uncertain · later messages continue'
+        : 'Delivery uncertain · open to dismiss or retry',
+      tone: 'warning',
+    }
   }
   if (receipt.state === 'queued') {
     return { title, status: 'Queued', tone: 'queued' }
