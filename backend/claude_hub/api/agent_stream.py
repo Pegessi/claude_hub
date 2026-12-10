@@ -119,6 +119,12 @@ async def _notify_goal_turn_completed(event: AgentStreamEvent) -> None:
         )
     ):
         await get_goal_manager().refresh_current(event.tab_id)
+        if event.type == AgentStreamEventType.TURN_STARTED:
+            # A background result parked behind Goal ownership joins this
+            # continuation immediately instead of waiting out its retry probe.
+            inbox = messages._inbox
+            if inbox is not None:
+                inbox.note_runtime_ready(event.tab_id)
         return
     if event.type != AgentStreamEventType.TURN_COMPLETED or not event.turn_id:
         return

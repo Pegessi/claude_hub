@@ -21,6 +21,15 @@ _CLOSING_INSTRUCTION_SINGLE = "Integrate this result and continue the task or re
 _CLOSING_INSTRUCTION_BATCH = (
     "Integrate these sub-agent results and continue the task or reply to the user."
 )
+# An in-place join lands inside a live Goal continuation whose next turn boundary
+# is owned by the Goal protocol. Without this line the model may treat the result
+# as a standalone request and end the turn without the trailing status block,
+# which costs a protocol-repair turn.
+_GOAL_CONTINUATION_REMINDER = (
+    "The active Goal continuation is still running. Treat this result as evidence "
+    "for that Goal, keep its objective, and finish the turn with the trailing "
+    "<goal-status> block and checkpoint the Goal turn requires."
+)
 # Envelope-only fields: the provider prompt body never needs to be duplicated
 # into every persisted timeline turn event.
 _ENVELOPE_ONLY_ENTRY_KEYS = ("message", "fingerprint")
@@ -214,10 +223,16 @@ def strip_subagent_prompt_bodies(turn_metadata: Optional[Dict[str, Any]]) -> Dic
     return {**turn_metadata, "hub_message": {**hub, "subagent_results": trimmed}}
 
 
+def _with_goal_continuation_reminder(message: str, enabled: bool) -> str:
+    return f"{message}\n\n{_GOAL_CONTINUATION_REMINDER}" if enabled else message
+
+
 def refresh_subagent_wakeup_message(
     tab_id: str,
     turn_metadata: Optional[Dict[str, Any]],
     fallback_message: str,
+    *,
+    goal_continuation: bool = False,
 ) -> str:
     """Refresh a queued subagent_result message with live sibling status at dispatch time."""
     hub_meta = ((turn_metadata or {}).get("hub_message") or {}) if turn_metadata else {}
@@ -228,7 +243,7 @@ def refresh_subagent_wakeup_message(
     else:
         sub_id = hub_meta.get("subagent_id")
         if not isinstance(sub_id, str) or not sub_id:
-            return fallback_message
+            return _with_goal_continuation_reminder(fallback_message, goal_continuation)
         entries = [
             {
                 "subagent_id": sub_id,
@@ -244,7 +259,7 @@ def refresh_subagent_wakeup_message(
     }
     sibling_status = format_sibling_subagent_status(tab_id, exclude_subagent_ids=delivered_ids)
     message, _ = format_coalesced_subagent_wakeup(entries, sibling_status_text=sibling_status)
-    return message or fallback_message
+    return _with_goal_continuation_reminder(message or fallback_message, goal_continuation)
 
 
 SteerAbsorbedTarget = Tuple[str, Optional[str], Optional[str]]

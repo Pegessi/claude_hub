@@ -222,17 +222,37 @@ def _bind_turn_guard_listener(item: ChatMessageEnvelope, session: object) -> Non
     transport._turn_guard_release_listener = _notify
 
 
+_TERMINAL_GOAL_STATUSES = {"complete", "cancelled", "failed"}
+
+
+def _tailer_for(session: object) -> object | None:
+    from ... import agent_stream as stream
+
+    manager = stream._get_tab_tailer_manager()
+    get_tailer = getattr(manager, "get_tailer", None)
+    return get_tailer(getattr(session, "id", "")) if callable(get_tailer) else None
+
+
+def _in_place_injection_available(tailer: object | None) -> bool:
+    probe = getattr(tailer, "can_inject_active_turn_in_place", None)
+    return bool(probe()) if callable(probe) else False
+
+
 def _goal_turn_allows_injection(goal: object, session: object) -> bool:
-    """Whether this live turn is a Goal continuation a result may join.
+    """Whether this live turn is a Hub Goal continuation a result may join.
 
     A Goal owns its continuation turn down to the provider prompt: its text
     carries the Goal protocol and its completion drives the next step. A
     background result may only join that exact turn, and only while the Goal is
     running normally. Strict review, plan-only, signal-recovery and blocked
     turns keep the turn-end handoff so their protocol stays untouched.
-    """
-    from ... import agent_stream as stream
 
+    The live turn's identity comes from the tailer's protocol-quarantine flag,
+    not from the turn metadata: a result injected earlier replaces that
+    metadata, and a resumed continuation may carry no protocol marker at all.
+    """
+    if getattr(goal, "execution_owner", "hub_managed") != "hub_managed":
+        return False
     status = getattr(goal, "status", None)
     if getattr(status, "value", None) != "active":
         return False
@@ -241,25 +261,98 @@ def _goal_turn_allows_injection(goal: object, session: object) -> bool:
     dispatch_state = getattr(goal, "dispatch_state", None)
     if getattr(dispatch_state, "value", None) != "dispatched":
         return False
-    manager = stream._get_tab_tailer_manager()
-    get_tailer = getattr(manager, "get_tailer", None)
-    tailer = get_tailer(getattr(session, "id", "")) if callable(get_tailer) else None
-    if tailer is None:
+    tailer = _tailer_for(session)
+    if tailer is None or not bool(getattr(tailer, "_goal_protocol_turn", False)):
         return False
     metadata = getattr(tailer, "_active_turn_metadata", None) or {}
-    if not isinstance(metadata, dict):
-        return False
-    if metadata.get("origin") != "goal" or metadata.get("protocol") != "goal-continuation-v1":
-        return False
-    if metadata.get("skip_subagent_results"):
+    if isinstance(metadata, dict) and metadata.get("skip_subagent_results"):
         return False
     active_turn_id = getattr(tailer, "_active_turn_id", None)
     if not isinstance(active_turn_id, str) or active_turn_id != getattr(
         goal, "current_turn_id", None
     ):
         return False
-    probe = getattr(tailer, "can_inject_active_turn_in_place", None)
-    return bool(probe()) if callable(probe) else False
+    return _in_place_injection_available(tailer)
+
+
+def _native_goal_turn_allows_injection(goal: object, session: object) -> bool:
+    """Whether a live provider-native Goal turn can absorb a result losslessly."""
+    if getattr(goal, "execution_owner", None) != "provider_native":
+        return False
+    if getattr(getattr(goal, "status", None), "value", None) != "active":
+        return False
+    if bool(getattr(goal, "provider_stop_pending", False)):
+        return False
+    if bool(getattr(goal, "strict_review_in_progress", False)):
+        return False
+    return _in_place_injection_available(_tailer_for(session))
+
+
+def _joins_live_goal_turn(goal: object, session: object) -> bool:
+    return _goal_turn_allows_injection(goal, session) or _native_goal_turn_allows_injection(
+        goal, session
+    )
+
+
+def _background_result_goal_block(
+    goal: object, session: object, *, live_turn: bool
+) -> InboxError | None:
+    """Gate one background result by Goal state instead of blanket ownership.
+
+    Returns the park reason, or ``None`` when the result may be delivered. The
+    result is never a user steer: it either joins the Goal's live turn in place
+    or runs as its own background turn once the Goal has no turn lane. States
+    that must not be bypassed keep the turn-end handoff, and every one of them
+    ends when the Goal's own turn starts or the user releases it.
+    """
+    status = getattr(getattr(goal, "status", None), "value", None)
+    if status in _TERMINAL_GOAL_STATUSES:
+        return None
+    if getattr(goal, "execution_owner", "hub_managed") == "provider_native":
+        # The Hub never dispatches a native Goal turn, so Hub ownership cannot
+        # strand the result; only a turn it cannot join, or the provider's own
+        # stop/decision, parks it.
+        if bool(getattr(goal, "provider_stop_pending", False)):
+            return InboxError(409, "Waiting for the provider Goal stop to complete")
+        if status == "active":
+            if _native_goal_turn_allows_injection(goal, session):
+                return None
+            if not live_turn:
+                return None
+            return InboxError(409, "Waiting for the current Chat turn")
+        if status == "blocked":
+            return InboxError(409, "Waiting for the provider Goal to release ownership")
+        # Paused, usage-limited and budget-limited Goals release the tab, exactly
+        # as they already do for ordinary Chat input.
+        return None
+    # Hub-managed Goal.
+    if _goal_turn_allows_injection(goal, session):
+        return None
+    if bool(getattr(goal, "strict_review_in_progress", False)):
+        return InboxError(409, "Waiting for strict Goal review")
+    if bool(getattr(goal, "strict_review", False)) and status == "blocked":
+        return InboxError(409, "Waiting for the Goal's review decision")
+    if bool(getattr(goal, "plan_first", False)) and (
+        bool(getattr(goal, "plan_pending", False))
+        or (
+            getattr(goal, "plan", None) is not None
+            and not bool(getattr(goal, "plan_answered", False))
+        )
+    ):
+        return InboxError(409, "Waiting for Goal plan approval")
+    dispatch_state = getattr(getattr(goal, "dispatch_state", None), "value", None)
+    if dispatch_state != "idle":
+        # The Goal's own continuation is pending or already live; the result
+        # joins that turn instead of opening a competing lane.
+        return InboxError(409, "Waiting for the Goal's continuation turn")
+    if live_turn:
+        return InboxError(409, "Waiting for the current Chat turn")
+    # Neither a dispatch lane nor a live turn owns the tab. A blocked Goal is
+    # still waiting for a user decision, but this result is part of the work the
+    # user already authorized, and the Goal may be blocked precisely because it
+    # is waiting for this child. It runs as its own background turn and never
+    # resumes, rewrites or answers the Goal.
+    return None
 
 
 async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
@@ -281,25 +374,35 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
         except NativeGoalError as exc:
             raise InboxError(503, "Waiting for native Goal state confirmation") from exc
         session = None
-        goal_owns_tab = goal is not None and (
+        goal_join = False
+        hub_goal_join = False
+        manager = stream._get_tab_tailer_manager()
+        if goal is not None and injectable:
+            session = stream._terminal_tab_session_or_404(item.tab_id)
+            # A finished child result is gated by what the Goal is doing, not by
+            # blanket ownership: it joins the Goal's live turn in place, runs as
+            # its own background turn when no Goal lane exists, and parks only
+            # for a state it must not bypass.
+            blocked = _background_result_goal_block(
+                goal, session, live_turn=await manager.turn_in_flight(session)
+            )
+            if blocked is not None:
+                # Let the released turn guard wake this intent instead of
+                # waiting out its probe backoff.
+                _bind_turn_guard_listener(item, session)
+                raise blocked
+            hub_goal_join = _goal_turn_allows_injection(goal, session)
+            goal_join = hub_goal_join or _native_goal_turn_allows_injection(goal, session)
+        elif goal is not None and (
             (goal.status.value in ({"active"} if item.scheduled_run_id else {"active", "blocked"}))
             or goal.dispatch_state.value != "idle"
-        )
-        if goal_owns_tab:
-            # A finished child result may join the Goal's own live continuation;
-            # every other Goal state keeps the ownership gate.
-            if injectable:
-                session = stream._terminal_tab_session_or_404(item.tab_id)
-            if not (
-                injectable and session is not None and _goal_turn_allows_injection(goal, session)
-            ):
-                raise InboxError(409, "Waiting for Goal ownership to be released in Web Chat")
+        ):
+            raise InboxError(409, "Waiting for Goal ownership to be released in Web Chat")
         target = _target(item.tab_id)
         if target.waiting_reason:
             raise InboxError(409, target.waiting_reason)
         if session is None:
             session = stream._terminal_tab_session_or_404(item.tab_id)
-        manager = stream._get_tab_tailer_manager()
         from ....services.agent_stream.question_answers import answers
 
         try:
@@ -341,7 +444,18 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                     "message_id": item.message_id,
                 },
             }
-            message_text = refresh_subagent_wakeup_message(item.tab_id, metadata, item.message)
+            if goal_join:
+                # This result belongs inside the Goal's own live turn. If that
+                # turn ends before the write, the runtime parks it for the next
+                # boundary instead of opening a turn that competes with the
+                # Goal's dispatch.
+                metadata = {**metadata, "goal_join": True}
+            message_text = refresh_subagent_wakeup_message(
+                item.tab_id,
+                metadata,
+                item.message,
+                goal_continuation=hub_goal_join,
+            )
             # The provider prompt stays in `message_text`; the durable timeline
             # keeps only display fields so a 60-KB body is never duplicated into
             # every replayed turn event.

@@ -576,6 +576,7 @@ def _tailer_stub(**overrides: Any) -> Any:
             "protocol": "goal-continuation-v1",
         },
         "_active_turn_id": "turn-goal",
+        "_goal_protocol_turn": True,
         "can_inject_active_turn_in_place": lambda: True,
     }
     values.update(overrides)
@@ -629,10 +630,28 @@ def test_goal_turn_injection_only_for_the_live_readwrite_continuation(
     )
     assert messages_module._goal_turn_allows_injection(_goal_stub(), session) is False
 
+    # A coalesced second result sees a turn whose metadata was replaced by the
+    # first injected envelope. The tailer's protocol quarantine still proves
+    # this is the same Goal continuation, so the result is not rejected for a
+    # "missing" protocol marker.
     monkeypatch.setattr(
         stream_module,
         "_get_tab_tailer_manager",
-        lambda: _manager_for(_tailer_stub(_active_turn_metadata={"origin": "hub_message"})),
+        lambda: _manager_for(
+            _tailer_stub(
+                _active_turn_metadata={
+                    "origin": "hub_message",
+                    "hub_message": {"subagent_results": [{"subagent_id": "sa-1"}]},
+                }
+            )
+        ),
+    )
+    assert messages_module._goal_turn_allows_injection(_goal_stub(), session) is True
+
+    monkeypatch.setattr(
+        stream_module,
+        "_get_tab_tailer_manager",
+        lambda: _manager_for(_tailer_stub(_goal_protocol_turn=False)),
     )
     assert messages_module._goal_turn_allows_injection(_goal_stub(), session) is False
 
