@@ -462,6 +462,57 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     historyDetailRevision.value += 1
   }
 
+  /**
+   * Record descriptors from a bounded backward page.
+   *
+   * The server bounds a descriptor by the stream tail at *its* read time, which
+   * can reach above the sequences this client has scanned. Trusting that would
+   * make ``loadHistoryDetail`` fetch sequences ``/wait`` is about to deliver and
+   * show them twice, so a newly discovered turn is clamped to the scanned
+   * cursor. A turn the pane already knows keeps its range widened rather than
+   * retired: a bounded page only reveals older rows, and retiring there would
+   * collapse an expanded process into a lazy fold.
+   */
+  function recordBackwardHistoryDetails(
+    details: AgentStreamHistoryDetail[] | undefined,
+    scannedCursor: number,
+  ) {
+    if (!details || details.length === 0) return
+    const next = { ...historyDetails.value }
+    let changed = false
+    for (const descriptor of details) {
+      const upper = scannedCursor >= 0
+        ? Math.min(descriptor.last_sequence, scannedCursor)
+        : descriptor.last_sequence
+      if (upper < descriptor.first_sequence) continue
+      const bounded = upper === descriptor.last_sequence
+        ? descriptor
+        : { ...descriptor, last_sequence: upper, event_count: Math.min(descriptor.event_count, upper - descriptor.first_sequence + 1) }
+      const existing = next[descriptor.turn_id]
+      if (!existing) {
+        next[descriptor.turn_id] = { descriptor: bounded, status: 'idle' }
+        changed = true
+        continue
+      }
+      const first = Math.min(existing.descriptor.first_sequence, bounded.first_sequence)
+      const last = Math.max(existing.descriptor.last_sequence, bounded.last_sequence)
+      if (first === existing.descriptor.first_sequence && last === existing.descriptor.last_sequence) {
+        continue
+      }
+      next[descriptor.turn_id] = {
+        ...existing,
+        descriptor: {
+          ...existing.descriptor,
+          first_sequence: first,
+          last_sequence: last,
+          event_count: Math.max(existing.descriptor.event_count, bounded.event_count),
+        },
+      }
+      changed = true
+    }
+    if (changed) historyDetails.value = next
+  }
+
   function recordAttributedToolIds(ids: string[] | undefined) {
     if (!ids || ids.length === 0) return
     const next = new Set(attributedToolIds.value)
@@ -859,7 +910,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
             beforeSequence: before,
           })
           if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
-          recordHistoryDetails(older.history_details)
+          recordBackwardHistoryDetails(older.history_details, tailCursor)
           recordAttributedToolIds(older.attributed_tool_ids)
           if (older.events.length) enqueueEvents(older.events)
           applyBackwardPaginationBounds(older)
@@ -1021,7 +1072,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
         ) {
           return false
         }
-        recordHistoryDetails(page.history_details)
+        recordBackwardHistoryDetails(page.history_details, sequenceBuffer.cursor)
         recordAttributedToolIds(page.attributed_tool_ids)
         applyBackwardPaginationBounds(page)
 

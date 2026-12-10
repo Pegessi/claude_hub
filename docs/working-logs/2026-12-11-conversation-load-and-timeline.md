@@ -170,6 +170,17 @@ tests that fail when the fix is reverted:
    stream that retains its legacy JSONL. It now reads first and imports only when the projection is empty.
 4. The profiling harness docstring no longer names a machine-specific home directory.
 
+A third review round found one more consequence of the descriptor bound, fixed the same way it was found — with a
+regression test proven to fail on the old code:
+
+- **A bounded page could widen a descriptor above the scanned cursor (blocking).** The server bounds every backward
+  turn descriptor by the stream tail at *its own* read time (measured: cursor 13 while the bounded page reported
+  `last_sequence` 15 after two live appends). Recording that verbatim made `loadHistoryDetail` fetch and insert
+  sequences `/wait` was about to deliver — duplicating text, errors and statuses — and retired an already loaded live
+  turn back into a lazy fold. Bounded pages now go through `recordBackwardHistoryDetails(details, scannedCursor)`,
+  which clamps a newly discovered turn to the cursor (skipping it entirely when it starts above it) and widens a known
+  turn's range instead of retiring it.
+
 ## Known follow-ups
 
 - `GET /api/workspaces` takes ~1.0 s for an 8.6 KB payload and `GET /api/workspaces/sessions` returns

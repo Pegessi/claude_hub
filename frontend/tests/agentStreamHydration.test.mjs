@@ -1789,3 +1789,142 @@ test('older pages keep rows of interleaved turns inside an expanded detail span'
   const sequences = stream.events.value.map(event => event.stream_sequence)
   assert.deepEqual(sequences, [...sequences].sort((a, b) => a - b))
 })
+
+test('a bounded backward page never widens a descriptor above the scanned cursor', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, turnId, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: turnId,
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  const eventRequests = []
+  const waitPayloads = []
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const params = new URL(url, 'http://local').searchParams
+      eventRequests.push(Object.fromEntries(params))
+      if (params.get('turn_id')) {
+        // Detail read for the live turn: only what the client has scanned.
+        return {
+          ok: true,
+          json: async () => ({ events: [mkEvent(700, 'live', 'detail-head')], next_sequence: 801, has_more: false }),
+        }
+      }
+      if (params.get('before_sequence') === null) {
+        return { ok: true, json: async () => ({ events: [], next_sequence: 801, has_more: true, has_older: true, previous_sequence: 800 }) }
+      }
+      // Recovery read: the stream grew to 803 after the tail read, so the
+      // server's descriptor for the still-running turn reaches past the cursor.
+      return {
+        ok: true,
+        json: async () => ({
+          events: [mkEvent(500, 'older', 'older answer')],
+          next_sequence: 803,
+          has_more: false,
+          has_older: false,
+          previous_sequence: -1,
+          history_details: [{ turn_id: 'live', first_sequence: 700, last_sequence: 803, event_count: 20 }],
+        }),
+      }
+    }
+    if (url.endsWith('/wait')) {
+      waitPayloads.push(JSON.parse(options.body))
+      if (waitPayloads.length === 1) {
+        return { ok: true, json: async () => ({ events: [mkEvent(802, 'live', 'live-802'), mkEvent(803, 'live', 'live-803')], next_sequence: 803, has_more: false }) }
+      }
+      return pendingUntilAbort(options)
+    }
+    throw new Error(`unexpected ${url}`)
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('bounded-descriptor', 'terminal-tab')
+  await nextImmediate()
+  assert.equal(stream.historyDetails.value.live.descriptor.last_sequence, 801, 'the descriptor stops at the scanned cursor')
+
+  await stream.loadHistoryDetail('live')
+  const detail = eventRequests.find(request => request.turn_id === 'live')
+  assert.equal(detail.through_sequence, '801', 'the detail read must not fetch unscanned sequences')
+  const sequences = stream.events.value.map(event => event.stream_sequence)
+  assert.deepEqual(sequences, [...new Set(sequences)], 'no sequence is present twice after live delivery')
+  assert.equal(waitPayloads[0].since_sequence, 801, 'live delivery starts at the scanned tail, not the recovery page tail')
+  assert.ok(waitPayloads.every(payload => payload.since_sequence >= 801))
+})
+
+test('loadOlderHistory keeps an already loaded live turn detail loaded', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, turnId, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: turnId,
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const params = new URL(url, 'http://local').searchParams
+      if (params.get('turn_id')) {
+        return {
+          ok: true,
+          json: async () => ({ events: [mkEvent(40, 'live', 'detail-40')], next_sequence: 60, has_more: false }),
+        }
+      }
+      if (params.get('direction') === 'backward') {
+        if (params.get('before_sequence') === null) {
+          return {
+            ok: true,
+            json: async () => ({
+              events: [mkEvent(60, 'live', 'live-tail')],
+              next_sequence: 60,
+              has_more: true,
+              has_older: true,
+              previous_sequence: 60,
+              history_details: [{ turn_id: 'live', first_sequence: 40, last_sequence: 60, event_count: 6 }],
+            }),
+          }
+        }
+        // Bounded page whose descriptor for the same turn grew to the new tail.
+        return {
+          ok: true,
+          json: async () => ({
+            events: [mkEvent(20, 'older', 'older-20')],
+            next_sequence: 62,
+            has_more: false,
+            has_older: false,
+            previous_sequence: -1,
+            history_details: [{ turn_id: 'live', first_sequence: 40, last_sequence: 62, event_count: 8 }],
+          }),
+        }
+      }
+      return { ok: true, json: async () => ({ events: [], next_sequence: 62, has_more: false }) }
+    }
+    return pendingUntilAbort()
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('keep-loaded-detail', 'terminal-tab')
+  await stream.loadHistoryDetail('live')
+  assert.equal(stream.historyDetails.value.live.status, 'loaded')
+  assert.equal(await stream.loadOlderHistory(), true)
+  assert.equal(
+    stream.historyDetails.value.live.status,
+    'loaded',
+    'an older page must not retire a loaded detail back to a lazy fold',
+  )
+  assert.equal(stream.historyDetails.value.live.descriptor.last_sequence, 60, 'its range never grows past the scanned cursor')
+  assert.ok(stream.historyDetails.value.live.descriptor.first_sequence <= 40)
+})
