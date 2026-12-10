@@ -37,6 +37,44 @@ RELEASE_REJECTED = "Provider rejected delivery before confirmation; dismiss or r
 
 logger = logging.getLogger(__name__)
 
+# Retention rewrites at most this many tombstones per reconcile pass, so the
+# first run against a large historical inbox cannot stall the event loop.
+RETENTION_ROWS_PER_PASS = 100
+
+
+def _compact_expired_receipt(item: ChatMessageEnvelope) -> bool:
+    """Strip an expired receipt to what still fences replay; True when changed.
+
+    A tombstone must stay (dropping the row would make an old ``call_id``
+    replayable), but its payload is history. Coalesced ``subagent_result``
+    envelopes keep only the nested ``(call_id, fingerprint)`` pairs that
+    ``enqueue_subagent_result`` compares against, never the result bodies.
+    """
+    if item.kind == "subagent_result":
+        hub_meta = (item.turn_metadata or {}).get("hub_message") or {}
+        results = [
+            {"call_id": entry.get("call_id"), "fingerprint": entry.get("fingerprint")}
+            for entry in hub_meta.get("subagent_results") or []
+            if isinstance(entry, dict)
+        ]
+        turn_metadata: dict[str, Any] = (
+            {"hub_message": {"subagent_results": results}} if results else {}
+        )
+    else:
+        turn_metadata = {}
+    if (
+        item.turn_metadata == turn_metadata
+        and not item.status_url
+        and item.label is None
+        and item.error is None
+    ):
+        return False
+    item.turn_metadata = turn_metadata
+    item.status_url = ""
+    item.label = None
+    item.error = None
+    return True
+
 
 @dataclass(frozen=True)
 class InboxTarget:
@@ -105,6 +143,9 @@ class ChatMessageInbox(ChatInboxActions):
         # ``_pending`` holds envelopes whose in-place mutation was suppressed
         # because it carried no new state; the next material commit flushes them.
         self._pending: set[str] = set()
+        # True when a cheap retry could otherwise hide a shared-container change
+        # (question state, conversation pin) that still needs a commit.
+        self._shared_dirty = False
         self._persisted_messages = 0
         if document_exists(path):
             stored = read_document(path)
@@ -199,10 +240,14 @@ class ChatMessageInbox(ChatInboxActions):
         item = self.messages[message_id]
         waiting_reason = reason if state == "waiting" else None
         error = reason if state in {"failed", "uncertain"} else None
-        unchanged = (item.state, item.waiting_reason, item.error) == (state, waiting_reason, error)
-        # A released receipt still owes its fence reset, so only an uncertain or
-        # already-unreleased row may take the no-op path.
-        if unchanged and (state == "uncertain" or not item.queue_released):
+        if (
+            state == "waiting"
+            and not self._shared_dirty
+            # A released receipt still owes its fence reset, so it may never
+            # take the no-op path.
+            and not item.queue_released
+            and (item.state, item.waiting_reason) == (state, waiting_reason)
+        ):
             # Re-probing a parked intent reports the same waiting reason on
             # every pass. That carries no new durable state, so keep
             # ``updated_at`` (timeouts must measure real progress) and defer any
@@ -260,8 +305,10 @@ class ChatMessageInbox(ChatInboxActions):
         if pinned and (target.conversation_id or "") != pinned:
             self.epochs[key] = self.epochs.get(key, 0) + 1
             self.conversations[key] = target.conversation_id or ""
+            self._shared_dirty = True
         elif not pinned and target.conversation_id:
             self.conversations[key] = target.conversation_id
+            self._shared_dirty = True
         return InboxTarget(
             f"{target.incarnation}:{self.epochs.get(key, 0)}",
             target.conversation_id,
@@ -1059,27 +1106,21 @@ class ChatMessageInbox(ChatInboxActions):
             expired: list[str] = []
             questions_changed = False
             for item in self.messages.values():
-                if item.expired:
-                    # A tombstone must stay (dropping the row would make an old
-                    # call_id replayable) but its payload is history. Compaction
-                    # bounds the document against years of terminal receipts.
-                    if item.turn_metadata or item.status_url or item.label or item.error:
-                        item.turn_metadata = {}
-                        item.status_url = ""
-                        item.label = None
-                        item.error = None
-                        expired.append(item.message_id)
-                    continue
-                if (
-                    item.state in TERMINAL_STATES
-                    or (item.scheduled_run_id and item.state == "uncertain")
-                ) and now - item.updated_at > timedelta(days=30):
+                if len(expired) >= RETENTION_ROWS_PER_PASS:
+                    break
+                if not item.expired:
+                    if not (
+                        item.state in TERMINAL_STATES
+                        or (item.scheduled_run_id and item.state == "uncertain")
+                    ) or now - item.updated_at <= timedelta(days=30):
+                        continue
                     # Full receipts expire, but compact arbitrary-key tombstones
                     # remain so expiry cannot make an old call replayable.
                     item.message, item.expired = "", True
                     item.source_tab_id = None
                     item.principal_email = None
                     item.actor = ""
+                if _compact_expired_receipt(item):
                     expired.append(item.message_id)
             for q in self.questions.values():
                 answer = self.messages.get(q.answer_id or "")

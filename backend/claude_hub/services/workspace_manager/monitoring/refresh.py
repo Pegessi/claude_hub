@@ -79,7 +79,9 @@ class _StatusRefreshMixin(_WorkspaceManagerBase):
 
         A status observation changes one Session row, so the row is committed
         here at a cost bounded by the record, not the board. The caller therefore
-        has nothing left to save and the return value is ``False``.
+        has nothing left to save and the return value is ``False``; ``True`` is
+        reserved for a change this call could not commit (an unknown workspace)
+        that the caller must still save as whole state.
         """
         changed = False
         session_id = session.id
@@ -88,8 +90,7 @@ class _StatusRefreshMixin(_WorkspaceManagerBase):
         if session.session_kind == SessionKind.CHAT:
             if not self._refresh_chat_session_status(session):
                 return changed
-            self._commit_session_row(session_id)
-            return changed
+            return self._commit_session_row(session_id)
         status = statuses.get(session.tab_id)
         if not status:
             return changed
@@ -122,15 +123,20 @@ class _StatusRefreshMixin(_WorkspaceManagerBase):
             update["last_activity_at"] = status.last_changed_at
 
         self.sessions[session_id] = session.model_copy(update=update)
-        self._commit_session_row(session_id)
-        return changed
+        return self._commit_session_row(session_id)
 
-    def _commit_session_row(self, session_id: str) -> None:
-        """Persist one observation row; a whole-state fallback is already durable."""
+    def _commit_session_row(self, session_id: str) -> bool:
+        """Persist one observation row; ``True`` means the caller must still save.
+
+        A whole-state fallback (snapshot cadence or an unrepresentable row) is
+        already durable, so only a workspace this manager does not own leaves the
+        change uncommitted.
+        """
         live = self.sessions.get(session_id)
         if live is None:
-            return
+            return False
         save_workspace_rows(self, live.workspace_id, sessions=[live])
+        return live.workspace_id not in self.workspaces
 
     def _current_monitor_entities(
         self,

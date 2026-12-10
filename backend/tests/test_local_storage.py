@@ -721,3 +721,27 @@ def test_slice_serializes_only_the_records_it_touches(tmp_path: Path) -> None:
         storage._json_bytes = original  # type: ignore[assignment]
     assert incremental < 10, incremental
     assert full > 400, full
+
+
+def test_slice_rejects_a_field_requested_twice(tmp_path: Path) -> None:
+    path = tmp_path / "doc.json"
+    storage.write_document(path, {"messages": [{"id": "a"}]})
+    with pytest.raises(storage.DocumentNotSliceable):
+        storage.write_document_slice(
+            path,
+            replace={"messages": []},
+            append={"messages": [{"id": "b"}]},
+        )
+    assert storage.read_document(path) == {"messages": [{"id": "a"}]}
+
+
+def test_slice_rejects_an_append_onto_a_moved_tail(tmp_path: Path) -> None:
+    path = tmp_path / "doc.json"
+    storage.write_document(path, {"items": [{"id": "a"}]})
+    with pytest.raises(storage.DocumentNotSliceable):
+        storage.write_document_slice(
+            path,
+            append={"items": [{"id": "b"}]},
+            expected_lengths={"items": 0},
+        )
+    assert storage.read_document(path) == {"items": [{"id": "a"}]}

@@ -408,6 +408,7 @@ def write_document_slice(
     replace: Mapping[str, Any] | None = None,
     items: Mapping[str, Mapping[str, Any]] | None = None,
     append: Mapping[str, Sequence[Any]] | None = None,
+    expected_lengths: Mapping[str, int] | None = None,
 ) -> None:
     """Merge selected records into a stored object document.
 
@@ -420,6 +421,8 @@ def write_document_slice(
     - ``items`` updates existing list/dict entries in place, addressed by the
       same identity a full write would use (``id`` when present, else index).
     - ``append`` adds entries at the end of an existing list field.
+    - ``expected_lengths`` pins the stored length an ``append`` extends, so a
+      reader that probed the length earlier cannot append onto a moved tail.
 
     Untouched rows are never serialized, and a row whose bytes match its stored
     digest is not written again. An identity that repeats inside one field
@@ -431,6 +434,10 @@ def write_document_slice(
     root, or an identity that a full write would have keyed differently); the
     caller must fall back to :func:`write_document`.
     """
+    targets = [set(replace or {}), set(items or {}), set(append or {})]
+    for index, fields in enumerate(targets):
+        if any(fields & other for other in targets[index + 1 :]):
+            raise DocumentNotSliceable(f"fields requested twice in one merge: {path}")
     _, name = storage_location(path)
     with connection(path) as db:
         with db:
@@ -493,6 +500,11 @@ def write_document_slice(
                 if not isinstance(entry, list) or len(entry) != 2 or entry[0] != "list":
                     raise DocumentNotSliceable(f"field {field!r} is not a list: {path}")
                 pairs = entry[1]
+                expected = (expected_lengths or {}).get(field)
+                if expected is not None and len(pairs) != expected:
+                    raise DocumentNotSliceable(
+                        f"field {field!r} moved from {expected} to {len(pairs)} entries: {path}"
+                    )
                 existing = {pair[1] for pair in pairs if isinstance(pair, list)}
                 for value in values:
                     index = len(pairs)
