@@ -178,8 +178,13 @@ regression test proven to fail on the old code:
   `last_sequence` 15 after two live appends). Recording that verbatim made `loadHistoryDetail` fetch and insert
   sequences `/wait` was about to deliver — duplicating text, errors and statuses — and retired an already loaded live
   turn back into a lazy fold. Bounded pages now go through `recordBackwardHistoryDetails(details, scannedCursor)`,
-  which clamps a newly discovered turn to the cursor (skipping it entirely when it starts above it) and widens a known
-  turn's range instead of retiring it.
+  which clamps a newly discovered turn to the cursor (skipping it entirely when it starts above it) and leaves an
+  already known turn untouched. Widening a known turn was tried and is wrong: rewriting its descriptor invalidates an
+  in-flight `loadHistoryDetail` read, whose completion guards then bail out while the request is already deleted, so the
+  entry stays at `status: 'loading'` for good and the folded process can never be opened again. Nothing is lost by
+  leaving it alone — the descriptor already carries the turn's true first sequence, and the live suffix above the
+  cursor arrives with its own events. A late round also aligned `ManagerHost.fork_tab` with the mixin that implements
+  it by declaring the optional `turn_id`.
 
 ## Known follow-ups
 

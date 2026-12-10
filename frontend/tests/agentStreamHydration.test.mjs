@@ -1928,3 +1928,94 @@ test('loadOlderHistory keeps an already loaded live turn detail loaded', async t
   assert.equal(stream.historyDetails.value.live.descriptor.last_sequence, 60, 'its range never grows past the scanned cursor')
   assert.ok(stream.historyDetails.value.live.descriptor.first_sequence <= 40)
 })
+
+test('an older page does not wedge an in-flight detail load for a turn it touches', async t => {
+  agentStreamHistoryCache.clear()
+  t.after(() => agentStreamHistoryCache.clear())
+  const mkEvent = (seq, turnId, text) => ({
+    stream_sequence: seq,
+    type: 'text_delta',
+    turn_id: turnId,
+    payload: { text },
+    session_id: 's',
+    tab_id: 't',
+    agent_type: 'codex',
+    created_at: '2026-01-01T00:00:00Z',
+    redacted: false,
+  })
+  let releaseDetail
+  const waitPayloads = []
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) => {
+    if (url.endsWith('/capabilities')) return { ok: true, json: async () => ({ structured: true }) }
+    if (url.includes('/events?')) {
+      const params = new URL(url, 'http://local').searchParams
+      if (params.get('turn_id')) {
+        return new Promise(resolve => {
+          releaseDetail = () => resolve({
+            ok: true,
+            json: async () => ({ events: [mkEvent(50, 'live', 'detail-50')], next_sequence: 60, has_more: false }),
+          })
+        })
+      }
+      if (params.get('direction') === 'backward') {
+        if (params.get('before_sequence') === null) {
+          return {
+            ok: true,
+            json: async () => ({
+              events: [mkEvent(60, 'live', 'live-tail')],
+              next_sequence: 60,
+              has_more: true,
+              has_older: true,
+              previous_sequence: 60,
+              history_details: [{ turn_id: 'live', first_sequence: 40, last_sequence: 60, event_count: 6 }],
+            }),
+          }
+        }
+        // The older page reaches rows of the same turn below the detail's range
+        // and reports the stream tail at its own read time.
+        return {
+          ok: true,
+          json: async () => ({
+            events: [mkEvent(10, 'live', 'older-10')],
+            next_sequence: 61,
+            has_more: false,
+            has_older: false,
+            previous_sequence: -1,
+            history_details: [{ turn_id: 'live', first_sequence: 10, last_sequence: 61, event_count: 9 }],
+          }),
+        }
+      }
+      return { ok: true, json: async () => ({ events: [], next_sequence: 61, has_more: false }) }
+    }
+    if (url.endsWith('/wait')) {
+      waitPayloads.push(JSON.parse(options.body))
+      return pendingUntilAbort(options)
+    }
+    throw new Error(`unexpected ${url}`)
+  })
+  const { stream, unmount } = mountStream()
+  t.after(unmount)
+  await stream.start('in-flight-detail', 'terminal-tab')
+  await nextImmediate()
+  assert.equal(stream.historyDetails.value.live.descriptor.first_sequence, 40)
+
+  const detail = stream.loadHistoryDetail('live')
+  await nextImmediate()
+  assert.equal(stream.historyDetails.value.live.status, 'loading')
+  // A live batch advances the cursor, then an older page touches the same turn.
+  assert.equal(await stream.loadOlderHistory(), true)
+  assert.ok(waitPayloads.length >= 1)
+
+  releaseDetail()
+  await detail
+  assert.equal(
+    stream.historyDetails.value.live.status,
+    'loaded',
+    'the in-flight detail must complete instead of being wedged at loading',
+  )
+  assert.deepEqual(
+    stream.events.value.filter(event => event.turn_id === 'live' && event.stream_sequence === 50).map(event => event.payload.text),
+    ['detail-50'],
+  )
+  assert.equal(stream.historyDetails.value.live.descriptor.first_sequence, 40, 'a known turn keeps the range the pane already holds')
+})

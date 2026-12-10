@@ -195,7 +195,9 @@ class ManagerHost(ABC):
         raise NotImplementedError()
 
     @abstractmethod
-    async def fork_tab(self, tab_id: str, ordinal: int) -> Optional[TerminalTab]:
+    async def fork_tab(
+        self, tab_id: str, ordinal: int, turn_id: Optional[str] = None
+    ) -> Optional[TerminalTab]:
         raise NotImplementedError()
 
     @abstractmethod
