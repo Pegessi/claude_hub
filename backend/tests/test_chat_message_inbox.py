@@ -1460,3 +1460,55 @@ async def test_failed_reload_keeps_the_projection_and_stays_closed(tmp_path, mon
     with pytest.raises(InboxError) as exc:
         await h.inbox.cancel("tab", r.message_id, "actor")
     assert exc.value.status == 503
+
+
+@pytest.mark.asyncio
+async def test_retry_then_enqueue_stays_row_scoped(tmp_path, monkeypatch):
+    """A parked retry leaves _pending; the next admission must not full-write."""
+    h = Harness(tmp_path / "store.json")
+    parked = await h.enqueue("call-parked")
+    item = h.inbox.messages[parked.message_id]
+    h.inbox._change(parked.message_id, "waiting", "goal_active")
+    h.inbox._change(parked.message_id, "waiting", "goal_active")
+    assert h.inbox._pending == {parked.message_id}
+
+    full_writes: list[int] = []
+    from claude_hub.services import chat_message_inbox_persistence as persistence
+
+    original = persistence.write_document
+
+    def spy(path, payload):
+        full_writes.append(len(payload["messages"]))
+        return original(path, payload)
+
+    monkeypatch.setattr(persistence, "write_document", spy)
+    await h.enqueue("call-fresh")
+    assert full_writes == [], f"admission fell back to a whole-inbox write: {full_writes}"
+
+    stored = read_document(h.inbox.path)
+    assert [row["call_id"] for row in stored["messages"]] == ["call-parked", "call-fresh"]
+    assert stored["messages"][0]["state"] == "waiting"
+    assert item.waiting_reason == "goal_active"
+
+
+@pytest.mark.asyncio
+async def test_expiry_of_a_bare_receipt_is_persisted(tmp_path):
+    """An expire must reach SQLite even when the payload is already empty."""
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    await h.inbox.completed("tab", r.turn_id, "completed")
+    item = h.inbox.messages[r.message_id]
+    item.updated_at = utc_now() - timedelta(days=31)
+    # A receipt that never carried a status URL or metadata has nothing to
+    # compact, so only the expiry itself can make it dirty.
+    item.status_url, item.label, item.error = "", None, None
+    item.turn_metadata = {}
+
+    await h.inbox.reconcile()
+    stored = read_document(h.inbox.path)["messages"][0]
+    assert stored["expired"] is True
+    assert stored["message"] == ""
+    assert stored["principal_email"] is None
+
+    clone = Harness(h.inbox.path)
+    assert clone.inbox.messages[r.message_id].expired is True, "expiry was lost on restart"

@@ -723,7 +723,7 @@ def test_slice_serializes_only_the_records_it_touches(tmp_path: Path) -> None:
     assert full > 400, full
 
 
-def test_slice_rejects_a_field_requested_twice(tmp_path: Path) -> None:
+def test_slice_rejects_a_replaced_field_that_is_also_merged(tmp_path: Path) -> None:
     path = tmp_path / "doc.json"
     storage.write_document(path, {"messages": [{"id": "a"}]})
     with pytest.raises(storage.DocumentNotSliceable):
@@ -733,6 +733,21 @@ def test_slice_rejects_a_field_requested_twice(tmp_path: Path) -> None:
             append={"messages": [{"id": "b"}]},
         )
     assert storage.read_document(path) == {"messages": [{"id": "a"}]}
+
+
+def test_slice_updates_and_appends_the_same_field_together(tmp_path: Path) -> None:
+    path = tmp_path / "doc.json"
+    storage.write_document(path, {"messages": [{"id": "a"}, {"id": "b"}]})
+    storage.write_document_slice(
+        path,
+        items={"messages": {"a": {"id": "a", "state": "waiting"}}},
+        append={"messages": [{"id": "c"}]},
+        expected_lengths={"messages": 2},
+    )
+    assert storage.read_document(path) == {
+        "messages": [{"id": "a", "state": "waiting"}, {"id": "b"}, {"id": "c"}]
+    }
+    assert storage.document_collection_size(path, "messages") == 3
 
 
 def test_slice_rejects_an_append_onto_a_moved_tail(tmp_path: Path) -> None:
