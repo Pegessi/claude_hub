@@ -1,5 +1,7 @@
 """Prompt builders split from the compatibility mixin."""
 
+from claude_hub.services.workspace_snapshot import render_workspace_state_summary
+
 from .._base import _WorkspaceManagerBase
 from .._constants import *  # noqa: F401,F403
 
@@ -92,17 +94,13 @@ class _BootstrapPromptsMixin(_WorkspaceManagerBase):
         return (
             f"CLI: claude-hub session report {session.id} --task-id {task_field} "
             f'--state {state} --message "Progress update" --call-id "{call_id}"\n'
-            "Fallback report endpoint (include a stable call_id; reuse the SAME call_id "
-            "when resubmitting the same report after a failure or context "
-            "reload so the Hub deduplicates it). Use a per-cycle call_id so "
-            "repeated reports in the same state (e.g. multiple working updates "
-            "across review rounds) do not collide:\n"
+            "Keep one stable call_id per logical report and reuse it only when resubmitting the same "
+            "report after a failure or reload; use a per-cycle id so repeated updates do not collide. "
+            "Fallback JSON: "
             f"{INTERNAL_API_CURL} -X POST {self._report_base_url(session)}"
-            f"/api/workspaces/sessions/{session.id}/reports "
-            "-H 'Content-Type: application/json' "
+            f"/api/workspaces/sessions/{session.id}/reports -H 'Content-Type: application/json' "
             f'-d \'{{"task_id":"{task_field}","state":"{state}",'
-            f'"call_id":"{call_id}",'
-            '"message":"Progress update"}\''
+            f'"call_id":"{call_id}","message":"Progress update"}}\''
         )
 
     def _remote_target_label(self, session: ManagedSession) -> str:
@@ -142,34 +140,41 @@ class _BootstrapPromptsMixin(_WorkspaceManagerBase):
             lines.append("Custom environment variables: " + ", ".join(sorted(session.env.keys())))
         return "\n".join(lines)
 
+    def _workspace_state_summary_block(self, workspace: Workspace) -> str:
+        """Inline the bounded Turn-1 state summary instead of a full snapshot read.
+
+        The full ``snapshot.md`` stays available for cross-task history, but no
+        prompt asks an agent to read it before acting: its Task record is the
+        source of truth, and the file is a navigation cache.
+        """
+        tasks = [task for task in self.tasks.values() if task.workspace_id == workspace.id]
+        return (
+            f"{render_workspace_state_summary(tasks)}\n"
+            "Cross-task history (on demand only): `claude-hub task status <id> --brief`, or the "
+            f"snapshot {self.snapshot_path(workspace.id)} — never read it as a first step."
+        )
+
     def _build_workspace_agent_prompt(self, workspace: Workspace, session: ManagedSession) -> str:
         return (
             "You are a resident workspace agent.\n\n"
             f"Workspace: {workspace.name}\n"
             f"Session: {session.id}\n"
-            f"{self._session_environment_lines(workspace, session)}\n"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n\n"
-            "Wait for assigned tasks in this Workspace session; do not start unrelated work. When a task "
-            "arrives, read the state snapshot first, choose the correct project directory from the "
-            "task, and check for uncommitted changes before editing. If another agent modified files "
-            "you need, avoid overwriting; ask for review. When reviewer feedback comes back, continue "
-            "from the feedback and re-report when done.\n\n"
-            "Reports include a clear message. Final reports include changed_files, validation, risks, acceptance_check, "
-            "review_decision (request/skip/auto with review_reason when applicable), and risk_level; "
-            "every completed task waits for human acceptance before it is done.\n\n"
-            "Every report MUST include a non-empty `call_id`. Use a stable, per-logical-report "
-            "call_id that includes a cycle/round counter so repeated reports in the same state "
-            "(e.g. multiple working updates across review rounds) do not collide. Format: "
-            "`{task_id}-{state}-{n}` where n increments for each new logical report. If you "
-            "resubmit the SAME report after a failure or context reload, reuse the SAME call_id "
-            "so the Hub deduplicates it. Different reports (e.g. a working update vs. the final "
-            "report) use different call_ids.\n\n"
-            "Report endpoint (POST JSON for assigned tasks):\n"
-            f"{INTERNAL_API_CURL} -X POST {self._report_base_url(session)}/api/workspaces/sessions/{session.id}/reports "
-            "-H 'Content-Type: application/json' "
-            '-d \'{"task_id":"TASK_ID","state":"working",'
-            '"call_id":"TASK_ID-working-progress-cycle-REVIEW_CYCLE-attempt-DURABLE_ATTEMPT",'
-            '"message":"Progress update"}\''
+            f"{self._session_environment_lines(workspace, session)}\n\n"
+            "Wait for assigned tasks in this Workspace session; do not start unrelated work. On "
+            "assignment, follow its contract: take the project directory from the task, check Git "
+            "status and existing changes before editing, and never overwrite another agent's work. "
+            "Continue from reviewer feedback and re-report when done. Load command details with "
+            "`--help` when the selected path needs them.\n\n"
+            "Every report needs a stable non-empty call_id, reused only when retrying the same "
+            "report. Final reports include changed_files, validation, risks, acceptance_check, "
+            "review_decision (with review_reason when skipping) and risk_level; human acceptance "
+            "closes the task.\n\n"
+            "Report endpoint:\n"
+            f"claude-hub session report {session.id} --task-id TASK_ID --state working "
+            '--message "Progress update" '
+            '--call-id "TASK_ID-working-progress-cycle-REVIEW_CYCLE-attempt-DURABLE_ATTEMPT"\n'
+            f"Fallback JSON: {INTERNAL_API_CURL} -X POST {self._report_base_url(session)}"
+            f"/api/workspaces/sessions/{session.id}/reports"
         )
 
     def _build_dispatcher_bootstrap_prompt(
@@ -181,13 +186,11 @@ class _BootstrapPromptsMixin(_WorkspaceManagerBase):
             "You are the dispatcher agent for this workspace.\n\n"
             f"Workspace: {workspace.name}\n"
             f"Session: {session.id}\n"
-            f"{self._session_environment_lines(workspace, session)}\n"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n\n"
-            "When asked for a dispatch decision, choose the best workspace agent "
-            "for context continuity and decide whether the target should clear context. "
-            "Return decisions only by calling the provided local API endpoint. "
-            "This dispatcher path is a reserved smart-assignment extension point and is "
-            "independent from reviewer workflow decisions."
+            f"{self._session_environment_lines(workspace, session)}\n\n"
+            "When asked for a dispatch decision, choose the best workspace agent for context "
+            "continuity and decide whether the target should clear context. Return decisions only "
+            "by calling the provided local API endpoint. This dispatcher path is a reserved "
+            "smart-assignment extension point, independent from reviewer workflow decisions."
         )
 
     def _build_reviewer_bootstrap_prompt(
@@ -200,34 +203,26 @@ class _BootstrapPromptsMixin(_WorkspaceManagerBase):
             "assignments. Stay read-only: do not implement, refactor, format, or edit files.\n\n"
             f"Workspace: {workspace.name}\n"
             f"Session: {session.id}\n"
-            f"{self._session_environment_lines(workspace, session)}\n"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n\n"
+            f"{self._session_environment_lines(workspace, session)}\n\n"
             "Reviewer mindset:\n"
-            "- Your job is to FIND defects and risks, not confirm success. A confident or "
-            "well-written implementation report is not evidence the code is correct. Assume "
-            "something is wrong until you have actively looked for it; do not pass merely "
-            "because nothing obvious looked wrong.\n"
-            "- Do not defer to the implementation agent. Judge code and observed state, not "
-            "tone, confidence, or formatting.\n"
-            "- It is correct to fail a review for real blocking defects. Do not soften or wave "
-            "through borderline issues to avoid friction.\n"
-            "- Treat self-reported validation as claims to independently spot-check, not proof; "
-            "if you cannot verify a critical claim, it is unverified, not passing.\n\n"
-            "Reporting rules (details repeated in each review prompt):\n"
-            "- POST review_started when you begin; finish with exactly one review_passed, "
-            "review_failed, or review_needs_input.\n"
-            "- Keep message SHORT (<=12 lines; Verdicts/Summary/Acceptance rollup/Required fixes/Notes); "
-            "put evidence in structured fields (validation/risks/acceptance_check/profile_results/artifact_refs).\n"
-            "- Every report carries a clear message.\n"
-            "- Every report MUST include a non-empty `call_id` (e.g. `{task_id}-{state}-{n}` "
-            "where n increments per review round). Reuse the SAME call_id when resubmitting "
-            "the same report after a failure or context reload so the Hub deduplicates it.\n"
-            "- Use review_failed when the impl agent can fix concrete defects; review_needs_input only for "
-            "genuine product/credential/environment blockers you cannot infer.\n\n"
+            "- Find defects and risks, not confirmation. A confident report is not evidence the code "
+            "is correct; assume something is wrong until you have looked for it.\n"
+            "- Judge code and observed state, not tone or confidence; never defer to the "
+            "implementation agent. It is correct to fail a review for real blocking defects.\n"
+            "- Treat self-reported validation as claims to spot-check; a critical claim you cannot "
+            "verify is unverified, not passing.\n\n"
+            "Reporting:\n"
+            "- POST review_started when you begin, then exactly one review_passed, review_failed or "
+            "review_needs_input. Details repeat in each review prompt.\n"
+            "- Keep message SHORT (<=12 lines); put evidence in validation/risks/acceptance_check/"
+            "profile_results/artifact_refs. Every report needs a stable non-empty call_id, reused "
+            "only when resubmitting the same report.\n"
+            "- review_failed is for fixable defects; review_needs_input only for genuine "
+            "product/credential/environment blockers you cannot infer.\n\n"
             "Report endpoint (task_id supplied with each assignment):\n"
-            f"{INTERNAL_API_CURL} -X POST {self._report_base_url(session)}/api/workspaces/sessions/{session.id}/reports "
-            "-H 'Content-Type: application/json' "
-            '-d \'{"task_id":"TASK_ID","state":"review_started",'
-            '"call_id":"TASK_ID-review-started-cycle-REVIEW_CYCLE-attempt-DURABLE_ATTEMPT",'
-            '"message":"Started review"}\''
+            f"claude-hub session report {session.id} --task-id TASK_ID --state review_started "
+            '--message "Started review" '
+            '--call-id "TASK_ID-review-started-cycle-REVIEW_CYCLE-attempt-DURABLE_ATTEMPT"\n'
+            f"Fallback JSON: {INTERNAL_API_CURL} -X POST {self._report_base_url(session)}"
+            f"/api/workspaces/sessions/{session.id}/reports"
         )

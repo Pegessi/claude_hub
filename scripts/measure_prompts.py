@@ -2,6 +2,7 @@
 
 import asyncio
 import atexit
+import json
 import os
 import sys
 import tempfile
@@ -73,7 +74,24 @@ def make_task(mgr, w, worker, **overrides):
     return t
 
 
-async def main():
+async def main(argv=None):
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--snapshot",
+        type=Path,
+        default=None,
+        help="Real workspace snapshot.md to measure as the Step-1 on-demand read.",
+    )
+    parser.add_argument(
+        "--json",
+        type=Path,
+        default=None,
+        help="Write the measured blocks as JSON for an independent tokenizer.",
+    )
+    args = parser.parse_args(argv)
+    measured: dict[str, str] = {}
     mgr = WorkspaceManager()
     # Clear any disk-loaded state so measurements are reproducible and isolated.
     mgr.workspaces.clear()
@@ -126,6 +144,7 @@ async def main():
     mgr.sessions[reviewer.id] = reviewer
 
     def show(name, text):
+        measured[name] = text
         print(
             f"{name:55s}  chars={len(text):6d}  tok~={tok(text):5d}  lines={text.count(chr(10))+1:4d}"
         )
@@ -279,6 +298,53 @@ async def main():
         mgr._build_review_prompt(w, t_iter2, reviewer, trigger2, lesson_context=[]),
     )
 
+    print()
+    print("== turn-1 context components ==")
+    from claude_hub.services.agent_execution_policy import EXECUTION_POLICY
+    from claude_hub.services.agent_stream.providers.guidance import (
+        HUB_RUNTIME_GUIDANCE,
+        QUESTION_PROTOCOL_GUIDANCE,
+        SUBAGENT_HUB_RUNTIME_GUIDANCE,
+        build_startup_env_snapshot,
+    )
+    from claude_hub.services.dot.context import _WORKER_PREF_MAX_BYTES
+    from claude_hub.services.feedback.common import INLINE_LESSONS_MAX_CHARS
+    from claude_hub.services.workspace_snapshot import render_workspace_state_summary
+
+    show("AGENTS.md (provider-injected project doc)", (REPO_ROOT / "AGENTS.md").read_text())
+    show("HUB_RUNTIME_GUIDANCE (<claude_hub_instructions>)", HUB_RUNTIME_GUIDANCE)
+    show("SUBAGENT_HUB_RUNTIME_GUIDANCE", SUBAGENT_HUB_RUNTIME_GUIDANCE)
+    show("EXECUTION_POLICY (embedded in guidance)", EXECUTION_POLICY)
+    show("QUESTION_PROTOCOL_GUIDANCE (Claude system prompt)", QUESTION_PROTOCOL_GUIDANCE)
+    show("startup env snapshot", build_startup_env_snapshot(str(REPO_ROOT)))
+    show("inline worker lessons (cap)", "x" * INLINE_LESSONS_MAX_CHARS + "\n")
+    show("worker preferences (cap)", "x" * _WORKER_PREF_MAX_BYTES)
+    show(
+        "workspace state summary (inline)",
+        render_workspace_state_summary(mgr.tasks.values()),
+    )
+    snapshot_note = "not provided; pass --snapshot <path> to measure the real file"
+    if args.snapshot:
+        snapshot_text = args.snapshot.read_text(encoding="utf-8")
+        show(f"workspace snapshot (Step-1 on-demand read): {args.snapshot}", snapshot_text)
+        snapshot_note = "measured"
+    else:
+        print(f"workspace snapshot (Step-1 on-demand read): {snapshot_note}")
+
+    print()
+    print("Caps: inline lessons chars=%d; worker preferences bytes=%d" % (
+        INLINE_LESSONS_MAX_CHARS,
+        _WORKER_PREF_MAX_BYTES,
+    ))
+    print(
+        "Hub-owned Turn-1 text (guidance + assignment + summary) is the sum of the blocks above;"
+        " provider system prompt, MCP/tool schemas and skill indexes are provider-owned and not rendered here."
+    )
+
+    if args.json:
+        args.json.write_text(json.dumps(measured, ensure_ascii=False, indent=1), encoding="utf-8")
+        print(f"Wrote measured blocks: {args.json}")
+
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main(sys.argv[1:]))
