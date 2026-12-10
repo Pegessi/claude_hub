@@ -28,6 +28,7 @@ from ..models.chat_message import (
     QuestionAnswerCreate,
     utc_now,
 )
+from .chat_delivery_evidence import InboxEvidence, inspect_chat_delivery
 from .local_storage import document_exists, read_document, write_document
 
 logger = logging.getLogger(__name__)
@@ -48,42 +49,6 @@ class InboxTarget:
     incarnation: str
     conversation_id: str | None = None
     waiting_reason: str | None = None
-
-
-@dataclass(frozen=True)
-class InboxEvidence:
-    state: Literal["absent", "started", "completed", "failed", "cancelled", "live"]
-
-
-async def inspect_chat_delivery(
-    tab_id: str, turn_id: str, *, legacy_errors_terminal: bool = False
-) -> InboxEvidence:
-    """Read durable native evidence without creating a runtime (both front doors)."""
-    from ..models import AgentStreamEventType
-    from .agent_stream.store import AgentStreamStore, _complete_io
-
-    store = AgentStreamStore("terminal-tabs", f"terminal-tab-{tab_id}")
-    events = await _complete_io(store._read_rows, -1, None, turn_id)
-    started = False
-    for event in events:
-        if event.turn_id != turn_id:
-            continue
-        if event.type == AgentStreamEventType.TURN_STARTED:
-            started = True
-        elif event.type == AgentStreamEventType.TURN_COMPLETED:
-            if event.payload.get("delivery_rejected"):
-                started = True  # synthetic rejection is never absence evidence
-                continue
-            status = event.payload.get("status")
-            steered = bool(event.payload.get("steered"))
-            return InboxEvidence(
-                "completed"
-                if status in {"completed", "success", "ok"} or steered
-                else ("cancelled" if status in {"cancelled", "canceled"} else "failed")
-            )
-        elif legacy_errors_terminal and event.type == AgentStreamEventType.ERROR:
-            return InboxEvidence("failed")
-    return InboxEvidence("started" if started else "absent")
 
 
 class ChatMessageInbox:
@@ -133,6 +98,10 @@ class ChatMessageInbox:
         self._ready_handles: dict[str, asyncio.TimerHandle] = {}
         self._probe_attempts: dict[str, int] = {}
         self.redrain_seconds = 3.0
+        # Bounded window after which an unprovable ambiguous receipt stops
+        # owning the tab's FIFO. It stays visible and is never replayed
+        # automatically; only an explicit user action resends it.
+        self.uncertain_release_seconds = 600.0
         # Short first probes: the runtime listener normally wakes the inbox the
         # instant a turn guard is released; these only cover the rare window
         # where that release raced a still-unwinding submission.
@@ -808,6 +777,56 @@ class ChatMessageInbox:
             self.wake()
             return item.receipt()
 
+    async def dismiss(self, tab_id: str, message_id: str, principal: str) -> ChatMessageReceipt:
+        """Acknowledge an ambiguous receipt: release it, never write to a provider."""
+        item, state, stamp = await self._proven_not_live(tab_id, message_id, principal)
+        if state != "uncertain":
+            raise InboxError(409, "Only an uncertain message may be dismissed")
+        if item.scheduled_run_id:
+            raise InboxError(409, "Scheduled delivery uncertainty is cleared by its schedule")
+        async with self._lock:
+            live = self.messages[item.message_id]
+            if (live.state, live.updated_at) != (state, stamp):
+                raise InboxError(409, "Message state changed; refresh before dismissing")
+            self._change(live.message_id, "cancelled")
+            self.wake()
+            return live.receipt()
+
+    async def _proven_not_live(
+        self, tab_id: str, message_id: str, principal: str
+    ) -> tuple[ChatMessageEnvelope, ChatMessageState, datetime]:
+        """Read one owned receipt and refuse while its own turn is running."""
+        async with self._lock:
+            item = self._owned(tab_id, message_id, principal)
+            state, stamp = item.state, item.updated_at
+        if state == "uncertain":
+            try:
+                proof = await self.evidence(item)
+            except Exception:
+                proof = InboxEvidence("started")
+            if proof.state == "live":
+                raise InboxError(409, "The provider is still running this message")
+        return item, state, stamp
+
+    async def retry(self, tab_id: str, message_id: str, principal: str) -> ChatMessageReceipt:
+        """Explicitly resend one intent the inbox stopped delivering."""
+        async with self._lock:
+            if self._closing:
+                raise InboxError(503, "Chat inbox unavailable")
+            item = self._owned(tab_id, message_id, principal)
+            if item.scheduled_run_id:
+                raise InboxError(409, "Scheduled deliveries are retried by their schedule")
+            if item.kind == "question_answer":
+                raise InboxError(409, "Answer the open question card instead of retrying")
+            if item.state not in {"failed", "cancelled", "uncertain"}:
+                raise InboxError(409, "Only failed, cancelled or uncertain messages may be retried")
+            target = self._target(tab_id)
+            if target.incarnation != item.incarnation:
+                raise InboxError(409, "Chat incarnation changed; send this message again")
+            self._requeue(item)
+            self.wake()
+            return item.receipt()
+
     def wake(self) -> None:
         self._wakeup.set()
 
@@ -908,6 +927,37 @@ class ChatMessageInbox:
                 raise InboxError(409, "Chat target changed before submission")
         item.submission_started = True
         self._save()
+
+    def _release_queue(self, item: ChatMessageEnvelope, reason: str) -> None:
+        """Stop an ambiguous receipt from owning the tab; never replay it.
+
+        Evidence only proves it cannot still own the queue, never that a resend
+        is safe. Idempotent so a throttled pass cannot regress an observation.
+        """
+        if item.queue_released:
+            return
+        item.queue_released = True
+        item.error = reason
+        item.updated_at = utc_now()
+        self._save()
+        self.wake()
+
+    def _requeue(self, item: ChatMessageEnvelope) -> None:
+        """Reopen one intent for delivery under a fresh turn id.
+
+        The previous attempt's terminal edge stays in the durable timeline, so a
+        reused turn id would be read as this attempt's own outcome. Reopening
+        clears the at-most-once fence, so only an explicit user retry reaches
+        here.
+        """
+        item.retry_count += 1
+        item.turn_id = f"hub-message-{item.message_id}-r{item.retry_count}"
+        item.queue_released = False
+        item.submission_started = False
+        item.attempts = 0
+        item.legacy_recovery = False
+        item.recovery_checked_at = None
+        self._change(item.message_id, "queued")
 
     @staticmethod
     def _aware(stamp: datetime) -> datetime:
@@ -1021,6 +1071,30 @@ class ChatMessageInbox:
                                 "uncertain",
                                 "Chat turn stopped reporting while it was in flight",
                             )
+                    elif proof.state == "rejected":
+                        # Not proof of non-delivery: a stdin-based provider can
+                        # fail after the prompt left. Release the queue only.
+                        self._release_queue(
+                            item,
+                            "Provider rejected delivery before confirmation; dismiss or retry",
+                        )
+                    elif item.state == "uncertain" and (
+                        (proof.provider_idle and proof.newer_turn)
+                        or current_time - self._aware(item.updated_at)
+                        > timedelta(seconds=self.uncertain_release_seconds)
+                    ):
+                        # A newer real turn (or the bounded window) proves the
+                        # receipt cannot still own the queue, never that a resend
+                        # is safe: it stays visible and is never replayed.
+                        self._release_queue(
+                            item,
+                            (
+                                "A newer Chat turn ran without this message; dismiss or retry"
+                                if proof.newer_turn
+                                else "Delivery unconfirmed; released from the queue, "
+                                "dismiss or retry"
+                            ),
+                        )
                     elif (
                         item.state == "accepted"
                         and proof.state != "live"
@@ -1100,7 +1174,10 @@ class ChatMessageInbox:
                     # owns the tab for everyone. An accepted turn owns it only
                     # for ordinary messages: a finished background child may
                     # still join that live turn in place.
-                    if any(m.state in {"dispatching", "uncertain"} for m in active):
+                    if any(
+                        m.state in {"dispatching", "uncertain"} and not m.queue_released
+                        for m in active
+                    ):
                         return
                     pending = [m for m in active if m.state in {"queued", "waiting"}]
                     if not pending:

@@ -7,6 +7,12 @@
 
 ## Released
 
+### fix(chat): stop an ambiguous inbox receipt from owning its tab's queue
+
+- Split durable delivery evidence into `chat_delivery_evidence.py`: a `delivery_rejected` completion without `delivery_uncertain` now reports `rejected` (the submit failed before the transport confirmed a provider write) while a rejection carrying `delivery_uncertain` stays ambiguous (`started`), and a later real terminal edge still wins. `rejected` is deliberately *not* treated as proof that no prompt landed, because stdin-based providers can fail after the write.
+- Give a direct `uncertain` receipt a durable exit in `ChatMessageInbox.reconcile` without replaying it: `queue_released` is set by a proven rejection, by an idle provider plus a strictly newer real turn (ordered by stream sequence, never by wall clock), or by a 10-minute bounded window. `pump()` ignores a released receipt when deciding the tab fence, so later Hub messages drain, while the card stays visible for an explicit Dismiss or Retry.
+- Add `POST /api/workspaces/tabs/{tab_id}/messages/{message_id}/dismiss` (bare `DELETE` stays unsent-only), keep `POST .../retry` for an explicit resend under a fresh `hub-message-<id>-r<n>` turn id, and expose Dismiss/Retry with a bounded action error plus a "later messages continue" status in `ChatMessageInbox.vue`. See the [incident notes](docs/working-logs/2026-12-10-chat-message-inbox-uncertain-recovery.md).
+
 ### feat(context): load workspace state, CLI detail and docs on demand instead of at Turn 1
 
 - Stop asking every worker to read the full workspace `snapshot.md` on Step 1. Assignments, bootstrap, review and recovery prompts now carry a bounded inline state summary (task counts plus up to three active-task one-liners) and this task's own `status`/`review_cycle`/blockers/uncertain-delivery state; the snapshot file stays a cross-task lookup reached through `claude-hub task status <id> --brief` only when history is actually needed.

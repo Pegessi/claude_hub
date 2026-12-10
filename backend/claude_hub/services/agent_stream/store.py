@@ -1161,6 +1161,21 @@ class AgentStreamStore:
     async def latest_turn_completed_at(self) -> Optional[str]:
         return await self._last_time("turn_completed")
 
+    def _read_last_event(self, kind: str) -> Optional[AgentStreamEvent]:
+        with self._read_database() as (db, name):
+            row = db.execute(
+                "SELECT body FROM stream_events WHERE name=? AND kind=? "
+                "ORDER BY sequence DESC LIMIT 1",
+                (name, kind),
+            ).fetchone()
+            if row is None:
+                return None
+            return AgentStreamEvent.model_validate(unpack(row[0], self._dictionary))
+
+    async def last_turn_completed(self) -> Optional[AgentStreamEvent]:
+        """Newest completed turn, for idle and newer-turn reconciliation."""
+        return await _complete_io(self._read_last_event, "turn_completed")
+
     async def _last_time(self, kind: str | None) -> Optional[str]:
         def last() -> Optional[str]:
             with self._read_database() as (db, name):

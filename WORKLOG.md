@@ -170,3 +170,24 @@
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.
 - **ttyd version**: 1.7.7 (Homebrew, macOS ARM). WebSocket subprotocol `tty` is mandatory in this version.
 - **Claude CLI version**: 2.1.77 (Claude Code, installed via nvm/Node.js).
+
+---
+
+## Bug #10: One Uncertain Hub Message Permanently Blocks a Chat's Queued Messages
+
+**Symptom**: A Hub message that ends up `uncertain` ("Delivery uncertain") is followed by several `queued` messages that never advance, even though the Chat tab completes later turns and is idle. The queue only clears when the cards are dismissed by hand.
+
+**Root Cause**: A failed provider submit publishes `turn_completed` with `delivery_rejected=true`. `inspect_chat_delivery` treated every such tombstone as `started` (to avoid replay), and `reconcile` had no exit for a direct `uncertain` receipt, so the ambiguity was permanent. Because `blocks_queue` is true for `uncertain` and `pump()` stops at any `uncertain` item, that sink was also a permanent FIFO fence.
+
+**Fix**: Evidence now separates `rejected` (the submit failed before the transport confirmed a provider write) from `started` (`delivery_uncertain`: the provider may own the turn), and both stay non-terminal: a bare `delivery_rejected` is not proof of non-delivery on every provider, because a stdin-based provider can fail after the prompt left. Instead of replaying, `reconcile` releases the *queue fence*: `pump()` ignores an `uncertain` receipt once `queue_released` is set by a rejection, by a durable idle plus strictly newer real turn (ordered by stream sequence), or by a 10-minute bounded window. The receipt stays visible with Dismiss (`POST .../dismiss`) and Retry (fresh `hub-message-<id>-r<n>` turn id); bare `DELETE` stays unsent-only.
+
+**Files Changed**:
+- `backend/claude_hub/services/chat_delivery_evidence.py`
+- `backend/claude_hub/services/chat_message_inbox.py`
+- `backend/claude_hub/services/agent_stream/store.py`
+- `backend/claude_hub/api/routes/agent_stream/messages.py`
+- `backend/claude_hub/models/chat_message.py`
+- `frontend/src/features/chat/components/ChatMessageInbox.vue`
+- `frontend/src/features/chat/presentation/chatMessageInbox.ts`
+
+**Key Lesson**: "Might have reached the provider" and "provably never reached the provider" are different durable facts. A queue fence may only be held by a receipt whose delivery is still genuinely unknown, and every non-terminal state needs a durable exit that ends in a terminal state.

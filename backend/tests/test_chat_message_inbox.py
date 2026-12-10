@@ -677,3 +677,306 @@ async def test_list_reads_lock_free_snapshot_without_blocking_on_held_lock(
         h.inbox._lock.release()
 
     assert [r.message_id for r in receipts] == [first.message_id, second.message_id]
+
+
+@pytest.mark.asyncio
+async def test_proven_rejection_releases_the_queue_without_replay(tmp_path: Path) -> None:
+    """A rejection tombstone unblocks the tab but never resends by itself."""
+    h = Harness(tmp_path / "store.json")
+    first = await h.enqueue()
+    later = await h.enqueue("next")
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    assert (await h.inbox.get("tab", first.message_id, "actor")).state == "uncertain"
+    assert h.calls == ["call-1"]
+
+    h.proof = InboxEvidence("rejected")
+    await h.inbox.reconcile()
+    released = await h.inbox.get("tab", first.message_id, "actor")
+    assert released.state == "uncertain"
+    assert released.queue_released is True
+    assert released.turn_id == first.turn_id, "a rejection is never replayed automatically"
+    assert h.inbox.messages[first.message_id].submission_started, "the fence stays closed"
+    assert "retry" in (released.error or "").lower()
+
+    h.mode = "ok"
+    await h.inbox.pump("tab")
+    assert h.calls == ["call-1", "next"]
+    assert (await h.inbox.get("tab", later.message_id, "actor")).state == "accepted"
+
+    # If the provider did accept the prompt, its completion still settles the
+    # receipt even though it no longer owns the queue.
+    await h.inbox.completed("tab", first.turn_id, "completed")
+    assert (await h.inbox.get("tab", first.message_id, "actor")).state == "completed"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_receipt_never_replays_automatically(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("rejected")
+    started = utc_now()
+    for attempt in range(3):
+        await h.inbox.reconcile(now=started + timedelta(seconds=61 * (attempt + 1)))
+        await h.inbox.pump("tab")
+    receipt = await h.inbox.get("tab", row.message_id, "actor")
+    assert receipt.state == "uncertain"
+    assert receipt.queue_released is True
+    assert receipt.turn_id == row.turn_id
+    assert h.inbox.messages[row.message_id].retry_count == 0
+    assert h.calls == ["call-1"]
+
+
+@pytest.mark.asyncio
+async def test_live_ambiguous_receipt_keeps_the_queue_fence(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    first = await h.enqueue()
+    later = await h.enqueue("next")
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("live")
+    await h.inbox.reconcile()
+    running = await h.inbox.get("tab", first.message_id, "actor")
+    assert running.state == "uncertain", "a live turn is never a completed delivery"
+    assert running.queue_released is False
+    await h.inbox.pump("tab")
+    assert h.calls == ["call-1"]
+    await h.inbox.completed("tab", first.turn_id, "completed")
+    h.mode = "ok"
+    await h.inbox.pump("tab")
+    assert h.calls == ["call-1", "next"]
+    assert (await h.inbox.get("tab", later.message_id, "actor")).state == "accepted"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["newer_turn", "stale"])
+async def test_ambiguous_receipt_releases_queue_on_durable_idle_proof(
+    tmp_path: Path, reason: str
+) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    later = await h.enqueue("next")
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    stale_at = utc_now() + timedelta(seconds=h.inbox.uncertain_release_seconds + 1)
+    if reason == "newer_turn":
+        h.proof = InboxEvidence("started", provider_idle=True, newer_turn=True)
+        await h.inbox.reconcile()
+    else:
+        h.proof = InboxEvidence("started", provider_idle=True, newer_turn=False)
+        await h.inbox.reconcile(now=stale_at)
+    receipt = await h.inbox.get("tab", row.message_id, "actor")
+    assert receipt.state == "uncertain"
+    assert receipt.queue_released is True
+    assert "retry" in (receipt.error or "").lower()
+    # Releasing the ambiguous head must let the following intent through.
+    h.mode = "ok"
+    await h.inbox.pump("tab")
+    assert h.calls[-1] == "next"
+    assert (await h.inbox.get("tab", later.message_id, "actor")).state == "accepted"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_receipt_keeps_blocking_while_the_provider_may_be_busy(
+    tmp_path: Path,
+) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    await h.enqueue("next")
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("started", provider_idle=False, newer_turn=False)
+    await h.inbox.reconcile()
+    await h.inbox.reconcile(now=utc_now() + timedelta(seconds=60))
+    receipt = await h.inbox.get("tab", row.message_id, "actor")
+    assert receipt.state == "uncertain"
+    assert receipt.queue_released is False
+    assert h.calls == ["call-1"]
+
+
+@pytest.mark.asyncio
+async def test_retry_reopens_terminal_message_with_a_fresh_turn_id(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.inbox._change(row.message_id, "failed", "provider unavailable")
+    replay = await h.inbox.retry("tab", row.message_id, "actor")
+    assert replay.state == "queued"
+    assert replay.turn_id == f"hub-message-{row.message_id}-r1"
+    assert replay.error is None
+    assert replay.queue_released is False
+    await h.inbox.pump("tab")
+    assert (await h.inbox.get("tab", row.message_id, "actor")).state == "accepted"
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.retry("tab", row.message_id, "actor")
+    assert exc.value.status == 409
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.retry("tab", row.message_id, "other-principal")
+    assert exc.value.status == 404
+
+
+@pytest.mark.asyncio
+async def test_dismiss_and_cancel_keep_their_separate_contracts(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    # A plain cancel refuses a submitted intent; dismissal is the explicit path.
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.cancel("tab", row.message_id, "actor")
+    assert exc.value.status == 409
+    dismissed = await h.inbox.dismiss("tab", row.message_id, "actor")
+    assert dismissed.state == "cancelled"
+    # Dismissal is idempotent at the API boundary only for cancelled receipts.
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.dismiss("tab", row.message_id, "actor")
+    assert exc.value.status == 409
+
+    scheduled = await h.enqueue("scheduled")
+    h.inbox.messages[scheduled.message_id].scheduled_run_id = "run-1"
+    h.inbox._change(scheduled.message_id, "uncertain", "scheduler uncertainty")
+    h.inbox._save()
+    # A scheduled run owns its own cancellation bookkeeping.
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.dismiss("tab", scheduled.message_id, "actor")
+    assert exc.value.status == 409
+
+
+@pytest.mark.asyncio
+async def test_dismiss_refuses_a_live_delivery(tmp_path: Path) -> None:
+    h = Harness(tmp_path / "store.json")
+    row = await h.enqueue()
+    h.mode = "ambiguous"
+    await h.inbox.pump("tab")
+    h.proof = InboxEvidence("live")
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.dismiss("tab", row.message_id, "actor")
+    assert exc.value.status == 409
+
+
+@pytest.mark.asyncio
+async def test_inspect_chat_delivery_separates_rejection_from_ambiguous_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    from claude_hub.models import AgentStreamEvent, AgentStreamEventType, AgentType
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.chat_delivery_evidence import inspect_chat_delivery
+
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "streams"))
+    store = AgentStreamStore("terminal-tabs", "terminal-tab-t")
+
+    async def append(turn: str, kind: AgentStreamEventType, payload: dict[str, object]) -> None:
+        await store.append(
+            AgentStreamEvent(
+                stream_sequence=0,
+                created_at=datetime.now(timezone.utc),
+                session_id="terminal-tab-t",
+                tab_id="t",
+                agent_type=AgentType.CODEX,
+                type=kind,
+                turn_id=turn,
+                run_epoch=1,
+                payload=payload,
+            )
+        )
+
+    await append("plain-rejection", AgentStreamEventType.TURN_STARTED, {"summary": "hello"})
+    await append(
+        "plain-rejection",
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "failed", "delivery_rejected": True},
+    )
+    evidence = await inspect_chat_delivery("t", "plain-rejection")
+    assert evidence.state == "rejected"
+    assert evidence.last_sequence >= 0
+
+    await append("ambiguous", AgentStreamEventType.TURN_STARTED, {"summary": "hello"})
+    await append(
+        "ambiguous",
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "failed", "delivery_rejected": True, "delivery_uncertain": True},
+    )
+    assert (await inspect_chat_delivery("t", "ambiguous")).state == "started"
+
+    await append("late-completion", AgentStreamEventType.TURN_STARTED, {"summary": "hello"})
+    await append(
+        "late-completion",
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "failed", "delivery_rejected": True},
+    )
+    await append("late-completion", AgentStreamEventType.TURN_COMPLETED, {"status": "completed"})
+    assert (await inspect_chat_delivery("t", "late-completion")).state == "completed"
+
+
+@pytest.mark.asyncio
+async def test_inspect_tab_turn_activity_requires_a_newer_real_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timezone
+
+    from claude_hub.models import AgentStreamEvent, AgentStreamEventType, AgentType
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.chat_delivery_evidence import inspect_tab_turn_activity
+
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "streams"))
+    store = AgentStreamStore("terminal-tabs", "terminal-tab-t")
+    created = datetime.now(timezone.utc)
+
+    async def append(turn: str, kind: AgentStreamEventType, payload: dict[str, object]) -> int:
+        event = await store.append(
+            AgentStreamEvent(
+                stream_sequence=0,
+                created_at=created,
+                session_id="terminal-tab-t",
+                tab_id="t",
+                agent_type=AgentType.CODEX,
+                type=kind,
+                turn_id=turn,
+                run_epoch=1,
+                payload=payload,
+            )
+        )
+        return int(event.stream_sequence)
+
+    await append("mine", AgentStreamEventType.TURN_STARTED, {"summary": "mine"})
+    mine_end = await append(
+        "mine",
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "failed", "delivery_rejected": True},
+    )
+    activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=mine_end)
+    assert activity.idle and not activity.newer_turn
+
+    # A synthetic rejection of another turn is not a real turn.
+    await append("rejected", AgentStreamEventType.TURN_STARTED, {"summary": "rejected"})
+    await append(
+        "rejected",
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "failed", "delivery_rejected": True},
+    )
+    activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=mine_end)
+    assert activity.idle and not activity.newer_turn
+
+    # Neither is a steered boundary.
+    await append("steered", AgentStreamEventType.TURN_STARTED, {"summary": "steered"})
+    await append(
+        "steered", AgentStreamEventType.TURN_COMPLETED, {"status": "cancelled", "steered": True}
+    )
+    activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=mine_end)
+    assert activity.idle and not activity.newer_turn
+
+    await append("newer", AgentStreamEventType.TURN_STARTED, {"summary": "newer"})
+    await append("newer", AgentStreamEventType.TURN_COMPLETED, {"status": "completed"})
+    activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=mine_end)
+    assert activity.idle and activity.newer_turn
+
+    # A completion older than our own turn is never "newer" evidence.
+    activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=10_000)
+    assert activity.idle and not activity.newer_turn
+
+    await append("running", AgentStreamEventType.TURN_STARTED, {"summary": "running"})
+    activity = await inspect_tab_turn_activity("t", turn_id="mine", after_sequence=mine_end)
+    assert not activity.idle and not activity.newer_turn
