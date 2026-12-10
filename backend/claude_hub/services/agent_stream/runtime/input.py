@@ -384,6 +384,7 @@ class InputMixin(SessionState):
                 await before_steer_fallback()
 
             try:
+                goal_join = bool((turn_metadata or {}).get("goal_join"))
                 if transport.turn_in_flight:
                     active_meta = self._active_turn_metadata or {}
                     active_origin = active_meta.get("origin")
@@ -441,6 +442,14 @@ class InputMixin(SessionState):
                     await _prepare_steer_fallback()
                     if transport.turn_in_flight:
                         await self._cancel_active_turn_locked(transport, await_teardown=True)
+                if delivery == "inject" and goal_join and not transport.turn_in_flight:
+                    # The Goal continuation ended before this result joined it.
+                    # Starting a fresh turn here would compete with the Goal's
+                    # own next dispatch and can pause it; park for the boundary.
+                    raise NativeSteerUnavailable(
+                        "the Goal turn ended before the background result could join it",
+                        authoritative_unaccepted=True,
+                    )
 
                 # 2. Session existence check.
                 session = self._session_getter()
@@ -452,6 +461,11 @@ class InputMixin(SessionState):
                     # Re-check immediately before any write: the caller's
                     # admission and this transport read are separated by awaits.
                     if not transport.turn_in_flight:
+                        if goal_join:
+                            raise NativeSteerUnavailable(
+                                "the Goal turn ended before the background result could join it",
+                                authoritative_unaccepted=True,
+                            )
                         # The turn ended while preparing; deliver as the next
                         # turn instead of publishing an empty boundary.
                         use_active_steering = False

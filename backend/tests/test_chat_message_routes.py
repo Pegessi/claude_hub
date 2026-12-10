@@ -797,6 +797,7 @@ async def test_active_goal_continuation_accepts_an_injected_child_result(setup, 
     tailer = SimpleNamespace(
         _active_turn_id="turn-goal",
         _active_turn_metadata={"origin": "goal", "protocol": "goal-continuation-v1"},
+        _goal_protocol_turn=True,
         can_inject_active_turn_in_place=lambda: True,
         native_transport=None,
     )
