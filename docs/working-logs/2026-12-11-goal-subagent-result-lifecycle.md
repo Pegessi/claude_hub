@@ -66,7 +66,10 @@ Live state was read strictly read-only (`file:...?mode=ro`), never written:
 | Hub active, idle, no turn lane | `409` forever | delivered as its own background turn |
 | Hub blocked (needs input) | `409` forever | delivered as its own background turn; the Goal stays blocked and is never resumed or answered |
 | Hub blocked (plan approval, strict review) | `409` | park (unchanged) |
-| Hub paused | delivered as an ordinary turn | unchanged |
+| Hub active, `resume_after_turn`, waiting for the current turn | `409` (ownership) | park until the deferred continuation is dispatched (that continuation also folds the parked result into its prompt); a standalone turn would collide with it and pause the Goal as uncertain |
+| Hub paused (including plan-pending) / usage- or budget-limited | delivered as an ordinary turn | unchanged: the tab is released, and a live user turn may still take an in-place join |
+| Hub paused with an uncertain dispatch | `409` | park until the interrupted turn is reconciled |
+| Steered plan-only / signal-recovery continuation | injectable (only the non-steered variant carries `skip_subagent_results`) | not injectable: `goal_turn_kind` keeps the read-only protocol |
 | provider-native active, live turn | `409` forever | joins the live provider turn in place |
 | provider-native active, no live turn | `409` forever | own background turn; the provider keeps its Goal |
 | provider-native blocked / stop pending | `409` forever | park until the provider releases ownership |
@@ -86,8 +89,9 @@ Live state was read strictly read-only (`file:...?mode=ro`), never written:
    flag (`_goal_protocol_turn`), not by turn metadata that an injection replaces.
 5. A result never competes with the Goal's dispatch lane: pending/dispatched
    dispatch always waits for that turn.
-6. A parked result is retried on the Goal's next turn start and by the inbox
-   probe, so no state requires an unbounded wait while the Goal can progress.
+6. A parked result is retried by the inbox probe and, for provider-adopted
+   Goal turns, immediately on the turn start; no state requires an unbounded
+   wait while the Goal can progress.
 
 ## Implementation
 
@@ -105,11 +109,19 @@ Live state was read strictly read-only (`file:...?mode=ro`), never written:
   protocol reminder to the provider prompt, because the injection restarts the
   turn's assistant buffer and the continuation must re-emit its trailing
   `<goal-status>` block instead of paying a protocol-repair turn.
-- `api/agent_stream.py`: a Goal continuation `TURN_STARTED` wakes the inbox
-  (`note_runtime_ready`) so a parked result joins that turn immediately.
+- `api/agent_stream.py`: a provider-adopted Goal turn `TURN_STARTED` wakes the
+  inbox (`note_runtime_ready`) so a parked provider-native result joins that turn
+  immediately. Hub-dispatched Goal turns persist their start without notifying
+  post-persist observers, so they rely on the inbox probe.
 - `messages.py` also binds the transport turn-guard listener on the park path,
   so a released Goal turn wakes its waiting result instead of relying on the
   probe timer.
+- Review round 1 closed three regressions in the first admission draft: a
+  deferred Hub resume (`resume_after_turn`) now parks instead of racing the
+  Goal's own dispatch; paused and provider-limited Hub Goals release the tab
+  again (including plan-pending Goals and in-place joins of a live user turn);
+  and `_goal_turn_allows_injection` rejects `goal_turn_kind` `plan_only` /
+  `signal_recovery` even when a steer removed the `skip_subagent_results` flag.
 
 ## Validation
 
@@ -133,8 +145,6 @@ Live state was read strictly read-only (`file:...?mode=ro`), never written:
   turns. The provider's Goal stays active and resumes afterwards; nothing in the
   Hub pauses or rewrites it, but a provider that treats any user message as a
   goal-steering input would see the child result as user input.
-- A blocked Hub Goal keeps its result parked until the user resumes or approves,
-  by design: the continuation then folds the result into the Goal prompt.
 - The live evidence cannot measure how often the old gate delayed a result,
   because parked intents leave no durable error row.
 - A blocked Hub Goal now receives a background turn while its own status stays
