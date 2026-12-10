@@ -170,19 +170,33 @@ async function actOnReceipt(
   failure: string,
 ) {
   if (acting[receipt.message_id]) return
+  const tabId = props.tabId
   acting[receipt.message_id] = true
   actionError[receipt.message_id] = ''
   try {
     const response = await fetch(
-      `/api/workspaces/tabs/${encodeURIComponent(props.tabId)}/messages/${encodeURIComponent(receipt.message_id)}${path}`,
+      `/api/workspaces/tabs/${encodeURIComponent(tabId)}/messages/${encodeURIComponent(receipt.message_id)}${path}`,
       { credentials: 'same-origin', ...init },
     )
+    if (tabId !== props.tabId) return
     if (!response.ok) {
-      actionError[receipt.message_id] = `${failure} (HTTP ${response.status}).`
+      // The server explains refusals (a live turn, a finished delivery) and that
+      // reason is the only thing the user can act on.
+      let detail = ''
+      try {
+        const body = (await response.json()) as { detail?: unknown }
+        if (typeof body?.detail === 'string') detail = body.detail.trim()
+      } catch {
+        detail = ''
+      }
+      actionError[receipt.message_id] = detail
+        ? `${detail} (HTTP ${response.status}).`
+        : `${failure} (HTTP ${response.status}).`
       return
     }
     if (polling) await refresh()
   } catch {
+    if (tabId !== props.tabId) return
     actionError[receipt.message_id] =
       `${failure}. Check the connection, then refresh this page.`
   } finally {
@@ -221,12 +235,15 @@ function stop() {
   clearTimeout(timer)
   request?.abort()
 }
+let refreshSeq = 0
 async function refresh() {
   const identity = generation
+  const seq = ++refreshSeq
+  // One read owns the timer chain: a manual action retires the in-flight poll
+  // instead of racing it, so a stale response can never overwrite fresh state.
+  request?.abort()
   const controller = new AbortController()
   request = controller
-  // A status request already owns the next poll: user actions and manual
-  // retries must not stack a second timer chain on top of it.
   clearTimeout(timer)
   const timeout = setTimeout(() => controller.abort(), 10000)
   let responseStatus: number | undefined
@@ -238,14 +255,14 @@ async function refresh() {
     responseStatus = response.status
     if (!response.ok) throw new Error('Inbox unavailable')
     const result: unknown = await response.json()
-    if (!polling || identity !== generation) return
+    if (!polling || identity !== generation || seq !== refreshSeq) return
     const hadFailure = consecutiveFailures > 0 || Boolean(error.value)
     receipts.value = pendingMessageReceipts(result)
     consecutiveFailures = 0
     error.value = ''
     if (hadFailure) emit('recovered')
   } catch {
-    if (!polling || identity !== generation) return
+    if (!polling || identity !== generation || seq !== refreshSeq) return
     consecutiveFailures += 1
     const authDenied = responseStatus === 401 || responseStatus === 403
     if (authDenied) {
@@ -257,7 +274,8 @@ async function refresh() {
     }
   } finally {
     clearTimeout(timeout)
-    if (!stopPolling && polling && identity === generation) {
+    if (!stopPolling && polling && identity === generation && seq === refreshSeq) {
+      clearTimeout(timer)
       timer = setTimeout(() => { void refresh() }, 3000)
     }
   }

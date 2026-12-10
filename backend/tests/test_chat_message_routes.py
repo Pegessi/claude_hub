@@ -76,6 +76,33 @@ async def test_receipt_enqueue_status_cancel_and_privacy(setup):
         assert (await client.get(url)).json() == {"messages": []}
 
 
+async def test_receipt_actions_respect_question_and_subagent_ownership(setup):
+    app, inbox = setup
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        url = "/api/workspaces/tabs/t/messages"
+        receipt = (await client.post(url, json={"message": "hello", "call_id": "owned"})).json()
+        status = receipt["status_url"]
+        item = inbox.messages[receipt["message_id"]]
+
+        # A question answer is settled by its question card, not by a receipt action.
+        item.kind = "question_answer"
+        assert (await client.delete(status)).status_code == 409
+        inbox._change(item.message_id, "uncertain", "question answer uncertainty")
+        assert (await client.post(f"{status}/dismiss")).status_code == 409
+        assert (await client.post(f"{status}/retry")).status_code == 409
+
+        # A background child result is readable on the parent tab but not owned by
+        # the viewing user, so every receipt action is a plain 404.
+        subagent = await inbox.enqueue(
+            "t", "subagent", "subagent", ChatMessageCreate(message="child", call_id="child")
+        )
+        inbox._change(subagent.message_id, "uncertain", "child uncertainty")
+        assert (await client.post(f"{subagent.status_url}/dismiss")).status_code == 404
+        assert (await client.post(f"{subagent.status_url}/retry")).status_code == 404
+
+
 async def test_receipt_dismiss_and_retry_routes(setup):
     app, inbox = setup
     async with httpx.AsyncClient(

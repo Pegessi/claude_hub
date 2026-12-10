@@ -394,7 +394,7 @@ async def _evidence(item: ChatMessageEnvelope) -> InboxEvidence:
         item.turn_id,
         legacy_errors_terminal=bool(item.scheduled_run_id and item.legacy_recovery),
     )
-    if proof.state in {"completed", "failed", "cancelled", "rejected"}:
+    if proof.state in {"completed", "failed", "cancelled"}:
         return proof
     manager = stream._tab_tailer_manager
     tailer = manager.get_tailer(f"terminal-tab-{item.tab_id}") if manager is not None else None
@@ -407,6 +407,10 @@ async def _evidence(item: ChatMessageEnvelope) -> InboxEvidence:
             and await manager.active_turn_id(session) == item.turn_id
         ):
             return InboxEvidence("live", last_sequence=proof.last_sequence)
+    if proof.state == "rejected":
+        # Only after the live probe: a transport can report a rejected submit
+        # for a turn the provider did accept and is still running.
+        return proof
     if item.scheduled_run_id is None and item.state == "uncertain":
         # An ambiguous direct receipt leaves the queue only on durable proof
         # that the provider moved on: no turn is in flight and a *different*

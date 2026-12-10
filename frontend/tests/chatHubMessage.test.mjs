@@ -335,6 +335,12 @@ test('receipt actions follow the pending delivery state', () => {
     'Delivery uncertain · later messages continue',
     'a released card still warns but explains the queue moved on',
   )
+  // Question answers and background child results are owned by their own cards:
+  // the receipt API cannot settle them without corrupting that ownership.
+  assert.equal(canDismissReceipt({ ...receipt('queued'), kind: 'question_answer' }), false)
+  assert.equal(canRetryReceipt({ ...receipt('uncertain'), kind: 'question_answer' }), false)
+  assert.equal(canDismissReceipt({ ...receipt('uncertain'), kind: 'subagent_result' }), false)
+  assert.equal(canRetryReceipt({ ...receipt('uncertain'), kind: 'subagent_result' }), false)
 })
 
 test('uncertain receipt card dismisses or retries through the receipt API', async t => {
@@ -417,5 +423,29 @@ test('queued receipt card offers cancellation but no retry', async t => {
   assert.deepEqual(
     calls.filter(call => call.method === 'DELETE'),
     [{ url: '/api/workspaces/tabs/tab-cancel/messages/m-2', method: 'DELETE' }],
+  )
+})
+
+test('a refused receipt action shows the server reason on the card', async t => {
+  t.mock.method(globalThis, 'fetch', async (url, options = {}) =>
+    options.method === 'POST'
+      ? Response.json({ detail: 'The provider is still running this message' }, { status: 409 })
+      : Response.json({ messages: [{ message_id: 'm-9', state: 'uncertain', waiting_reason: null }] }),
+  )
+  const root = { children: [] }
+  const nodes = node => [node, ...(node.children ?? []).flatMap(nodes)]
+  const action = testId => nodes(root).find(node => node.attributes?.['data-testid'] === testId)
+  const app = makeRenderer().createApp(Inbox, { tabId: 'tab-refused' })
+  app.mount(root)
+  t.after(() => app.unmount())
+  await setImmediate()
+  nodes(action('inbox-message-pill')).find(node => node.attributes?.['aria-expanded'] !== undefined)
+    .attributes.onClick()
+  await setImmediate()
+  action('inbox-dismiss').attributes.onClick()
+  await setImmediate()
+  assert.ok(
+    nodes(root).some(node => node.text?.includes('The provider is still running this message')),
+    'the refusal reason is shown instead of a bare status code',
   )
 })

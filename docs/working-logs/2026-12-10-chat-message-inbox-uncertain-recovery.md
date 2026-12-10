@@ -72,11 +72,17 @@ receipts:
 | Current | Evidence | Next |
 | --- | --- | --- |
 | any non-terminal | terminal | that terminal state (unchanged) |
-| `uncertain` | `live` | stays `uncertain`; the fence holds and `completed()` settles it |
+| `uncertain` | `live` | stays `uncertain`; the fence holds, even past the window, and `completed()` settles it |
 | `uncertain` | `rejected` | stays `uncertain`, `queue_released=True` |
 | `uncertain` | idle + a strictly newer real turn | stays `uncertain`, `queue_released=True` |
 | `uncertain` | unprovable, older than 10 minutes | stays `uncertain`, `queue_released=True` |
 | `accepted` | not live for 60 s | `uncertain` (unchanged) |
+
+A receipt recovered as `dispatching` or `accepted` (a restart, or a tombstone
+that arrived while `pump()` was still unwinding) is first normalized to
+`uncertain`: leaving it in either state would hide the card and keep the tab
+blocked even after the queue was released. Leaving `uncertain` for any other
+state clears `queue_released`, so a retried or settled receipt fences normally.
 
 `pump()` skips a `queue_released` receipt when it decides whether an ambiguous
 submission still owns the tab, so the following intents dispatch in FIFO order.
@@ -94,10 +100,13 @@ edge.
   runs stay under the scheduler's own cancellation.
 - `POST .../retry` reopens a `failed`, `cancelled` or `uncertain` direct intent
   under a fresh `hub-message-<message_id>-r<n>` turn id; the old attempt's
-  terminal edge stays in the timeline. Retrying a card whose turn is genuinely
-  live stays allowed, because that is an explicit user resend: the live turn
-  keeps the FIFO fence until it settles, and a resend that reaches a busy
-  provider parks as `waiting` instead of racing it.
+  terminal edge stays in the timeline. Both actions read the durable turn
+  first: a live turn is refused with "the provider is still running this
+  message", and a delivery that already finished is refused instead of being
+  cancelled or resent behind the user's back.
+- Question answers are settled by their question card and background child
+  results are owned by the sub-agent; neither exposes receipt actions, because
+  the receipt API cannot settle them without orphaning that ownership.
 - Bare `DELETE` remains unsent-only (`queued`/`waiting`), so the scheduler
   contract in `test_shared_pump_cancel_modes_do_not_broaden_public_cancel` holds.
 - `ChatMessageInbox.vue` shows compact "Dismiss uncertainty" / "Cancel message"
@@ -126,9 +135,14 @@ the tab's native stream. The live database is only ever read.
   tab turn activity.
 - `backend/tests/test_chat_message_routes.py`: dismiss and retry routes, the
   public cancel staying unsent-only, and the updated evidence contract.
-- `frontend/tests/chatHubMessage.test.mjs`: action predicates, the released-card
-  wording, POST `/dismiss` for an ambiguous card and DELETE only for a queued
-  one.
+- `frontend/tests/chatHubMessage.test.mjs`: action predicates (including the
+  question-answer and child-result exclusions), the released-card wording, POST
+  `/dismiss` for an ambiguous card, DELETE only for a queued one, and the
+  server's refusal reason rendered on the card.
+- An independent review of the first commit found three gaps that are now
+  regression-tested: a live turn released by the bounded window, a rejection
+  seen on a recovered `dispatching`/`accepted` receipt, and actions allowed on a
+  live or already-finished turn.
 - Full gate set: `./scripts/verify.sh all` (9/9), `./scripts/verify.sh
   check-staged`, and the private-pattern history audit: no added, deleted, path
   or metadata match, and the same 33 inherited blob matches as the base commit,

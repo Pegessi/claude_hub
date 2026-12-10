@@ -72,12 +72,15 @@ async def inspect_chat_delivery(
         last_sequence = max(last_sequence, int(event.stream_sequence))
         if event.type == AgentStreamEventType.TURN_STARTED:
             started = True
+            # A later attempt for the same turn id outranks an older tombstone.
+            rejected = False
         elif event.type == AgentStreamEventType.TURN_COMPLETED:
             if event.payload.get("delivery_rejected"):
                 if event.payload.get("delivery_uncertain") is True:
                     # The provider may own a turn whose response was lost: the
                     # synthetic rejection is never absence evidence here.
                     started = True
+                    rejected = False
                 else:
                     # No prompt was written to the provider. Keep scanning so a
                     # later real terminal edge still wins over this tombstone.
@@ -126,9 +129,13 @@ async def inspect_tab_turn_activity(
             and payload.get("delivery_uncertain") is not True
             and payload.get("steered") is not True
         )
+    # Without a sequence for our own turn, every historical completion would
+    # look "newer"; a receipt with no durable edge must wait for the bounded
+    # window instead of borrowing an unrelated turn as proof.
     newer = bool(
         idle
         and real
+        and after_sequence >= 0
         and last_completed is not None
         and last_completed.turn_id != turn_id
         and int(last_completed.stream_sequence) > after_sequence
