@@ -155,6 +155,21 @@ A second independent review of the client half found six issues, all fixed:
 6. **An unhydrated surface was cached as empty history.** `stop()` caches only when history was hydrated, so a tab
    switch during a cold fetch no longer makes the next visit flash an empty transcript.
 
+A review of the reworked branch found two further data-loss paths and two smaller costs, all fixed with regression
+tests that fail when the fix is reverted:
+
+1. **Cold-start recovery could skip live events (blocking).** A bounded backward page reports the stream tail at *its*
+   read time, which can sit above events appended since the first tail page. The recovery loop adopted that value as
+   the live cursor (through `applyCompactedHistoryPage` and `since = latest.next_sequence`), so `/wait` and SSE would
+   never deliver those events. Only the unbounded tail page now supplies the cursor; recovery pages contribute their
+   events, descriptors and attribution without touching it.
+2. **Interleaved turns were dropped when filtering an expanded detail (blocking).** A detail read returns only rows of
+   the turn it names, yet the older-page filter excluded every sequence in `first_sequence..last_sequence`. Rows of
+   other turns, and turn-less rows, inside that span are now kept (`turn_id` is part of the range).
+3. **`_read_conversation_tail_page` probed before reading**, opening a second connection on every backward page of a
+   stream that retains its legacy JSONL. It now reads first and imports only when the projection is empty.
+4. The profiling harness docstring no longer names a machine-specific home directory.
+
 ## Known follow-ups
 
 - `GET /api/workspaces` takes ~1.0 s for an 8.6 KB payload and `GET /api/workspaces/sessions` returns

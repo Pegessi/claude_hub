@@ -17,7 +17,7 @@ The two numbers it reports are the two client strategies:
 Run it against a copy or the live database:
 
     python backend/scripts/profile_conversation_load.py \
-        --db /home/tiger/.claude_hub/storage.sqlite3 --streams 3
+        --db ~/.claude_hub/storage.sqlite3 --streams 3
 """
 
 from __future__ import annotations

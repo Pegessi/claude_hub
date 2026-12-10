@@ -475,18 +475,32 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
     if (changed) attributedToolIds.value = next
   }
 
-  function loadedDetailRanges(): { first: number; last: number }[] {
-    const ranges: { first: number; last: number }[] = []
+  function loadedDetailRanges(): { turnId: string; first: number; last: number }[] {
+    const ranges: { turnId: string; first: number; last: number }[] = []
     for (const entry of Object.values(historyDetails.value)) {
       if (entry.status !== 'loaded') continue
-      const { first_sequence: first, last_sequence: last } = entry.descriptor
-      if (typeof first === 'number' && typeof last === 'number') ranges.push({ first, last })
+      const { turn_id: turnId, first_sequence: first, last_sequence: last } = entry.descriptor
+      if (turnId && typeof first === 'number' && typeof last === 'number') {
+        ranges.push({ turnId, first, last })
+      }
     }
     return ranges
   }
 
-  function insideDetailRange(sequence: number, ranges: { first: number; last: number }[]): boolean {
-    return ranges.some(({ first, last }) => sequence >= first && sequence <= last)
+  /** Whether an expanded turn's detail already owns this row.
+   *
+   *  A detail read returns only rows of the turn it names, so the span it covers
+   *  says nothing about other turns that interleaved inside it — those rows (and
+   *  turn-less rows) still belong to the older page. */
+  function insideDetailRange(
+    sequence: number,
+    turnId: string | null | undefined,
+    ranges: { turnId: string; first: number; last: number }[],
+  ): boolean {
+    if (!turnId) return false
+    return ranges.some(
+      range => range.turnId === turnId && sequence >= range.first && sequence <= range.last,
+    )
   }
 
   function applyBackwardPaginationBounds(page: AgentStreamEventPage) {
@@ -829,6 +843,11 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
         if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
         applyCompactedHistoryPage(latest, generationId)
         applyBackwardPaginationBounds(latest)
+        // Only the unbounded tail page reports a cursor the client has actually
+        // scanned up to. A bounded recovery page below it reports the stream tail
+        // at its own read time, which can sit above events appended since; taking
+        // that as the live cursor would make /wait and SSE skip them for good.
+        const tailCursor = latest.next_sequence
         // A subagent-heavy newest turn can fill a whole page with hidden rows
         // and return no conversation events at all. Walk back a bounded number
         // of times so the pane never opens on an empty transcript that has one.
@@ -840,7 +859,9 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
             beforeSequence: before,
           })
           if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
-          applyCompactedHistoryPage(older, generationId)
+          recordHistoryDetails(older.history_details)
+          recordAttributedToolIds(older.attributed_tool_ids)
+          if (older.events.length) enqueueEvents(older.events)
           applyBackwardPaginationBounds(older)
           if (older.events.length === 0 && oldestSequence >= before) {
             hasOlderHistory.value = false
@@ -848,7 +869,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
           }
           latest = older
         }
-        since = latest.next_sequence
+        since = tailCursor
       } else {
         while (true) {
           if (stopped || signal.aborted || !stateMachine.isCurrent(generationId)) return
@@ -1012,7 +1033,7 @@ export function useAgentStream(configuration: () => string = () => ''): UseAgent
           // An expanded turn's detail already owns its whole sequence range,
           // including rows below the backward cursor. Re-adding a compacted
           // delta from inside that range would duplicate text and break order.
-          if (insideDetailRange(event.stream_sequence, detailRanges)) continue
+          if (insideDetailRange(event.stream_sequence, event.turn_id, detailRanges)) continue
           existingSequences.add(event.stream_sequence)
           prepended.push(event)
         }
