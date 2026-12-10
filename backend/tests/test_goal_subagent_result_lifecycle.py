@@ -72,6 +72,7 @@ def _goal(
         "plan": None,
         "plan_answered": False,
         "provider_stop_pending": False,
+        "resume_after_turn": False,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -147,6 +148,55 @@ def test_idle_hub_goal_without_a_turn_lane_admits_a_background_turn(
         # It runs as its own background turn, never as a Goal join: it cannot
         # collide with a dispatch, resume the Goal or answer a user decision.
         assert messages._joins_live_goal_turn(goal, SESSION) is False
+
+
+def test_deferred_hub_goal_resume_parks_the_result(tailer_manager: Any) -> None:
+    tailer_manager(_tailer(protocol_turn=False, active_turn_id=None))
+    # resume_after_turn means the Goal dispatches its own continuation when the
+    # current turn ends; a standalone result turn would collide with it.
+    goal = _goal(status="active", dispatch="idle", resume_after_turn=True)
+    for live_turn in (False, True):
+        blocked = messages._background_result_goal_block(goal, SESSION, live_turn=live_turn)
+        assert isinstance(blocked, InboxError) and blocked.status == 409
+        assert "continuation" in blocked.detail
+
+
+def test_paused_hub_goal_releases_the_tab(tailer_manager: Any) -> None:
+    # A paused plan-first Goal must not deadlock a result on plan approval, and
+    # it must still allow an in-place join of a live user turn.
+    tailer_manager(_tailer(protocol_turn=False, active_turn_id=None))
+    paused = _goal(
+        status="paused",
+        dispatch="idle",
+        current_turn_id=None,
+        plan_first=True,
+        plan_pending=True,
+    )
+    for live_turn in (False, True):
+        assert messages._background_result_goal_block(paused, SESSION, live_turn=live_turn) is None
+    # An uncertain dispatch still owns the tab until it is reconciled.
+    uncertain = _goal(status="paused", dispatch="uncertain", current_turn_id="turn-goal")
+    blocked = messages._background_result_goal_block(uncertain, SESSION, live_turn=False)
+    assert isinstance(blocked, InboxError) and blocked.status == 409
+
+
+def test_steered_plan_only_and_recovery_turns_keep_their_protocol(
+    tailer_manager: Any,
+) -> None:
+    # A steered plan/recovery turn carries the turn kind but no skip flag.
+    for kind in ("plan_only", "signal_recovery"):
+        tailer_manager(
+            _tailer(
+                metadata={
+                    "origin": "goal",
+                    "protocol": "goal-continuation-v1",
+                    "goal_turn_kind": kind,
+                }
+            )
+        )
+        assert messages._goal_turn_allows_injection(_goal(), SESSION) is False
+    tailer_manager(_tailer())
+    assert messages._goal_turn_allows_injection(_goal(), SESSION) is True
 
 
 def test_hub_goal_gates_a_result_must_not_bypass(tailer_manager: Any) -> None:
@@ -369,6 +419,39 @@ async def test_submit_parks_a_native_result_while_the_goal_turn_cannot_join(
     with pytest.raises(InboxError) as exc:
         await submit_harness.submit()
     assert exc.value.status == 409
+    submit_harness.manager.send_message.assert_not_awaited()
+
+
+async def test_submit_delivers_for_a_paused_plan_first_hub_goal(
+    submit_harness: _SubmitHarness,
+) -> None:
+    submit_harness.use_goal(
+        _goal(
+            status="paused",
+            dispatch="idle",
+            current_turn_id=None,
+            plan_first=True,
+            plan_pending=True,
+        )
+    )
+    submit_harness.use_tailer(_tailer(protocol_turn=False, active_turn_id=None, injectable=False))
+    await submit_harness.submit()
+
+    call = submit_harness.sent()
+    assert call.kwargs["delivery"] == "inject"
+    assert "goal_join" not in call.kwargs["turn_metadata"]
+    assert "<goal-status>" not in call.args[1]
+
+
+async def test_submit_parks_a_deferred_hub_goal_resume(
+    submit_harness: _SubmitHarness,
+) -> None:
+    submit_harness.use_goal(_goal(status="active", dispatch="idle", resume_after_turn=True))
+    submit_harness.use_tailer(_tailer(protocol_turn=False, active_turn_id=None, injectable=False))
+    with pytest.raises(InboxError) as exc:
+        await submit_harness.submit()
+    assert exc.value.status == 409
+    assert "continuation" in exc.value.detail
     submit_harness.manager.send_message.assert_not_awaited()
 
 

@@ -120,8 +120,11 @@ async def _notify_goal_turn_completed(event: AgentStreamEvent) -> None:
     ):
         await get_goal_manager().refresh_current(event.tab_id)
         if event.type == AgentStreamEventType.TURN_STARTED:
-            # A background result parked behind Goal ownership joins this
-            # continuation immediately instead of waiting out its retry probe.
+            # A provider-adopted Goal turn (the provider-native continuation
+            # path) wakes a result parked behind Goal ownership immediately
+            # instead of waiting out its retry probe. Hub-dispatched Goal turns
+            # persist their start without notifying post-persist observers, so
+            # they rely on that probe.
             inbox = messages._inbox
             if inbox is not None:
                 inbox.note_runtime_ready(event.tab_id)

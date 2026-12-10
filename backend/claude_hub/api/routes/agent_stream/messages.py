@@ -265,8 +265,13 @@ def _goal_turn_allows_injection(goal: object, session: object) -> bool:
     if tailer is None or not bool(getattr(tailer, "_goal_protocol_turn", False)):
         return False
     metadata = getattr(tailer, "_active_turn_metadata", None) or {}
-    if isinstance(metadata, dict) and metadata.get("skip_subagent_results"):
-        return False
+    if isinstance(metadata, dict):
+        if metadata.get("skip_subagent_results"):
+            return False
+        if metadata.get("goal_turn_kind") in {"plan_only", "signal_recovery"}:
+            # A steered plan/recovery turn carries no skip flag but must still
+            # keep its read-only protocol untouched.
+            return False
     active_turn_id = getattr(tailer, "_active_turn_id", None)
     if not isinstance(active_turn_id, str) or active_turn_id != getattr(
         goal, "current_turn_id", None
@@ -326,12 +331,21 @@ def _background_result_goal_block(
         # as they already do for ordinary Chat input.
         return None
     # Hub-managed Goal.
-    if _goal_turn_allows_injection(goal, session):
-        return None
     if bool(getattr(goal, "strict_review_in_progress", False)):
         return InboxError(409, "Waiting for strict Goal review")
-    if bool(getattr(goal, "strict_review", False)) and status == "blocked":
-        return InboxError(409, "Waiting for the Goal's review decision")
+    dispatch_state = getattr(getattr(goal, "dispatch_state", None), "value", None)
+    if status not in {"active", "blocked"}:
+        # Paused, usage-limited and budget-limited Goals release the tab exactly
+        # as they already do for ordinary Chat input. They own no live lane, so
+        # the result may still join a live user turn or start its own turn.
+        if dispatch_state != "idle":
+            return InboxError(409, "Waiting for the Goal's continuation turn")
+        return None
+    if bool(getattr(goal, "resume_after_turn", False)):
+        # A deferred resume dispatches the Goal's own continuation as soon as the
+        # current turn ends. A standalone result turn would collide with that
+        # dispatch and pause the Goal as uncertain.
+        return InboxError(409, "Waiting for the Goal's continuation turn")
     if bool(getattr(goal, "plan_first", False)) and (
         bool(getattr(goal, "plan_pending", False))
         or (
@@ -340,7 +354,10 @@ def _background_result_goal_block(
         )
     ):
         return InboxError(409, "Waiting for Goal plan approval")
-    dispatch_state = getattr(getattr(goal, "dispatch_state", None), "value", None)
+    if _goal_turn_allows_injection(goal, session):
+        return None
+    if bool(getattr(goal, "strict_review", False)) and status == "blocked":
+        return InboxError(409, "Waiting for the Goal's review decision")
     if dispatch_state != "idle":
         # The Goal's own continuation is pending or already live; the result
         # joins that turn instead of opening a competing lane.
