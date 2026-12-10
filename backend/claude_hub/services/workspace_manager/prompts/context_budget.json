@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "description": "Explicit UTF-8 byte and character budgets for Claude Hub system prompts, Dot SessionPack/TurnPack, Worker/Reviewer bootstrap & assignment prompts, and CLI runtime guidance.",
+  "version": 2,
+  "description": "Explicit UTF-8 byte and character budgets for Claude Hub system prompts, Dot SessionPack/TurnPack, Worker/Reviewer bootstrap & assignment prompts, workspace context injection, and CLI runtime guidance. Budgets are ceilings that lock progressive disclosure: a larger number needs a deliberate change plus evidence that the detail is needed on every turn.",
   "budgets": {
     "dot_session_pack_default_bytes": 5000,
     "dot_session_pack_max_bytes": 12000,
@@ -16,17 +16,20 @@
     "dot_turn_pack_incremental_unchanged_bytes": 620,
     "dot_turn_pack_incremental_single_delta_bytes": 900,
     "dot_turn_pack_min_multi_turn_savings_ratio": 0.65,
-    "worker_bootstrap_prompt_bytes": 2300,
-    "dispatcher_bootstrap_prompt_bytes": 1000,
-    "worker_assignment_reviewed_bytes": 3800,
-    "worker_assignment_subagent_bytes": 4400,
+    "worker_bootstrap_prompt_bytes": 1500,
+    "dispatcher_bootstrap_prompt_bytes": 900,
+    "worker_assignment_reviewed_bytes": 3500,
+    "worker_assignment_subagent_bytes": 3600,
     "worker_preferences_max_bytes": 1900,
-    "execution_policy_bytes": 1850,
+    "workspace_snapshot_summary_bytes": 640,
+    "workspace_snapshot_max_bytes": 24000,
+    "entry_doc_bytes": 4600,
+    "execution_policy_bytes": 1500,
     "blind_review_rules_bytes": 1300,
-    "reviewer_bootstrap_prompt_bytes": 2750,
+    "reviewer_bootstrap_prompt_bytes": 2000,
     "blind_review_prompt_typical_bytes": 8600,
-    "cli_hub_runtime_guidance_bytes": 6350,
-    "cli_subagent_runtime_guidance_bytes": 5550,
-    "cli_question_protocol_guidance_bytes": 1400
+    "cli_hub_runtime_guidance_bytes": 4500,
+    "cli_subagent_runtime_guidance_bytes": 4200,
+    "cli_question_protocol_guidance_bytes": 950
   }
 }

@@ -1,40 +1,39 @@
 """Small execution policy shared by Chat and managed task prompts.
 
-Lifecycle and permission checks belong to the backend. This text helps the
-agent choose a suitable execution path without imposing an extra planner turn.
+Lifecycle, permission and ownership checks belong to the backend. This text is
+the short *contract* an agent needs up front: how much to delegate, how to keep
+writers disjoint, and what evidence reporting owes the Task. Process detail
+(command flags, per-role tours) is deliberately omitted so an agent loads it on
+demand with ``--help`` or the selected doc instead of carrying it every turn.
 """
 
 
 def _build_execution_policy(*, include_agent_run: bool) -> str:
     delegation = (
-        "Complete small bounded work directly; keep tightly coupled changes serial. Keep direct tools and "
-        "native subagents for short local read-only lookups (subagents may fan out short exploration too). "
-        "For substantive coding, deep parallel research, benchmarks, or long subtasks, prefer "
-        "`claude-hub agent run [--background] [--tier primary|lightweight] --prompt-file -` (omit "
-        "`--provider`/`--model` for Subagent Priority; Hub help does not transfer Task control). Respect "
-        "explicit provider/model choices; never guess available quota, or assume a new session has new quota.\n"
+        "Use native subagents only for short local read-only lookups. For substantive, parallel or "
+        "long (>15m) work use `claude-hub agent run [--background] [--tier primary|lightweight] "
+        "--prompt-file -` (omit `--provider`/`--model` so Subagent Priority decides; it does not "
+        "transfer Task control). Respect explicit provider/model choices and never guess available "
+        "quota.\n"
         if include_agent_run
-        else (
-            "Complete small bounded work directly; keep tightly coupled changes serial. Use direct tools or "
-            "native subagents for short local read-only lookups and bounded exploratory fan-out. Respect "
-            "explicit provider/model choices; never guess available quota, or assume a new session has new quota.\n"
-        )
+        else "Use only the subagents this runtime exposes, for short local read-only lookups and "
+        "bounded exploratory fan-out.\n"
     )
     return (
-        "Keep one Task per independent goal, not per substep. Choose execution control explicitly; "
-        "never infer execution control from Task source. Registration does not dispatch. Use "
-        "execution_control=initiator when organizing work locally; handoff keeps the same Task ID, and "
-        "Workspace execution requires explicit dispatch. Retain configured mode/review policy while "
-        "initiator-controlled (enforced under Workspace control).\n"
+        "One Task per independent goal, never per substep. Choose execution control explicitly; "
+        "never infer it from Task source. Registration is not dispatch: execution_control=initiator "
+        "organizes locally, handoff keeps the same Task ID, and Workspace execution needs explicit "
+        "dispatch.\n"
+        "Complete small, tightly coupled work directly and serially; load process details on demand "
+        "instead of restating them.\n"
         + delegation
-        + "For complex, long-running work, consider a progress-tracking subagent when coordination benefits "
-        "justify its overhead. Give it the same Task reference, concise evidence updates, and explicit "
-        "reporting instructions. It tracks milestones, blockers, and validation without duplicating "
-        "execution or declaring completion/release on its own. Authorize direct Task reporting explicitly; "
-        "otherwise it returns a brief update to the owner. Skip unchanged reports; avoid repeatedly waking "
-        "it without new evidence or a requested check. The Task owner remains responsible for decisions, "
-        "evidence integration, and delivery.\n"
-        "Write routine progress to the Task; keep main chat for decisions, blockers, and verified results. "
+        + "Fan out only when the work splits into disjoint write scopes (roughly 3+ independent files) "
+        "or offloads isolated read-only/heavy work whose parallelism, context isolation or specialist "
+        "check beats the handoff cost; there is no minimum agent count. Contract-first: every delegate "
+        "gets objective, allowed paths (writer vs read-only), base/head, budget, stop_condition and "
+        "evidence handoff. Keep one writer per scope; research and review stay read-only. Batch "
+        "independent reads and checks in one call.\n"
+        "Report routine progress to the Task; keep Chat for decisions, blockers and verified results. "
         "Use Hub CLI/API; do not send commands to agent tmux sessions. Preserve human acceptance and "
         "independent review.\n"
     )

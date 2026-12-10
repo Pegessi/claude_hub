@@ -1,7 +1,7 @@
 """Prompt builders split from the compatibility mixin."""
 
-from claude_hub.services.agent_execution_policy import EXECUTION_POLICY
 from claude_hub.services.dot.context import recall_worker_preferences
+from claude_hub.services.task_dependencies import task_dependency_blockers
 
 from .._constants import *  # noqa: F401,F403
 from .bootstrap import _BootstrapPromptsMixin
@@ -89,7 +89,8 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"Task mode: {task.task_mode.value}\nTask recipe: {task.recipe.value}\n"
             f"Task execution complexity: {task.execution_complexity.value}\n"
             f"{self._session_environment_lines(workspace, session)}\n"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n"
+            f"{self._workspace_state_summary_block(workspace)}\n"
+            f"{self._task_state_line(task)}\n"
             f"Dispatch reason: {task.dispatch_reason or 'not specified'}\n\n"
             f"{clear_note}{failure_note}Task description:\n{task.prompt}\n\n"
             f"{attachment_note}{lesson_context_block}{worker_pref_block}{contract}\n"
@@ -97,26 +98,24 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"{self._execution_complexity_assignment_block(task)}"
             f"{self._autonomous_assignment_block(task, session.agent_type)}"
             f"{self._task_context_contract_block()}"
-            "Read the state snapshot and check Git status before editing; preserve unrelated work.\n\n"
             f"{workflow}"
-            "Report started -> working as needed -> completed/ready_for_review when done; use "
-            "blocked/needs_input only for a real blocker. Human acceptance closes the task. "
-            "Provide a clear message. Final reports include changed_files, validation, risks, "
-            "and criterion-by-criterion evidence (acceptance_check when available).\n"
-            "Choose review_decision=request for independent review; skip only for no-change analysis "
-            "or trivial low-risk work (with review_reason), or auto for workspace policy. The backend "
-            "can still require review. Include risk_level and note unverified criteria.\n\n"
-            "CLI report example:\n"
+            "Check Git status and existing changes before editing; preserve unrelated work.\n\n"
+            "Report lifecycle: started -> working (as needed) -> completed/ready_for_review; use "
+            "blocked/needs_input only for a real blocker. Human acceptance closes the task. Final "
+            "reports include changed_files, validation (cwd, base/head, commands and results), risks "
+            "and acceptance_check per criterion. Choose review_decision=request unless the work is "
+            "trivial or analysis-only (then skip with review_reason); the backend may still require "
+            "review. Every report needs a stable non-empty call_id, reused only when retrying the "
+            "same report, and lists processed followup call_ids in acked_call_ids (dispatch is "
+            "auto-ACKed).\n\n"
+            "Report (CLI):\n"
             f"claude-hub session report {session.id} --task-id {task.id} --state started "
-            f'--message "Started" --call-id "{started_call_id}"\n\n'
-            "Fallback report endpoint (POST JSON):\n"
+            f'--message "Started" --call-id "{started_call_id}"\n'
+            "Fallback JSON endpoint (same fields):\n"
             f"{INTERNAL_API_CURL} -X POST {self._report_base_url(session)}/api/workspaces/sessions/{session.id}/reports "
             "-H 'Content-Type: application/json' "
             f'-d \'{{"task_id":"{task.id}","state":"started",'
-            f'"call_id":"{started_call_id}","message":"Started"}}\'\n\n'
-            "Every report needs a stable non-empty call_id, unique per logical report/cycle. "
-            "Reuse the SAME call_id only when retrying the same report. ACK processed followups "
-            "by including their call_ids in acked_call_ids; the dispatch call_id is ACKed automatically.\n"
+            f'"call_id":"{started_call_id}","message":"Started"}}\'\n'
         )
 
     def _build_subagent_assignment_prompt(
@@ -164,9 +163,6 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
         started_call_id = self._report_prompt_call_id(
             task.id, "started", attempt=assignment_attempt
         )
-        completed_call_id = self._report_prompt_call_id(
-            task.id, "completed", attempt=assignment_attempt
-        )
         recipe_block = self._recipe_assignment_block(workspace, task, session)
         return (
             "New workspace task assigned (subagent mode).\n\n"
@@ -175,7 +171,7 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"Task title: {task.title}\n"
             f"Task recipe: {task.recipe.value}\n"
             f"{self._session_environment_lines(workspace, session)}\n"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n\n"
+            f"{self._workspace_state_summary_block(workspace)}\n"
             f"{clear_note}"
             f"{failure_note}"
             f"Task description:\n{task.prompt}\n\n"
@@ -189,38 +185,43 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             "Stop and report missing inputs, an ownership conflict, exhausted budget, or a step beyond "
             "the stated stop_condition. Do not silently broaden the task.\n\n"
             f"{self._task_context_contract_block()}"
-            "Start by reading the state snapshot; use the task description to choose the correct "
-            "project directory. Check for uncommitted changes before editing.\n\n"
-            "Report states: started -> working (as you progress) -> completed when done.\n"
-            "If you cannot proceed (missing info, blocked dependency), report state=blocked or\n"
-            "needs_input with a message explaining what you need. Your caller will send a\n"
-            "followup message; process it and include its call_id in acked_call_ids of your\n"
-            "next report.\n\n"
-            "Every report MUST include a non-empty call_id. Use a stable, per-logical-report "
-            f"call_id (e.g. `{task.id}-{{state}}-{{n}}` where n increments for each new report). "
-            "Reuse the SAME call_id if resubmitting after a failure so the Hub deduplicates.\n\n"
-            "Minimal report fields: task_id, state, call_id, message, changed_files. On completion, "
+            "Check Git status and existing changes before editing.\n\n"
+            "Report states: started -> working (as you progress) -> completed when done. If you cannot "
+            "proceed (missing info, blocked dependency), report state=blocked or needs_input with a "
+            "message explaining what you need; your caller sends a followup, so process it and include "
+            "its call_id in acked_call_ids.\n\n"
+            "Every report needs a stable non-empty call_id (e.g. "
+            f"`{task.id}-<state>-<n>`, reused only when resubmitting the same report; ACK processed "
+            "call_ids in acked_call_ids and never list the auto-ACKed dispatch id). On completion "
             "include validation (cwd, base/head, commands and results or why not run), evidence paths, "
-            "risks/unverified criteria, and the next action for your caller.\n\n"
-            "Started report example:\n"
+            "risks/unverified criteria and the next action for your caller.\n\n"
+            "Report example:\n"
+            f"claude-hub session report {session.id} --task-id {task.id} --state started "
+            f'--message "Started" --call-id "{started_call_id}"\n'
+            "Fallback JSON endpoint (same fields):\n"
             f"{INTERNAL_API_CURL} -X POST {self._report_base_url(session)}/api/workspaces/sessions/{session.id}/reports "
             "-H 'Content-Type: application/json' "
             f'-d \'{{"task_id":"{task.id}","state":"started",'
             f'"call_id":"{started_call_id}",'
-            '"message":"Started"}\'\n\n'
-            "Completed report example:\n"
-            f"{INTERNAL_API_CURL} -X POST {self._report_base_url(session)}/api/workspaces/sessions/{session.id}/reports "
-            "-H 'Content-Type: application/json' "
-            f'-d \'{{"task_id":"{task.id}","state":"completed",'
-            f'"call_id":"{completed_call_id}",'
-            '"message":"summary and next action","changed_files":["path/to/file"],'
-            '"validation":"cwd; base/head; command => result; evidence path",'
-            '"risks":"unverified criteria or none"}\'\n\n'
-            "Call-id ACK contract: messages from your supervisor may be prefixed with a "
-            "`[call_id:<id>]` marker. ACK every call_id you process by listing it in "
-            "`acked_call_ids` of your next report. The dispatch call_id "
-            f"`dispatch:{task.id}:{{attempt}}` is ACKed automatically; do NOT list it.\n"
+            '"message":"Started"}\'\n'
         )
+
+    def _task_state_line(self, task: WorkspaceTask) -> str:
+        """Inline this task's own coordination state so a Step-1 CLI lookup is optional.
+
+        The workspace summary covers other tasks; a worker also needs its own
+        blockers, review round and uncertain deliveries before its first action.
+        """
+        bits = [f"status={task.status.value}", f"review_cycle={task.review_cycle}"]
+        blockers = task_dependency_blockers(self.tasks, task)
+        if blockers:
+            bits.append("blockers=" + "; ".join(blockers)[:200])
+        if task.uncertain_call_ids:
+            bits.append(
+                f"uncertain_call_ids={len(task.uncertain_call_ids)} "
+                "(inspect delivery; do not resend blindly)"
+            )
+        return "Task state: " + ", ".join(bits) + "\n"
 
     def _recipe_assignment_block(
         self,
@@ -440,12 +441,14 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             )
         return (
             "Execution complexity guidance:\n"
-            f"{EXECUTION_POLICY}"
             f"- Selected complexity: {task.execution_complexity.value}\n"
             f"- {guidance}\n"
-            "- Delegation must justify its coordination cost through independent work, context isolation, "
-            "or specialist evidence. There is no minimum agent count. Use one writer per owned scope; "
-            "parallel writers need disjoint files and isolated worktrees/resources.\n\n"
+            "- There is no minimum agent count: delegation must earn its coordination cost, and one writer "
+            "per owned scope is the rule; parallel writers need disjoint files and isolated "
+            "worktrees/resources. Keep tightly coupled changes serial. Fan out only for genuinely "
+            "disjoint work (3+ files or "
+            "2+ independent workstreams) and batch independent reads. Load command and process detail "
+            "with `--help` or the referenced doc rather than carrying it every turn.\n\n"
         )
 
     def _subagent_capability_hint(self, agent_type: AgentType) -> str:
@@ -483,10 +486,11 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             "Autonomous Mode V1 is enabled for this task.\n"
             f"- Max iterations: {policy.max_iterations}; strictness: {policy.evaluation_strictness.value}; "
             f"web research: {policy.allow_web_research}; artifact review: {policy.require_artifact_review}; "
-            f"human checkpoints: {policy.human_checkpoint_policy.value}.\n"
-            f"- Current phase: {run.phase.value if run else 'intake'}.\n"
-            "- Do not self-pass; evaluator routing is mandatory. Include concrete artifacts/changed_files/"
-            "validation/risks/acceptance_check. On revision address ONLY blocking issues and preserve passing work.\n\n"
+            f"human checkpoints: {policy.human_checkpoint_policy.value}; current phase: "
+            f"{run.phase.value if run else 'intake'}.\n"
+            "- Do not self-pass; evaluator routing is mandatory. Include concrete artifacts/"
+            "changed_files/validation/risks/acceptance_check. On revision address ONLY blocking "
+            "issues and preserve passing work.\n\n"
         )
         contract = (
             self._orchestrator_contract_block(task, agent_type)
@@ -506,10 +510,10 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
                 "Execution (simple): implement and run mechanical checks directly. A native P-JUDGE "
                 "sub-agent is optional; the independent Hub evaluator is mandatory.\n"
             )
-        elif complexity == WorkspaceTaskExecutionComplexity.COMPLEX:
+        if complexity == WorkspaceTaskExecutionComplexity.COMPLEX:
             strategy = (
-                "Execution (complex): declare bounded roles and dependency edges in workflow.notes. "
-                "Delegate where isolation helps; record why tightly coupled work stays serial.\n"
+                "Execution (complex): declare bounded roles and dependency edges in workflow.notes; "
+                "delegate where isolation helps and record why tightly coupled work stays serial.\n"
             )
         else:
             strategy = (
@@ -524,36 +528,27 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
                 f"{self._model_evidence_contract_block(agent_type)}"
                 "If delegation becomes useful, give each delegate an owner, inputs/base/head, "
                 "allowed paths and read/write scope, budget, stop_condition and evidence handoff. "
-                "Keep one writer per scope and research/review read-only. Record only actual "
-                "delegations in a subagent-ledger; otherwise report your commands/results directly. "
-                "Final evidence includes cwd, base/head, artifacts, unverified criteria and risks. "
-                "Post progress during long work; name any blocker and the next action.\n\n"
+                "Keep one writer per scope and research/review read-only. Report commands and "
+                "results directly; final evidence includes cwd, base/head, artifacts, unverified "
+                "criteria and risks.\n\n"
             )
         return (
             "## Orchestrator Contract (Auto Mode)\n\n"
             f"{strategy}"
-            "The owner integrates outputs and validates the final result. Role primitives describe work, "
-            "not required agent counts: P-PLAN (scope/dependencies), P-EXECUTE (artifact), "
-            "P-VALIDATE (mechanical checks), P-JUDGE (independent critique), P-INTEGRATE (integration), "
-            "P-RESEARCH (evidence). Run objective checks when available; self-review does not replace "
-            "the Hub evaluator.\n\n"
+            "The owner integrates outputs and validates the final result. Run objective checks "
+            "yourself: self-review does not replace the Hub evaluator.\n\n"
             f"{self._subagent_capability_hint(agent_type)}"
             f"{self._model_evidence_contract_block(agent_type)}"
-            "Subtask envelope (EVERY delegation):\n"
-            "  [subtask-envelope] role.id / primitive / owner / objective / success_criteria / "
-            "inputs (task/report IDs, files, base/head, evidence refs) / depends_on / scope "
-            "(allowed_paths, read-only or writer, worktree and resource ownership) / tools_allowed / "
-            "budget / stop_condition / output_schema / return_mode: final-only.\n"
-            "Research/review delegates are read-only. Stop and report when ownership conflicts, inputs "
-            "are missing, budget is exhausted, or the next step exceeds scope; do not silently expand.\n\n"
-            "Evidence handoff: result, changed files/artifacts and head SHA, commands with cwd and outcomes, "
-            "unverified criteria, risks, and next action. The owner checks evidence before accepting it.\n"
-            "Subagent ledger (only for actual delegations, in review-gate validation):\n"
-            "  subagent-ledger: role.id / primitive / owner / agent / model_or_api / "
-            "decision=<accepted|rejected|retried> / evidence=<paths, commands, outcomes>.\n"
-            "For direct execution, report checks and explain the strategy; do not fabricate a ledger.\n\n"
-            "Observability: for work taking more than a few minutes, post a working heartbeat with "
-            "owner, elapsed time, last evidence and next action. Use blocked/needs_input only when no "
-            "autonomous next action remains; name the blocker with evidence. Bare 'needs your response' "
-            "is a contract violation.\n\n"
+            "Subtask envelope (every delegation): [subtask-envelope] role.id / primitive / owner / "
+            "objective / success_criteria / inputs (task or report IDs, files, base/head) / depends_on "
+            "/ scope (allowed_paths, writer or read-only, worktree and resource ownership) / budget / "
+            "stop_condition / output_schema / return_mode: final-only. Research and review delegates "
+            "are read-only; stop and report on ownership conflict, missing inputs, exhausted budget or "
+            "scope creep.\n\n"
+            "Evidence handoff: result, changed files/artifacts and head SHA, commands with cwd and "
+            "outcomes, unverified criteria, risks, next action. Record a subagent-ledger (only for "
+            "actual delegations: role.id / primitive / owner / agent / model_or_api / decision / "
+            "evidence); never fabricate one. For multi-minute work post a working heartbeat with owner, "
+            "elapsed time, last evidence and next action; use blocked/needs_input only when no "
+            "autonomous next action remains, and name the blocker with evidence.\n\n"
         )

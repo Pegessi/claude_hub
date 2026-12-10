@@ -4,6 +4,65 @@ Read the root `AGENTS.md` first. This reference expands its mandatory workflow;
 load only the section relevant to the task. Current code and persisted task
 records take precedence over historical working logs.
 
+## Entry-doc reference details
+
+Moved from root `AGENTS.md` / `CLAUDE.md` so the entry guide stays short. Load
+only the subsection needed for the current task.
+
+### Five-layer system map
+
+| Layer | Responsibility and source of truth | Read first |
+| --- | --- | --- |
+| Intent | User outcome, Task, Goal Packet, dependencies and acceptance | [Task Graph](TASK_GRAPH.md) |
+| Context | Bounded derived snapshots, prompts and relevant lessons; current records/Git win | [Architecture](../ARCHITECTURE.md#five-layer-responsibility-map) |
+| Execution | Assigned session, owned worktree/resources, dispatch and evidence handoff | [Git worktree and Hub workspace](#git-worktree-and-hub-workspace) |
+| Verification | Reproducible checks, independent reviewer/evaluator, human acceptance | [Review profiles](working-logs/2026-05-26-review-profiles-v1.md) |
+| Governance | Runtime/permission boundaries, ownership, lifecycle and durable feedback | [State policy](working-logs/2026-05-23-state-machine-assessment.md) |
+
+These are responsibilities of existing components, not five new stores. Context
+is a cache: verify current task/report records and checkout/base/head before
+acting or recovering. Do not treat a snapshot, old summary or worker claim as
+acceptance evidence. Read the narrowest relevant source; expand only when needed.
+
+### Task-session command and delegation rules
+
+If creating an explicit session from a feature worktree:
+
+```bash
+claude-hub session create [WORKSPACE_ID] --agent-type claude --cwd . --env-preset NAME_OR_ID
+```
+
+`--env-preset` accepts any built-in preset or saved custom preset by name or id.
+Pass `--persistent` (and `--reuse-existing` when intentional) only when a durable
+session is explicitly required. Keep source separate from execution responsibility
+and transfer responsibility explicitly. Never delete sessions you do not own or
+apply managed cleanup to initiator-owned records.
+
+Simple work runs directly. Complex work maps dependencies before delegation;
+there is no minimum number of subagents. Every delegate needs inputs, scope,
+owner, budget, stop condition and evidence handoff. Use actual available tools
+and user/configured model choices. Workspace-managed work retains its configured
+independent review and human-acceptance requirements. See
+[Delegation and evidence handoff](#delegation-and-evidence-handoff) for the full
+handoff contract.
+
+### Focused navigation
+
+- [Architecture and code ownership map](../ARCHITECTURE.md), [Task state/UI boundaries](../ARCHITECTURE.md#task-state-and-ui-ownership)
+- [UI acceptance: when user-visible work needs a browser gate, how to write
+  one, and evidence boundaries](UI_ACCEPTANCE.md)
+- [Development change boundaries: ownership, small changes and maintainable checks](#choosing-a-change-boundary)
+- [CI reliability: test cost, bounded output, failure diagnosis and agent evidence](CI_RELIABILITY.md)
+- [Unified Task execution and Agent workflow](working-logs/2026-10-07-agent-workflow-v2.md)
+- [Task UI, Bot pool, pairing and callback safety](working-logs/2026-10-07-bot-pool-and-task-ui.md)
+- [Removal of the unpublished ChatWork layer](working-logs/2026-10-08-remove-chatwork.md)
+- [Recent behavior](../CHANGELOG.md), [bug symptom history](../WORKLOG.md)
+- [Terminal debugging](terminal-debugging.md), [deployment](DEPLOYMENT.md)
+- [Antigravity CLI region-restriction bypass and warm-pool proxy](ANTIGRAVITY.md)
+- [Chat history loading, lazy execution details and performance checks](working-logs/2026-10-18-chat-history-lazy-load.md)
+- [Chat voice mode: local STT/TTS and the voice companion](VOICE_MODE.md)
+- [Feedback lessons](working-logs/lessons-catalog.md)
+
 ## Git worktree and Hub workspace
 
 A Git worktree isolates edits. One Hub Workspace represents the repository's
@@ -18,12 +77,11 @@ execution cwd is separate; explicitly pass the feature worktree.
    no shared resident agent pool to pre-create or inspect first. Pass `--persistent`
    for a durable session and add `--reuse-existing` only when you deliberately want a
    compatible idle persistent session; `--no-reuse-existing` makes the isolation explicit.
-3. From the feature worktree:
-   `claude-hub session create [WORKSPACE_ID] --agent-type claude --cwd . --env-preset NAME_OR_ID`.
-   Any built-in preset or saved custom preset is accepted by name or id.
-   `default_env_preset` may supply it; explicit `--env KEY=VALUE` overrides keys.
-   `day1` is only an example. Bare creation without `--cwd` targets the primary
-   checkout and must not be used to start a feature writer.
+3. From the feature worktree, pass `--cwd .` and `--env-preset NAME_OR_ID` as
+   shown in [Task-session command and delegation rules](#task-session-command-and-delegation-rules).
+   `default_env_preset` may supply the preset; explicit `--env KEY=VALUE`
+   overrides keys. `day1` is only an example. Bare creation without `--cwd`
+   targets the primary checkout and must not be used to start a feature writer.
 4. Prefer `claude-hub task run …` (or `task create` + `task start`) or `dot delegate …`:
    all register the task and provision/retire its ephemeral session automatically. After
    a manually owned task reaches a terminal state, `claude-hub task cleanup TASK_ID`

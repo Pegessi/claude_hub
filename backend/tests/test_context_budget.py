@@ -69,6 +69,11 @@ from claude_hub.services.workspace_manager.prompts import (
     load_context_budget_config,
     utf8_byte_len,
 )
+from claude_hub.services.workspace_snapshot import (
+    SNAPSHOT_MAX_BYTES,
+    SUMMARY_MAX_BYTES,
+    render_workspace_state_summary,
+)
 
 
 def _populate_typical_dot_store(tmp_path: Path) -> tuple[DotStore, DotIndex, dict[str, str]]:
@@ -146,7 +151,7 @@ def _populate_typical_dot_store(tmp_path: Path) -> tuple[DotStore, DotIndex, dic
 def test_context_budget_json_schema_and_completeness() -> None:
     assert CONTEXT_BUDGET_JSON_PATH.is_file()
     config = load_context_budget_config()
-    assert config["version"] == 1
+    assert config["version"] == 2
     budgets = get_context_budgets()
     required_keys = {
         "dot_session_pack_default_bytes",
@@ -168,6 +173,9 @@ def test_context_budget_json_schema_and_completeness() -> None:
         "worker_assignment_reviewed_bytes",
         "worker_assignment_subagent_bytes",
         "worker_preferences_max_bytes",
+        "workspace_snapshot_summary_bytes",
+        "workspace_snapshot_max_bytes",
+        "entry_doc_bytes",
         "execution_policy_bytes",
         "blind_review_rules_bytes",
         "reviewer_bootstrap_prompt_bytes",
@@ -323,6 +331,34 @@ def test_worker_reviewer_and_cli_guidance_byte_budgets(tmp_path: Path) -> None:
     assert len(cjk_pref_block) <= _WORKER_PREF_TOTAL_CHARS
     assert utf8_byte_len(cjk_pref_block) <= _WORKER_PREF_MAX_BYTES
     assert utf8_byte_len(cjk_pref_block) <= int(budgets["worker_preferences_max_bytes"])
+
+    # Turn-1 workspace context is a bounded summary; the full snapshot is on demand.
+    stamp = datetime(2026, 11, 29, 12, 0, 0, tzinfo=timezone.utc)
+    active_tasks = [
+        WorkspaceTask(
+            id=f"task-{index}",
+            workspace_id="ws-1",
+            title="Investigate workspace context injection bloat " + ("x" * 80),
+            prompt="Measure the Turn-1 context and bound the summary.",
+            agent_type=AgentType.CLAUDE,
+            status=WorkspaceTaskStatus.WORKING,
+            created_at=stamp,
+            updated_at=stamp,
+        )
+        for index in range(8)
+    ]
+    summary = render_workspace_state_summary(active_tasks)
+    assert utf8_byte_len(summary) <= int(budgets["workspace_snapshot_summary_bytes"])
+    assert utf8_byte_len(summary) <= SUMMARY_MAX_BYTES
+    assert SNAPSHOT_MAX_BYTES <= int(budgets["workspace_snapshot_max_bytes"])
+    assert render_workspace_state_summary([]) == "Workspace state: no tasks yet."
+
+    # Entry docs are injected by the provider harness on every first turn.
+    repo = Path(__file__).resolve().parents[2]
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        assert utf8_byte_len((repo / name).read_text(encoding="utf-8")) <= int(
+            budgets["entry_doc_bytes"]
+        )
 
     # Worker and Blind Reviewer prompt builders
     wm = WorkspaceManager.__new__(WorkspaceManager)

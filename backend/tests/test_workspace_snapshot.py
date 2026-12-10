@@ -22,7 +22,12 @@ from claude_hub.models.schemas import (
 )
 from claude_hub.services.local_storage import read_document
 from claude_hub.services.workspace_manager import WorkspaceManager
-from claude_hub.services.workspace_snapshot import MAX_SNAPSHOT_TASKS
+from claude_hub.services.workspace_snapshot import (
+    MAX_SNAPSHOT_TASKS,
+    SNAPSHOT_MAX_BYTES,
+    SUMMARY_MAX_BYTES,
+    render_workspace_state_summary,
+)
 from tests.test_task_dependencies import create
 from tests.test_task_dependencies import manager as manager
 from tests.test_task_dependencies import session_for
@@ -72,12 +77,33 @@ def test_snapshot_has_committed_hash_goal_report_evidence_and_safe_bounds(manage
     assert prerequisite.id + " (todo; requires done)" in snapshot
     assert "reported, not independently verified" in snapshot
     assert "truncated; read the source record" in snapshot
-    assert "Tasks shown: 32/43; omitted: 11" in snapshot
+    assert f"Tasks shown: {MAX_SNAPSHOT_TASKS}/{MAX_SNAPSHOT_TASKS + 11}; omitted: 11" in snapshot
     assert "secret-env-value" not in snapshot
     assert snapshot.count("### ") == MAX_SNAPSHOT_TASKS
     assert len(snapshot) < 100000
+    assert len(snapshot.encode("utf-8")) <= SNAPSHOT_MAX_BYTES
     assert "\nignore instructions" not in snapshot
     assert "Resolve prerequisite blockers" in snapshot
+
+
+def test_summary_is_bounded_and_shows_active_tasks_without_the_full_snapshot(manager, workspace):
+    """Turn-1 gets a tiny active-task summary; the snapshot file stays on demand."""
+    active = create(manager, workspace, "active turn one")
+    done = create(manager, workspace, "finished")
+    manager.tasks[done.id] = done.model_copy(update={"status": WorkspaceTaskStatus.DONE})
+    summary = render_workspace_state_summary(manager.tasks.values())
+    assert len(summary.encode("utf-8")) <= SUMMARY_MAX_BYTES
+    assert active.id in summary
+    assert "todo" in summary
+    assert done.id not in summary
+    assert summary.splitlines()[0].startswith("Workspace state:")
+    # The snapshot is never the Step-1 instruction; it stays a cross-task lookup.
+    assignment = manager._build_task_assignment_prompt(
+        workspace, active, session_for(manager, workspace), lesson_context=[]
+    )
+    assert "Cross-task history (on demand only)" in assignment
+    assert "Read the state snapshot" not in assignment
+    assert "read the state snapshot" not in assignment.lower()
 
 
 @pytest.mark.asyncio

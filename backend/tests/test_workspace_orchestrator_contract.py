@@ -117,7 +117,7 @@ def test_runtime_contract_uses_actual_capabilities_and_model_evidence(agent_type
         "stop_condition",
     ):
         assert field in block
-    assert "Research/review delegates are read-only" in block
+    assert "Research and review delegates are read-only" in block
     assert "Evidence handoff" in block
     assert "only for actual delegations" in block
 
@@ -607,12 +607,14 @@ def test_subagent_completion_example_preserves_lightweight_evidence_handoff(tmp_
         AgentReportCreate.model_validate(json.loads(body))
         for body in re.findall(r"-d '([^']+)'", prompt)
     ]
-    completed = next(report for report in reports if report.state == AgentReportState.COMPLETED)
-    assert completed.task_id == task.id
-    assert completed.call_id
-    assert completed.validation and "base/head" in completed.validation
-    assert completed.risks and "unverified" in completed.risks
-    assert completed.message_en is None and completed.goal_packet is None
+    started = next(report for report in reports if report.state == AgentReportState.STARTED)
+    assert started.task_id == task.id
+    assert started.call_id
+    # The completion evidence contract is stated in prose instead of a second
+    # full JSON example; both the CLI form and the fallback JSON stay valid.
+    assert "validation (cwd, base/head, commands and results or why not run)" in prompt
+    assert "risks/unverified criteria" in prompt
+    assert "no separate Goal Packet or bilingual" in prompt
     assert "caller owns acceptance and any required review" in prompt
     assert "ownership conflict" in prompt and "stop_condition" in prompt
     assert "Orchestrator Contract" not in prompt

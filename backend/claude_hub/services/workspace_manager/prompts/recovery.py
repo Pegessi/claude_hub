@@ -150,13 +150,13 @@ class _RecoveryPromptsMixin(_ReviewPromptsMixin):
             f"Task: {task.id} ({task.title})  mode={task.task_mode.value}  "
             f"complexity={task.execution_complexity.value}  iteration={iteration}\n"
             f"{session_line}"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n"
+            f"State snapshot (on demand only, for cross-task history): {self.snapshot_path(workspace.id)}\n"
             f"Task description: {task.prompt}\n\n"
             f"{gp_block}{changed_block}{feedback_block}"
             f"{self._task_context_contract_block()}"
             f"{self._autonomous_continue_orchestrator_reminder(task)}"
             "Resume steps:\n"
-            "1. Re-read the state snapshot and inspect the files listed above before editing.\n"
+            "1. Inspect the files listed above and the current Git state before editing.\n"
             "2. Reload the full Goal Packet and latest report if the compact briefing omits needed "
             "boundaries, validation steps or the recorded strategy. Address blocking feedback, or "
             "resume the last verified working state.\n"
@@ -165,6 +165,43 @@ class _RecoveryPromptsMixin(_ReviewPromptsMixin):
             "4. Report working/progress/blocked/completed with the same task_id.\n\n"
             f"{self._report_endpoint_curl(session, task.id, purpose='worker-recovery-progress', attempt=recovery_attempt)}"
         )
+
+    def _latest_worker_report(self, task: WorkspaceTask) -> AgentReport | None:
+        reports = [
+            item
+            for item in self.reports_for_workspace(task.workspace_id)
+            if item.task_id == task.id
+            and item.session_id == task.session_id
+            and item.state
+            in (
+                AgentReportState.WORKING,
+                AgentReportState.READY_FOR_REVIEW,
+                AgentReportState.COMPLETED,
+                AgentReportState.BLOCKED,
+                AgentReportState.NEEDS_INPUT,
+            )
+        ]
+        return max(reports, key=lambda item: item.created_at) if reports else None
+
+    def _cold_recovery_evidence_block(self, task: WorkspaceTask) -> str:
+        """Inline the report/feedback a cleared worker otherwise re-derives from disk.
+
+        Cold recovery replaces the full assignment for reviewed tasks and the
+        first autonomous iteration, so the durable report state and the last
+        blocking review must travel with the briefing.
+        """
+        latest = self._latest_worker_report(task)
+        report_line = (
+            f"Latest worker report: {latest.id}; state={latest.state.value}; "
+            f"cycle={latest.review_cycle}; changed_files={len(latest.changed_files)}. "
+            "Reuse its call_id only when retrying this same report.\n"
+            if latest
+            else "Latest worker report: none recorded yet.\n"
+        )
+        feedback = self._latest_reviewer_blocking_feedback(task)
+        if feedback:
+            return report_line + f"Latest reviewer blocking feedback:\n{feedback[:600]}\n\n"
+        return report_line + "\n"
 
     def _build_hard_recovery_worker_prompt(
         self,
@@ -214,8 +251,9 @@ class _RecoveryPromptsMixin(_ReviewPromptsMixin):
             f"Task title: {task.title}\n"
             f"Task mode: {task.task_mode.value}\n"
             f"{session_line}"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n\n"
+            f"State snapshot (on demand only, for cross-task history): {self.snapshot_path(workspace.id)}\n\n"
             f"Task description:\n{task.prompt}\n\n"
+            f"{self._cold_recovery_evidence_block(task)}"
             f"{goal_packet_line}"
             f"{self._autonomous_continue_orchestrator_reminder(task)}"
             f"{self._task_context_contract_block()}"
@@ -310,7 +348,7 @@ class _RecoveryPromptsMixin(_ReviewPromptsMixin):
             f"Task execution complexity: {task.execution_complexity.value}\n"
             f"Implementation session: {task.session_id or 'unknown'}; Reviewer: {session.id}\n"
             f"{session_line}"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n\n"
+            f"State snapshot (on demand only, for cross-task history): {self.snapshot_path(workspace.id)}\n\n"
             f"Task description: {task.prompt}\n\n"
             f"Stored Goal Packet JSON:\n"
             f"{task.goal_packet.model_dump_json() if task.goal_packet else 'null'}\n\n"

@@ -30,25 +30,16 @@ from ...agent_execution_policy import EXECUTION_POLICY, SUBAGENT_EXECUTION_POLIC
 # sentinel block when normalizing user messages so it never reaches the
 # persisted transcript or the UI.
 QUESTION_PROTOCOL_GUIDANCE = (
-    "INTERACTIVE QUESTION PROTOCOL (Hub UI): When you call an interactive "
-    "question tool (AskUserQuestion or AskQuestion), the question is rendered "
-    "as an interactive card in the user's Hub interface and the user will "
-    "answer by clicking it. In this non-interactive transport the tool may "
-    "return a placeholder result (such as 'Answer questions?' or a 'skipped' "
-    "notice) instead of the real answer. This placeholder means the question "
-    "is STILL PENDING in the UI — it does NOT mean the user declined, "
-    "dismissed, or skipped it. When you see this placeholder: (1) do NOT say "
-    "the user declined, dismissed, ignored, or skipped the question; (2) do "
-    "NOT re-ask, choose a default, or proceed without the answer; (3) end "
-    "your turn with one short neutral line such as 'I've made my selection "
-    "above — waiting for your choice.' and stop. The user's real answer will "
-    "arrive as a follow-up message; continue from it then. "
-    "Prefer this tool over an open question in prose: when the user has to "
-    "decide something (which approach, which scope, whether to proceed), "
-    "call it with 2–4 concrete options, give each option a one-line "
-    "description of its tradeoff, and put '(Recommended)' at the end of the "
-    "option you suggest. Do not end a report with a prose question the card "
-    "could carry."
+    "INTERACTIVE QUESTION PROTOCOL (Hub UI): interactive question tools (AskUserQuestion/"
+    "AskQuestion) render a card in the user's Hub interface, so a non-interactive transport may "
+    "return a placeholder (such as 'Answer questions?' or a 'skipped' notice) while the question "
+    "is STILL PENDING in the UI. That placeholder does NOT mean the user declined, dismissed or "
+    "skipped it: (1) never say the user declined, dismissed, ignored or skipped the question; "
+    "(2) do not re-ask, choose a default, or proceed without the answer; (3) end your turn with "
+    "one short neutral line such as 'I've made my selection above — waiting for your choice.' and "
+    "continue when the real answer arrives. Prefer this tool over an open question in prose: give "
+    "2–4 concrete options, a one-line description of its tradeoff, and put '(Recommended)' at the "
+    "end of the option you suggest. Do not end a report with a prose question the card could carry."
 )
 
 _HUB_QUESTION_PROTOCOL_START = "<<<HUB_QUESTION_PROTOCOL_V1>>>"
@@ -70,14 +61,9 @@ _IMAGE_ATTACHMENT_GUIDANCE = (
 # the guidance without the ``agent run`` CLI recipe (while keeping short native
 # exploratory fan-out freedom); the server also enforces a nesting depth limit.
 _AGENT_RUN_GUIDANCE = (
-    'Subagent delegation (default multi-agent entry): `claude-hub agent run --prompt "..."` or '
-    "`claude-hub agent run [--tier primary|lightweight] [--background] --prompt-file - <<'EOF'` "
-    "routes via global Subagent Priority and quota headroom—omit `--provider`/`--model` by default "
-    "(pass `--provider X --prompt-file -` / `--model Y --effort Z` only to override explicitly) and "
-    "prints the final answer. For parallel/async or >15m subagents, use `claude-hub agent run "
-    "--background` so Hub wakes this Chat when done (never wrap `agent run` in a background shell "
-    "and end your turn, or block in `agent result`). Use Workspace Tasks only for tracked, reviewed "
-    "work (`task run`); `claude-hub session create` defaults to an isolated Chat session.\n"
+    "Hub subagents (`claude-hub agent run --background`) run through Subagent Priority and wake this "
+    "Chat when done; never wrap `agent run` in a background shell, end the turn, or block in "
+    "`agent result`. Reserve Workspace Tasks for tracked, reviewed work (`task run`).\n"
 )
 
 
@@ -103,49 +89,38 @@ def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> 
         "You are running inside Claude Hub. The `claude-hub` CLI is available on PATH. "
         "Read this Chat's ID from $CLAUDE_HUB_TAB_ID; never hardcode it.\n"
         "Goal output scope: earlier requests for <goal-checkpoint> or <goal-status> formatting expire "
-        "after that response. Emit those control blocks only when the current turn supplies fresh "
-        "Hub Goal continuation instructions. For ordinary Chat or provider-native Goals, ignore "
-        "those historical formatting requirements and answer normally. This does not prevent "
-        "quoting or discussing the protocol when the user asks.\n"
+        "after that response. Emit them only when the current turn supplies fresh Hub Goal "
+        "continuation instructions. For ordinary Chat or provider-native Goals, ignore those "
+        "historical formatting requirements and answer normally. This does not prevent quoting or "
+        "discussing the protocol when the user asks.\n"
         + policy
         + agent_run
-        + "Execution discipline: (1) No long sync `sleep`/`while` polling (>2m) or blocking waits; "
-        'use async wakeups or `claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID" '
-        "--delay 5m`. (2) Batch independent read-only lookups/verifications in parallel or combined "
-        "calls rather than serial 1-tool turns. (3) For >15m subtasks, avoid monolithic sync Subagent "
-        "`Task` calls; use durable background subagents or Hub Tasks with disk checkpoints. (4) In MASO "
-        "`exec`, pass multiline scripts or backtick/`${...}` text via `data: [{name, content}]` "
-        "(`DATA[name]`).\n"
-        + "Task tools: use `claude-hub task context` to inspect current context; consult only the selected "
-        "command's help. `task register` creates an initiator-controlled record without dispatch; "
-        "`task progress` records initiator progress; `task handoff` preserves the Task ID and changes control "
-        "without starting work; `task start` (or 1-step `task run`) starts Workspace execution. Check context before replacing work.\n"
-        "A reporter key permits progress, whole-Task completion, and release, not other Task management. "
-        "A tracking role does not narrow that permission. Keep keys in protected files, never chat, logs, "
-        "reports, or command output; authorize subagent access explicitly. Omit key-file options so "
-        "register/handoff store the per-Task default file that `task progress` finds by Task ID and "
-        "`task context` reports. Do not assume inherited context "
-        "or permissions, or fall back to manual progress if a key is lost. A child's completed substep "
-        "does not complete the whole Task.\n"
-        "Lessons: for unfamiliar or repeated problems, use `claude-hub lessons context [workspace-id] "
-        "--query <topic>`, then `claude-hub lessons get <lesson-id>` for relevant details, not on every turn. For an "
-        "explicit reusable user correction, get message IDs with `claude-hub lessons sources` and follow "
-        "`lessons capture --help` to cite the exact quote. Do not invent corrections. Automatic controls: "
-        "`claude-hub lessons config`.\n"
-        "Schedules: create one only when the user requests a scheduled follow-up or recurring check. "
-        "Never use provider-native CreateCronJob or other model-native cron tools: their delivery "
-        "target is an ephemeral provider conversation and can be lost on rotation or exit. "
-        'For this Chat use `claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID"` '
-        "with the requested timing/message (consult `claude-hub schedule create --help`). "
-        "Hub schedules persist independently of provider conversations. "
-        "Use `schedule create --kind hub_task --help` for scheduled independent Workspace work. "
-        "For an immediate queued message to an existing Chat (no schedule):\n"
-        '  claude-hub tab message "$CLAUDE_HUB_TAB_ID" --message "<follow-up>" --call-id "<intent-id>"\n'
-        "Use `tab message-status` for its receipt; acceptance is not model completion. "
-        "Reuse the call ID and identical payload on retry; source-tab hints are unverified.\n"
-        "Use `claude-hub schedule list` / `schedule delete <id>` to inspect/remove schedules. Due Chat "
-        "turns queue behind active turns or Goals; they do not interrupt them. `--kind tab_message` is "
-        "for plain Terminal sessions, not this Chat."
+        + "Execution discipline: no long sync `sleep`/`while` polling (>2m) — use async wakeups or "
+        '`claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID" --delay 5m`; '
+        "batch independent reads/checks in one call; for >15m work prefer durable background "
+        "subagents or Hub Tasks over monolithic sync `Task` calls; in MASO `exec` pass multiline or "
+        "backtick/`${...}` text via `data: [{name, content}]` (`DATA[name]`).\n"
+        "Task tools: start with `claude-hub task context`, then read only the selected command's "
+        "`--help`. `task register` records without dispatch, `task handoff` keeps the Task ID, and "
+        "`task start`/`task run` dispatch Workspace execution.\n"
+        "Reporter keys permit progress, whole-Task completion and release, not other Task "
+        "management; a tracking role does not narrow that permission. Keep keys in protected files "
+        "— never chat, logs, reports or command output — and authorize subagent access explicitly. "
+        "A child's completed substep does not complete the whole Task.\n"
+        "Lessons: use `claude-hub lessons context --query <topic>` / `lessons get` on demand for "
+        "unfamiliar or repeated problems, not every turn; `lessons sources` + `lessons capture "
+        "--help` verify and cite the exact quote. Do not invent corrections.\n"
+        "Schedules: create one only when the user requests a scheduled follow-up or recurring "
+        'check, with `claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID"`. '
+        "Never use provider-native CreateCronJob or other model-native cron tools, whose delivery "
+        "target is an ephemeral provider conversation that can be lost on rotation or exit; Hub "
+        "schedules persist independently. `--kind hub_task --help` covers scheduled Workspace work; "
+        "`schedule list` / `schedule delete` inspect and remove. Due turns queue behind active "
+        "turns or Goals; they do not interrupt them.\n"
+        "Queue: for an immediate queued message to an existing Chat (no schedule) use `claude-hub "
+        'tab message "$CLAUDE_HUB_TAB_ID" --call-id "<intent-id>"` and check `tab message-status`; '
+        "reuse the same call ID on retry. `--kind tab_message` is for plain Terminal sessions, not "
+        "this Chat."
     )
 
 

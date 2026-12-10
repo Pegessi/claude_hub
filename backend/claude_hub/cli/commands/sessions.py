@@ -565,7 +565,16 @@ def session_delete(ctx: click.Context, session_id: str) -> None:
 @click.option(
     "--call-id",
     default=None,
-    help="Idempotency key for safe report retries.",
+    help="Idempotency key: new per logical report, reused ONLY when retrying the same report.",
+)
+@click.option(
+    "--acked-call-id",
+    "acked_call_ids",
+    multiple=True,
+    help=(
+        "Call id of a followup message this report confirms as processed (repeatable). "
+        "The dispatch call id is ACKed automatically; never list it."
+    ),
 )
 @click.option(
     "--changed-file",
@@ -595,6 +604,7 @@ def session_report(
     verified_review_subagent_id: Optional[str],
     risk_level: Optional[str],
     call_id: Optional[str],
+    acked_call_ids: tuple,
     changed_files: tuple,
     payload_json: Optional[str],
 ) -> None:
@@ -637,6 +647,8 @@ def session_report(
         body["risk_level"] = risk_level
     if call_id is not None:
         body["call_id"] = call_id
+    if acked_call_ids:
+        body["acked_call_ids"] = list(acked_call_ids)
     try:
         with cli_main.get_client(ctx) as client:
             data = client.create_report(session_id, body)

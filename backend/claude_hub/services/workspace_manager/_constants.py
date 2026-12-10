@@ -145,9 +145,10 @@ HARD_RECOVERY_WORKER_MESSAGE = (
     "⚠️  Your previous context was automatically cleared because the agent encountered a persistent "
     "API error and could not continue. A fresh context has been started for you within the SAME "
     "conversation (session_id preserved).\n\n"
-    "Please continue the assigned workspace task from where it left off. Re-read the state snapshot "
-    "at the path given in the original assignment, review any files you changed, and pick up from "
-    "the last actionable step. The task details and report endpoint are repeated below.\n\n"
+    "Please continue the assigned workspace task from where it left off. Reload current task/report "
+    "state from the Hub CLI (`claude-hub task status <id> --brief`) only if you need it, review any "
+    "files you changed, and pick up from the last actionable step. The task details and report "
+    "endpoint are repeated below.\n\n"
     "If the task was already complete before the error, immediately post a ready_for_review or "
     "completed report instead of redoing work."
 )

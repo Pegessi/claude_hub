@@ -299,7 +299,7 @@ class _ReviewPromptsMixin(_AssignmentPromptsMixin):
             f"Task execution complexity: {task.execution_complexity.value}\n"
             f"Implementation session: {task.session_id or 'unknown'}; Reviewer: {reviewer.id}\n"
             f"{self._session_environment_lines(workspace, reviewer)}\n"
-            f"State snapshot: {self.snapshot_path(workspace.id)}\n\n"
+            f"State snapshot (on demand only, for cross-task history): {self.snapshot_path(workspace.id)}\n\n"
             f"Task description: {task.prompt}\n\n"
             f"{self._execution_complexity_review_block(task)}"
             "Stored Goal Packet JSON (null if plan-gate):\n"
