@@ -20,16 +20,38 @@ from ...local_storage import (
 )
 
 # The derived snapshot is rebuilt only by a whole-state commit. Bounding its
-# staleness keeps patrol-only workspaces from rendering an outdated cache.
+# staleness keeps patrol-only workspaces from rendering an outdated cache, and
+# the retry floor stops an unwritable snapshot from forcing a rewrite per row.
 SNAPSHOT_REFRESH_SECONDS = 60.0
 
 
+def _snapshot_attempts(manager: Any) -> dict[str, float]:
+    """Per-manager attempt clock, kept on the manager so no hashing is required."""
+    attempts = getattr(manager, "_snapshot_attempts", None)
+    if isinstance(attempts, dict):
+        return attempts
+    attempts = {}
+    try:
+        manager._snapshot_attempts = attempts
+    except AttributeError:  # pragma: no cover - a frozen test double
+        return {}
+    return attempts
+
+
 def _snapshot_is_stale(manager: Any, workspace_id: str) -> bool:
+    now = time.monotonic()
+    attempted = _snapshot_attempts(manager).get(workspace_id)
+    if attempted is not None and now - attempted < SNAPSHOT_REFRESH_SECONDS:
+        return False
     try:
         stamp = float(manager.snapshot_path(workspace_id).stat().st_mtime)
     except OSError:
         return True
     return (time.time() - stamp) >= SNAPSHOT_REFRESH_SECONDS
+
+
+def _note_snapshot_attempt(manager: Any, workspace_id: str) -> None:
+    _snapshot_attempts(manager)[workspace_id] = time.monotonic()
 
 
 def mailbox_events(manager: Any, workspace_id: str) -> Sequence[Any]:
@@ -57,9 +79,6 @@ def save_workspace_rows(
     if workspace_id not in manager.workspaces:
         return False
     state_file = manager._workspace_state_file(workspace_id)
-    if _snapshot_is_stale(manager, workspace_id):
-        manager._save_workspace_state(workspace_id)
-        return True
     items: dict[str, dict[str, Any]] = {}
     if tasks:
         items["tasks"] = {task.id: manager._task_dump_for_state(task) for task in tasks}
@@ -68,6 +87,7 @@ def save_workspace_rows(
     if reports:
         items["reports"] = {report.id: report.model_dump(mode="json") for report in reports}
     append: dict[str, list[Any]] = {}
+    expected: dict[str, int] = {}
     if task_events is not None:
         stored = document_collection_size(state_file, "task_events")
         if stored is None or len(task_events) < stored:
@@ -76,13 +96,19 @@ def save_workspace_rows(
         fresh = list(task_events)[stored:]
         if fresh:
             append["task_events"] = [event.model_dump(mode="json") for event in fresh]
+            expected["task_events"] = stored
     if not items and not append:
         return False
+    if _snapshot_is_stale(manager, workspace_id):
+        _note_snapshot_attempt(manager, workspace_id)
+        manager._save_workspace_state(workspace_id)
+        return True
     try:
         write_document_slice(
             state_file,
             items=items or None,
             append=append or None,
+            expected_lengths=expected,
         )
     except DocumentNotSliceable:
         manager._save_workspace_state(workspace_id)

@@ -189,3 +189,39 @@ def test_row_commit_refreshes_the_derived_snapshot_on_its_own_cadence(
 def test_row_commit_ignores_unknown_workspaces(manager: WorkspaceManager) -> None:
     assert save_task_rows(manager, "missing", ["t0"]) is False
     assert save_workspace_rows(manager, "w") is False
+
+
+def test_empty_patrol_step_never_rewrites_state(manager: WorkspaceManager) -> None:
+    snapshot = manager.snapshot_path("w")
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    snapshot.write_text("stale cache", encoding="utf-8")
+    stale = datetime.now().timestamp() - SNAPSHOT_REFRESH_SECONDS - 1
+    import os
+
+    os.utime(snapshot, (stale, stale))
+    before = _digests(manager)
+
+    assert save_workspace_rows(manager, "w") is False
+    assert _digests(manager) == before
+    assert snapshot.read_text(encoding="utf-8") == "stale cache"
+
+
+def test_failed_snapshot_refresh_backs_off_instead_of_repeating(
+    manager: WorkspaceManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(manager, "_save_workspace_state", lambda wid: calls.append(wid))
+    snapshot = manager.snapshot_path("w")
+    snapshot.parent.mkdir(parents=True, exist_ok=True)
+    snapshot.write_text("stale cache", encoding="utf-8")
+    stale = datetime.now().timestamp() - SNAPSHOT_REFRESH_SECONDS - 1
+    import os
+
+    os.utime(snapshot, (stale, stale))
+
+    task = manager.tasks["t1"].model_copy(update={"title": "renamed"})
+    manager.tasks["t1"] = task
+    assert save_task_rows(manager, "w", ["t1"]) is True
+    manager.tasks["t1"] = task.model_copy(update={"title": "renamed twice"})
+    assert save_task_rows(manager, "w", ["t1"]) is False
+    assert calls == ["w"], calls

@@ -52,6 +52,7 @@ def commit(inbox: ChatMessageInbox, dirty: Iterable[str] | None) -> None:
         fail_closed(inbox)
         raise
     inbox._pending.clear()
+    inbox._shared_dirty = False
     inbox._persisted_messages = len(inbox.messages)
 
 
@@ -61,26 +62,31 @@ def _message_dumps(inbox: ChatMessageInbox) -> list[dict[str, Any]]:
 
 
 def _commit_dirty(inbox: ChatMessageInbox, payload: dict[str, Any], dirty: Iterable[str]) -> None:
+    count = len(inbox.messages)
+    if count < inbox._persisted_messages:
+        # Removing an envelope renumbers every later row, which only a full
+        # partition can express.
+        raise DocumentNotSliceable("Chat envelopes were removed; full partition required")
     changed = set(dirty) | inbox._pending
-    if not changed:
-        write_document_slice(inbox.path, replace=payload)
-        return
-    indices = {message_id: index for index, message_id in enumerate(inbox.messages)}
     rows: dict[str, Any] = {}
     appended: list[Any] = []
     tail: list[int] = []
-    for message_id in sorted(changed, key=lambda key: indices.get(key, -1)):
-        item = inbox.messages.get(message_id)
-        index = indices.get(message_id)
-        if item is None or index is None:
-            raise DocumentNotSliceable(f"unknown Chat envelope {message_id}")
-        dumped = item.model_dump(mode="json")
-        if index < inbox._persisted_messages:
-            rows[str(index)] = dumped
-        else:
-            appended.append(dumped)
-            tail.append(index)
-    if appended and tail != list(range(inbox._persisted_messages, len(inbox.messages))):
+    if changed:
+        indices = {message_id: index for index, message_id in enumerate(inbox.messages)}
+        for message_id in sorted(changed, key=lambda key: indices.get(key, -1)):
+            item = inbox.messages.get(message_id)
+            index = indices.get(message_id)
+            if item is None or index is None:
+                raise DocumentNotSliceable(f"unknown Chat envelope {message_id}")
+            dumped = item.model_dump(mode="json")
+            if index < inbox._persisted_messages:
+                rows[str(index)] = dumped
+            else:
+                appended.append(dumped)
+                tail.append(index)
+    if tail != list(range(inbox._persisted_messages, count)):
+        # An envelope joined the inbox without being named here (or the tail is
+        # not contiguous): the row write would silently drop it.
         raise DocumentNotSliceable("unwritten Chat envelopes remain after the dirty tail")
     write_document_slice(
         inbox.path,
@@ -95,12 +101,20 @@ def fail_closed(inbox: ChatMessageInbox) -> None:
     inbox._closing = True
     inbox._pending.clear()
     try:
-        if has_stored_document(inbox.path):
-            inbox._restore(read_document(inbox.path))
-            inbox._persisted_messages = len(inbox.messages)
-            return
+        committed = has_stored_document(inbox.path)
     except Exception:
-        logger.exception("Chat inbox could not reload committed state")
+        # The store cannot even be inspected: stay closed and keep the last
+        # known projection rather than pretending the inbox is empty.
+        logger.exception("Chat inbox could not inspect committed state")
+        return
+    if committed:
+        try:
+            inbox._restore(read_document(inbox.path))
+        except Exception:
+            logger.exception("Chat inbox could not reload committed state")
+            return
+        inbox._persisted_messages = len(inbox.messages)
+        return
     # Nothing was ever committed under this name: the durable projection is
     # empty, so memory must not keep an envelope the store rejected.
     inbox.messages, inbox.questions = {}, {}

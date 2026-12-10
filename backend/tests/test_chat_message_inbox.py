@@ -1300,3 +1300,163 @@ async def test_restart_restores_the_incrementally_written_state(tmp_path):
     assert clone.inbox.messages[second.message_id].state == "waiting"
     assert clone.inbox.conversations == h.inbox.conversations
     assert clone.inbox.epochs == h.inbox.epochs
+
+
+@pytest.mark.asyncio
+async def test_coalesced_subagent_tombstone_keeps_its_replay_guard(tmp_path):
+    """Compaction must not erase the secondary call_ids a coalesced result fences."""
+    h = Harness(tmp_path / "store.json")
+    first = await h.inbox.enqueue_subagent_result(
+        "tab",
+        subagent_id="sa-1",
+        subagent_name="one",
+        turn_id="turn-1",
+        source_tab_id=None,
+        call_id="sub-1",
+        message="first result",
+        label="sa-1",
+    )
+    second = await h.inbox.enqueue_subagent_result(
+        "tab",
+        subagent_id="sa-2",
+        subagent_name="two",
+        turn_id="turn-2",
+        source_tab_id=None,
+        call_id="sub-2",
+        message="second result",
+        label="sa-2",
+    )
+    assert second.message_id == first.message_id
+    item = h.inbox.messages[first.message_id]
+    assert len(item.turn_metadata["hub_message"]["subagent_results"]) == 2
+    item.state = "completed"
+    item.updated_at = utc_now() - timedelta(days=31)
+    await h.inbox.reconcile()
+
+    compacted = read_document(h.inbox.path)["messages"][0]
+    assert compacted["expired"] is True
+    entries = compacted["turn_metadata"]["hub_message"]["subagent_results"]
+    assert [entry["call_id"] for entry in entries] == ["sub-1", "sub-2"]
+    assert all("message" not in entry and "label" not in entry for entry in entries)
+
+    # Both the original and the coalesced call_ids stay non-replayable.
+    clone = Harness(h.inbox.path)
+    for call_id in ("sub-1", "sub-2"):
+        with pytest.raises(InboxError) as exc:
+            await clone.inbox.enqueue_subagent_result(
+                "tab",
+                subagent_id="sa-3",
+                subagent_name="three",
+                turn_id="turn-3",
+                source_tab_id=None,
+                call_id=call_id,
+                message="replay",
+                label="sa-3",
+            )
+        assert exc.value.status in {409, 410}, (call_id, exc.value.status)
+    assert len(clone.inbox.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_expiry_compacts_in_the_same_pass(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    await h.inbox.completed("tab", r.turn_id, "completed")
+    item = h.inbox.messages[r.message_id]
+    item.updated_at = utc_now() - timedelta(days=31)
+    item.turn_metadata = {"origin": "hub_message", "hub_message": {"label": "x" * 200}}
+    await h.inbox.reconcile()
+    stored = read_document(h.inbox.path)["messages"][0]
+    assert stored["expired"] is True
+    assert stored["turn_metadata"] == {}
+    rows = _stored_message_rows(h.inbox.path)
+    await h.inbox.reconcile()
+    assert _stored_message_rows(h.inbox.path) == rows, "an expired row must not be rewritten again"
+
+
+@pytest.mark.asyncio
+async def test_retention_rewrites_are_bounded_per_pass(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    receipt = await h.enqueue("call-0")
+    template = h.inbox.messages[receipt.message_id]
+    h.inbox.messages.clear()
+    for index in range(120):
+        message_id = f"receipt-{index}"
+        h.inbox.messages[message_id] = template.model_copy(
+            update={
+                "message_id": message_id,
+                "call_id": f"call-{index}",
+                "sequence": index + 1,
+                "state": "completed",
+                "updated_at": utc_now() - timedelta(days=31),
+                "turn_metadata": {"origin": "hub_message"},
+            }
+        )
+    h.inbox._save()
+    await h.inbox.reconcile()
+    stored = read_document(h.inbox.path)["messages"]
+    compacted = sum(1 for item in stored if item["turn_metadata"] == {})
+    assert compacted == 100, compacted
+    await h.inbox.reconcile()
+    stored = read_document(h.inbox.path)["messages"]
+    assert all(item["turn_metadata"] == {} for item in stored)
+
+
+@pytest.mark.asyncio
+async def test_unlisted_append_or_removal_forces_a_full_partition(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    first = await h.enqueue("call-1")
+    second = await h.enqueue("call-2")
+    # A tail envelope added without being named in the commit is never dropped.
+    extra = h.inbox.messages[second.message_id].model_copy(
+        update={"message_id": "extra", "call_id": "call-extra", "sequence": 3}
+    )
+    h.inbox.messages["extra"] = extra
+    await h.inbox.cancel("tab", first.message_id, "actor")
+    stored = read_document(h.inbox.path)["messages"]
+    assert [item["message_id"] for item in stored] == [
+        first.message_id,
+        second.message_id,
+        "extra",
+    ]
+
+    # A removal renumbers the tail, which only a full partition can express.
+    del h.inbox.messages[second.message_id]
+    h.inbox._change(first.message_id, "waiting", "retry")
+    stored = read_document(h.inbox.path)["messages"]
+    assert sorted(item["message_id"] for item in stored) == sorted([first.message_id, "extra"])
+    clone = Harness(h.inbox.path)
+
+
+@pytest.mark.asyncio
+async def test_shared_conversation_pin_is_not_hidden_by_a_waiting_retry(tmp_path):
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    h.target_value = InboxTarget("inc-1", "conversation-1", "goal_active")
+    await h.inbox.pump("tab")
+    h.target_value = InboxTarget("inc-1", "conversation-2", "goal_active")
+    await h.inbox.pump("tab")
+    stored = read_document(h.inbox.path)
+    assert stored["conversations"]["tab:inc-1"] == "conversation-2"
+    assert stored["epochs"]["tab:inc-1"] == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_reload_keeps_the_projection_and_stays_closed(tmp_path, monkeypatch):
+    h = Harness(tmp_path / "store.json")
+    r = await h.enqueue()
+    monkeypatch.setattr(
+        "claude_hub.services.chat_message_inbox_persistence.write_document_slice",
+        Mock(side_effect=OSError("disk full")),
+    )
+    monkeypatch.setattr(
+        "claude_hub.services.chat_message_inbox_persistence.has_stored_document",
+        Mock(side_effect=OSError("store offline")),
+    )
+    with pytest.raises(OSError):
+        await h.inbox.cancel("tab", r.message_id, "actor")
+    assert h.inbox._closing is True
+    assert r.message_id in h.inbox.messages
+    with pytest.raises(InboxError) as exc:
+        await h.inbox.cancel("tab", r.message_id, "actor")
+    assert exc.value.status == 503

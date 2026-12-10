@@ -699,6 +699,7 @@ async def test_refresh_one_session_status_saves_only_when_meaningful_fields_chan
     sessions: dict[str, ManagedSession] = {session.id: session}
     fake = SimpleNamespace(
         sessions=sessions,
+        workspaces={"ws-1": object()},
         _monitor_refresh_sessions=lambda _workspace_id=None: [sessions[session.id]],
         _collect_session_agent_statuses=AsyncMock(return_value={"tab-1": status_sample}),
         _map_runtime_status=lambda sample: (

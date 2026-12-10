@@ -182,7 +182,7 @@
 - `backend/claude_hub/services/chat_message_inbox_persistence.py`
 - `backend/claude_hub/services/workspace_manager/monitoring/{slices,liveness,refresh,reports}.py`
 
-**Key Lesson**: A document store that rewrites the whole document per mutation makes commit cost follow history size, not change size; give the writer a row-level entry point (and an explicit "cannot express this shape" signal) before adding callers that touch it on a timer. Measured: patrol tick 1,594 ms -> 6.9 ms, `/health` p99 1,509 ms -> 0.74 ms on copies of the production documents.
+**Key Lesson**: A document store that rewrites the whole document per mutation makes commit cost follow history size, not change size; give the writer a row-level entry point (and an explicit "cannot express this shape" signal) before adding callers that touch it on a timer. Measured: patrol tick 2,112 ms -> 30.5 ms, `/health` p99 2,070 ms -> 1.43 ms on copies of the production documents.
 
 ## Environment Notes
 
