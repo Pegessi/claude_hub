@@ -44,11 +44,13 @@ rewrite per retry, per parked tab.
   (`id` when present, else position), appends new records, drops stale rows of
   replaced fields, and skips rows whose bytes already match their stored digest.
   Any shape it cannot express raises `DocumentNotSliceable`, and the caller
-  falls back to the authoritative `write_document`; that includes naming one
-  field twice across `replace`/`items`/`append` and appending onto a list whose
-  stored length moved since the caller probed it. Rollback semantics are
-  unchanged: the transaction either commits the whole intent or leaves the
-  previous document intact.
+  falls back to the authoritative `write_document`; that includes replacing a
+  field while also merging rows into it, and appending onto a list whose stored
+  length moved since the caller probed it. One field may be updated in place
+  *and* appended to in the same merge — those rows are disjoint by construction,
+  so an admission that flushes a parked retry stays a two-row write. Rollback
+  semantics are unchanged: the transaction either commits the whole intent or
+  leaves the previous document intact.
 - **The full write remains the contract for shared containers.** Callers that
   mutate `inbox.questions`, callback replay state or a workspace index still use
   `write_document`; `ChatMessageInbox._save()` without `dirty` keeps that path,
@@ -70,7 +72,10 @@ rewrite per retry, per parked tab.
   `enqueue_subagent_result` compares against; their result bodies and labels go.
   Compaction stops after `RETENTION_ROWS_PER_PASS` rows so the first pass over a
   historical inbox cannot stall the loop, and retention reuses one clock snapshot
-  per pass instead of calling `utc_now()` per envelope.
+  per pass instead of calling `utc_now()` per envelope. A receipt that just
+  expired is committed even when it had nothing left to compact, otherwise the
+  expiry and its PII clearing would live only in memory and return after a
+  restart.
 - **Patrol saves become record saves.** Session status refresh, Task liveness
   claims, lifecycle marks, attention notices and report reconciliation each know
   the records they touched. `monitoring/slices.save_workspace_rows` writes those
@@ -131,13 +136,15 @@ does.
   changes exactly one stored row; the serialization counter for one row commit
   stays under ten calls while a full dump exceeds the record count; a failed
   slice rolls memory back and fails closed; a row merge that cannot be expressed
-  (including a field named twice, a moved tail, a removed envelope or an
-  unlisted append) falls back to the full write; workspace row commits leave
+  (including a replaced field that is also merged, a moved tail, a removed
+  envelope or an unlisted append) falls back to the full write, while an
+  in-place update plus an append of one field stays row-scoped; workspace row commits leave
   other records byte-identical, append only the uncommitted mailbox tail and do
   not rewrite a board for an empty step; expired receipts compact in the expiry
   pass, keep the coalesced `subagent_result` replay guard, and never rewrite more
-  than `RETENTION_ROWS_PER_PASS` rows per pass; a failed snapshot rebuild backs
-  off instead of repeating.
+  than `RETENTION_ROWS_PER_PASS` rows per pass; a receipt that just expired is
+  persisted even when it had nothing to compact and stays expired after a
+  restart; a failed snapshot rebuild backs off instead of repeating.
 - The live `storage.sqlite3` was only ever opened with `mode=ro`; every write in
   this work ran against `/tmp` copies.
 

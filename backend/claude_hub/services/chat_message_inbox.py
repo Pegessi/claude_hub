@@ -1108,6 +1108,7 @@ class ChatMessageInbox(ChatInboxActions):
             for item in self.messages.values():
                 if len(expired) >= RETENTION_ROWS_PER_PASS:
                     break
+                just_expired = False
                 if not item.expired:
                     if not (
                         item.state in TERMINAL_STATES
@@ -1120,7 +1121,9 @@ class ChatMessageInbox(ChatInboxActions):
                     item.source_tab_id = None
                     item.principal_email = None
                     item.actor = ""
-                if _compact_expired_receipt(item):
+                    just_expired = True
+                compacted = _compact_expired_receipt(item)
+                if just_expired or compacted:
                     expired.append(item.message_id)
             for q in self.questions.values():
                 answer = self.messages.get(q.answer_id or "")

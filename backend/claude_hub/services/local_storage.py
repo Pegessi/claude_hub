@@ -434,10 +434,11 @@ def write_document_slice(
     root, or an identity that a full write would have keyed differently); the
     caller must fall back to :func:`write_document`.
     """
-    targets = [set(replace or {}), set(items or {}), set(append or {})]
-    for index, fields in enumerate(targets):
-        if any(fields & other for other in targets[index + 1 :]):
-            raise DocumentNotSliceable(f"fields requested twice in one merge: {path}")
+    # ``items`` addresses rows that already exist and ``append`` adds new ones,
+    # so one field may be named by both; only a ``replace`` would collide, since
+    # it re-derives the whole field and drops the rows the other two write.
+    if set(replace or {}) & (set(items or {}) | set(append or {})):
+        raise DocumentNotSliceable(f"a replaced field is also merged: {path}")
     _, name = storage_location(path)
     with connection(path) as db:
         with db:

@@ -93,6 +93,7 @@ def _commit_dirty(inbox: ChatMessageInbox, payload: dict[str, Any], dirty: Itera
         replace=payload,
         items={"messages": rows} if rows else None,
         append={"messages": appended} if appended else None,
+        expected_lengths={"messages": inbox._persisted_messages} if appended else None,
     )
 
 
