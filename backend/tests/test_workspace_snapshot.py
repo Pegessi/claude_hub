@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from datetime import timedelta, timezone
 
 import pytest
@@ -104,6 +105,63 @@ def test_summary_is_bounded_and_shows_active_tasks_without_the_full_snapshot(man
     assert "Cross-task history (on demand only)" in assignment
     assert "Read the state snapshot" not in assignment
     assert "read the state snapshot" not in assignment.lower()
+
+
+def test_snapshot_cjk_crowded_budget_keeps_ceiling_counts_and_active_first(manager, workspace):
+    """The byte ceiling must hold for multi-byte records and stay self-consistent.
+
+    Budget trimming drops the oldest active task first and never renders a
+    completed task while an active one was omitted; the header counts what was
+    actually rendered.
+    """
+    template = create(manager, workspace, "基础任务")
+    for index in range(16):
+        task = template.model_copy(
+            update={
+                "id": f"cjk-task-{index:02d}",
+                "title": "活跃任务标题与说明" * 40,
+                "prompt": "详细说明与背景" * 400,
+                "status": (WorkspaceTaskStatus.WORKING if index < 9 else WorkspaceTaskStatus.DONE),
+                "created_at": template.created_at - timedelta(minutes=index),
+                "updated_at": template.updated_at - timedelta(minutes=index),
+            }
+        )
+        manager.tasks[task.id] = task
+        report = AgentReport(
+            id=f"cjk-report-{index:02d}",
+            workspace_id=workspace.id,
+            task_id=task.id,
+            session_id="worker",
+            state=AgentReportState.WORKING,
+            message="进度说明与阻塞原因" * 400,
+            validation="验证命令与输出" * 300,
+            risks="风险与未验证项" * 200,
+            artifact_refs=["产物/报告文件.json"],
+            created_at=task.created_at,
+            review_cycle=1,
+        )
+        manager.reports[report.id] = report
+    manager._save_state()
+
+    snapshot = manager.snapshot_path(workspace.id).read_text()
+    assert len(snapshot.encode("utf-8")) <= SNAPSHOT_MAX_BYTES
+    match = re.search(r"Tasks shown: (\d+)/(\d+); omitted: (\d+)", snapshot)
+    assert match, snapshot[:400]
+    rendered, total, omitted = (int(value) for value in match.groups())
+    headings = re.findall(r"^### (\S+)$", snapshot, re.MULTILINE)
+    assert rendered == len(headings)
+    assert total == len(manager.tasks)
+    assert omitted == total - rendered
+    # The ceiling must actually bind for this fixture, or the test proves nothing.
+    assert omitted > 0
+    # Active-first order: rendered headings are a prefix of the priority order.
+    priority = sorted(
+        (task for task in manager.tasks.values()),
+        key=lambda item: (item.updated_at.timestamp(), item.id),
+        reverse=True,
+    )
+    priority.sort(key=lambda item: item.status == WorkspaceTaskStatus.DONE)
+    assert headings == [task.id for task in priority[: len(headings)]]
 
 
 @pytest.mark.asyncio

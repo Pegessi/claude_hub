@@ -191,13 +191,15 @@ class _RecoveryPromptsMixin(_ReviewPromptsMixin):
         blocking review must travel with the briefing.
         """
         latest = self._latest_worker_report(task)
-        report_line = (
-            f"Latest worker report: {latest.id}; state={latest.state.value}; "
-            f"cycle={latest.review_cycle}; changed_files={len(latest.changed_files)}. "
-            "Reuse its call_id only when retrying this same report.\n"
-            if latest
-            else "Latest worker report: none recorded yet.\n"
-        )
+        if latest:
+            call_id_part = f" call_id={latest.call_id};" if latest.call_id else ""
+            report_line = (
+                f"Latest worker report: {latest.id}; state={latest.state.value}; "
+                f"cycle={latest.review_cycle}; changed_files={len(latest.changed_files)}."
+                f"{call_id_part} Reuse its call_id only when retrying this same report.\n"
+            )
+        else:
+            report_line = "Latest worker report: none recorded yet.\n"
         feedback = self._latest_reviewer_blocking_feedback(task)
         if feedback:
             return report_line + f"Latest reviewer blocking feedback:\n{feedback[:600]}\n\n"

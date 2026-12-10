@@ -62,8 +62,8 @@ _IMAGE_ATTACHMENT_GUIDANCE = (
 # exploratory fan-out freedom); the server also enforces a nesting depth limit.
 _AGENT_RUN_GUIDANCE = (
     "Hub subagents (`claude-hub agent run --background`) run through Subagent Priority and wake this "
-    "Chat when done; never wrap `agent run` in a background shell, end the turn, or block in "
-    "`agent result`. Reserve Workspace Tasks for tracked, reviewed work (`task run`).\n"
+    "Chat when done; never wrap `agent run` in a background shell and end the turn, and never block "
+    "in `agent result`. Reserve Workspace Tasks for tracked, reviewed work (`task run`).\n"
 )
 
 

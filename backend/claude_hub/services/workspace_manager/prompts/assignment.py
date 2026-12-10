@@ -510,7 +510,7 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
                 "Execution (simple): implement and run mechanical checks directly. A native P-JUDGE "
                 "sub-agent is optional; the independent Hub evaluator is mandatory.\n"
             )
-        if complexity == WorkspaceTaskExecutionComplexity.COMPLEX:
+        elif complexity == WorkspaceTaskExecutionComplexity.COMPLEX:
             strategy = (
                 "Execution (complex): declare bounded roles and dependency edges in workflow.notes; "
                 "delegate where isolation helps and record why tightly coupled work stays serial.\n"
