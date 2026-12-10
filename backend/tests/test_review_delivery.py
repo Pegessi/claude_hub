@@ -335,10 +335,19 @@ def test_escalation_save_crash_retries_same_incident(delivery_env, monkeypatch):
         )
     manager._save_workspace_state("w")
 
-    def crash(*args):
-        raise RuntimeError("before atomic state save")
+    # The escalation commits its Task row and mailbox event directly, so the
+    # durable writer is the seam that must fail here.
+    slices = import_module("claude_hub.services.workspace_manager.monitoring.slices")
+    commit = slices.save_workspace_rows
 
-    monkeypatch.setattr(manager, "_save_workspace_state", crash)
+    def crash(target, *args, **kwargs):
+        # Only the pre-restart manager loses its durable write; the reloaded
+        # manager must still be able to record the retry.
+        if target is manager:
+            raise RuntimeError("before atomic state save")
+        return commit(target, *args, **kwargs)
+
+    monkeypatch.setattr(slices, "save_workspace_rows", crash)
     with pytest.raises(RuntimeError, match="atomic state save"):
         asyncio.run(tick(manager))
     reloaded = WorkspaceManager()

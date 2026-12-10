@@ -165,6 +165,25 @@
 
 ---
 
+## Bug #10: `/health` at 9.8 s and Hanging Session List from Whole-Document Commits
+
+**Symptom**: On the primary Hub (:8173) `/health` took 9.8 s, the session list more than 16 s to first byte, and the Python main thread held 100% of one CPU core. Stack samples landed in `ChatMessageInbox._save()` and in workspace state persistence.
+
+**Root Cause**: Every inbox state touch – including pump retries that re-reported an unchanged waiting reason – ran `_dump()` over all 5,867 envelopes (~16 MB of row JSON), parsed the result back with `json.loads`, and diffed the full `document_rows` table (265 ms per commit, of which 205 ms was the JSON round-trip). Workspace patrol steps rewrote the whole 8,533-row board document (~630 ms) per changed record, so a single patrol tick blocked the event loop for 1.6 s.
+
+**Fix**:
+- Add `local_storage.write_document_slice` (one `BEGIN IMMEDIATE` transaction that replaces whole fields, updates named records by stored identity, appends new ones, drops stale rows of replaced fields, skips byte-identical rows) plus `document_collection_size`, and raise `DocumentNotSliceable` when the shape cannot absorb the merge so callers fall back to the authoritative full write.
+- Commit the Chat inbox per changed envelope (`chat_message_inbox_persistence.py`), keep `_save()` without `dirty` as the full-write path for shared-container mutations, skip writes when a parking reason is unchanged (keeping `updated_at` so timeout fences still measure progress), and compact expired tombstones to their replay-guard identity.
+- Commit patrol observations per record (`monitoring/slices.py`): session status refresh, Task liveness claims, lifecycle marks, attention notices and report reconciliation write only the rows they changed, append `persist=False` mailbox events in the same commit, wake waiters after the commit, and refresh the derived Markdown snapshot through a whole-state commit at least every 60 s.
+
+**Files Changed**:
+- `backend/claude_hub/services/local_storage.py`
+- `backend/claude_hub/services/chat_message_inbox.py`
+- `backend/claude_hub/services/chat_message_inbox_persistence.py`
+- `backend/claude_hub/services/workspace_manager/monitoring/{slices,liveness,refresh,reports}.py`
+
+**Key Lesson**: A document store that rewrites the whole document per mutation makes commit cost follow history size, not change size; give the writer a row-level entry point (and an explicit "cannot express this shape" signal) before adding callers that touch it on a timer. Measured: patrol tick 1,594 ms -> 6.9 ms, `/health` p99 1,509 ms -> 0.74 ms on copies of the production documents.
+
 ## Environment Notes
 
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.

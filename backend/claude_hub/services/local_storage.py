@@ -15,6 +15,7 @@ import threading
 import time
 import zlib
 from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -217,6 +218,23 @@ def unpack(value: bytes, dictionary: bytes = b"") -> Any:
         raise OSError(f"Corrupt compressed SQLite payload: {exc}") from exc
 
 
+def _field_entry(field: str, value: Any, rows: dict[str, bytes]) -> Any:
+    """Build one layout entry and record its row bytes in ``rows``."""
+    if not isinstance(value, (list, dict)):
+        return ["value", value]
+    keys = []
+    items = enumerate(value) if isinstance(value, list) else value.items()
+    for index, item in items:
+        # Lists with stable ids avoid rewriting subsequent rows on delete.
+        identity = str(item["id"]) if isinstance(item, dict) and "id" in item else str(index)
+        key = _json_bytes([field, identity]).decode("utf-8")
+        if key in rows:
+            key = _json_bytes([field, str(index), identity]).decode("utf-8")
+        rows[key] = _json_bytes(item)
+        keys.append([index, key])
+    return ["list" if isinstance(value, list) else "dict", keys]
+
+
 def _parts(payload: Any) -> tuple[bytes, dict[str, bytes]]:
     """Partition collection entries so unchanged records never enter the WAL."""
     rows: dict[str, bytes] = {}
@@ -225,24 +243,7 @@ def _parts(payload: Any) -> tuple[bytes, dict[str, bytes]]:
         payload = {"": payload}
     if not isinstance(payload, dict):
         return pack(["value", payload]), rows
-    layout: dict[str, Any] = {}
-    for field, value in payload.items():
-        if isinstance(value, (list, dict)):
-            keys = []
-            items = enumerate(value) if isinstance(value, list) else value.items()
-            for index, item in items:
-                # Lists with stable ids avoid rewriting subsequent rows on delete.
-                identity = (
-                    str(item["id"]) if isinstance(item, dict) and "id" in item else str(index)
-                )
-                key = _json_bytes([field, identity]).decode("utf-8")
-                if key in rows:
-                    key = _json_bytes([field, str(index), identity]).decode("utf-8")
-                rows[key] = _json_bytes(item)
-                keys.append([index, key])
-            layout[field] = ["list" if isinstance(value, list) else "dict", keys]
-        else:
-            layout[field] = ["value", value]
+    layout = {field: _field_entry(field, value, rows) for field, value in payload.items()}
     return pack(["root-list" if root_list else "object", layout]), rows
 
 
@@ -368,12 +369,193 @@ def write_document(path: Path, payload: Any) -> None:
         _PREPARED_WRITE.pair = None
 
 
+class DocumentNotSliceable(Exception):
+    """The stored shape cannot accept a row-level merge; the caller must full-write."""
+
+
+def _layout_row_keys(entry: Any) -> list[str]:
+    """Row keys referenced by one stored layout entry."""
+    if not isinstance(entry, list) or len(entry) != 2 or entry[0] == "value":
+        return []
+    pairs = entry[1]
+    if not isinstance(pairs, list):
+        return []
+    return [
+        pair[1]
+        for pair in pairs
+        if isinstance(pair, list) and len(pair) == 2 and isinstance(pair[1], str)
+    ]
+
+
+def _existing_digests(db: sqlite3.Connection, name: str, keys: list[str]) -> dict[str, bytes]:
+    """Digests of the named rows only: a slice never scans the whole document."""
+    found: dict[str, bytes] = {}
+    for start in range(0, len(keys), 400):
+        chunk = keys[start : start + 400]
+        placeholders = ",".join("?" * len(chunk))
+        found.update(
+            db.execute(
+                f"SELECT key,digest FROM document_rows WHERE name=? AND key IN ({placeholders})",
+                (name, *chunk),
+            )
+        )
+    return found
+
+
+def write_document_slice(
+    path: Path,
+    *,
+    replace: Mapping[str, Any] | None = None,
+    items: Mapping[str, Mapping[str, Any]] | None = None,
+    append: Mapping[str, Sequence[Any]] | None = None,
+) -> None:
+    """Merge selected records into a stored object document.
+
+    Whole-document writes re-serialize every row and diff the whole table. A
+    caller that already knows which records changed uses this entry point
+    instead, so one record update costs one row instead of the full document:
+
+    - ``replace`` rewrites a top-level field completely (scalars and small
+      collections); the field's stale rows are dropped.
+    - ``items`` updates existing list/dict entries in place, addressed by the
+      same identity a full write would use (``id`` when present, else index).
+    - ``append`` adds entries at the end of an existing list field.
+
+    Untouched rows are never serialized, and a row whose bytes match its stored
+    digest is not written again. An identity that repeats inside one field
+    resolves to its first stored occurrence, which is the only entry a full
+    write would have keyed by the bare identity. The commit is one ``BEGIN IMMEDIATE``
+    transaction, so a failed slice leaves the previous document intact and
+    callers keep their existing fail-closed rollback. ``DocumentNotSliceable``
+    means the stored shape cannot absorb the merge (missing document, scalar
+    root, or an identity that a full write would have keyed differently); the
+    caller must fall back to :func:`write_document`.
+    """
+    _, name = storage_location(path)
+    with connection(path) as db:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            record = db.execute("SELECT layout FROM documents WHERE name=?", (name,)).fetchone()
+            if record is None:
+                raise DocumentNotSliceable(f"no stored document to merge: {path}")
+            kind, layout = unpack(record[0])
+            if kind != "object" or not isinstance(layout, dict):
+                raise DocumentNotSliceable(f"stored document is not an object: {path}")
+            rows: dict[str, bytes] = {}
+            dropped: list[str] = []
+            merged = dict(layout)
+            layout_changed = False
+            for field, value in (replace or {}).items():
+                field_rows: dict[str, bytes] = {}
+                entry = _field_entry(field, value, field_rows)
+                dropped.extend(
+                    key for key in _layout_row_keys(layout.get(field)) if key not in field_rows
+                )
+                rows.update(field_rows)
+                if layout.get(field) != entry:
+                    merged[field] = entry
+                    layout_changed = True
+            for field, changes in (items or {}).items():
+                entry = merged.get(field)
+                if (
+                    not isinstance(entry, list)
+                    or len(entry) != 2
+                    or entry[0]
+                    not in {
+                        "list",
+                        "dict",
+                    }
+                ):
+                    raise DocumentNotSliceable(f"field {field!r} is not a collection: {path}")
+                pairs = entry[1]
+                by_key = {pair[1]: pair for pair in pairs if isinstance(pair, list)}
+                for identity, value in changes.items():
+                    key = _json_bytes([field, identity]).decode("utf-8")
+                    pair = by_key.get(key)
+                    if pair is None:
+                        # A duplicate identity is stored with its position
+                        # appended; resolve it from the stored pairs only.
+                        secondary = [
+                            candidate
+                            for candidate in pairs
+                            if isinstance(candidate, list)
+                            and candidate[1]
+                            == _json_bytes([field, str(candidate[0]), identity]).decode("utf-8")
+                        ]
+                        if len(secondary) != 1:
+                            raise DocumentNotSliceable(
+                                f"unknown {field!r} identity {identity!r}: {path}"
+                            )
+                        pair = secondary[0]
+                    rows[pair[1]] = _json_bytes(value)
+            for field, values in (append or {}).items():
+                entry = merged.get(field)
+                if not isinstance(entry, list) or len(entry) != 2 or entry[0] != "list":
+                    raise DocumentNotSliceable(f"field {field!r} is not a list: {path}")
+                pairs = entry[1]
+                existing = {pair[1] for pair in pairs if isinstance(pair, list)}
+                for value in values:
+                    index = len(pairs)
+                    identity = (
+                        str(value["id"])
+                        if isinstance(value, dict) and "id" in value
+                        else str(index)
+                    )
+                    key = _json_bytes([field, identity]).decode("utf-8")
+                    if key in existing:
+                        key = _json_bytes([field, str(index), identity]).decode("utf-8")
+                    rows[key] = _json_bytes(value)
+                    pairs.append([index, key])
+                    existing.add(key)
+                    layout_changed = True
+            digests = {key: hashlib.sha256(value).digest() for key, value in rows.items()}
+            stored = _existing_digests(db, name, list(rows))
+            changed = [
+                (name, key, digest, zlib.compress(rows[key], 6))
+                for key, digest in digests.items()
+                if stored.get(key) != digest
+            ]
+            for key, digest in digests.items():
+                if stored.get(key) != digest:
+                    _cache_raw(digest, rows[key].decode("utf-8"))
+            if dropped:
+                db.executemany(
+                    "DELETE FROM document_rows WHERE name=? AND key=?",
+                    [(name, key) for key in dropped],
+                )
+            db.executemany(
+                "INSERT INTO document_rows VALUES (?,?,?,?) ON CONFLICT(name,key) DO UPDATE SET digest=excluded.digest, body=excluded.body",
+                changed,
+            )
+            if layout_changed:
+                db.execute(
+                    "INSERT INTO documents VALUES (?,?) ON CONFLICT(name) DO UPDATE SET layout=excluded.layout WHERE layout<>excluded.layout",
+                    (name, pack(["object", merged])),
+                )
+
+
 def has_stored_document(path: Path) -> bool:
     database, name = storage_location(path)
     if not database.exists():
         return False
     with connection(path) as db:
         return db.execute("SELECT 1 FROM documents WHERE name=?", (name,)).fetchone() is not None
+
+
+def document_collection_size(path: Path, field: str) -> int | None:
+    """Stored entry count of one top-level collection, or ``None`` when absent."""
+    _, name = storage_location(path)
+    with connection(path) as db:
+        record = db.execute("SELECT layout FROM documents WHERE name=?", (name,)).fetchone()
+        if record is None:
+            return None
+        kind, layout = unpack(record[0])
+        if kind != "object" or not isinstance(layout, dict):
+            return None
+        entry = layout.get(field)
+        if not isinstance(entry, list) or len(entry) != 2 or not isinstance(entry[1], list):
+            return None
+        return len(entry[1])
 
 
 def delete_document(path: Path) -> None:
