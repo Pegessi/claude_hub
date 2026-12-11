@@ -448,6 +448,13 @@ def project_token_usage_siblings(
     return out
 
 
+def _forensic_payload_version() -> str:
+    """Version the forensic payload shape, so widened detectors never serve an old snapshot."""
+    from .session_timing_rollup import FORENSIC_DISTILL_VERSION
+
+    return FORENSIC_DISTILL_VERSION
+
+
 def timing_bundle_key(
     *,
     norm_range: str,
@@ -457,7 +464,14 @@ def timing_bundle_key(
 ) -> str:
     return make_swr_key(
         "timing_bundle",
-        ("json", norm_range, provider_norm, include_automated, tz_label),
+        (
+            "json",
+            norm_range,
+            provider_norm,
+            include_automated,
+            tz_label,
+            _forensic_payload_version(),
+        ),
     )
 
 
@@ -511,6 +525,7 @@ def timing_insights_key(
             tz_label,
             start_date,
             end_date,
+            _forensic_payload_version(),
         ),
     )
 
@@ -541,6 +556,9 @@ def timing_compare_key(
             include_automated,
             tz_label,
             min_turns_guardrail,
+            # The comparison embeds forensic KPI deltas, so a widened forensic payload must not
+            # serve a cached comparison computed from the previous shape.
+            _forensic_payload_version(),
         ),
     )
 

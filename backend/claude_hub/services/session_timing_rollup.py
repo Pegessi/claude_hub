@@ -67,6 +67,11 @@ def compute_stream_fingerprint(
     return h.hexdigest()
 
 
+# Bumped whenever the distilled forensic payload grows, so cached streams are recomputed once
+# instead of being served in a shape the analyzer no longer understands.
+FORENSIC_DISTILL_VERSION = "3"
+
+
 def _rollup_db_path(source_db_key: str) -> Path:
     digest = hashlib.blake2s(source_db_key.encode("utf-8"), digest_size=8).hexdigest()
     cache_dir = resolve_runtime_home() / "cache"
@@ -408,9 +413,17 @@ def load_forensic_turns_cached(
     extract_err_tail_fn: Callable[[Any], str],
     pending_writes: List[Tuple[int, str, bytes]],
     cached_forensic_fps: Dict[int, str],
+    distill_version: str = FORENSIC_DISTILL_VERSION,
+    exec_scan_fn: Optional[Callable[[Any], Dict[str, Any]]] = None,
 ) -> Dict[str, List[Tuple[int, str, str, Dict[str, Any]]]]:
-    """Load slimmed per-turn forensic events for one stream, populating rollup cache on miss."""
-    if rollup_db is not None and cached_forensic_fps.get(stream_id) == fingerprint:
+    """Load slimmed per-turn forensic events for one stream, populating rollup cache on miss.
+
+    The cache key carries ``distill_version`` on top of the content fingerprint, so widening the
+    distilled payload recomputes each stream once instead of serving shapes the parser no longer
+    understands. Unchanged streams still hit the cache and no full-disk rescan happens.
+    """
+    cache_fp = f"{distill_version}:{fingerprint}"
+    if rollup_db is not None and cached_forensic_fps.get(stream_id) == cache_fp:
         try:
             row = rollup_db.execute(
                 "SELECT forensic_zblob FROM stream_forensic_cache WHERE stream_id = ?",
@@ -428,7 +441,8 @@ def load_forensic_turns_cached(
     rows = db.execute(
         """SELECT sequence, turn_id, kind, body FROM stream_events
            WHERE name = ?
-             AND kind IN ('turn_started', 'turn_completed', 'tool_call_started', 'tool_call_completed', 'error')
+             AND kind IN ('turn_started', 'turn_completed', 'tool_call_started',
+                          'tool_call_completed', 'error', 'status')
            ORDER BY sequence ASC""",
         (stream_id,),
     ).fetchall()
@@ -457,6 +471,20 @@ def load_forensic_turns_cached(
             meta["agent_type"] = str(ev["agent_type"]).lower()
         if is_sub:
             meta["sub"] = True
+        elif kind == "turn_started":
+            meta["summary_chars"] = len(str(p.get("summary") or ""))
+            meta["mode"] = str(p.get("mode") or "")
+            att = p.get("attachments")
+            meta["attachments"] = len(att) if isinstance(att, (list, tuple)) else 0
+            tmeta = p.get("metadata")
+            if isinstance(tmeta, dict):
+                origin = tmeta.get("origin") or tmeta.get("source")
+                if isinstance(origin, str) and origin.strip():
+                    meta["origin"] = origin.strip()[:40]
+                if tmeta.get("interrupted_turn_id"):
+                    meta["interrupted_turn_id"] = str(tmeta["interrupted_turn_id"])[:80]
+                if tmeta.get("restart_id"):
+                    meta["restart_id"] = str(tmeta["restart_id"])[:80]
         elif kind == "tool_call_started":
             cid = str(
                 ev.get("call_id") or p.get("tool_call_id") or p.get("call_id") or f"seq-{seq}"
@@ -470,6 +498,13 @@ def load_forensic_turns_cached(
             meta["cid"] = cid
             meta["tname"] = tname
             meta["cmd"] = extract_cmd_fn(tname, args)[:220]
+            if exec_scan_fn is not None and tname.lower() in ("exec", "wait"):
+                try:
+                    scan = exec_scan_fn(args)
+                except Exception:
+                    scan = {}
+                if scan:
+                    meta["exec"] = scan
         elif kind == "tool_call_completed":
             cid = str(ev.get("call_id") or p.get("tool_call_id") or p.get("call_id") or "")
             tname = str(p.get("name") or p.get("tool_name") or "")
@@ -496,16 +531,40 @@ def load_forensic_turns_cached(
                 meta["is_err"] = True
                 if err_tail:
                     meta["err_tail"] = err_tail
+                if tname.lower() in ("exec", "wait"):
+                    wide = str(p.get("error") or p.get("result") or p.get("output") or "")
+                    if wide:
+                        meta["err_ctx"] = wide.strip()[-400:]
         elif kind == "error":
             meta["msg"] = str(p.get("message") or p.get("error") or "").strip()[:240]
+        elif kind == "status":
+            status_kind = str(p.get("provider_status") or "").strip()
+            if status_kind:
+                meta["pstatus"] = status_kind[:40]
+            text = str(p.get("text") or "").strip()
+            if text:
+                meta["text"] = text[:200]
+            if p.get("retry_count") is not None:
+                try:
+                    meta["retries"] = int(p["retry_count"])
+                except (TypeError, ValueError):
+                    pass
         elif kind == "turn_completed":
             meta["status"] = str(p.get("status") or "completed").lower()
+            usage = p.get("usage")
+            if isinstance(usage, dict):
+                try:
+                    meta["usage_input"] = int(usage.get("input") or 0)
+                    meta["usage_cached"] = int(usage.get("cached") or 0)
+                except (TypeError, ValueError):
+                    pass
 
         distilled.setdefault(tid, []).append((seq, kind, c_iso, meta))
 
     if rollup_db is not None:
         try:
-            pending_writes.append((stream_id, fingerprint, _pack_json(distilled)))
+            # Store the versioned key the reader compares against, else every run misses.
+            pending_writes.append((stream_id, cache_fp, _pack_json(distilled)))
         except Exception:
             pass
 
