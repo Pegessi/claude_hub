@@ -31,6 +31,12 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from ..models.schema_domains import session_timing as _st
 from .session_timing import analyze_session_timing_sync, analyze_timing_overview_sync
 from .session_timing_diagnosis import format_duration_ms
+from .session_timing_markdown import (
+    _render_detail_sections,
+    _render_forensic_kpi_markdown,
+    _render_provider_split,
+    _render_recency_markdown,
+)
 from .session_timing_parser import _active_ws_doc_prefix, _load_hub_meta, _open_db, _parse_iso_dt
 from .token_usage import resolve_usage_timezone
 
@@ -892,17 +898,40 @@ def render_insights_markdown(report: _st.TimingInsightsReport) -> str:
         "",
         f"- **Window**: `{report.start_date or 'all'}` .. `{report.end_date or 'now'}` ({report.timezone}) | provider=`{report.provider or 'all'}`",
         f"- **Scanned**: {report.sessions_scanned} session(s), {report.turns_scanned} turn(s) | Estimated recoverable sum: **{format_duration_ms(report.total_estimated_save_ms)}**",
-        "",
     ]
+    if report.providers_scanned:
+        lines.append(f"- **Providers in window**: {', '.join(report.providers_scanned)}")
+    lines.append("")
+
+    if report.recency.window_end or report.recency.active_24h_turns:
+        lines += _render_recency_markdown(report)
+
     if not report.playbooks:
         lines.append("No major optimization playbooks triggered in this window.")
+        lines += _render_forensic_kpi_markdown(report)
+        lines += _render_detail_sections(report)
         return "\n".join(lines) + "\n"
 
     for pb in report.playbooks:
+        active_tag = ""
+        if pb.active_24h_occurrences:
+            active_tag = (
+                f" | **Active 24h**: {pb.active_24h_occurrences} hit(s)"
+                f" / {format_duration_ms(pb.active_24h_impact_ms)}"
+            )
         lines.extend(
             [
                 f"## #{pb.rank} [{pb.priority.upper()}] {pb.title} (`{pb.category}`)",
-                f"- **Measured Impact**: {format_duration_ms(pb.impact_ms)} | **Est. Save**: ~{format_duration_ms(pb.estimated_save_ms)} | **Hits**: {pb.occurrence_count}",
+                f"- **Measured Impact**: {format_duration_ms(pb.impact_ms)} | **Est. Save**: ~{format_duration_ms(pb.estimated_save_ms)} | **Hits**: {pb.occurrence_count}{active_tag}",
+            ]
+        )
+        split = _render_provider_split(pb)
+        if split:
+            lines.append(f"- **By provider**: {split}")
+        if pb.last_seen_at:
+            lines.append(f"- **Last seen**: `{pb.last_seen_at}`")
+        lines.extend(
+            [
                 f"- **Why**: {pb.why}",
                 f"- **Fix**: {pb.concrete_fix}",
                 f"- **Verify**: {pb.verification}",
@@ -913,6 +942,9 @@ def render_insights_markdown(report: _st.TimingInsightsReport) -> str:
                 f"  - Evidence: `{ev.session_title[:30]}` ({ev.provider}, `{ev.tab_id[:8]}`) — **{ev.metric}** :: `{ev.snippet[:100]}`"
             )
         lines.append("")
+
+    lines += _render_forensic_kpi_markdown(report)
+    lines += _render_detail_sections(report)
     return "\n".join(lines) + "\n"
 
 

@@ -117,6 +117,35 @@
         </div>
       </div>
 
+      <!-- 2b. Recency strip: what is still firing in the last 24h of the window -->
+      <section
+        v-if="recency"
+        class="efficiency-recency-strip"
+        data-testid="efficiency-recency-strip"
+        aria-label="Recent activity in the last 24 hours"
+      >
+        <span class="recency-title">Last 24h</span>
+        <span
+          class="recency-pill"
+          :class="activePlaybookCount > 0 ? 'recency-pill--active' : 'recency-pill--calm'"
+          data-testid="efficiency-recency-active-playbooks"
+        >
+          {{ activePlaybookCount }} active bottleneck{{ activePlaybookCount === 1 ? '' : 's' }}
+        </span>
+        <span class="recency-metric">{{ recency.active_24h_turns }} turn(s)</span>
+        <span class="recency-metric">{{ recency.active_24h_errors }} error(s)</span>
+        <span class="recency-metric">
+          {{ formatDurationCompact(forensicKpis?.active_24h_sunk_ms ?? 0) }} sunk
+        </span>
+        <span class="recency-metric">
+          {{ recency.active_24h_single_steps }} single-tool step(s)
+        </span>
+        <span
+          v-if="recency.latest_issue_at"
+          class="recency-metric recency-metric--muted"
+        >Latest {{ formatLastSeen(recency.latest_issue_at) }}</span>
+      </section>
+
       <!-- 3. Top 3 Avoidable Bottlenecks & Fixes -->
       <section
         class="efficiency-playbooks-section"
@@ -161,6 +190,33 @@
               <span class="playbook-save-pill">
                 Save ~{{ formatDurationCompact(item.estimated_save_ms) }} · {{ item.occurrence_count }}x
               </span>
+            </div>
+            <div class="playbook-tags">
+              <span
+                v-if="item.active_24h_occurrences > 0"
+                class="playbook-active-badge"
+                data-testid="efficiency-playbook-active-badge"
+                :title="`${item.active_24h_occurrences} hit(s) in the last 24h, ${formatDurationCompact(item.active_24h_impact_ms)} of measured impact`"
+              >
+                Active 24h · {{ item.active_24h_occurrences }}x / {{ formatDurationCompact(item.active_24h_impact_ms) }}
+              </span>
+              <span
+                v-else
+                class="playbook-stale-badge"
+                data-testid="efficiency-playbook-stale-badge"
+                title="No hit inside the last 24h of the window"
+              >
+                No hit in 24h
+              </span>
+              <span
+                v-for="prov in providerSplitLabel(item)"
+                :key="prov"
+                class="playbook-provider-chip"
+              >{{ prov }}</span>
+              <span
+                v-if="item.last_seen_at"
+                class="playbook-last-seen"
+              >Last seen {{ formatLastSeen(item.last_seen_at) }}</span>
             </div>
             <p class="playbook-line">
               <span class="playbook-line-label">Why:</span> {{ item.why }}
@@ -315,6 +371,235 @@
             </div>
           </div>
         </details>
+
+        <details
+          v-if="hasForensicDetails"
+          class="efficiency-fold"
+          data-testid="efficiency-forensic-fold"
+        >
+          <summary class="efficiency-fold-summary">
+            <span>Code Mode, Interruption &amp; Queue Forensics</span>
+            <span class="fold-summary-meta">
+              {{ execPatternRows.length }} exec pattern(s) · {{ interruptedRows.length }} interrupted ·
+              {{ retryStallRows.length }} retry stall(s) · {{ queueStallRows.length }} queue stall(s) ·
+              {{ livenessRows.length }} attention alert(s)
+            </span>
+          </summary>
+          <div class="efficiency-fold-body">
+            <div
+              v-if="forensicKpis"
+              class="fold-subsection"
+            >
+              <h5>Forensic KPIs</h5>
+              <div class="forensic-kpi-grid">
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">MASO exec calls</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.maso_exec_calls }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Single-call exec</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.maso_exec_single_call_steps }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Unbatched inner calls</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.maso_exec_unbatched_inner_calls }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Exec polling time</span>
+                  <strong class="forensic-kpi-value">{{ formatDurationCompact(forensicKpis.maso_exec_polling_ms) }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Serial residual steps</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.serial_residual_steps ?? 0 }} of {{ forensicKpis.serial_single_steps }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Turn-1 uncached / step</span>
+                  <strong class="forensic-kpi-value">{{ (forensicKpis.first_turn_uncached_per_step_max ?? 0).toLocaleString() }} tok</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Interrupted turns sunk</span>
+                  <strong class="forensic-kpi-value">{{ formatDurationCompact(forensicKpis.interrupted_turn_sunk_ms) }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Retry stall</span>
+                  <strong class="forensic-kpi-value">{{ formatDurationCompact(forensicKpis.provider_retry_stall_ms) }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Inbox uncertain stalls</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.queue_stall_count }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Inbox waiting stalls</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.queue_waiting_count }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Task stall alerts</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.liveness_attention_events }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Fixed injection max</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.first_turn_prompt_chars_max.toLocaleString() }} chars</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Context condensing</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.context_condensing_events }}</strong>
+                </div>
+                <div class="forensic-kpi">
+                  <span class="forensic-kpi-label">Turns re-sending &gt;2M tokens</span>
+                  <strong class="forensic-kpi-value">{{ forensicKpis.context_bloat_turns }}</strong>
+                </div>
+              </div>
+            </div>
+
+            <div
+              v-if="execPatternRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>MASO Code Mode exec patterns</h5>
+              <div
+                v-for="row in execPatternRows"
+                :key="`${row.tab_id}-${row.turn_id}`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.session_title }}</strong>
+                  <span class="ev-meta">({{ row.provider }} · {{ row.exec_calls }} exec)</span>
+                </span>
+                <span class="compact-row-metric">
+                  {{ row.single_call_exec }} single · {{ row.serial_inner_calls }} serial · {{ row.polling_exec }} polling
+                </span>
+              </div>
+            </div>
+
+            <div
+              v-if="execPollingRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>Blocking polling inside exec / wait</h5>
+              <div
+                v-for="(row, idx) in execPollingRows"
+                :key="`${row.tab_id}-poll-${idx}`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.session_title }}</strong>
+                  <span class="ev-meta">({{ row.pattern }}{{ row.timed_out ? ' · timed out' : '' }})</span>
+                </span>
+                <span class="compact-row-metric">{{ formatDurationCompact(row.duration_ms) }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="interruptedRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>Interrupted / never-closed turns</h5>
+              <div
+                v-for="row in interruptedRows"
+                :key="`${row.tab_id}-${row.turn_id}-int`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.session_title }}</strong>
+                  <span class="ev-meta">({{ row.provider }} · {{ row.status }}{{ row.system_caused ? ' · system' : '' }}{{ recordWindow(row.started_at, row.last_at) ? ` · ${recordWindow(row.started_at, row.last_at)}` : '' }})</span>
+                </span>
+                <span class="compact-row-metric">{{ formatDurationCompact(row.sunk_ms) }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="retryStallRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>Provider retry stalls</h5>
+              <div
+                v-for="row in retryStallRows"
+                :key="`${row.tab_id}-${row.turn_id}-retry`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.session_title }}</strong>
+                  <span class="ev-meta">({{ row.provider }} · {{ row.retries }} retries{{ recordWindow(row.started_at, row.last_at) ? ` · ${recordWindow(row.started_at, row.last_at)}` : '' }})</span>
+                </span>
+                <span class="compact-row-metric">{{ formatDurationCompact(row.stall_ms) }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="queueStallRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>Inbox head-of-line stalls</h5>
+              <div
+                v-for="(row, idx) in queueStallRows"
+                :key="`${row.tab_id}-queue-${idx}`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.state }}</strong>
+                  <span class="ev-meta">({{ row.waiting_reason || row.tab_id.slice(0, 8) }})</span>
+                </span>
+                <span class="compact-row-metric">
+                  {{ formatDurationCompact(row.stall_ms) }}
+                  <span class="ev-meta">{{ row.blocks_queue === false ? 'parked' : 'blocking' }}</span>
+                </span>
+              </div>
+            </div>
+
+            <div
+              v-if="livenessRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>Liveness attention (task stall alerts)</h5>
+              <div
+                v-for="(row, idx) in livenessRows"
+                :key="`liveness-${idx}`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.kind }}</strong>
+                  <span class="ev-meta">({{ row.at ? new Date(row.at).toLocaleString() : '—' }}{{ row.task_id ? ` · ${row.task_id.slice(0, 8)}` : '' }})</span>
+                </span>
+              </div>
+            </div>
+
+            <div
+              v-if="injectionRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>Oversized fixed injection</h5>
+              <div
+                v-for="(row, idx) in injectionRows"
+                :key="`${row.tab_id}-inj-${idx}`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.session_title }}</strong>
+                  <span class="ev-meta">({{ row.origin }})</span>
+                </span>
+                <span class="compact-row-metric">{{ row.prompt_chars.toLocaleString() }} chars</span>
+              </div>
+            </div>
+
+            <div
+              v-if="contextRows.length > 0"
+              class="fold-subsection"
+            >
+              <h5>Context pressure</h5>
+              <div
+                v-for="(row, idx) in contextRows"
+                :key="`${row.tab_id}-ctx-${idx}`"
+                class="compact-row"
+              >
+                <span>
+                  <strong>{{ row.session_title }}</strong>
+                  <span class="ev-meta">({{ row.condense_events }}x condensed)</span>
+                </span>
+                <span class="compact-row-metric">{{ row.prompt_tokens.toLocaleString() }} tok</span>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
     </div>
   </div>
@@ -323,6 +608,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import type {
+  ActionablePlaybookItem,
   TimingBundleReport,
   TimingComparisonReport,
   TimingInsightsReport,
@@ -402,6 +688,65 @@ const cachePenaltyTag = computed(() => {
 const allPlaybooks = computed(() => insights.value?.playbooks ?? [])
 const topPlaybooks = computed(() => allPlaybooks.value.slice(0, 3))
 const extraPlaybooks = computed(() => allPlaybooks.value.slice(3))
+
+const recency = computed(() => insights.value?.recency ?? null)
+const forensicKpis = computed(() => insights.value?.kpis ?? null)
+const execPatternRows = computed(() => (insights.value?.maso_exec_patterns ?? []).slice(0, 8))
+const execPollingRows = computed(() => (insights.value?.exec_polling ?? []).slice(0, 8))
+const interruptedRows = computed(() => (insights.value?.interrupted_turns ?? []).slice(0, 8))
+const retryStallRows = computed(() => (insights.value?.turn_retry_stalls ?? []).slice(0, 8))
+const queueStallRows = computed(() => (insights.value?.queue_stalls ?? []).slice(0, 8))
+const livenessRows = computed(() => (insights.value?.liveness_attention ?? []).slice(0, 8))
+const injectionRows = computed(() => (insights.value?.first_turn_injection ?? []).slice(0, 8))
+const contextRows = computed(() => (insights.value?.context_pressure ?? []).slice(0, 8))
+
+const hasForensicDetails = computed(
+  () =>
+    execPatternRows.value.length > 0 ||
+    execPollingRows.value.length > 0 ||
+    interruptedRows.value.length > 0 ||
+    retryStallRows.value.length > 0 ||
+    queueStallRows.value.length > 0 ||
+    livenessRows.value.length > 0 ||
+    injectionRows.value.length > 0 ||
+    contextRows.value.length > 0,
+)
+
+const activePlaybookCount = computed(
+  () => allPlaybooks.value.filter((p) => p.active_24h_occurrences > 0).length,
+)
+
+function recordWindow(startedAt?: string | null, lastAt?: string | null): string {
+  if (!startedAt && !lastAt) return ''
+  const clock = (value?: string | null): string => {
+    if (!value) return '—'
+    const at = new Date(value)
+    if (Number.isNaN(at.getTime())) return '—'
+    return at.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+  }
+  return `${clock(startedAt)} → ${clock(lastAt)}`
+}
+
+function providerSplitLabel(item: ActionablePlaybookItem): string[] {
+  const entries = Object.entries(item.provider_occurrences ?? {})
+  if (entries.length === 0) return []
+  return entries
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([prov, hits]) => {
+      const active = item.active_24h_by_provider?.[prov] ?? 0
+      return active > 0 ? `${prov} ${hits} (${active} 24h)` : `${prov} ${hits}`
+    })
+}
+
+function formatLastSeen(iso: string | null): string {
+  if (!iso) return '—'
+  const at = new Date(iso)
+  if (Number.isNaN(at.getTime())) return '—'
+  const diffMs = Date.now() - at.getTime()
+  if (diffMs < 60_000) return 'just now'
+  return `${formatDurationCompact(diffMs)} ago`
+}
 
 const highlightedDeltas = computed<TimingMetricDelta[]>(() => {
   if (!compare.value) return []
@@ -974,6 +1319,124 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.efficiency-recency-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-md, 8px);
+  background: color-mix(in srgb, var(--ch-color-surface-control) 65%, transparent);
+  font-size: 11.5px;
+}
+
+.recency-title {
+  font-weight: 700;
+  color: var(--ch-color-text-muted);
+}
+
+.recency-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.recency-pill--active {
+  background: color-mix(in srgb, #f59e0b 26%, transparent);
+  color: var(--ch-color-text);
+}
+
+.recency-pill--calm {
+  background: color-mix(in srgb, #10b981 22%, transparent);
+  color: var(--ch-color-text);
+}
+
+.recency-metric {
+  color: var(--ch-color-text);
+}
+
+.recency-metric--muted {
+  color: var(--ch-color-text-muted);
+}
+
+.playbook-tags {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.playbook-active-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: color-mix(in srgb, #f59e0b 26%, transparent);
+  color: var(--ch-color-text);
+}
+
+.playbook-stale-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--ch-color-border-muted) 45%, transparent);
+  color: var(--ch-color-text-muted);
+}
+
+.playbook-provider-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--ch-color-surface-control);
+  color: var(--ch-color-text-muted);
+}
+
+.playbook-last-seen {
+  font-size: 11px;
+  color: var(--ch-color-text-muted);
+}
+
+.forensic-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 6px;
+}
+
+.forensic-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-sm, 6px);
+  background: var(--ch-color-canvas);
+}
+
+.forensic-kpi-label {
+  font-size: 10.5px;
+  color: var(--ch-color-text-muted);
+}
+
+.forensic-kpi-value {
+  font-size: 13px;
+  color: var(--ch-color-text);
 }
 
 .fold-subsection h5 {

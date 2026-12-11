@@ -1206,3 +1206,354 @@ test('TimingEfficiencyPanel uses single-pass /api/timing/bundle and passes refre
     globalThis.fetch = prevFetch
   }
 })
+
+test('TimingEfficiencyPanel exposes recency, active/stale badges, provider split and forensic evidence', async () => {
+  effDisplay.invalidateSharedTimingCache()
+  const recency = {
+    window_end: '2026-12-09T12:00:00Z',
+    active_24h_turns: 3,
+    active_24h_errors: 2,
+    active_24h_single_steps: 4,
+    latest_issue_at: '2026-12-09T11:40:00Z',
+    active_playbooks: ['batch-maso-exec-single-calls'],
+    stale_playbooks: ['replace-sync-polling-with-async'],
+  }
+  const kpis = {
+    serial_single_steps: 11,
+    serial_inter_step_wait_ms: 900_000,
+    serial_code_mode_steps: 7,
+    serial_residual_steps: 4,
+    serial_residual_inter_step_wait_ms: 300_000,
+    maso_exec_calls: 8611,
+    maso_exec_single_call_steps: 4256,
+    maso_exec_unbatched_inner_calls: 4094,
+    maso_exec_polling_calls: 441,
+    maso_exec_polling_ms: 600_000,
+    maso_exec_payload_errors: 40,
+    interrupted_turn_count: 5,
+    interrupted_turn_sunk_ms: 1_413_110,
+    noncompleted_turn_sunk_ms: 9_000_000,
+    provider_retry_stall_ms: 3_600_000,
+    queue_stall_count: 8,
+    queue_stall_ms: 307_196,
+    queue_waiting_count: 2,
+    queue_waiting_ms: 725_298_245,
+    liveness_attention_events: 10,
+    first_turn_sessions: 4,
+    first_turn_prompt_chars_p90: 5887,
+    first_turn_prompt_chars_max: 12_522,
+    first_turn_token_sessions: 1,
+    first_turn_uncached_per_step_max: 120_000,
+    context_condensing_events: 129,
+    context_bloat_turns: 304,
+    active_24h_sunk_ms: 3_333_000,
+    active_24h_single_steps: 467,
+  }
+  const mockBundle = {
+    schema_version: '1.0',
+    generated_at: '2026-12-09T12:00:00Z',
+    time_range: '7d',
+    overview: {
+      schema_version: '1.0',
+      generated_at: '2026-12-09T12:00:00Z',
+      time_range: '7d',
+      timezone: 'Asia/Shanghai',
+      start_date: '2026-12-03',
+      end_date: '2026-12-09',
+      sessions_analyzed: 48,
+      sessions_total_matched: 48,
+      turns_total: 320,
+      completed_turns: 270,
+      failed_turns: 15,
+      cancelled_turns: 35,
+      rework_turns: 64,
+      rework_rate: 0.2,
+      phases: {
+        llm_wait_ms: 40_000_000,
+        llm_thinking_ms: 15_000_000,
+        llm_output_ms: 10_000_000,
+        llm_total_ms: 65_000_000,
+        tool_shell_ms: 18_000_000,
+        tool_file_ms: 3_000_000,
+        tool_external_ms: 2_000_000,
+        tool_total_ms: 23_000_000,
+        subagent_wait_ms: 10_000_000,
+        context_condense_ms: 1_000_000,
+        retry_reconnect_ms: 500_000,
+        unattributed_overhead_ms: 500_000,
+        agent_active_ms: 100_000_000,
+        human_approval_wait_ms: 0,
+        turn_wall_ms: 100_000_000,
+        tool_cumulative_ms: 26_000_000,
+        tool_failed_ms: 2_000_000,
+        rework_agent_ms: 20_000_000,
+      },
+      phase_shares: {},
+      ttft: { count: 320, total_ms: 960_000, avg_ms: 3000, p50_ms: 2400, p90_ms: 6800, max_ms: 25_000 },
+      turn_duration: { count: 320, total_ms: 100_000_000, avg_ms: 312_500, p50_ms: 98_000, p90_ms: 590_000, max_ms: 2_400_000 },
+      llm_step_wait: { count: 900, total_ms: 20_000_000, avg_ms: 22_222, p50_ms: 18_600, p90_ms: 44_000, max_ms: 120_000 },
+      tool_call_latency: { count: 1100, total_ms: 23_000_000, avg_ms: 20_909, p50_ms: 1200, p90_ms: 18_000, max_ms: 60_000 },
+      total_llm_steps: 900,
+      total_tool_calls: 1107,
+      total_tool_failed_calls: 42,
+      tool_parallelism: 1.13,
+      avg_tools_per_llm_step: 1.23,
+      cache_correlation: {
+        metered_turns: 280,
+        overall_cache_hit_rate: 0.918,
+        low_cache_turns: 24,
+        high_cache_turns: 256,
+        low_cache_avg_step_wait_ms: 41_200,
+        high_cache_avg_step_wait_ms: 18_600,
+        low_to_high_ratio: 2.22,
+        threshold_rate: 0.5,
+      },
+      by_provider: [],
+      top_sessions: [],
+    },
+    insights: {
+      schema_version: '1.0',
+      generated_at: '2026-12-09T12:00:00Z',
+      window: '7d',
+      start_date: '2026-12-03',
+      end_date: '2026-12-09',
+      timezone: 'Asia/Shanghai',
+      sessions_scanned: 53,
+      turns_scanned: 948,
+      total_estimated_save_ms: 40_000_000,
+      recency,
+      kpis,
+      playbooks: [
+        {
+          rank: 1,
+          id: 'batch-maso-exec-single-calls',
+          priority: 'high',
+          category: 'tool_execution',
+          title: 'Batch MASO single-call exec steps',
+          impact_ms: 51_072_000,
+          estimated_save_ms: 22_982_400,
+          occurrence_count: 4256,
+          active_24h_occurrences: 7,
+          active_24h_impact_ms: 21_000_000,
+          active_24h_by_provider: { maso: 7 },
+          provider_occurrences: { maso: 9 },
+          last_seen_at: '2026-12-09T11:40:00Z',
+          why: 'Code Mode round trips',
+          concrete_fix: 'Batch exec',
+          verification: 'maso_exec_single_call_steps',
+          requires_human_confirmation: true,
+          evidence: [{ tab_id: 'tab-1', detail: 'exec' }],
+        },
+        {
+          rank: 2,
+          id: 'replace-sync-polling-with-async',
+          priority: 'medium',
+          category: 'tool_execution',
+          title: 'Replace sync polling',
+          impact_ms: 5_000_000,
+          estimated_save_ms: 1_000_000,
+          occurrence_count: 12,
+          active_24h_occurrences: 0,
+          active_24h_impact_ms: 0,
+          active_24h_by_provider: {},
+          provider_occurrences: { codex: 12 },
+          last_seen_at: '2026-12-04T02:00:00Z',
+          why: 'polling',
+          concrete_fix: 'async',
+          verification: 'sync_polling_ms',
+          requires_human_confirmation: true,
+          evidence: [],
+        },
+      ],
+      maso_exec_patterns: [
+        {
+          tab_id: 'tab-1',
+          turn_id: 'turn-1',
+          session_title: 'maso-1',
+          provider: 'maso',
+          exec_calls: 9,
+          single_call_exec: 7,
+          serial_inner_calls: 2,
+          polling_exec: 1,
+        },
+      ],
+      exec_polling: [],
+      interrupted_turns: [
+        {
+          tab_id: 'tab-1',
+          turn_id: 'turn-9',
+          session_title: 'maso-1',
+          provider: 'maso',
+          sunk_ms: 332_550,
+          cause: 'Turn interrupted because its backend runtime was no longer available',
+          system_caused: true,
+          started_at: '2026-12-09T07:45:00Z',
+          last_at: '2026-12-09T07:51:00Z',
+        },
+      ],
+      turn_retry_stalls: [],
+      queue_stalls: [
+        {
+          tab_id: 'tab-queue-1',
+          session_title: 'queue-1',
+          provider: 'maso',
+          state: 'uncertain',
+          waiting_reason: 'scheduled_run',
+          stall_ms: 307_196,
+          created_at: '2026-12-09T10:00:00Z',
+          ongoing: true,
+          blocks_queue: false,
+        },
+      ],
+      liveness_attention: [
+        { kind: 'task_stalled', at: '2026-12-09T07:54:47Z', task_id: 'task-1', detail: 'stalled' },
+      ],
+      first_turn_injection: [
+        {
+          tab_id: 'tab-1',
+          session_title: 'maso-1',
+          provider: 'maso',
+          prompt_chars: 40_000,
+          prompt_tokens: 0,
+          uncached_input_tokens: 0,
+          uncached_per_step: 0,
+          steps: 0,
+          attachments: 0,
+          origin: 'scheduled_task',
+          basis: 'prompt_chars',
+          detail: 'repeated prompt',
+        },
+      ],
+      context_pressure: [],
+    },
+    compare: null,
+  }
+
+  const prevFetch = globalThis.fetch
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => mockBundle })
+  try {
+    const createNode = tag => ({
+      tag,
+      tagName: String(tag).toUpperCase(),
+      props: {},
+      children: [],
+      parent: null,
+      text: '',
+      focus() {},
+      hasAttribute(attr) { return Boolean(this.props?.[attr]) },
+      getAttribute(attr) { return this.props?.[attr] ?? null },
+      contains() { return false },
+      closest() { return null },
+      querySelector() { return null },
+      querySelectorAll() { return [] },
+      addEventListener() {},
+      removeEventListener() {},
+      getRootNode() { return { activeElement: null } },
+    })
+    const renderer = vue.createRenderer({
+      createElement: tag => createNode(tag),
+      createText: text => ({ tag: '#text', props: {}, children: [], parent: null, text: String(text) }),
+      createComment: text => ({ tag: '#comment', props: {}, children: [], parent: null, text: String(text) }),
+      setText: (node, text) => { node.text = String(text) },
+      setElementText: (el, text) => { el.children = [{ tag: '#text', props: {}, children: [], parent: el, text: String(text) }] },
+      insert: (child, parent, anchor = null) => {
+        child.parent = parent
+        const idx = anchor ? parent.children.indexOf(anchor) : -1
+        if (idx >= 0) parent.children.splice(idx, 0, child)
+        else parent.children.push(child)
+      },
+      remove: child => {
+        if (!child.parent) return
+        const idx = child.parent.children.indexOf(child)
+        if (idx >= 0) child.parent.children.splice(idx, 1)
+        child.parent = null
+      },
+      parentNode: node => node.parent,
+      nextSibling: node => {
+        if (!node.parent) return null
+        const idx = node.parent.children.indexOf(node)
+        return idx >= 0 ? (node.parent.children[idx + 1] ?? null) : null
+      },
+      patchProp: (el, key, _prev, next) => {
+        if (next === undefined || next === null) delete el.props[key]
+        else el.props[key] = next
+      },
+      insertStaticContent: (content, parent) => {
+        const node = createNode('#static')
+        node.parent = parent
+        node.text = content
+        parent.children.push(node)
+        return [node, node]
+      },
+    })
+
+    const walk = (node, pred, out = []) => {
+      if (pred(node)) out.push(node)
+      for (const ch of node.children || []) walk(ch, pred, out)
+      return out
+    }
+    const textOf = node => {
+      if (!node) return ''
+      if (node.tag === '#text' || node.tag === '#static') return node.text || ''
+      return (node.children || []).map(textOf).join('')
+    }
+    const byTestId = id => walk(root, n => n.props?.['data-testid'] === id)
+
+    const panel = (await import(effPanelUrl)).default
+    const root = createNode('root')
+    const app = renderer.createApp(panel, { selectedRange: '7d', refreshSeq: 0 })
+    app.mount(root)
+    await flush()
+
+    // 1. The recency strip answers "is this still happening?" without opening any fold.
+    const strip = byTestId('efficiency-recency-strip')[0]
+    assert.ok(strip, 'recency strip rendered')
+    const stripText = textOf(strip)
+    assert.match(stripText, /1 active bottleneck/)
+    assert.match(stripText, /3 turn\(s\)/)
+    assert.match(stripText, /2 error\(s\)/)
+    assert.match(stripText, /4 single-tool step\(s\)/)
+    assert.match(stripText, /sunk/)
+
+    // 2. Active vs stale is visible per playbook, with the provider split beside it.
+    const activeBadge = byTestId('efficiency-playbook-active-badge')[0]
+    const staleBadge = byTestId('efficiency-playbook-stale-badge')[0]
+    assert.ok(activeBadge, 'fresh playbook carries an Active-24h badge')
+    assert.match(textOf(activeBadge), /Active 24h · 7x/)
+    assert.ok(staleBadge, 'a playbook with no hit in the last day says so')
+    assert.match(textOf(staleBadge), /No hit in 24h/)
+    const chips = walk(root, n => n.props?.class === 'playbook-provider-chip').map(textOf)
+    assert.ok(chips.includes('maso 9 (7 24h)'), `provider chip shows window and 24h hits: ${chips.join(',')}`)
+    assert.ok(chips.includes('codex 12'), 'inactive provider chip keeps the window count only')
+
+    // 3. The forensic fold is collapsed by default but already carries the evidence.
+    const fold = byTestId('efficiency-forensic-fold')[0]
+    assert.ok(fold, 'forensic fold rendered')
+    assert.ok(!fold.props.open, 'forensic fold is collapsed by default')
+    const foldText = textOf(fold)
+    for (const expected of [
+      'MASO exec calls',
+      '8611',
+      'Single-call exec',
+      '4256',
+      'Serial residual steps',
+      '4 of 11',
+      'Turn-1 uncached / step',
+      '120,000 tok',
+      'Interrupted turns sunk',
+      'Inbox head-of-line stalls',
+      'uncertain',
+      'parked',
+      'Liveness attention (task stall alerts)',
+      'task_stalled',
+      'Oversized fixed injection',
+      '40,000 chars',
+    ]) {
+      assert.ok(foldText.includes(expected), `forensic fold shows ${expected}`)
+    }
+    app.unmount()
+  } finally {
+    globalThis.fetch = prevFetch
+    effDisplay.invalidateSharedTimingCache()
+  }
+})

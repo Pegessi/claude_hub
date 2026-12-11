@@ -507,6 +507,13 @@ class ActionablePlaybookItem(BaseModel):
     verification: str
     requires_human_confirmation: bool = True
     evidence: List[ForensicEvidenceItem] = Field(default_factory=list)
+    # Recency accounting: a playbook can be large over the window yet already resolved.
+    active_24h_occurrences: int = Field(default=0, ge=0)
+    active_24h_impact_ms: int = Field(default=0, ge=0)
+    last_seen_at: Optional[str] = None
+    provider_occurrences: Dict[str, int] = Field(default_factory=dict)
+    provider_impact_ms: Dict[str, int] = Field(default_factory=dict)
+    active_24h_by_provider: Dict[str, int] = Field(default_factory=dict)
 
 
 class SlowCommandCategorySummary(BaseModel):
@@ -574,6 +581,11 @@ class SerialChainTurnRecord(BaseModel):
     total_steps: int = Field(default=0, ge=0)
     single_ratio: float = Field(default=0.0, ge=0.0, le=1.0)
     inter_step_wait_ms: int = Field(default=0, ge=0)
+    # MASO single-call `exec` containers are one-tool steps too, but they are priced by
+    # `batch-maso-exec-single-calls`. These three fields separate the residual this entry owns.
+    code_mode_steps: int = Field(default=0, ge=0)
+    residual_steps: int = Field(default=0, ge=0)
+    residual_wait_ms: int = Field(default=0, ge=0)
     top_tools: List[SerialChainToolCount] = Field(default_factory=list)
 
 
@@ -609,11 +621,166 @@ class ProviderErrorCluster(BaseModel):
     examples: List[Dict[str, str]] = Field(default_factory=list)
 
 
+class MasoExecPatternRecord(BaseModel):
+    """One Agent turn's MASO Code Mode `exec` shape, separating LLM round-trips from in-exec serialization.
+
+    ``exec`` is a batch container: the model emits JS that may issue several ``tools.*`` calls.
+    A single-call ``exec`` therefore still costs one full LLM round-trip per tool, which is the
+    MASO equivalent of a one-tool LLM step; a multi-call ``exec`` without ``Promise.all`` serializes
+    tool time inside the container instead of adding round-trips.
+    """
+
+    tab_id: str
+    session_title: str
+    provider: str = "maso"
+    turn_id: str = ""
+    exec_calls: int = Field(default=0, ge=0)
+    single_call_exec: int = Field(default=0, ge=0)
+    batched_exec: int = Field(default=0, ge=0)
+    unbatched_multi_exec: int = Field(default=0, ge=0)
+    serial_inner_calls: int = Field(default=0, ge=0)
+    polling_exec: int = Field(default=0, ge=0)
+    inter_step_wait_ms: int = Field(default=0, ge=0)
+    sample: str = ""
+
+
+class ExecPollingRecord(BaseModel):
+    """Single MASO ``exec``/``wait`` call that blocked on an in-script sleep or poll loop."""
+
+    tab_id: str
+    session_title: str
+    provider: str = "maso"
+    turn_id: str = ""
+    tool: str = "exec"
+    pattern: str = "sleep"
+    duration_ms: int = Field(default=0, ge=0)
+    timed_out: bool = False
+    cmd: str = ""
+
+
+class InterruptedTurnRecord(BaseModel):
+    """A turn that never reached a clean completion, with the attributed cause."""
+
+    tab_id: str
+    session_title: str
+    provider: str = "unknown"
+    turn_id: str = ""
+    status: str = "incomplete"
+    cause: str = "unknown"
+    system_caused: bool = False
+    sunk_ms: int = Field(default=0, ge=0)
+    restarts: int = Field(default=0, ge=0)
+    started_at: Optional[str] = None
+    last_at: Optional[str] = None
+    detail: str = ""
+
+
+class TurnRetryStallRecord(BaseModel):
+    """A turn that sat in provider-reported automatic ``retrying`` with no visible progress."""
+
+    tab_id: str
+    session_title: str
+    provider: str = "unknown"
+    turn_id: str = ""
+    stall_ms: int = Field(default=0, ge=0)
+    started_at: Optional[str] = None
+    last_at: Optional[str] = None
+    retries: int = Field(default=0, ge=0)
+    last_text: str = ""
+
+
+class QueueStallRecord(BaseModel):
+    """One Chat inbox envelope parked behind an unresolved head of line.
+
+    ``blocks_queue`` follows ``ChatMessageEnvelope.blocks_queue``: a scheduled run that ends up
+    ``uncertain`` does not own the tab FIFO, so it is parked rather than blocking. ``ongoing`` is
+    true while the envelope is still in the fence state, in which case ``stall_ms`` runs to the
+    end of the analysed window instead of to a resolution timestamp.
+    """
+
+    tab_id: str
+    state: str = "uncertain"
+    waiting_reason: Optional[str] = None
+    stall_ms: int = Field(default=0, ge=0)
+    started_at: Optional[str] = None
+    resolved_at: Optional[str] = None
+    principal: str = ""
+    detail: str = ""
+    ongoing: bool = True
+    blocks_queue: bool = True
+
+
+class LivenessAttentionRecord(BaseModel):
+    """One `liveness_attention` (`task_stalled`/`task_attention`) notification, with its clock."""
+
+    at: str = ""
+    kind: str = "task_stalled"
+    task_id: str = ""
+    detail: str = ""
+
+
+class FirstTurnInjectionRecord(BaseModel):
+    """First observed turn of one session, priced by the fixed payload it injects every turn."""
+
+    tab_id: str
+    session_title: str
+    provider: str = "unknown"
+    prompt_chars: int = Field(default=0, ge=0)
+    prompt_tokens: int = Field(default=0, ge=0)
+    uncached_input_tokens: int = Field(default=0, ge=0)
+    uncached_per_step: int = Field(default=0, ge=0)
+    steps: int = Field(default=0, ge=0)
+    attachments: int = Field(default=0, ge=0)
+    origin: str = "unknown"
+    basis: str = "prompt_chars"
+    detail: str = ""
+
+
+class ContextPressureRecord(BaseModel):
+    """A turn whose context had to be condensed or that carried an oversized prompt."""
+
+    tab_id: str
+    session_title: str
+    provider: str = "unknown"
+    turn_id: str = ""
+    prompt_tokens: int = Field(default=0, ge=0)
+    condense_events: int = Field(default=0, ge=0)
+    detail: str = ""
+
+
+class ProviderBottleneckActivity(BaseModel):
+    """Per-provider occurrence and impact split for one detected bottleneck."""
+
+    provider: str
+    occurrences: int = Field(default=0, ge=0)
+    impact_ms: int = Field(default=0, ge=0)
+    active_24h_occurrences: int = Field(default=0, ge=0)
+    active_24h_impact_ms: int = Field(default=0, ge=0)
+
+
+class TimingRecencySummary(BaseModel):
+    """Explicit recency accounting so a resolved historical incident cannot hide a fresh one."""
+
+    window_end: Optional[str] = None
+    active_24h_start: Optional[str] = None
+    active_24h_turns: int = Field(default=0, ge=0)
+    active_24h_errors: int = Field(default=0, ge=0)
+    active_24h_sunk_ms: int = Field(default=0, ge=0)
+    active_24h_single_steps: int = Field(default=0, ge=0)
+    latest_issue_at: Optional[str] = None
+    active_playbooks: List[str] = Field(default_factory=list)
+    stale_playbooks: List[str] = Field(default_factory=list)
+    note: str = ""
+
+
 class ForensicKpiSnapshot(BaseModel):
     """Compact quick-win KPI snapshot tracked across before/after windows."""
 
     serial_single_steps: int = Field(default=0, ge=0)
     serial_inter_step_wait_ms: int = Field(default=0, ge=0)
+    serial_code_mode_steps: int = Field(default=0, ge=0)
+    serial_residual_steps: int = Field(default=0, ge=0)
+    serial_residual_inter_step_wait_ms: int = Field(default=0, ge=0)
     sync_polling_calls: int = Field(default=0, ge=0)
     sync_polling_ms: int = Field(default=0, ge=0)
     subagent_task_sunk_ms: int = Field(default=0, ge=0)
@@ -621,10 +788,47 @@ class ForensicKpiSnapshot(BaseModel):
     env_path_errors: int = Field(default=0, ge=0)
     search_timeouts: int = Field(default=0, ge=0)
     maso_js_syntax_errors: int = Field(default=0, ge=0)
+    # MASO Code Mode `exec` container decomposition.
+    maso_exec_calls: int = Field(default=0, ge=0)
+    maso_exec_single_call_steps: int = Field(default=0, ge=0)
+    maso_exec_unbatched_inner_calls: int = Field(default=0, ge=0)
+    maso_exec_polling_calls: int = Field(default=0, ge=0)
+    maso_exec_polling_ms: int = Field(default=0, ge=0)
+    maso_exec_payload_errors: int = Field(default=0, ge=0)
+    # Cross-provider sunk time that never reached a clean completion.
+    interrupted_turn_count: int = Field(default=0, ge=0)
+    interrupted_turn_sunk_ms: int = Field(default=0, ge=0)
+    noncompleted_turn_sunk_ms: int = Field(default=0, ge=0)
+    provider_retry_stall_ms: int = Field(default=0, ge=0)
+    queue_stall_count: int = Field(default=0, ge=0)
+    queue_stall_ms: int = Field(default=0, ge=0)
+    queue_waiting_count: int = Field(default=0, ge=0)
+    queue_waiting_ms: int = Field(default=0, ge=0)
+    liveness_attention_events: int = Field(default=0, ge=0)
+    # Turn-1 fixed injection / context pressure.
+    first_turn_sessions: int = Field(default=0, ge=0)
+    first_turn_prompt_chars_p90: int = Field(default=0, ge=0)
+    first_turn_prompt_chars_max: int = Field(default=0, ge=0)
+    # Turn-1 provider usage: the fixed preamble is also visible as uncached input per LLM step,
+    # which is the only signal available on human Chats whose `turn_started.summary` is just the
+    # user's own message.
+    first_turn_token_sessions: int = Field(default=0, ge=0)
+    first_turn_uncached_per_step_max: int = Field(default=0, ge=0)
+    context_condensing_events: int = Field(default=0, ge=0)
+    context_bloat_turns: int = Field(default=0, ge=0)
+    # Recency.
+    active_24h_sunk_ms: int = Field(default=0, ge=0)
+    active_24h_single_steps: int = Field(default=0, ge=0)
 
 
 class TimingInsightsReport(BaseModel):
-    """Payload-level forensic root-cause report & concrete optimization playbooks."""
+    """Payload-level forensic root-cause report & concrete optimization playbooks.
+
+    The forensic upgrade only *adds* optional sections (``recency``, ``kpis`` fields, per-detector
+    tables), so the payload version stays ``1.0``: existing consumers keep working and the extra
+    fields are additive. The internal distill-cache version (``FORENSIC_DISTILL_VERSION``) is what
+    forces a recompute when the distilled shape widens.
+    """
 
     schema_version: str = Field(default="1.0")
     generated_at: str
@@ -647,6 +851,16 @@ class TimingInsightsReport(BaseModel):
     cancel_autopsy_buckets: List[CancelAutopsyBucket] = Field(default_factory=list)
     cancel_autopsy_turns: List[CancelAutopsyTurnRecord] = Field(default_factory=list)
     provider_errors: List[ProviderErrorCluster] = Field(default_factory=list)
+    recency: TimingRecencySummary = Field(default_factory=TimingRecencySummary)
+    maso_exec_patterns: List[MasoExecPatternRecord] = Field(default_factory=list)
+    exec_polling: List[ExecPollingRecord] = Field(default_factory=list)
+    interrupted_turns: List[InterruptedTurnRecord] = Field(default_factory=list)
+    turn_retry_stalls: List[TurnRetryStallRecord] = Field(default_factory=list)
+    queue_stalls: List[QueueStallRecord] = Field(default_factory=list)
+    liveness_attention: List[LivenessAttentionRecord] = Field(default_factory=list)
+    first_turn_injection: List[FirstTurnInjectionRecord] = Field(default_factory=list)
+    context_pressure: List[ContextPressureRecord] = Field(default_factory=list)
+    providers_scanned: List[str] = Field(default_factory=list)
 
 
 class TimingMetricDelta(BaseModel):
