@@ -1019,6 +1019,159 @@ test('the rendered panel offers a readable failure and a retry control', async t
   assert.ok(text.includes('Load failed'))
 })
 
+/** Fake clock + timers so the 2s poll and its 90s ceiling can be driven. */
+function pollClock(t) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 0 })
+  return {
+    async advance(ms) {
+      t.mock.timers.tick(ms)
+      await flush()
+      await flush()
+    },
+  }
+}
+
+const refreshingThenSettled = () => {
+  let settled = false
+  return {
+    set(next) { settled = next },
+    // Every provider answers; only antigravity reports a probe in flight.
+    handler: async url => {
+      const key = new URL(url, 'http://test').searchParams.get('provider')
+      if (key !== 'antigravity') return quotaResponse(livePayload(), url)
+      const reading = settled
+        ? { ...provider({ provider: 'antigravity', limits: [limit()] }), as_of: new Date(Date.now()).toISOString() }
+        : { ...provider({ provider: 'antigravity', limits: [limit()] }), refreshing: true,
+            as_of: new Date(Date.now() - MINUTE).toISOString() }
+      return new Response(JSON.stringify({ providers: [reading] }), {
+        status: 200, headers: { 'Content-Type': 'application/json' },
+      })
+    },
+  }
+}
+
+test('a background poll lands the newer reading and then stops', async t => {
+  const clock = pollClock(t)
+  const http = fetchHarness(t)
+  const scenario = refreshingThenSettled()
+  http.set(scenario.handler)
+  const { state } = mountMenu(t)
+  open(state)
+  await flush()
+  assert.equal(http.calls.length, 4, 'the panel opens with one request per provider')
+  assert.equal(state.providerViews.find(view => view.key === 'antigravity').refreshing, true)
+
+  await clock.advance(2000)
+  assert.equal(http.calls.length, 5, 'one poll for the refreshing provider only')
+  assert.match(http.calls[4].url, /provider=antigravity/)
+  assert.doesNotMatch(http.calls[4].url, /refresh=true/, 'a poll must not force a probe')
+
+  scenario.set(true)
+  await clock.advance(2000)
+  const antigravity = state.providerViews.find(view => view.key === 'antigravity')
+  assert.equal(antigravity.refreshing, false, 'the polled reading replaced the cached one')
+  const settledCalls = http.calls.length
+  await clock.advance(10_000)
+  assert.equal(http.calls.length, settledCalls, 'nothing is refreshing, so polling stops')
+})
+
+test('polling is capped instead of extending its own deadline forever', async t => {
+  const clock = pollClock(t)
+  const http = fetchHarness(t)
+  http.set(refreshingThenSettled().handler) // never settles
+  const { state } = mountMenu(t)
+  open(state)
+  await flush()
+
+  for (let step = 0; step < 60; step += 1) await clock.advance(2000)
+
+  const afterCap = http.calls.length
+  // 120s of a permanently refreshing provider: the 90s ceiling allows ~45
+  // two-second polls, so this must stay far below the 60 ticks that drove it.
+  assert.ok(afterCap <= 4 + 46, `polled ${afterCap - 4} times, expected <= 46`)
+  await clock.advance(60_000)
+  assert.equal(http.calls.length, afterCap, 'no poll may run after the ceiling')
+  assert.equal(state.providerViews.find(view => view.key === 'antigravity').refreshing, true)
+})
+
+test('closing and reopening resumes the poll a close interrupted', async t => {
+  const clock = pollClock(t)
+  const http = fetchHarness(t)
+  http.set(refreshingThenSettled().handler)
+  const { state } = mountMenu(t)
+  open(state)
+  await flush()
+
+  await clock.advance(2000)
+  const beforeClose = http.calls.length
+  assert.equal(beforeClose, 5)
+
+  close(state)
+  await clock.advance(10_000)
+  assert.equal(http.calls.length, beforeClose, 'a closed panel must not poll')
+
+  open(state)
+  await flush()
+  assert.equal(http.calls.length, beforeClose, 'reopening reuses the readings it already has')
+  await clock.advance(2000)
+  assert.equal(http.calls.length, beforeClose + 1, 'reopening resumes the poll')
+})
+
+test('a poll is silent: it neither blocks Refresh nor shows progress', async t => {
+  const clock = pollClock(t)
+  const http = fetchHarness(t)
+  const scenario = refreshingThenSettled()
+  http.set(scenario.handler)
+  const { state, tree } = mountMenu(t, { withTemplate: true })
+  open(state)
+  await flush()
+  await vue.nextTick()
+
+  const reads = deferredReads(http)
+  await clock.advance(2000)
+  assert.equal(state.providerRequests.antigravity.loading, false, 'a poll is not a user request')
+  assert.equal(state.isLoading, false, 'Refresh must stay available during a poll')
+  const text = renderedText(tree)
+  assert.ok(text.some(entry => /Checking this provider again/.test(entry)))
+  assert.ok(!text.includes('Refreshing quota...'), 'one progress line per card, not two')
+  assert.ok(!text.includes('Loading quota...'))
+
+  reads.resolve('antigravity')
+  await flush()
+})
+
+test('a poll that settles the reading clears a stale unchanged notice', async t => {
+  const clock = pollClock(t)
+  const frozen = new Date(Date.now() - MINUTE).toISOString()
+  let reading = { ...codexProvider, as_of: frozen, refreshing: true }
+  const http = fetchHarness(t)
+  http.set(async url => {
+    const key = new URL(url, 'http://test').searchParams.get('provider')
+    const row = key === 'codex' ? reading : provider({ provider: key, as_of: new Date().toISOString() })
+    return new Response(JSON.stringify({ providers: [row] }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    })
+  })
+  const { state } = mountMenu(t)
+  open(state)
+  await flush()
+
+  // A manual Refresh that comes back still refreshing proves nothing yet.
+  state.refreshQuota()
+  await flush()
+  assert.equal(
+    state.providerViews.find(view => view.key === 'codex').unchangedNote, '',
+    'a cached reading under a running probe is not an unchanged refresh',
+  )
+
+  // The poll delivers a genuinely newer reading: no notice may appear.
+  reading = { ...codexProvider, as_of: new Date(Date.now()).toISOString() }
+  await clock.advance(2000)
+  const codex = state.providerViews.find(view => view.key === 'codex')
+  assert.equal(codex.refreshing, false)
+  assert.equal(codex.unchangedNote, '')
+})
+
 test('the rendered panel paints a cached reading and says it is checking again', async t => {
   // The backend answers from its snapshot and starts a background probe, so
   // the card shows real numbers immediately plus the fact that a newer reading

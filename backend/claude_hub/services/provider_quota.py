@@ -54,9 +54,9 @@ logger = logging.getLogger(__name__)
 # "no_limit"/"no_data" per limit; "unavailable" and "not_configured" are
 # provider-level states Hub derives and never accepts from upstream.
 _LIMIT_STATES = frozenset({"within", "near", "over", "no_limit", "no_data", "unknown"})
-# Provider badge severity. "unknown" outranks "within" so a reading we could
-# not fully confirm is never presented as a clean bill of health.
-_STATE_SEVERITY = {"within": 0, "no_limit": 0, "no_data": 1, "unknown": 2, "near": 3, "over": 4}
+# Provider badge severity lives with the cache that also summarises released
+# and retained readings, so a served reading and a live one agree.
+_worst_state = _quota_cache.worst_state
 
 # Hub-defined thresholds. Codex reports a raw percentage and no state, so Hub
 # derives one. MASO computes its own near/over and is never re-thresholded
@@ -163,13 +163,6 @@ def _percent(value: Any) -> Optional[int]:
 def _limit_state(value: Any) -> str:
     """Accept only the shared vocabulary; anything else is reported unknown."""
     return value if isinstance(value, str) and value in _LIMIT_STATES else "unknown"
-
-
-def _worst_state(states: List[str]) -> str:
-    """Pick the provider badge from its limits, most severe first."""
-    if not states:
-        return "unknown"
-    return max(states, key=lambda state: _STATE_SEVERITY.get(state, 2))
 
 
 # -- Codex -----------------------------------------------------------------

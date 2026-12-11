@@ -13,7 +13,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 import pytest
 
@@ -50,20 +50,23 @@ def _reading(
     )
 
 
+def _reset_cache_state() -> None:
+    """Drop every piece of process-local cache bookkeeping between tests."""
+    cache._QUOTA_CACHE.clear()
+    cache._QUOTA_IN_FLIGHT.clear()
+    for handle in cache._QUOTA_NEXT_REFRESH.values():
+        handle.cancel()
+    cache._QUOTA_NEXT_REFRESH.clear()
+    cache._QUOTA_SAVED_AT.clear()
+    cache._QUOTA_LAST_READ.clear()
+
+
 @pytest.fixture(autouse=True)
 def reset_quota_state() -> Iterator[None]:
     """Start every case from an empty memory cache and no pending timers."""
-    cache._QUOTA_CACHE.clear()
-    cache._QUOTA_IN_FLIGHT.clear()
-    for handle in cache._QUOTA_NEXT_REFRESH.values():
-        handle.cancel()
-    cache._QUOTA_NEXT_REFRESH.clear()
+    _reset_cache_state()
     yield
-    cache._QUOTA_CACHE.clear()
-    cache._QUOTA_IN_FLIGHT.clear()
-    for handle in cache._QUOTA_NEXT_REFRESH.values():
-        handle.cancel()
-    cache._QUOTA_NEXT_REFRESH.clear()
+    _reset_cache_state()
 
 
 @pytest.fixture
@@ -566,37 +569,73 @@ async def test_a_failed_probe_after_a_restart_still_retains_the_snapshot(
 # -- The warm-up chain stops when nobody is watching ------------------------
 
 
-def test_the_warm_up_chain_stops_after_the_panel_goes_idle(
+class _TimerLoop:
+    """Capture the one-shot timer a provider schedules, so a test can fire it."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[float, Callable[[], None]]] = []
+
+    def call_later(self, delay: float, callback: Callable[[], None]):
+        self.calls.append((delay, callback))
+
+        class Handle:
+            cancelled = False
+
+            def cancel(self) -> None:
+                self.cancelled = True
+
+        return Handle()
+
+
+def test_the_warm_up_tick_stops_after_the_panel_goes_idle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ticks: list[object] = []
-
-    class FakeLoop:
-        def call_later(self, delay, callback):  # noqa: ANN001, ANN202 - test double
-            class Handle:
-                def cancel(self) -> None:
-                    pass
-
-            return Handle()
-
-    monkeypatch.setattr(cache.asyncio, "get_running_loop", lambda: FakeLoop())
+    """The timer must check for a reader and give up when there is none."""
+    loop = _TimerLoop()
+    started: list[tuple] = []
+    monkeypatch.setattr(cache.asyncio, "get_running_loop", lambda: loop)
     monkeypatch.setattr(
-        cache, "_ensure_quota_refresh_task", lambda *args, **kwargs: ticks.append(args)
+        cache, "_ensure_quota_refresh_task", lambda *args, **kwargs: started.append(args)
     )
-    monkeypatch.setattr(cache, "_QUOTA_IDLE_STOP_S", 10.0)
 
     cache._schedule_next_refresh("codex", _reading("codex"))
-    tick = cache._QUOTA_NEXT_REFRESH["codex"]
-    # The handle double cannot fire; drive the same decision the timer makes.
-    cache._QUOTA_LAST_READ["codex"] = time.monotonic() - 60
-    current = time.monotonic()
-    last_read = cache._QUOTA_LAST_READ.get("codex")
-    assert last_read is not None and current - last_read > cache._QUOTA_IDLE_STOP_S
+    ((delay, tick),) = loop.calls
+    assert delay == cache._quota_ttl("codex")
+
+    cache._QUOTA_LAST_READ["codex"] = time.monotonic() - cache._QUOTA_IDLE_STOP_S - 1
+    tick()
+    assert started == [], "an idle panel must not launch a probe"
 
     cache._QUOTA_LAST_READ["codex"] = time.monotonic()
-    last_read = cache._QUOTA_LAST_READ["codex"]
-    assert current - last_read <= cache._QUOTA_IDLE_STOP_S
-    assert tick is not None
+    loop.calls.clear()
+    cache._schedule_next_refresh("codex", _reading("codex"))
+    ((_, tick),) = loop.calls
+    tick()
+    assert started == [("codex",)], "a watched provider stays warm"
+
+
+@pytest.mark.asyncio
+async def test_a_background_probe_is_not_counted_as_somebody_looking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm-up probes must not refresh the idle clock that stops them."""
+
+    async def probe(_refresh: bool) -> pq.ProviderQuota:
+        return _reading("codex")
+
+    registered = dict(cache._PROBES)
+    try:
+        cache.register_probes({"codex": probe})
+        monkeypatch.setattr(cache.asyncio, "get_running_loop", lambda: _TimerLoop())
+        cache._QUOTA_LAST_READ["codex"] = time.monotonic() - 600
+        before = cache._QUOTA_LAST_READ["codex"]
+
+        await cache._run_quota_probe("codex", False)
+
+        assert cache._QUOTA_LAST_READ["codex"] == before, "a probe is not a read"
+        assert cache._QUOTA_CACHE["codex"][1].available is True
+    finally:
+        cache.register_probes(registered)
 
 
 def test_a_not_configured_provider_is_not_kept_warm(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -666,3 +705,253 @@ async def test_a_probe_failure_message_never_quotes_it_stderr(
     assert "acme-tenant-42" not in str(raised.value)
     assert "egress" not in str(raised.value)
     assert "exited with code 1" in str(raised.value)
+
+
+# -- A released window is not an exhausted provider ------------------------
+
+
+def _candidate(provider: str) -> object:
+    """The few candidate fields routing reads."""
+
+    class Candidate:
+        pass
+
+    candidate = Candidate()
+    candidate.provider = provider  # type: ignore[attr-defined]
+    candidate.model = f"{provider}-model"  # type: ignore[attr-defined]
+    candidate.env = {}  # type: ignore[attr-defined]
+    return candidate
+
+
+def _rolled_over_codex_reading() -> pq.ProviderQuota:
+    """A reading whose only window was over and has since reset."""
+    return pq.ProviderQuota(
+        provider="codex",
+        available=True,
+        state="over",
+        as_of="2026-05-20T12:00:00Z",
+        limits=[
+            pq.QuotaLimit(
+                scope="weekly",
+                label="Weekly limit",
+                state="over",
+                used_percent=100,
+                remaining_percent=0,
+                resets_at="2020-01-01T00:00:00Z",
+            )
+        ],
+    )
+
+
+def test_releasing_the_only_window_re_summarises_the_provider() -> None:
+    released = cache._release_expired_limits(_rolled_over_codex_reading(), time.time())
+
+    assert released.state == "unknown", "an expired window is not an exhausted provider"
+    assert released.stale is True
+    assert released.limits[0].state == "unknown" and released.limits[0].stale is True
+
+
+def test_a_restored_rolled_over_window_does_not_block_routing() -> None:
+    """Routing must not read a post-restart release as 'still exhausted'."""
+    from claude_hub.services import cross_reviewer_quota as routing
+
+    cache._store_snapshot("codex", _rolled_over_codex_reading())
+    restored = cache._load_snapshot("codex")
+
+    assert restored is not None
+    reading = restored[1]
+    assert reading.state == "unknown"
+    assert routing.is_candidate_quota_exhausted(_candidate("codex"), {"codex": reading}) is False
+    assert routing.is_candidate_ineligible(_candidate("codex"), {"codex": reading}) is False
+
+
+def test_a_live_window_next_to_a_released_one_keeps_its_verdict() -> None:
+    reading = pq.ProviderQuota(
+        provider="cursor",
+        available=True,
+        state="over",
+        limits=[
+            pq.QuotaLimit(
+                scope="expired",
+                label="Expired",
+                state="over",
+                used_percent=100,
+                remaining_percent=0,
+                resets_at="2020-01-01T00:00:00Z",
+            ),
+            pq.QuotaLimit(
+                scope="live",
+                label="Live",
+                state="near",
+                used_percent=88,
+                remaining_percent=12,
+                resets_at="2100-01-01T00:00:00Z",
+            ),
+        ],
+    )
+
+    released = cache._release_expired_limits(reading, time.time())
+
+    assert released.state == "near"
+    assert released.stale is False
+    assert [limit.state for limit in released.limits] == ["unknown", "near"]
+
+
+def test_releasing_a_window_never_makes_a_provider_look_worse() -> None:
+    """A reader's own governing rules survive the re-summary."""
+    reading = pq.ProviderQuota(
+        provider="cursor",
+        available=True,
+        state="within",
+        limits=[
+            pq.QuotaLimit(
+                scope="team_pool",
+                label="Team pool",
+                state="near",
+                used_percent=85,
+                remaining_percent=15,
+                resets_at="2100-01-01T00:00:00Z",
+            ),
+            pq.QuotaLimit(
+                scope="included",
+                label="Included",
+                state="over",
+                used_percent=100,
+                remaining_percent=0,
+                resets_at="2020-01-01T00:00:00Z",
+            ),
+        ],
+    )
+
+    released = cache._release_expired_limits(reading, time.time())
+
+    assert released.state == "within", "releasing a window cannot raise severity"
+    assert released.stale is False, "a live window remains"
+
+
+# -- Restored answers are answers, restored outages are retried ------------
+
+
+def test_a_restored_not_configured_reading_is_never_called_stale() -> None:
+    from claude_hub.services import cross_reviewer_quota as routing
+
+    cache._store_snapshot(
+        "antigravity",
+        pq.ProviderQuota(
+            provider="antigravity",
+            available=False,
+            state="not_configured",
+            message="No Antigravity CLI is configured for this Hub.",
+        ),
+    )
+
+    restored = cache._load_snapshot("antigravity")
+
+    assert restored is not None
+    assert restored[1].stale is False, "a fact about this deployment is not stale data"
+    assert (
+        routing.is_candidate_ineligible(_candidate("antigravity"), {"antigravity": restored[1]})
+        is True
+    )
+
+
+def test_an_expired_not_configured_reading_keeps_its_state() -> None:
+    cached = (
+        time.monotonic() - 1,
+        pq.ProviderQuota(
+            provider="maso", available=False, state="not_configured", message="No MASO service."
+        ),
+    )
+
+    served = cache._expired_as_stale(cached, time.monotonic())
+
+    assert served.state == "not_configured"
+    assert served.stale is False
+
+
+@pytest.mark.asyncio
+async def test_a_restored_outage_is_retried_by_the_first_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache._store_snapshot(
+        "cursor",
+        pq.ProviderQuota(
+            provider="cursor",
+            available=False,
+            state="unavailable",
+            message="Cursor quota is unavailable.",
+        ),
+    )
+    cache._QUOTA_CACHE.clear()
+    calls: list[bool] = []
+
+    async def probe(refresh: bool = False) -> pq.ProviderQuota:
+        calls.append(refresh)
+        return _reading("cursor")
+
+    registered = dict(cache._PROBES)
+    try:
+        cache.register_probes({**registered, "cursor": probe})
+        await pq.read_provider_quota(provider="cursor")
+        await asyncio.wait_for(
+            asyncio.gather(*[task for _, task in list(cache._QUOTA_IN_FLIGHT.values())]), timeout=1
+        )
+        assert calls == [False], "a restored outage probes on the first read"
+    finally:
+        cache.register_probes(registered)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_probe_is_retried_after_the_retry_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing(_refresh: bool) -> pq.ProviderQuota:
+        return pq._cursor_unavailable()
+
+    registered = dict(cache._PROBES)
+    try:
+        cache.register_probes({"cursor": failing})
+        monkeypatch.setattr(cache.asyncio, "get_running_loop", lambda: _TimerLoop())
+        started = time.monotonic()
+
+        await cache._run_quota_probe("cursor", False)
+
+        expires_at, reading = cache._QUOTA_CACHE["cursor"]
+        assert reading.available is False
+        lived_for = expires_at - started
+        assert lived_for == pytest.approx(cache._quota_retry_ttl("cursor"), abs=1.0)
+        assert lived_for < cache._quota_ttl("cursor")
+    finally:
+        cache.register_probes(registered)
+
+
+def test_shutdown_cancels_warm_up_timers_and_probes() -> None:
+    scheduled: list[object] = []
+
+    class Handle:
+        cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+            scheduled.append(self)
+
+    cache._QUOTA_NEXT_REFRESH["codex"] = Handle()  # type: ignore[assignment]
+
+    class StrandedTask:
+        cancelled = False
+
+        def done(self) -> bool:
+            return False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    stranded = StrandedTask()
+    cache._QUOTA_IN_FLIGHT["maso"] = (False, stranded)  # type: ignore[assignment]
+
+    cache.cancel_pending_refreshes()
+
+    assert cache._QUOTA_NEXT_REFRESH == {}
+    assert cache._QUOTA_IN_FLIGHT == {}
+    assert scheduled and all(getattr(handle, "cancelled") for handle in scheduled)
+    assert stranded.cancelled is True

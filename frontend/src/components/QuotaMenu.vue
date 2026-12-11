@@ -194,7 +194,7 @@
                 </p>
               </template>
               <p
-                v-if="panel.loading || panel.view?.refreshing"
+                v-if="panel.loading"
                 class="quota-status"
                 role="status"
               >
@@ -319,14 +319,30 @@ async function readError(response: Response): Promise<string> {
   }
 }
 
-async function fetchProviderQuota(provider: QuotaProviderKey, refresh: boolean): Promise<void> {
+interface FetchOptions {
+  /**
+   * A background poll: it must not look like a request the user started, so it
+   * neither flips the card into a loading state nor competes with the Refresh
+   * button for `isLoading`.
+   */
+  silent?: boolean
+}
+
+async function fetchProviderQuota(
+  provider: QuotaProviderKey,
+  refresh: boolean,
+  options: FetchOptions = {},
+): Promise<void> {
+  const silent = options.silent === true
   inFlight.get(provider)?.abort()
   const controller = new AbortController()
   inFlight.set(provider, controller)
   const request = providerRequests.value[provider]
-  request.loading = true
+  if (!silent) {
+    request.loading = true
+    request.refresh = refresh
+  }
   request.error = null
-  request.refresh = refresh
 
   try {
     const response = await fetch(quotaRequestUrl(refresh, provider), { signal: controller.signal })
@@ -340,32 +356,43 @@ async function fetchProviderQuota(provider: QuotaProviderKey, refresh: boolean):
     // The controller identity also retires responses after supersession/unmount.
     if (inFlight.get(provider) !== controller) return
     // "Refresh returned the same reading" is only true of a refresh the user
-    // asked for; a background poll returning the cached snapshot is not one.
-    if (refresh) {
+    // asked for that has actually landed. A cached reading under a running
+    // probe proves nothing yet, and a later poll that delivers a newer reading
+    // has to retire any earlier notice for this provider.
+    const reading = payload.providers[0]!
+    if (reading.refreshing) {
+      unchangedSinceRefresh.value = unchangedSinceRefresh.value.filter(key => key !== provider)
+    } else if (refresh) {
       const unchanged = findUnchangedProviders(quota.value, payload)
       unchangedSinceRefresh.value = [
         ...unchangedSinceRefresh.value.filter(key => key !== provider),
         ...unchanged,
       ]
+    } else if (unchangedSinceRefresh.value.includes(provider)) {
+      const previous = (quota.value?.providers ?? []).find(item => item.provider === provider)
+      if (!previous || previous.as_of !== reading.as_of) {
+        unchangedSinceRefresh.value = unchangedSinceRefresh.value.filter(key => key !== provider)
+      }
     }
-    const readings = new Map((quota.value?.providers ?? []).map(reading => [reading.provider, reading]))
-    readings.set(provider, payload.providers[0]!)
+    const readings = new Map((quota.value?.providers ?? []).map(item => [item.provider, item]))
+    readings.set(provider, reading)
     quota.value = { providers: QUOTA_PROVIDERS.flatMap(key => {
       const reading = readings.get(key)
       return reading ? [reading] : []
     }) }
     now.value = Date.now()
-    if (payload.providers[0]!.refreshing) {
-      refreshPollDeadline = Math.max(refreshPollDeadline, Date.now() + REFRESH_POLL_MAX_MS)
-      scheduleRefreshPoll()
-    }
+    // Only a request the user started opens a new polling cycle. A poll that
+    // comes back still refreshing must not push the deadline out again, or the
+    // panel would poll a wedged probe forever.
+    if (refresh) refreshPollDeadline = Date.now() + REFRESH_POLL_MAX_MS
+    if (reading.refreshing) scheduleRefreshPoll()
   } catch (error) {
     if (inFlight.get(provider) !== controller) return
     const reason = error instanceof Error ? error.message : ''
     request.error = reason ? `Could not load quota: ${reason}` : 'Could not load quota.'
   } finally {
     if (inFlight.get(provider) === controller) {
-      request.loading = false
+      if (!silent) request.loading = false
       inFlight.delete(provider)
     }
   }
@@ -401,9 +428,12 @@ function scheduleRefreshPoll(): void {
   refreshPollTimer = setTimeout(() => {
     refreshPollTimer = null
     if (!isOpen.value) return
+    // A provider with a request in flight is already being asked; a poll must
+    // not abort the user's own Refresh or overwrite its loading state.
     const pending = providersRefreshing()
+      .filter(key => !providerRequests.value[key].loading)
     if (!pending.length) return
-    void Promise.all(pending.map(key => fetchProviderQuota(key, false)))
+    void Promise.all(pending.map(key => fetchProviderQuota(key, false, { silent: true })))
       .then(() => scheduleRefreshPoll())
   }, REFRESH_POLL_MS)
 }
@@ -459,6 +489,10 @@ function openModal(): void {
   })
   if (!hasRequested) {
     void fetchQuota(false)
+  } else if (providersRefreshing().length) {
+    // Closing stops the poll; reopening while a probe is still out has to pick
+    // it back up, or the card stays frozen on its cached reading.
+    scheduleRefreshPoll()
   }
 }
 
