@@ -84,15 +84,12 @@ _QUOTA_SNAPSHOT_MAGIC = "CHQUOTA01"
 # Shown for a provider whose very first probe is still running: the panel is
 # loading, not reporting an outage.
 _QUOTA_FIRST_READ_MESSAGE = "Reading this provider's quota for the first time; the card updates as soon as the probe answers."
-_MASO_TIMEOUT_S = 3.0
-_CURSOR_TIMEOUT_S = 5.0
-_CURSOR_DEFAULT_BASE_URL = "https://api2.cursor.sh"
-# The native ``usage`` subcommand answers in ~14s here and the older
-# ``-p /usage`` print mode in ~24-29s, because the CLI re-checks eligibility
-# against an egress path whose fresh dial stalls ~10-15s. The probe therefore
-# never runs on a request's critical path: this budget is a runaway guard for a
-# background task, not a user-facing wait.
-_ANTIGRAVITY_TIMEOUT_S = 90.0
+
+# Provider badge severity, shared with the readers so a retained or released
+# reading is summarised exactly the way a live one is. "unknown" outranks
+# "within" so a reading we could not fully confirm never looks like a clean bill
+# of health.
+STATE_SEVERITY = {"within": 0, "no_limit": 0, "no_data": 1, "unknown": 2, "near": 3, "over": 4}
 
 QuotaProviderName = Literal["codex", "maso", "cursor", "antigravity"]
 _QUOTA_PROVIDERS: Tuple[QuotaProviderName, ...] = ("codex", "maso", "cursor", "antigravity")
@@ -146,6 +143,13 @@ def _reset_epoch(value: Any) -> Optional[float]:
         return None
 
 
+def worst_state(states: Sequence[str]) -> str:
+    """Pick the provider badge from its limits, most severe first."""
+    if not states:
+        return "unknown"
+    return max(states, key=lambda state: STATE_SEVERITY.get(state, 2))
+
+
 def _release_expired_limits(reading: ProviderQuota, now: float) -> ProviderQuota:
     """Blank the percentages of any window whose reset has already passed.
 
@@ -153,6 +157,12 @@ def _release_expired_limits(reading: ProviderQuota, now: float) -> ProviderQuota
     describes a window that no longer exists. A cached or persisted reading can
     outlive its own reset, so this runs whenever a reading is served from a
     snapshot and whenever one is retained across a failed probe.
+
+    The provider summary has to follow the limits. A reading whose only window
+    was ``over`` and has since reset is not an exhausted provider any more, and
+    leaving ``state='over'`` behind would make routing treat it as one (see
+    ``cross_reviewer_quota.is_candidate_quota_exhausted``'s provider-level
+    fallback, which trusts ``state`` when no limit carries ``over``).
     """
     if not reading.limits:
         return reading
@@ -175,7 +185,21 @@ def _release_expired_limits(reading: ProviderQuota, now: float) -> ProviderQuota
             )
         else:
             limits.append(limit)
-    return reading.model_copy(update={"limits": limits}) if changed else reading
+    if not changed:
+        return reading
+    updates: Dict[str, Any] = {"limits": limits}
+    if reading.available and reading.state not in {"unavailable", "not_configured"}:
+        live_states = [limit.state for limit in limits if not limit.stale]
+        candidate = worst_state(live_states) if live_states else "unknown"
+        # Releasing a window may only ever relax the summary. A reader with its
+        # own governing rules (Cursor ignores a team pool next to spend
+        # headroom) already chose the stored state; re-summarising its raw
+        # limits must not make the provider look worse than it did.
+        stored_severity = STATE_SEVERITY.get(reading.state, 2)
+        if STATE_SEVERITY.get(candidate, 2) <= stored_severity:
+            updates["state"] = candidate
+        updates["stale"] = not live_states
+    return reading.model_copy(update=updates)
 
 
 def _retain_last_reading(reading: ProviderQuota, previous: ProviderQuota) -> ProviderQuota:
@@ -269,17 +293,24 @@ def _load_snapshot(provider: QuotaProviderName) -> Optional[Tuple[float, Provide
         return None
     if reading.provider != provider:
         return None
-    # Nothing restored is a live reading: a provider we could not read before the
-    # restart may be readable now, so it is shown as last known until a probe
-    # says otherwise. A refresh flag is about a running task, which cannot
-    # survive a restart.
+    # Nothing restored is a live reading. A refresh flag is about a running
+    # task, which cannot survive a restart.
     reading = reading.model_copy(update={"refreshing": False})
-    if not reading.available:
+    # Only a provider we failed to read is presented as stale: "not configured"
+    # and "no data" are answers, and marking them stale would both arm a stale
+    # banner and make routing treat a genuinely absent provider as one worth
+    # trying (``cross_reviewer_quota.is_candidate_ineligible``).
+    if reading.state == "unavailable":
         reading = reading.model_copy(update={"stale": True})
     reading = _release_expired_limits(reading, wall_now)
     _QUOTA_SAVED_AT[provider] = float(saved_at)
-    remaining = _quota_ttl(provider) - age
-    return (time.monotonic() + remaining, reading)
+    monotonic_now = time.monotonic()
+    if reading.state == "unavailable":
+        # An outage is retried by the very next read: the whole point of a
+        # snapshot is to skip a probe, never to postpone a recovery. The
+        # deadline is already in the past so no "fresh enough" check can win.
+        return (monotonic_now - 1.0, reading)
+    return (monotonic_now + _quota_ttl(provider) - age, reading)
 
 
 def _store_snapshot(provider: QuotaProviderName, reading: ProviderQuota) -> None:
@@ -308,19 +339,25 @@ def _store_snapshot(provider: QuotaProviderName, reading: ProviderQuota) -> None
             pass
 
 
-def _cached_snapshot(
+def _peek_snapshot(
     provider: QuotaProviderName,
 ) -> Optional[Tuple[float, ProviderQuota]]:
-    """The provider's reading from memory, hydrated from disk on a cold process."""
+    """The provider's cached reading, hydrating from disk, without noting a read."""
     cached = _QUOTA_CACHE.get(provider)
     if cached is not None:
-        _QUOTA_LAST_READ[provider] = time.monotonic()
         return cached
     restored = _load_snapshot(provider)
     if restored is not None:
         _QUOTA_CACHE[provider] = restored
-    _QUOTA_LAST_READ[provider] = time.monotonic()
     return restored
+
+
+def _cached_snapshot(
+    provider: QuotaProviderName,
+) -> Optional[Tuple[float, ProviderQuota]]:
+    """A snapshot read by a caller: also the activity that keeps warm-up alive."""
+    _QUOTA_LAST_READ[provider] = time.monotonic()
+    return _peek_snapshot(provider)
 
 
 def _active_refresh_task(provider: QuotaProviderName) -> Optional[asyncio.Task[ProviderQuota]]:
@@ -363,9 +400,20 @@ def _expired_as_stale(cached: Tuple[float, ProviderQuota], now: float) -> Provid
     reading = cached[1]
     if now < cached[0]:
         return reading
-    if not reading.stale:
+    if not reading.stale and reading.state != "not_configured":
         reading = reading.model_copy(update={"stale": True})
     return _release_expired_limits(reading, time.time())
+
+
+def cancel_pending_refreshes() -> None:
+    """Drop every warm-up timer and cancel running probes (backend shutdown)."""
+    for handle in _QUOTA_NEXT_REFRESH.values():
+        handle.cancel()
+    _QUOTA_NEXT_REFRESH.clear()
+    for _forced, task in list(_QUOTA_IN_FLIGHT.values()):
+        if not task.done():
+            task.cancel()
+    _QUOTA_IN_FLIGHT.clear()
 
 
 def _first_read_placeholder(provider: QuotaProviderName) -> ProviderQuota:
@@ -415,11 +463,14 @@ async def _run_quota_probe(provider: QuotaProviderName, refresh: bool) -> Provid
     try:
         reading = await _probe(provider)(refresh)
         # Hydrate first: after a restart the only copy of the last success is
-        # the snapshot, and a probe that fails must still retain it.
-        previous = _cached_snapshot(provider)
+        # the snapshot, and a probe that fails must still retain it. Peek, not
+        # read: a background probe is not somebody looking at the panel, and
+        # counting it would keep the warm-up chain alive forever.
+        previous = _peek_snapshot(provider)
         if previous is not None:
             reading = _retain_last_reading(reading, previous[1])
-        _QUOTA_CACHE[provider] = (time.monotonic() + _quota_ttl(provider), reading)
+        ttl = _quota_ttl(provider) if reading.available else _quota_retry_ttl(provider)
+        _QUOTA_CACHE[provider] = (time.monotonic() + ttl, reading)
         _QUOTA_SAVED_AT[provider] = time.time()
         _store_snapshot(provider, reading)
         _schedule_next_refresh(provider, reading)
@@ -597,6 +648,7 @@ async def _read_forced(providers: Tuple[QuotaProviderName, ...]) -> QuotaRespons
     """Start a real probe per provider and answer with whatever is ready in time."""
     tasks: Dict[QuotaProviderName, Optional[asyncio.Task[ProviderQuota]]] = {}
     for name in providers:
+        cached = _cached_snapshot(name)
         tasks[name] = _ensure_forced_refresh_task(name)
 
     waitable = [task for task in tasks.values() if task is not None]
@@ -609,7 +661,7 @@ async def _read_forced(providers: Tuple[QuotaProviderName, ...]) -> QuotaRespons
         if task is not None and task.done() and not task.cancelled() and task.exception() is None:
             readings[name] = _with_refresh_state(name, task.result())
             continue
-        cached = _cached_snapshot(name)
+        cached = _peek_snapshot(name)
         if cached is None:
             readings[name] = _first_read_placeholder(name)
         else:

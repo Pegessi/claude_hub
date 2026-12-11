@@ -257,6 +257,11 @@ async def cancel_provider_catalog_tasks() -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     await native.cancel_model_catalog_refresh_tasks()
+    # Quota readings keep a one-shot warm-up timer chain and detached probes;
+    # both must end with the process that owns them.
+    from ..services.provider_quota_cache import cancel_pending_refreshes
+
+    cancel_pending_refreshes()
 
 
 def _catalog_model_options_cached(provider: str) -> tuple[list[StreamModelOption], str | None]:
