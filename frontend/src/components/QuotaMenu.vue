@@ -117,6 +117,13 @@
                   {{ panel.view.staleNote }}
                 </p>
                 <p
+                  v-if="panel.view.refreshing && !panel.loading && !panel.view.firstRead"
+                  class="quota-note quota-note--refreshing"
+                  role="status"
+                >
+                  Checking this provider again; the card updates when it answers.
+                </p>
+                <p
                   v-if="panel.view.agingNote"
                   class="quota-note quota-note--aging"
                 >
@@ -187,7 +194,7 @@
                 </p>
               </template>
               <p
-                v-if="panel.loading"
+                v-if="panel.loading || panel.view?.refreshing"
                 class="quota-status"
                 role="status"
               >
@@ -245,6 +252,11 @@ const emit = defineEmits<{ select: [] }>()
 // Readings age while the modal stays open, so recompute the "updated x ago"
 // text on a slow tick instead of freezing it at load time.
 const AGE_TICK_MS = 30_000
+// A provider that answered with `refreshing` still has a probe running for it.
+// Polling briefly lands that reading in place; the deadline stops a wedged
+// probe from keeping the panel polling forever.
+const REFRESH_POLL_MS = 2_000
+const REFRESH_POLL_MAX_MS = 90_000
 const teleportTarget = typeof document !== 'undefined' ? document.body : null
 
 const rootRef = ref<HTMLElement | null>(null)
@@ -274,6 +286,8 @@ const unchangedSinceRefresh = ref<string[]>([])
 const inFlight = new Map<QuotaProviderKey, AbortController>()
 let hasRequested = false
 let ageTimer: ReturnType<typeof setInterval> | null = null
+let refreshPollTimer: ReturnType<typeof setTimeout> | null = null
+let refreshPollDeadline = 0
 let returnFocusEl: HTMLElement | null = null
 
 const providerViews = computed(() => buildQuotaView(quota.value, now.value, {
@@ -325,11 +339,15 @@ async function fetchProviderQuota(provider: QuotaProviderKey, refresh: boolean):
     // Each request may update only its own provider, even when it finishes last.
     // The controller identity also retires responses after supersession/unmount.
     if (inFlight.get(provider) !== controller) return
-    const unchanged = findUnchangedProviders(quota.value, payload)
-    unchangedSinceRefresh.value = [
-      ...unchangedSinceRefresh.value.filter(key => key !== provider),
-      ...unchanged,
-    ]
+    // "Refresh returned the same reading" is only true of a refresh the user
+    // asked for; a background poll returning the cached snapshot is not one.
+    if (refresh) {
+      const unchanged = findUnchangedProviders(quota.value, payload)
+      unchangedSinceRefresh.value = [
+        ...unchangedSinceRefresh.value.filter(key => key !== provider),
+        ...unchanged,
+      ]
+    }
     const readings = new Map((quota.value?.providers ?? []).map(reading => [reading.provider, reading]))
     readings.set(provider, payload.providers[0]!)
     quota.value = { providers: QUOTA_PROVIDERS.flatMap(key => {
@@ -337,6 +355,10 @@ async function fetchProviderQuota(provider: QuotaProviderKey, refresh: boolean):
       return reading ? [reading] : []
     }) }
     now.value = Date.now()
+    if (payload.providers[0]!.refreshing) {
+      refreshPollDeadline = Math.max(refreshPollDeadline, Date.now() + REFRESH_POLL_MAX_MS)
+      scheduleRefreshPoll()
+    }
   } catch (error) {
     if (inFlight.get(provider) !== controller) return
     const reason = error instanceof Error ? error.message : ''
@@ -352,6 +374,38 @@ async function fetchProviderQuota(provider: QuotaProviderKey, refresh: boolean):
 async function fetchQuota(refresh: boolean): Promise<void> {
   hasRequested = true
   await Promise.all(QUOTA_PROVIDERS.map(provider => fetchProviderQuota(provider, refresh)))
+}
+
+/**
+ * While a provider reports `refreshing`, a newer reading is on its way from a
+ * probe the backend started after answering. One cheap poll per pending
+ * provider lands it without ever making the user wait for the slowest one.
+ */
+function providersRefreshing(): QuotaProviderKey[] {
+  const providers = quota.value?.providers ?? []
+  return QUOTA_PROVIDERS.filter(key => providers.some(
+    reading => reading.provider === key && reading.refreshing,
+  ))
+}
+
+function stopRefreshPoll(): void {
+  if (refreshPollTimer !== null) {
+    clearTimeout(refreshPollTimer)
+    refreshPollTimer = null
+  }
+}
+
+function scheduleRefreshPoll(): void {
+  if (refreshPollTimer !== null || !isOpen.value) return
+  if (Date.now() >= refreshPollDeadline) return
+  refreshPollTimer = setTimeout(() => {
+    refreshPollTimer = null
+    if (!isOpen.value) return
+    const pending = providersRefreshing()
+    if (!pending.length) return
+    void Promise.all(pending.map(key => fetchProviderQuota(key, false)))
+      .then(() => scheduleRefreshPoll())
+  }, REFRESH_POLL_MS)
 }
 
 function refreshQuota(): void {
@@ -388,6 +442,7 @@ function openModal(): void {
   const parentSummary = parentMenu?.querySelector?.('summary') as HTMLElement | null
   isOpen.value = true
   now.value = Date.now()
+  refreshPollDeadline = Date.now() + REFRESH_POLL_MAX_MS
   startAgeTicker()
   if (parentMenu) parentMenu.open = false
   emit('select')
@@ -411,6 +466,7 @@ function closeModal(): void {
   if (!isOpen.value) return
   isOpen.value = false
   stopAgeTicker()
+  stopRefreshPoll()
   const target = returnFocusEl
   returnFocusEl = null
   if (target && typeof target.focus === 'function') {
@@ -469,6 +525,7 @@ onUnmounted(() => {
     window.removeEventListener('keydown', handleKeydown, true)
   }
   stopAgeTicker()
+  stopRefreshPoll()
   // Retire anything in flight so a late response cannot touch a dead modal.
   const controllers = [...inFlight.values()]
   inFlight.clear()
@@ -741,6 +798,11 @@ onUnmounted(() => {
 
 .quota-note--error {
   color: var(--ch-color-danger);
+}
+
+/* A newer reading is already on its way; this is progress, not a warning. */
+.quota-note--refreshing {
+  color: var(--ch-color-text-muted);
 }
 
 /* A neutral statement about this deployment, not a problem to act on. */

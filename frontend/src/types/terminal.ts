@@ -144,6 +144,11 @@ export interface ProviderQuota {
   credit_balance: string | null
   /** Whether reaching a limit actually refuses requests. */
   enforcing: boolean | null
+  /**
+   * A newer reading is being fetched right now; this one is the cached value.
+   * Absent until a probe is actually running.
+   */
+  refreshing?: boolean
 }
 
 export interface QuotaResponse {

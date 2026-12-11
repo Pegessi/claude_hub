@@ -41,6 +41,11 @@ class ProviderQuota(BaseModel):
     that no longer describes the current window or could not be refreshed.
     An unavailable provider may retain its last successful limits and original
     ``as_of`` with ``stale=True``; those are historical, not a fresh reading.
+
+    ``refreshing`` says a background probe is running for this provider right
+    now, so the reading shown is the cached one and a newer value is on its
+    way. It is what lets a panel paint instantly and then update in place
+    instead of holding the request open for a slow provider.
     """
 
     provider: str
@@ -53,6 +58,14 @@ class ProviderQuota(BaseModel):
     plan: Optional[str] = None
     credit_balance: Optional[str] = None
     enforcing: Optional[bool] = None
+    refreshing: bool = False
+
+    @model_serializer(mode="wrap")
+    def _serialize_provider_quota(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.refreshing:
+            data.pop("refreshing", None)
+        return data
 
 
 class QuotaResponse(BaseModel):

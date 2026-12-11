@@ -10,6 +10,12 @@ creates a chat session, mutates provider state, or decides anything: this module
 only reports what each provider last said, plus why a reading is missing. A
 provider that cannot be read degrades to an unavailable reading with an
 actionable message; it never raises at the caller.
+
+Readings are served stale-while-revalidate by ``provider_quota_cache``: each
+provider owns a memory slot and a snapshot on disk, so a panel paints from
+whichever is available and a probe that is still running only ever updates one
+card afterwards. The probes are independent by construction — four tasks, four
+single-flight slots, and no provider's latency on another's path.
 """
 
 from __future__ import annotations
@@ -30,6 +36,7 @@ from typing import Any, Dict, Iterable, List, Literal, Mapping, Optional, Tuple
 import httpx
 
 from ..models import ProviderQuota, QuotaLimit, QuotaResponse
+from . import provider_quota_cache as _quota_cache
 from .agent_stream.maso_http import (
     MasoServiceUnavailable,
     configured_maso_base_url,
@@ -77,10 +84,12 @@ _QUOTA_HARD_STALE_TTL = 900.0
 _MASO_TIMEOUT_S = 3.0
 _CURSOR_TIMEOUT_S = 5.0
 _CURSOR_DEFAULT_BASE_URL = "https://api2.cursor.sh"
-# agyx performs auth/network initialization even for /usage; successful warm
-# calls can exceed 10s. Independent provider requests keep this budget off the
-# fast providers' critical path.
-_ANTIGRAVITY_TIMEOUT_S = 30.0
+# The native ``usage`` subcommand measured 11.8-15.4s here and the older
+# ``-p /usage`` print mode 12.1-28.8s: the CLI re-checks eligibility against an
+# egress path whose fresh dial stalls ~10-15s, which no caller can remove. The
+# probe therefore never runs on a request's critical path, and this budget is a
+# runaway guard for a background task rather than a user-facing wait.
+_ANTIGRAVITY_TIMEOUT_S = 90.0
 
 _CODEX_NO_DATA_MESSAGE = (
     "No Codex rate-limit reading was found on this host. "
@@ -104,18 +113,19 @@ _CURSOR_NOT_CONFIGURED_MESSAGE = (
     "No Cursor CLI login is configured for this Hub, so there is no Cursor quota to report."
 )
 _ANTIGRAVITY_UNAVAILABLE_MESSAGE = "Antigravity quota is unavailable. Check the Antigravity CLI /usage command or proxy, then refresh."
-_ANTIGRAVITY_TIMEOUT_MESSAGE = "Antigravity quota query timed out. The CLI or its upstream connection may be slow; try refreshing again."
+_ANTIGRAVITY_TIMEOUT_MESSAGE = "Antigravity quota query timed out. The CLI or its upstream connection is slower than the probe budget, so it will be retried in the background."
 _ANTIGRAVITY_NOT_CONFIGURED_MESSAGE = (
     "No Antigravity CLI is configured for this Hub, so there is no Antigravity quota to report."
 )
 
-QuotaProviderName = Literal["codex", "maso", "cursor", "antigravity"]
-_QUOTA_PROVIDERS: Tuple[QuotaProviderName, ...] = ("codex", "maso", "cursor", "antigravity")
-
-# Process-local, bounded to the three providers. Aggregate and single-provider
-# requests share readings and work; a slow provider never delays another's cache.
-_QUOTA_CACHE: Dict[QuotaProviderName, Tuple[float, ProviderQuota]] = {}
-_QUOTA_IN_FLIGHT: Dict[QuotaProviderName, Tuple[bool, asyncio.Task[ProviderQuota]]] = {}
+# The reading vocabulary and the cache state live with the store; re-exported so
+# every existing caller and test keeps resolving them here.
+QuotaProviderName = _quota_cache.QuotaProviderName
+_QUOTA_PROVIDERS = _quota_cache._QUOTA_PROVIDERS
+_QUOTA_CACHE = _quota_cache._QUOTA_CACHE
+_QUOTA_IN_FLIGHT = _quota_cache._QUOTA_IN_FLIGHT
+_QUOTA_NEXT_REFRESH = _quota_cache._QUOTA_NEXT_REFRESH
+_retain_last_reading = _quota_cache._retain_last_reading
 
 
 def _iso_utc(epoch: float) -> Optional[str]:
@@ -676,20 +686,29 @@ def _antigravity_limit(
     )
 
 
-async def _run_antigravity_usage() -> Dict[str, Any]:
-    """Run ``agyx -p /usage --output-format json`` and return the parsed payload."""
+class _AntigravityCommandUnsupported(RuntimeError):
+    """The installed CLI does not know the subcommand this probe prefers."""
+
+
+async def _run_antigravity_command(args: Tuple[str, ...]) -> Dict[str, Any]:
+    """Run one ``agyx`` invocation and return the parsed JSON payload.
+
+    The CLI re-authenticates and re-checks eligibility on every start, so a run
+    can fail for reasons that have nothing to do with this probe. Callers get
+    one of three distinguishable outcomes: ``TimeoutError`` for a budget
+    overrun, ``_AntigravityCommandUnsupported`` for an older CLI that lacks the
+    requested subcommand, and ``RuntimeError``/``ValueError`` for everything
+    else. The CLI process is always reaped here, even when the caller goes away.
+    """
     proc = await asyncio.create_subprocess_exec(
         "agyx",
-        "-p",
-        "/usage",
-        "--output-format",
-        "json",
+        *args,
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
     try:
-        stdout, _stderr = await asyncio.wait_for(proc.communicate(), timeout=_ANTIGRAVITY_TIMEOUT_S)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_ANTIGRAVITY_TIMEOUT_S)
     except (asyncio.CancelledError, Exception):
         try:
             proc.kill()
@@ -700,11 +719,45 @@ async def _run_antigravity_usage() -> Dict[str, Any]:
         await proc.communicate()
         raise
     if proc.returncode != 0:
+        # An unknown subcommand or flag is the only failure worth a second
+        # invocation: it is a property of the installed CLI, not of the account
+        # or the network. Every other failure is reported by exit code alone —
+        # CLI stderr can quote proxy URLs and OAuth bodies, and none of that
+        # belongs in a log line or an exception message.
+        detail = stderr.decode("utf-8", errors="replace").lower()[:2000]
+        unsupported = proc.returncode == 2 and any(
+            marker in detail
+            for marker in ("unknown command", "unknown flag", "unexpected argument")
+        )
+        if unsupported or "unknown command" in detail or "available subcommands" in detail:
+            raise _AntigravityCommandUnsupported(f"antigravity CLI does not support {args[0]!r}")
         raise RuntimeError(f"antigravity usage exited with code {proc.returncode}")
     payload = json.loads(stdout.decode("utf-8", errors="replace"))
     if not isinstance(payload, dict):
         raise ValueError("antigravity usage output is not a JSON object")
+    command = payload.get("command")
+    # ``usage`` prints the quota table; ``-p /usage`` wraps the same table in a
+    # print-mode envelope. Both are accepted, so a fallback needs no fixups.
+    if not isinstance(command, dict) or not isinstance(command.get("data"), dict):
+        raise ValueError("antigravity usage output carries no command data")
     return payload
+
+
+async def _run_antigravity_usage() -> Dict[str, Any]:
+    """Ask the CLI for its quota table, preferring the native ``usage`` command.
+
+    ``agy usage`` renders the quota table directly, while ``-p /usage`` reaches
+    the same table by booting a whole print-mode agent session first (silent
+    auth, experiment refresh, slash-command expansion). Measured here: 11.8-15.4s
+    for the subcommand against 12.1-28.8s for print mode, whose worst case is
+    the reported 30s timeout. The fallback keeps working on an older CLI that
+    predates the subcommand.
+    """
+    try:
+        return await _run_antigravity_command(("usage", "--json"))
+    except _AntigravityCommandUnsupported:
+        logger.info("antigravity quota: CLI has no usage subcommand, using print mode")
+        return await _run_antigravity_command(("-p", "/usage", "--output-format", "json"))
 
 
 async def read_antigravity_quota(refresh: bool = False) -> ProviderQuota:
@@ -1311,124 +1364,31 @@ async def _safe_read_codex_quota() -> ProviderQuota:
         )
 
 
-def _retain_last_reading(reading: ProviderQuota, previous: ProviderQuota) -> ProviderQuota:
-    """Preserve historical values on a transient outage, never their freshness."""
-    if reading.state != "unavailable" or not previous.limits:
-        return reading
-    limits = []
-    now = datetime.now(timezone.utc).timestamp()
-    for limit in previous.limits:
-        reset = _valid_iso(limit.resets_at)
-        expired = (
-            reset is not None
-            and datetime.fromisoformat(reset.replace("Z", "+00:00")).timestamp() <= now
-        )
-        limits.append(
-            limit.model_copy(
-                update={
-                    "state": "unknown",
-                    "used_percent": None,
-                    "remaining_percent": None,
-                    "stale": True,
-                }
-            )
-            if expired
-            else limit
-        )
-    return previous.model_copy(
-        update={
-            "available": False,
-            "state": "unavailable",
-            "stale": True,
-            "limits": limits,
-            "message": f"{reading.message} Showing the last successful reading.",
-        }
-    )
+# -- Public reading API ----------------------------------------------------
+#
+# The store decides when to probe and what to show meanwhile; this module only
+# knows how to read each provider. The lambdas resolve the module globals at
+# call time, so a replaced reader (a test, or a future host-specific path) is
+# used by the cache without re-registering anything.
 
-
-def _consume_quota_task_exception(task: asyncio.Task[ProviderQuota]) -> None:
-    """Prevent unhandled-exception warnings on detached background quota refreshes."""
-    if not task.cancelled():
-        task.exception()
-
-
-def _ensure_quota_refresh_task(
-    provider: QuotaProviderName, refresh: bool = False
-) -> Optional[asyncio.Task[ProviderQuota]]:
-    """Return the active in-flight refresh task or start a detached one."""
-    active = _QUOTA_IN_FLIGHT.get(provider)
-    if active is not None and not active[1].done():
-        return active[1]
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return None
-    task = asyncio.create_task(_fetch_and_cache_quota(provider, refresh))
-    task.add_done_callback(_consume_quota_task_exception)
-    _QUOTA_IN_FLIGHT[provider] = (refresh, task)
-    return task
-
-
-async def _fetch_and_cache_quota(provider: QuotaProviderName, refresh: bool) -> ProviderQuota:
-    try:
-        if provider == "codex":
-            reading = await _safe_read_codex_quota()
-        elif provider == "maso":
-            reading = await _safe_read_maso_quota(refresh)
-        elif provider == "cursor":
-            reading = await _safe_read_cursor_quota(refresh)
-        else:
-            reading = await _safe_read_antigravity_quota(refresh)
-        previous = _QUOTA_CACHE.get(provider)
-        if previous is not None:
-            reading = _retain_last_reading(reading, previous[1])
-        _QUOTA_CACHE[provider] = (time.monotonic() + _QUOTA_CACHE_TTL, reading)
-        return reading
-    finally:
-        active = _QUOTA_IN_FLIGHT.get(provider)
-        if active is not None and active[1] is asyncio.current_task():
-            _QUOTA_IN_FLIGHT.pop(provider, None)
-
-
-async def _read_one_provider(provider: QuotaProviderName, refresh: bool) -> ProviderQuota:
-    cached = _QUOTA_CACHE.get(provider)
-    if not refresh and cached is not None and time.monotonic() < cached[0]:
-        return cached[1]
-
-    while (active := _QUOTA_IN_FLIGHT.get(provider)) is not None:
-        forced, task = active
-        # A disconnected panel must not cancel another panel's shared query.
-        reading = await asyncio.shield(task)
-        if not refresh or forced or provider != "maso":
-            return reading
-        # MASO's cached query cannot satisfy a force-refresh. Wait for it, then
-        # coalesce forced callers into one fresh query instead of overlapping.
-
-    task = asyncio.create_task(_fetch_and_cache_quota(provider, refresh))
-    task.add_done_callback(_consume_quota_task_exception)
-    _QUOTA_IN_FLIGHT[provider] = (refresh, task)
-    return await asyncio.shield(task)
+_quota_cache.register_probes(
+    {
+        "codex": lambda _refresh: _safe_read_codex_quota(),
+        "maso": lambda refresh: _safe_read_maso_quota(refresh),
+        "cursor": lambda refresh: _safe_read_cursor_quota(refresh),
+        "antigravity": lambda refresh: _safe_read_antigravity_quota(refresh),
+    }
+)
 
 
 def snapshot_cached_provider_quota(*, trigger_refresh: bool = True) -> Dict[str, ProviderQuota]:
     """Return cached quota readings immediately without awaiting live probes.
 
-    Expired readings are marked stale while a coalesced background refresh runs
-    in ``_QUOTA_IN_FLIGHT``, sharing work with ``/api/quota`` and routing calls.
+    Expired readings are marked stale while a coalesced background refresh runs,
+    sharing work with ``/api/quota`` and routing calls. The snapshots on disk
+    make this the same fast answer right after a restart.
     """
-    now = time.monotonic()
-    snapshot: Dict[str, ProviderQuota] = {}
-    for name in _QUOTA_PROVIDERS:
-        cached = _QUOTA_CACHE.get(name)
-        expired = cached is None or now >= cached[0]
-        if cached is not None:
-            reading = cached[1]
-            if expired and not reading.stale:
-                reading = reading.model_copy(update={"stale": True})
-            snapshot[name] = reading
-        if trigger_refresh and expired:
-            _ensure_quota_refresh_task(name, refresh=False)
-    return snapshot
+    return _quota_cache.snapshot_cached(trigger_refresh=trigger_refresh)
 
 
 async def read_provider_quota_best_effort(timeout: float) -> Dict[str, ProviderQuota]:
@@ -1438,43 +1398,19 @@ async def read_provider_quota_best_effort(timeout: float) -> Dict[str, ProviderQ
     return immediately; cold providers run independently so a slow CLI provider
     cannot block or discard fast providers' readings.
     """
-    now = time.monotonic()
-    result: Dict[str, ProviderQuota] = {}
-    cold_tasks: Dict[asyncio.Task[ProviderQuota], QuotaProviderName] = {}
-
-    for name in _QUOTA_PROVIDERS:
-        cached = _QUOTA_CACHE.get(name)
-        if cached is not None and now < cached[0]:
-            result[name] = cached[1]
-            continue
-        task = _ensure_quota_refresh_task(name, refresh=False)
-        if cached is not None:
-            reading = cached[1]
-            result[name] = reading if reading.stale else reading.model_copy(update={"stale": True})
-            cache_age = now - (cached[0] - _QUOTA_CACHE_TTL)
-            if cache_age > _QUOTA_HARD_STALE_TTL and task is not None:
-                cold_tasks[task] = name
-            continue
-        if task is not None:
-            cold_tasks[task] = name
-
-    if cold_tasks and timeout > 0:
-        done, _pending = await asyncio.wait(cold_tasks.keys(), timeout=timeout)
-        for task in done:
-            name = cold_tasks[task]
-            if task.cancelled():
-                continue
-            try:
-                result[name] = task.result()
-            except Exception:
-                logger.debug("Best-effort quota read failed for %s", name, exc_info=True)
-    return result
+    return await _quota_cache.read_best_effort(timeout)
 
 
 async def read_provider_quota(
     refresh: bool = False, provider: Optional[QuotaProviderName] = None
 ) -> QuotaResponse:
-    """Read one provider independently, or all providers for existing CLI clients."""
-    providers = (provider,) if provider is not None else _QUOTA_PROVIDERS
-    readings = await asyncio.gather(*(_read_one_provider(name, refresh) for name in providers))
-    return QuotaResponse(providers=list(readings))
+    """Serve one provider from cache, or all providers for existing CLI clients.
+
+    ``refresh`` asks for a real probe. It waits only briefly, because a slow
+    provider must not turn into a slow request: the answer then carries
+    ``refreshing=True`` and the probe's result arrives on the next poll.
+    """
+    providers: Tuple[QuotaProviderName, ...] = (
+        (provider,) if provider is not None else _QUOTA_PROVIDERS
+    )
+    return await _quota_cache.read_quota(refresh, providers)

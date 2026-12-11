@@ -425,6 +425,18 @@ def terminal_tab(backend_server: None) -> Generator[dict, None, None]:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_provider_quota_snapshots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give every test its own persisted quota snapshots.
+
+    Provider quota is served stale-while-revalidate from a snapshot on disk, so
+    a test that probed a provider would otherwise hand its reading to the next
+    test, which then sees a cache hit where it expects a cold probe. Tests that
+    verify the persistence itself point this at their own directory.
+    """
+    monkeypatch.setenv("CLAUDE_HUB_QUOTA_SNAPSHOT_DIR", str(tmp_path / "provider-quota-snapshots"))
+
+
+@pytest.fixture(autouse=True)
 def _isolate_maso_archive_http(monkeypatch: pytest.MonkeyPatch) -> None:
     """New lifecycle side effects must never contact a developer's MASO service."""
     import httpx
