@@ -7999,10 +7999,10 @@ async def test_claude_idle_reap_serialized_with_concurrent_send_message(
             reap_entered_terminate = asyncio.Event()
             orig_terminate = native._terminate_process
 
-            async def slow_terminate() -> None:
+            async def slow_terminate(**_: Any) -> None:
                 reap_entered_terminate.set()
                 await asyncio.sleep(0.03)
-                await orig_terminate()
+                await orig_terminate(**_)
 
             monkeypatch.setattr(native, "_terminate_process", slow_terminate)
 

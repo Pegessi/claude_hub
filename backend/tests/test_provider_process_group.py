@@ -12,6 +12,7 @@ import os
 import signal
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from typing import Any, Callable, List
 
 import pytest
@@ -29,12 +30,28 @@ from claude_hub.services.agent_stream.providers.process import ProcessSession
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="process groups are POSIX-only")
 
 
+class _SilentLogger:
+    """Teardown reason logging is exercised by the signal-guard suite."""
+
+    def info(self, message: str, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def debug(self, message: str, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def warning(self, message: str, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def exception(self, message: str, *args: Any, **kwargs: Any) -> None:
+        pass
+
+
 class _ProcessTransport(ProcessSession):
     """Concrete minimal ProcessSession: only process lifecycle is exercised."""
 
     @property
-    def _runtime(self) -> Any:  # pragma: no cover - never touched by these tests
-        raise AssertionError("_runtime must not be used")
+    def _runtime(self) -> Any:
+        return SimpleNamespace(logger=lambda: _SilentLogger(), stderr_buffer_max=lambda: 4096)
 
     def _build_command(self) -> List[str]:  # pragma: no cover - never touched
         return []

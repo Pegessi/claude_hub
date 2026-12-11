@@ -8,6 +8,7 @@ import os
 import signal
 from typing import Any, Dict, List, Optional
 
+from . import shell_signal_guard
 from .session import SessionCore
 
 # Provider CLIs spawn their own children (bash tool shells, MCP servers).
@@ -38,6 +39,10 @@ _KILL_REAP_TIMEOUT = 2.0
 # process that somehow joined the pgid must not strand teardown forever.
 _POST_KILL_GROUP_DRAIN_SECONDS = 1.0
 
+# Providers whose guard installation was already logged, so a per-spawn overlay
+# does not repeat the same line on every turn.
+_SHELL_GUARD_LOGGED: set[str] = set()
+
 
 class ProcessSession(SessionCore):
     """Transport operations over the state owned by the typed base."""
@@ -53,7 +58,7 @@ class ProcessSession(SessionCore):
     async def stop(self) -> None:
         """Terminate the provider subprocess and stop the readers."""
         self._started = False
-        await self._terminate_process()
+        await self._terminate_process(reason="stop")
         # Resolve any pending turn completion so a caller awaiting the turn
         # does not hang after the transport is stopped.
         self._end_turn()
@@ -71,6 +76,9 @@ class ProcessSession(SessionCore):
         where the old queue's EOF sentinel is consumed slightly later.
         """
         self._client_requested_stop = True
+        # ``stop`` (not ``_terminate_process``) so subclass shutdown hooks still
+        # run; its teardown is reason="stop", which is also what tells the exit
+        # classifier that this death was requested by Hub.
         await self.stop()
         await self.start()
 
@@ -95,7 +103,7 @@ class ProcessSession(SessionCore):
         """
         self._stdout_generation += 1
 
-    async def _terminate_process(self) -> None:
+    async def _terminate_process(self, *, reason: str = "unspecified") -> None:
         """Kill the current subprocess and its reader tasks.
 
         This does NOT call ``_end_turn`` — it is used both for full transport
@@ -103,6 +111,14 @@ class ProcessSession(SessionCore):
         rolling over from one one-shot turn to the next (where the new turn's
         completion is resolved by the new process's EOF, not by the old
         process's death).
+
+        ``reason`` names the caller's intent (``stop``, ``turn-rollover``,
+        ``turn-cancel``, ``recovery-restart``, ``spawn-admission-abort``, ...).
+        It is logged with the pid/pgid and remembered in
+        ``_last_teardown_reason`` so a later signal death can be told apart from
+        a shutdown Hub asked for: a provider killed by ``SIGTERM`` while this is
+        ``None`` was killed by something else, which is what a tool command
+        signalling its own parent does.
         """
         # Retire the reader BEFORE cancelling it: its ``finally`` runs while we
         # await it below, so the sentinel it publishes must already be stale.
@@ -125,8 +141,26 @@ class ProcessSession(SessionCore):
         pgid = self._process_group
         self._process = None
         self._process_group = 0
+        # The process that carried the overlay is on its way out, and a transport
+        # that reports an unrequested signal death must not claim the guard is
+        # still active. Cleared before the await below, so a cancellation during
+        # teardown cannot skip it.
+        self._shell_signal_guard_active = False
         if proc is not None:
+            self._last_teardown_reason = reason
+            self._runtime.logger().info(
+                "terminating provider subprocess: session=%s reason=%s pid=%s pgid=%s returncode=%s",
+                self.session.id,
+                reason,
+                getattr(proc, "pid", None),
+                pgid,
+                getattr(proc, "returncode", None),
+            )
             await self._terminate_subprocess(proc, pgid)
+        else:
+            self._runtime.logger().debug(
+                "provider subprocess teardown requested with no live process: reason=%s", reason
+            )
 
     async def _terminate_subprocess(self, proc: asyncio.subprocess.Process, pgid: int) -> None:
         """SIGTERM the provider's group, then SIGKILL whatever survives grace.
@@ -155,6 +189,9 @@ class ProcessSession(SessionCore):
         the previous behavior. Descendants that called ``setsid``/``setpgid``
         themselves escaped the group and cannot be reached here.
         """
+        # Called directly by rollover aborts that bypass ``_terminate_process``,
+        # so the flag is cleared here too.
+        self._shell_signal_guard_active = False
         loop = asyncio.get_running_loop()
         deadline = loop.time() + _TERMINATE_GRACE_SECONDS
         # ``_signal_process_group`` returns False when group signalling is
@@ -214,6 +251,23 @@ class ProcessSession(SessionCore):
             raise
         finally:
             await self._reap_subprocess(wait_task)
+
+    @staticmethod
+    def _describe_returncode(returncode: int) -> str:
+        """Human-readable exit description, naming the signal when there is one.
+
+        ``asyncio`` reports a signalled child as ``-signum``; a bare
+        "exited with code -15" hides the one fact that matters when a tool
+        command kills its own parent.
+        """
+
+        if returncode < 0:
+            try:
+                name = signal.Signals(-returncode).name
+            except ValueError:
+                return f"provider was killed by signal {-returncode}"
+            return f"provider was killed by {name}"
+        return f"provider exited with code {returncode}"
 
     @staticmethod
     def _escalate_to_sigkill(pgid: int, group_mode: bool, proc: asyncio.subprocess.Process) -> None:
@@ -303,6 +357,38 @@ class ProcessSession(SessionCore):
             return False
         return True
 
+    def _spawn_environment(self, env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]]:
+        """Copy of the spawn environment with the tool-shell guard installed.
+
+        Installing here (not in ``_build_provider_env``) keeps the guard and its
+        per-process pid out of ``_configuration_fingerprint``, so starting a new
+        backend never looks like a launch-setting change, and it cannot be
+        dropped by a subclass that overrides the env builder. Providers without a
+        measured hook are left byte-identical.
+        """
+
+        if env is None:
+            self._shell_signal_guard_active = False
+            return None
+        spawn_env = dict(env)
+        agent_type = self.session.agent_type.value
+        try:
+            runtime_home = self._runtime.runtime_home()
+        except Exception:  # pragma: no cover - runtime bundle without a home
+            runtime_home = None
+        installed = shell_signal_guard.apply(
+            spawn_env, agent_type, hub_pid=os.getpid(), runtime_home=runtime_home
+        )
+        self._shell_signal_guard_active = installed
+        if installed and agent_type not in _SHELL_GUARD_LOGGED:
+            _SHELL_GUARD_LOGGED.add(agent_type)
+            self._runtime.logger().info(
+                "shell signal guard enabled for %s (hook=%s)",
+                agent_type,
+                spawn_env.get("BASH_ENV"),
+            )
+        return spawn_env
+
     async def _spawn_subprocess(
         self, cmd: List[str], env: Optional[Dict[str, str]]
     ) -> asyncio.subprocess.Process:
@@ -318,15 +404,24 @@ class ProcessSession(SessionCore):
         # the spawn, teardown must not see the previous process's pgid, and
         # non-POSIX no longer relies on a prior teardown having cleared this.
         self._process_group = 0
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=self._cwd or None,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-            **_NEW_SESSION_KWARGS,
-        )
+        # The replacement process has not been asked to die, so a later signal
+        # death of it is unexpected again.
+        self._last_teardown_reason = None
+        env = self._spawn_environment(env)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=self._cwd or None,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+                **_NEW_SESSION_KWARGS,
+            )
+        except BaseException:
+            # Nothing is running, so no guard is protecting anything either.
+            self._shell_signal_guard_active = False
+            raise
         # With ``start_new_session`` the child is the group leader, so its pid
         # is the pgid. Leave this at zero on non-POSIX / pid-less transports
         # (test doubles) so teardown targets the direct child instead.
@@ -432,7 +527,7 @@ class ProcessSession(SessionCore):
                 stderr_text = self._runtime.redact_diagnostic(
                     self._stderr_buffer.decode("utf-8", errors="ignore").strip()
                 )
-                self._exit_error = f"provider exited with code {returncode}" + (
+                self._exit_error = self._describe_returncode(returncode) + (
                     f": {stderr_text}" if stderr_text else ""
                 )
             # Signal EOF to consumers. The tailer processes all queued records,
@@ -487,7 +582,7 @@ class ProcessSession(SessionCore):
         self._prepared_provider_env = None
         if provider_env is None:
             provider_env = await self._build_provider_env()
-        await self._terminate_process()
+        await self._terminate_process(reason="turn-rollover")
         self.check_delivery_admission()
         generation = self._stdout_generation
         self._stderr_buffer = b""
@@ -507,7 +602,7 @@ class ProcessSession(SessionCore):
         except BaseException:
             # Spawn itself yields. A Stop/configuration change while it runs
             # must kill this empty process before its stdin receives a prompt.
-            await self._terminate_process()
+            await self._terminate_process(reason="spawn-admission-abort")
             raise
         self._started = True
         self._reader_task = asyncio.create_task(self._drain_oneshot_stdout(generation))
