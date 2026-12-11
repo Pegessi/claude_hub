@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
@@ -955,3 +956,147 @@ def test_shutdown_cancels_warm_up_timers_and_probes() -> None:
     assert cache._QUOTA_IN_FLIGHT == {}
     assert scheduled and all(getattr(handle, "cancelled") for handle in scheduled)
     assert stranded.cancelled is True
+
+
+# -- Releasing a window must not make a stale reading look live -------------
+
+
+def _multi_window_reading(*, stale: bool = False) -> pq.ProviderQuota:
+    """One short window that has rolled over next to a live weekly one."""
+    return pq.ProviderQuota(
+        provider="antigravity",
+        available=True,
+        state="over",
+        stale=stale,
+        as_of="2020-01-01T00:00:00Z",
+        limits=[
+            pq.QuotaLimit(
+                scope="5h",
+                label="Five hour limit",
+                state="over",
+                used_percent=100,
+                remaining_percent=0,
+                resets_at="2020-01-01T00:00:00Z",
+            ),
+            pq.QuotaLimit(
+                scope="weekly",
+                label="Weekly limit",
+                state="within",
+                used_percent=20,
+                remaining_percent=80,
+                resets_at="2100-01-01T00:00:00Z",
+            ),
+        ],
+    )
+
+
+def test_releasing_one_window_keeps_the_staleness_of_an_expired_reading() -> None:
+    """A cache entry the TTL already expired must stay stale after a release."""
+    now = time.monotonic()
+    expired = (now - 5, _multi_window_reading())
+
+    served = cache._expired_as_stale(expired, now)
+
+    assert served.stale is True, "releasing a short window must not clear staleness"
+    assert [limit.state for limit in served.limits] == ["unknown", "within"]
+    assert served.limits[0].stale is True and served.limits[1].stale is False
+
+
+def test_a_released_expired_reading_stays_out_of_routing_trust() -> None:
+    """The 15-minute stale trust window has to apply to a served snapshot."""
+    from claude_hub.services import cross_reviewer_quota as routing
+
+    now = time.monotonic()
+    served = cache._expired_as_stale((now - 5, _multi_window_reading()), now)
+
+    assert routing._is_quota_reading_usable(served) is False, "an old reading is not live"
+    assert (
+        routing.is_candidate_quota_exhausted(_candidate("antigravity"), {"antigravity": served})
+        is False
+    )
+
+
+def test_a_recent_released_reading_keeps_its_trust_without_claiming_freshness() -> None:
+    """A live window means the reading is usable, but the release is still noted."""
+    from claude_hub.services import cross_reviewer_quota as routing
+
+    reading = _multi_window_reading()
+    reading = reading.model_copy(
+        update={
+            "as_of": datetime.fromtimestamp(time.time() - 60, tz=timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        }
+    )
+    now = time.monotonic()
+
+    served = cache._expired_as_stale((now - 5, reading), now)
+
+    assert served.stale is True
+    assert (
+        routing._is_quota_reading_usable(served) is True
+    ), "a 2026 reading is inside the trust window"
+
+
+def test_releasing_every_window_reports_unknown_even_from_within() -> None:
+    reading = pq.ProviderQuota(
+        provider="codex",
+        available=True,
+        state="within",
+        limits=[
+            pq.QuotaLimit(
+                scope="5h",
+                label="Five hour limit",
+                state="within",
+                used_percent=10,
+                remaining_percent=90,
+                resets_at="2020-01-01T00:00:00Z",
+            )
+        ],
+    )
+
+    released = cache._release_expired_limits(reading, time.time())
+
+    assert released.state == "unknown", "nothing current is left to badge"
+    assert released.stale is True
+
+
+def test_a_fresh_reading_with_a_released_window_is_not_marked_stale() -> None:
+    """Only a staleness that already held is kept; a release alone adds none."""
+    released = cache._release_expired_limits(_multi_window_reading(), time.time())
+
+    assert released.stale is False
+    assert [limit.state for limit in released.limits] == ["unknown", "within"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_awaits_the_probes_it_cancels() -> None:
+    """A cancelled probe owns a CLI subprocess; cancelling is not finishing."""
+    from claude_hub.api import goal_runs
+
+    started = asyncio.Event()
+
+    async def slow_probe(_refresh: bool) -> pq.ProviderQuota:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            # Stands in for the CLI kill/reap a real probe performs on cancel.
+            await asyncio.sleep(0)
+            raise
+        return _reading("codex")
+
+    registered = dict(cache._PROBES)
+    try:
+        cache.register_probes({"codex": slow_probe})
+        cache._ensure_quota_refresh_task("codex")
+        await asyncio.wait_for(started.wait(), timeout=1)
+        probe = cache._QUOTA_IN_FLIGHT["codex"][1]
+
+        await asyncio.wait_for(goal_runs.cancel_provider_catalog_tasks(), timeout=2)
+
+        assert probe.cancelled() or probe.done(), "the probe finished before shutdown returned"
+        assert cache._QUOTA_IN_FLIGHT == {}
+        assert cache._QUOTA_NEXT_REFRESH == {}
+    finally:
+        cache.register_probes(registered)

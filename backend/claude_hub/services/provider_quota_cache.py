@@ -190,15 +190,25 @@ def _release_expired_limits(reading: ProviderQuota, now: float) -> ProviderQuota
     updates: Dict[str, Any] = {"limits": limits}
     if reading.available and reading.state not in {"unavailable", "not_configured"}:
         live_states = [limit.state for limit in limits if not limit.stale]
-        candidate = worst_state(live_states) if live_states else "unknown"
-        # Releasing a window may only ever relax the summary. A reader with its
-        # own governing rules (Cursor ignores a team pool next to spend
-        # headroom) already chose the stored state; re-summarising its raw
-        # limits must not make the provider look worse than it did.
-        stored_severity = STATE_SEVERITY.get(reading.state, 2)
-        if STATE_SEVERITY.get(candidate, 2) <= stored_severity:
-            updates["state"] = candidate
-        updates["stale"] = not live_states
+        if not live_states:
+            # Every window has rolled over: nothing current is left to report,
+            # whatever the stored badge said before.
+            updates["state"] = "unknown"
+            updates["stale"] = True
+        else:
+            # Releasing a window may only ever relax the summary. A reader with
+            # its own governing rules (Cursor ignores a team pool next to spend
+            # headroom) already chose the stored state; re-summarising its raw
+            # limits must not make the provider look worse than it did.
+            candidate = worst_state(live_states)
+            stored_severity = STATE_SEVERITY.get(reading.state, 2)
+            if STATE_SEVERITY.get(candidate, 2) <= stored_severity:
+                updates["state"] = candidate
+            # Deliberately no `stale` write here: a released window next to a
+            # live one leaves this reading exactly as current as it was, so a
+            # staleness already set by the cache TTL or a retained outage must
+            # survive. Clearing it would hide the stale banner and let routing
+            # ignore its own age guard.
     return reading.model_copy(update=updates)
 
 
@@ -405,15 +415,23 @@ def _expired_as_stale(cached: Tuple[float, ProviderQuota], now: float) -> Provid
     return _release_expired_limits(reading, time.time())
 
 
-def cancel_pending_refreshes() -> None:
-    """Drop every warm-up timer and cancel running probes (backend shutdown)."""
+def cancel_pending_refreshes() -> List[asyncio.Task[ProviderQuota]]:
+    """Drop every warm-up timer and cancel running probes (backend shutdown).
+
+    Returns the tasks it cancelled: cancelling is not the same as finishing, and
+    a probe owns a CLI subprocess whose kill/reap must complete before the
+    event loop closes. The caller awaits what this returns.
+    """
     for handle in _QUOTA_NEXT_REFRESH.values():
         handle.cancel()
     _QUOTA_NEXT_REFRESH.clear()
+    cancelled: List[asyncio.Task[ProviderQuota]] = []
     for _forced, task in list(_QUOTA_IN_FLIGHT.values()):
         if not task.done():
             task.cancel()
+            cancelled.append(task)
     _QUOTA_IN_FLIGHT.clear()
+    return cancelled
 
 
 def _first_read_placeholder(provider: QuotaProviderName) -> ProviderQuota:
