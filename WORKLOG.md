@@ -205,6 +205,21 @@
 
 **Key Lesson**: "Might have reached the provider" and "provably never reached the provider" are different durable facts. A queue fence may only be held by a receipt whose delivery is still genuinely unknown, and every non-terminal state needs a durable exit that ends in a terminal state.
 
+## Bug #12: Antigravity "Verification Required" Fails an Otherwise Healthy Turn
+
+**Symptom**: Antigravity Chat sessions intermittently show a red error box containing only the literal `Verification Required` and the active turn fails, always mid-turn after tool steps. The same account works again on the very next message with no re-login.
+
+**Root Cause**: The upstream model endpoint intermittently answers `streamGenerateContent` with HTTP `403` / gRPC `PERMISSION_DENIED` and the text `Verify your account to continue.` The `agy` CLI maps this onto its `AuthResult_VerificationRequired` path and emits the bare label `Verification Required` on the stream-json `result`/`error_message` records. Its API retry predicate only retries `408`/`429` among `4xx`, so a `403` is never retried in-process and the process exits. The Hub classifier then treated any `403`/`PERMISSION_DENIED` text as a non-retryable fatal error, so the existing bounded in-turn recovery never ran. The challenge is server-side and transient: the next freshly spawned process reusing the identical token and account serves many successful requests with no `403`.
+
+**Fix**: Recognize only the narrowly-worded verify-account challenge as transient and retryable. `_is_account_verification_challenge()` matches the bare label and the detailed transport/browser wording; `_has_non_retryable_antigravity_error()` exempts it before the generic `403`/`forbidden` markers, and `_is_retryable_antigravity_error()` returns retryable for it. The provider's existing recovery paths consume these classifiers, so the bounded process rotation resumes with `--conversation <id>` and the continuation prompt with no provider change. A genuine `403` without the verify wording stays fatal. After retries are exhausted, `_actionable_verification_error()` replaces the opaque literal with browser-verification guidance that carries no account identifier or credential.
+
+**Files Changed**:
+- `backend/claude_hub/services/agent_stream/antigravity_events.py`
+- `backend/tests/test_antigravity_native.py`
+- `docs/working-logs/2026-12-11-antigravity-verification-required.md`
+
+**Key Lesson**: An HTTP status code alone is not a reliable retry verdict. A `403` can be a transient, recoverable account check when the response carries a specific verification wording, while a `403` without it is a genuine denial. Carve out the known-recoverable form by content first, then let the generic fatal rule handle everything else, and give the exhausted-retry case an actionable message instead of the provider's opaque short label.
+
 ## Environment Notes
 
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.

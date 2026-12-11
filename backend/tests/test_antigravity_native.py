@@ -3560,3 +3560,274 @@ async def test_persistent_tailer_hub_subagents_suppress_inactivity_and_cancel_fe
         assert native._min_valid_stdout_generation >= 5
     finally:
         await tailer.stop()
+
+
+# --- Account-verification challenge (intermittent HTTP 403) recovery ---
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        # The bare result.error agy maps from AuthResult_VerificationRequired.
+        "Verification Required",
+        # The detailed upstream transport form (also seen on agy stderr).
+        (
+            "agent executor error: generating and executing: transport error "
+            "(PermissionDenied, HTTP 403): Verify your account to continue.: "
+            "PERMISSION_DENIED (code 403): Verify your account to continue."
+        ),
+        "Verification required. Please complete verification in your browser to continue.",
+        "Please verify your account in your browser to continue",
+    ],
+)
+def test_antigravity_verification_challenge_is_retryable(error_text: str) -> None:
+    from claude_hub.services.agent_stream.antigravity_events import (
+        _has_non_retryable_antigravity_error,
+        _is_account_verification_challenge,
+        _is_retryable_antigravity_error,
+    )
+
+    assert _is_account_verification_challenge(error_text) is True
+    # The verify wording must win over the generic 403/PERMISSION_DENIED
+    # fatal markers so bounded in-turn recovery can run.
+    assert _has_non_retryable_antigravity_error(error_text) is False
+    assert _is_retryable_antigravity_error(error_text) is True
+
+
+@pytest.mark.parametrize(
+    "error_text",
+    [
+        "PERMISSION_DENIED (code 403): caller does not have permission",
+        "forbidden: this account is banned",
+        "UNAUTHENTICATED (code 401): Request had invalid authentication credentials.",
+        "RESOURCE_EXHAUSTED (code 429): Quota exceeded for quota metric",
+    ],
+)
+def test_antigravity_non_verification_403_stays_non_retryable(error_text: str) -> None:
+    from claude_hub.services.agent_stream.antigravity_events import (
+        _is_account_verification_challenge,
+        _is_retryable_antigravity_error,
+    )
+
+    assert _is_account_verification_challenge(error_text) is False
+    assert _is_retryable_antigravity_error(error_text) is False
+
+
+async def test_persistent_tailer_recovers_mid_turn_verification_required_with_continuation(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Reproduce the production failure (stream id 3113, seq 1043): after several
+    # tool steps agy receives the intermittent upstream 403 verify-account
+    # challenge, emits result(status="ERROR", error="Verification Required")
+    # and exits without any in-process retry. Hub must intercept it as a
+    # transient failure, rotate the process, resume with --conversation and the
+    # continuation prompt (completed tools are not re-run), and complete.
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    conv_id = "verify-conv-70ec2ae4"
+    try:
+        await tailer.send_message("Run the deployment checks", [], client_turn_id="verify-turn")
+        _emit(processes[0], {"event": "init", "conversation_id": conv_id})
+        _emit(processes[0], _tool_step(20, "ACTIVE"))
+        _emit(processes[0], _tool_step(20, "DONE", output="schedule list output"))
+        _emit(processes[0], _tool_step(22, "ACTIVE"))
+        _emit(
+            processes[0],
+            {
+                **_tool_step(22, "DONE", output="arena get output"),
+                "step_update": {
+                    **_tool_step(22, "DONE", output="arena get output")["step_update"],
+                    "usage": {
+                        "input_tokens": 120000,
+                        "cache_read_tokens": 100000,
+                        "output_tokens": 2700,
+                        "thinking_tokens": 1400,
+                        "total_tokens": 25000,
+                    },
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 23,
+                    "state": "ERROR",
+                    "step_type": "error_message",
+                    "error": "Verification Required",
+                },
+            },
+        )
+        _emit(
+            processes[0],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "ERROR",
+                    "finished_reason": "error",
+                    "response": "",
+                    "error": "Verification Required",
+                    "num_turns": 1,
+                },
+            },
+        )
+        processes[0].returncode = 1
+        processes[0].stdout.push(b"")
+
+        await _wait_until(lambda: len(processes) == 2 and len(processes[1].stdin.written) == 1)
+        assert spawn.await_count == 2
+        retry_args = list(spawn.call_args_list[1].args)
+        assert "--conversation" in retry_args
+        assert retry_args[retry_args.index("--conversation") + 1] == conv_id
+        continuation_msg = json.loads(processes[1].stdin.written[0])["message"]["content"]
+        assert continuation_msg == antigravity_module._RECOVERY_CONTINUE_PROMPT
+        assert "Run the deployment checks" not in continuation_msg
+
+        _emit(processes[1], {"event": "init", "conversation_id": conv_id})
+        _emit(
+            processes[1],
+            {
+                "event": "step_update",
+                "step_update": {
+                    "step_index": 24,
+                    "state": "DONE",
+                    "step_type": "agent_response",
+                    "text_delta": "Deployment checks completed after the verification retry.",
+                    "usage": {
+                        "input_tokens": 9000,
+                        "cache_read_tokens": 80000,
+                        "output_tokens": 400,
+                        "thinking_tokens": 150,
+                        "total_tokens": 9400,
+                    },
+                },
+            },
+        )
+        _emit(
+            processes[1],
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": conv_id,
+                    "status": "SUCCESS",
+                    "response": "Deployment checks completed after the verification retry.",
+                    "num_turns": 2,
+                },
+            },
+        )
+
+        events = await _through_completion(queue)
+        assert [e for e in events if e.type == AgentStreamEventType.ERROR] == []
+        status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
+        assert len(status_events) == 1
+        assert status_events[0].payload["provider_status"] == "retrying"
+        assert status_events[0].payload["attempt"] == 1
+        assert status_events[0].payload["resumed"] is True
+        assert status_events[0].payload["continuation"] is True
+        assert "Verification Required" in status_events[0].payload["text"]
+
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].turn_id == "verify-turn"
+        assert completions[0].payload["status"] == "completed"
+        assert not tailer.hard_failed
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_verification_retry_exhausted_surfaces_actionable_guidance(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # When the verify-account challenge persists across every bounded retry,
+    # the turn must fail with actionable guidance rather than the opaque bare
+    # "Verification Required" string, and still emit exactly one completion.
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    verification_error = "Verification Required"
+    try:
+        await tailer.send_message("check status", [], client_turn_id="verify-exhaust")
+        for attempt_idx in range(3):
+            await _wait_until(
+                lambda idx=attempt_idx: (
+                    len(processes) == idx + 1 and len(processes[idx].stdin.written) == 1
+                )
+            )
+            _emit(
+                processes[attempt_idx],
+                {"event": "init", "conversation_id": "conv-verify-exhaust"},
+            )
+            _emit(
+                processes[attempt_idx],
+                _step_usage(attempt_idx + 1, {"input_tokens": 100, "output_tokens": 10}),
+            )
+            _emit(
+                processes[attempt_idx],
+                {
+                    "event": "result",
+                    "result": {
+                        "conversation_id": "conv-verify-exhaust",
+                        "status": "ERROR",
+                        "error": verification_error,
+                        "num_turns": attempt_idx + 1,
+                    },
+                },
+            )
+            processes[attempt_idx].returncode = 1
+            processes[attempt_idx].stdout.push(b"")
+
+        events = await _through_completion(queue)
+        # 1 initial launch + 2 bounded recovery retries.
+        assert spawn.await_count == 3
+        status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
+        assert [e.payload["attempt"] for e in status_events] == [1, 2]
+        error_events = [e for e in events if e.type == AgentStreamEventType.ERROR]
+        assert len(error_events) == 1
+        message = error_events[0].payload["message"]
+        # The raw, unactionable literal must not be the final user-facing text.
+        assert message != verification_error
+        assert "verification" in message.lower()
+        assert "resend" in message.lower()
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].turn_id == "verify-exhaust"
+        assert completions[0].payload["status"] == "failed"
+        assert not tailer.hard_failed
+    finally:
+        await tailer.stop()
+
+
+async def test_persistent_tailer_generic_permission_denied_403_fails_without_retry(
+    persistent_native, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A 403 that does NOT carry the verify-account wording is a genuine
+    # permission denial and must still fail immediately with no process
+    # rotation, proving the verification carve-out is narrowly scoped.
+    native, spawn, processes = persistent_native
+    tailer = _make_tailer(native, monkeypatch, tmp_path)
+    queue = await tailer.subscribe()
+    genuine_denial = "PERMISSION_DENIED (code 403): caller does not have permission"
+    try:
+        await tailer.send_message("prompt", [], client_turn_id="genuine-403-turn")
+        _emit(processes[0], {"event": "init", "conversation_id": "conv-genuine-403"})
+        _emit(
+            processes[0],
+            {"event": "result", "result": {"status": "ERROR", "error": genuine_denial}},
+        )
+        processes[0].returncode = 1
+        processes[0].stdout.push(b"")
+
+        events = await _through_completion(queue)
+        assert spawn.await_count == 1
+        assert [e for e in events if e.type == AgentStreamEventType.STATUS] == []
+        error_events = [e for e in events if e.type == AgentStreamEventType.ERROR]
+        assert len(error_events) == 1
+        assert "caller does not have permission" in error_events[0].payload["message"]
+        completions = [e for e in events if e.type == AgentStreamEventType.TURN_COMPLETED]
+        assert len(completions) == 1
+        assert completions[0].payload["status"] == "failed"
+    finally:
+        await tailer.stop()
