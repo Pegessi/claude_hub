@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 import json
 import os
+import signal
 import tempfile
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ from ..antigravity_events import (
     _is_retryable_antigravity_error,
 )
 from ..base import is_substantive_answer
+from . import shell_signal_guard
 from .process import ProcessSession
 
 _IDLE_EXIT_GRACE_SECONDS = 2.0
@@ -264,7 +266,7 @@ class AntigravitySession(ProcessSession):
     async def _terminate_process_preserving_turn_stream(self) -> None:
         self._preserving_turn_stream = True
         try:
-            await self._terminate_process()
+            await self._terminate_process(reason="turn-recovery-rollover")
         finally:
             self._preserving_turn_stream = False
             if not self._turn_in_flight or self._client_requested_stop:
@@ -334,7 +336,7 @@ class AntigravitySession(ProcessSession):
             self._started = False
             self._handshake_complete = False
             if self._process is not None or self._reader_task is not None:
-                await self._terminate_process()
+                await self._terminate_process(reason="start-relaunch")
             # Record what this launch resumes, not what init later learns: only
             # a process launched without a resumed id is a fresh conversation.
             # Compute it in the same synchronous stretch as ``_build_command``.
@@ -590,7 +592,7 @@ class AntigravitySession(ProcessSession):
             self._conversation_id_verified = False
             self._launch_resume_id = None
             self._turns_on_process = 0
-            await self._terminate_process()
+            await self._terminate_process(reason="conversation-rotation")
             # A record dispatched from the retired process must not reinstate
             # its conversation id before the fresh launch reads it.
             self._conversation_id = None
@@ -678,6 +680,12 @@ class AntigravitySession(ProcessSession):
         SSL_CERT_FILE), so the generic endpoint resolver — which only knows
         claude/codex/cursor/maso — must not reject the provider. Session env
         overrides (e.g. ANTIGRAVITY_MODEL) still apply via ``_build_env``.
+
+        The tool-shell signal guard is installed further down, in
+        ``ProcessSession._spawn_subprocess``: this override replaces the base env
+        builder, and adding the guard here would also change
+        ``_configuration_fingerprint`` (which hashes this env) on every backend
+        restart because it carries Hub's pid.
         """
         return self._build_env()
 
@@ -1067,6 +1075,7 @@ class AntigravitySession(ProcessSession):
                     or self._client_requested_stop
                     or self._stdout_generation != owned_generation
                 ):
+                    self._last_teardown_reason = "turn-recovery-rollover"
                     await self._terminate_subprocess(proc, self._process_group)
                     self._process_group = 0
                     return False
@@ -1100,7 +1109,7 @@ class AntigravitySession(ProcessSession):
             cancelled = True
             self._launch_fingerprint = None
             if self._process is not None and self._stdout_generation == owned_generation:
-                await self._terminate_process()
+                await self._terminate_process(reason="turn-recovery-abort")
             return False
         except Exception as exc:
             self._launch_fingerprint = None
@@ -1199,9 +1208,15 @@ class AntigravitySession(ProcessSession):
                 self._stderr_buffer.decode("utf-8", errors="ignore").strip()
             )
             if returncode != 0:
-                self._exit_error = f"provider exited with code {returncode}" + (
+                self._exit_error = self._describe_returncode(returncode) + (
                     f": {stderr_text}" if stderr_text else ""
                 )
+                if (
+                    returncode < 0
+                    and self._last_teardown_reason is None
+                    and generation == self._stdout_generation
+                ):
+                    self._explain_unrequested_signal_death(returncode, generation)
             if self._active_turn_result_seen:
                 # A terminal result record was already queued for this turn.
                 # agy 1.5.27 exits the process after emitting a turn error
@@ -1226,6 +1241,63 @@ class AntigravitySession(ProcessSession):
             ):
                 self._exit_error = f"{self._exit_error} ({self._last_recovery_error})"
             await self._stdout_queue.put((generation, None))
+
+    def _explain_unrequested_signal_death(self, returncode: int, generation: int) -> None:
+        """Annotate a provider death by a signal Hub never sent.
+
+        The CLI runs each tool command as ``bash -c`` in a *direct* child, so a
+        command that signals its parent process (``psutil``'s
+        ``parent().send_signal(SIGTERM)`` in a failing worker, for example)
+        kills the resident CLI and drops the turn. Hub cannot recall that
+        signal, but it can report what happened: the turn failure names the
+        signal and its likely origin instead of an anonymous non-zero exit, and
+        the log records whether the tool-shell guard was in place for the
+        process that died.
+
+        The wording depends on whether the guard was in place, because the guard
+        changes which origins are plausible -- never on a claim about who sent
+        the signal. Everything here is phrased as a likely origin, never as
+        fact: Hub sees the exit status, not the sender.
+        """
+
+        try:
+            name = signal.Signals(-returncode).name
+        except ValueError:  # pragma: no cover - unreachable for real signals
+            name = f"signal {-returncode}"
+        upward = -returncode in shell_signal_guard.GUARDED_SIGNALS
+        guarded = self._shell_signal_guard_active
+        if upward and guarded:
+            # The guard absorbs this signal when it comes from a command's own
+            # bash tool shell, so that route is the *less* likely one here.
+            origin = (
+                "the tool-shell guard was installed for this process and absorbs this signal when "
+                "a command's own bash tool shell sends it, so a command that bypassed the guard "
+                "(another shell, a service the CLI started, a direct pid target) or an external "
+                "sender is the likelier origin"
+            )
+        elif upward:
+            origin = (
+                "the tool-shell guard was not installed for this process, so a command the CLI "
+                "started (a tool shell included) is a plausible origin"
+            )
+        else:
+            origin = (
+                "the guard cannot intercept this signal, so a command that targets the CLI "
+                "directly, an external kill, the OOM killer or a CLI crash could all have caused it"
+            )
+        detail = f" -- {name} was not sent by Hub; {origin}"
+        self._runtime.logger().warning(
+            "Antigravity CLI was killed by unrequested %s "
+            "(session=%s tab=%s pid=%s generation=%s guard=%s upward=%s)",
+            name,
+            self.session.id,
+            getattr(self.session, "tab_id", None),
+            getattr(self._process, "pid", None),
+            generation,
+            "enabled" if guarded else "disabled",
+            upward,
+        )
+        self._exit_error = (self._exit_error or self._describe_returncode(returncode)) + detail
 
     def _stage_images(self, images: List[bytes]) -> None:
         """Stage images to temp files referenced by path in the next prompt.

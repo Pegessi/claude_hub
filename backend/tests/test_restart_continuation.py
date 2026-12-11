@@ -427,8 +427,8 @@ async def test_oneshot_rechecks_intent_after_async_preparation(
 
     original_terminate = ProviderSession._terminate_process
 
-    async def terminate(provider):
-        await original_terminate(provider)
+    async def terminate(provider, **kwargs):
+        await original_terminate(provider, **kwargs)
         if boundary == "terminate":
             mutate()
 

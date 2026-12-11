@@ -855,7 +855,7 @@ async def test_persistent_claude_idle_process_reap_deferred_while_subagents_acti
     claude_transport = ClaudeNativeSession(session)
     terminated = False
 
-    async def _fake_terminate() -> None:
+    async def _fake_terminate(**_: Any) -> None:
         nonlocal terminated
         terminated = True
         claude_transport._process = None

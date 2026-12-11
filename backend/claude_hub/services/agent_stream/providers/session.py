@@ -188,6 +188,17 @@ class SessionCore(ABC):
         # of that dying process is expected: the tailer restarts (resuming the
         # thread) instead of failing the session closed. Cleared by ``start``.
         self._client_requested_stop: bool = False
+        # Why Hub last tore the provider subprocess down (``stop``, a turn
+        # rollover, a recovery restart, a cancel, ...). ``None`` means no
+        # teardown was requested for the current process, which is what lets a
+        # signal death be reported as unexpected instead of being mistaken for
+        # a shutdown Hub asked for. Reset on every spawn.
+        self._last_teardown_reason: Optional[str] = None
+        # Whether the spawn environment of the current provider process actually
+        # carries the tool-shell signal guard. Read by transports that report an
+        # unrequested signal death, so the message never claims protection that
+        # was not installed.
+        self._shell_signal_guard_active: bool = False
         # Serialize sends so a second prompt never cancels an active turn.
         self._send_lock = asyncio.Lock()
         # Hub Chat runtime guidance is injected once, on the first user turn,
@@ -323,7 +334,7 @@ class SessionCore(ABC):
         # ``_terminate_process`` retires the active one-shot reader first, so
         # the EOF its cancellation publishes is already stale by the time a
         # consumer in ``read_line`` can observe it.
-        await self._terminate_process()
+        await self._terminate_process(reason="turn-cancel")
         self._clear_staged_images()
         self._end_turn()
         if self._last_cancelled_turn_retained is None:
@@ -1091,4 +1102,4 @@ class SessionCore(ABC):
     def _invalidate_stdout_stream(self) -> None: ...
 
     @abstractmethod
-    async def _terminate_process(self) -> None: ...
+    async def _terminate_process(self, *, reason: str = "unspecified") -> None: ...
