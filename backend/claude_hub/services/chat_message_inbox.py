@@ -920,7 +920,7 @@ class ChatMessageInbox(ChatInboxActions):
         item.queue_released = True
         item.error = reason
         item.updated_at = utc_now()
-        self._save()
+        self._save(dirty=(item.message_id,))
         self.wake()
 
     def _requeue(self, item: ChatMessageEnvelope) -> None:
