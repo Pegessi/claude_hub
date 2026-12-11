@@ -540,6 +540,60 @@ test('an empty or missing payload renders no provider blocks', () => {
   assert.deepEqual(viewOf(undefined), [])
 })
 
+test('a cached reading that is being refreshed still shows its numbers', () => {
+  const view = display.buildProviderView(
+    provider({ refreshing: true, limits: [limit()] }), NOW,
+  )
+
+  assert.equal(view.refreshing, true)
+  assert.equal(view.firstRead, false)
+  assert.equal(view.state, 'within')
+  assert.equal(view.statusText, 'Within limit')
+  assert.equal(view.messageTone, 'error')
+  assert.equal(view.rows[0].value, '42% left')
+  assert.equal(view.asOfText, 'Updated 5m ago')
+})
+
+test('a first read is loading, not an outage', () => {
+  const view = display.buildProviderView(provider({
+    provider: 'antigravity',
+    available: false,
+    state: 'no_data',
+    message: 'Reading this provider\'s quota for the first time; the card updates.',
+    as_of: null,
+    refreshing: true,
+  }), NOW)
+
+  assert.equal(view.firstRead, true)
+  assert.equal(view.refreshing, true)
+  assert.equal(view.state, 'no_data', 'a running probe is never reported as unavailable')
+  assert.equal(view.statusText, 'Reading')
+  assert.equal(view.messageTone, 'neutral', 'progress must not borrow the alarm styling')
+  assert.equal(view.asOfText, '', 'a reading that does not exist yet has no age')
+  assert.equal(view.emptyText, '')
+  assert.equal(view.staleNote, '')
+})
+
+test('an outage that is not being retried keeps its alarm', () => {
+  const view = display.buildProviderView(
+    provider({ available: false, state: 'unavailable', message: 'Unreachable.' }), NOW,
+  )
+
+  assert.equal(view.firstRead, false)
+  assert.equal(view.refreshing, false)
+  assert.equal(view.state, 'unavailable')
+  assert.equal(view.messageTone, 'error')
+})
+
+test('a headline while every provider is still reading says Loading', () => {
+  const views = viewOf({ providers: [
+    provider({ available: false, state: 'no_data', as_of: null, refreshing: true }),
+    provider({ provider: 'maso', available: false, state: 'no_data', as_of: null, refreshing: true }),
+  ] })
+
+  assert.equal(display.summarizeQuota(views), 'Loading')
+})
+
 test('the quota endpoint only asks for a fresh reading when requested', () => {
   assert.equal(display.quotaRequestUrl(false), '/api/quota')
   assert.equal(display.quotaRequestUrl(true), '/api/quota?refresh=true')
@@ -963,6 +1017,59 @@ test('the rendered panel offers a readable failure and a retry control', async t
   assert.ok(text.includes('Could not load quota: Quota service is unavailable'))
   assert.ok(text.includes('Retry'))
   assert.ok(text.includes('Load failed'))
+})
+
+test('the rendered panel paints a cached reading and says it is checking again', async t => {
+  // The backend answers from its snapshot and starts a background probe, so
+  // the card shows real numbers immediately plus the fact that a newer reading
+  // is on the way — never an empty "Loading" block.
+  const payload = { providers: [
+    { ...codexProvider, refreshing: true },
+    masoProvider,
+  ] }
+  const http = fetchHarness(t, payload)
+  const { state, tree } = mountMenu(t, { withTemplate: true })
+  open(state)
+  await flush()
+  await vue.nextTick()
+
+  const text = renderedText(tree)
+  assert.ok(text.includes('42% left'), 'the cached reading is shown while a probe runs')
+  assert.ok(text.some(entry => /Checking this provider again/.test(entry)))
+  const codex = state.providerViews.find(view => view.key === 'codex')
+  const maso = state.providerViews.find(view => view.key === 'maso')
+  assert.equal(codex.refreshing, true)
+  assert.equal(maso.refreshing, false)
+  assert.match(state.summaryText, /Lowest 42% left/, 'a running probe is not a failure')
+
+  http.setPayload({ providers: [codexProvider, masoProvider] })
+  state.refreshQuota()
+  await flush()
+  await vue.nextTick()
+  assert.equal(state.providerViews.find(view => view.key === 'codex').refreshing, false)
+  assert.ok(!renderedText(tree).some(entry => /Checking this provider again/.test(entry)))
+})
+
+test('the rendered panel presents a first read as progress, not as an outage', async t => {
+  const payload = { providers: [
+    {
+      provider: 'antigravity', available: false, state: 'no_data', message: '',
+      as_of: null, stale: false, limits: [], plan: null, credit_balance: null,
+      enforcing: null, refreshing: true,
+    },
+  ] }
+  fetchHarness(t, payload)
+  const { state, tree } = mountMenu(t, { withTemplate: true })
+  open(state)
+  await flush()
+  await vue.nextTick()
+
+  const text = renderedText(tree)
+  assert.ok(text.includes('Reading'), 'the badge reports progress')
+  assert.ok(!text.includes('Unavailable'), 'a running first probe is not an outage')
+  const antigravity = state.providerViews.find(view => view.key === 'antigravity')
+  assert.equal(antigravity.firstRead, true)
+  assert.equal(antigravity.messageTone, 'neutral')
 })
 
 test('the rendered panel tells the user a refresh produced no newer reading', async t => {

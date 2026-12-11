@@ -1277,7 +1277,7 @@ async def test_cross_review_settings_never_blocks_on_slow_probes_and_uses_warm_c
     import time
 
     from claude_hub.models import ProviderQuota, QuotaLimit, StreamModelOption
-    from claude_hub.services import cross_review_settings, provider_quota
+    from claude_hub.services import cross_review_settings, provider_quota, provider_quota_cache
     from claude_hub.services.agent_stream import native
 
     monkeypatch.setattr(cross_review_settings, "resolve_runtime_home", lambda: tmp_path)
@@ -1285,8 +1285,8 @@ async def test_cross_review_settings_never_blocks_on_slow_probes_and_uses_warm_c
     goal_api.reset_provider_catalog_cache()
     monkeypatch.setattr(native, "_models_cache", {})
     monkeypatch.setattr(native, "_models_refresh_tasks", {})
-    monkeypatch.setattr(provider_quota, "_QUOTA_CACHE", {})
-    monkeypatch.setattr(provider_quota, "_QUOTA_IN_FLIGHT", {})
+    monkeypatch.setattr(provider_quota_cache, "_QUOTA_CACHE", {})
+    monkeypatch.setattr(provider_quota_cache, "_QUOTA_IN_FLIGHT", {})
 
     saved = cross_review_settings.SubagentPrioritySettings(
         preferred_candidates=[{"provider": "maso", "model": "model-alpha", "effort": "high"}],
@@ -1338,7 +1338,7 @@ async def test_cross_review_settings_never_blocks_on_slow_probes_and_uses_warm_c
     monkeypatch.setattr(native, "_probe_cursor_models", slow_cursor)
     monkeypatch.setattr(native, "_probe_antigravity_models", slow_antigravity)
     monkeypatch.setattr(native, "_codex_model_options", lambda _env: [])
-    monkeypatch.setattr(provider_quota, "_fetch_and_cache_quota", slow_quota)
+    monkeypatch.setattr(provider_quota_cache, "_run_quota_probe", slow_quota)
 
     user = User(open_id="local", name="Local", email="local@example.test")
     try:

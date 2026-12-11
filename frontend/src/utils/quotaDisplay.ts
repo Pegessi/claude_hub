@@ -85,6 +85,17 @@ export interface QuotaProviderView {
   agingNote: string
   /** Set after a manual refresh that came back with the very same reading. */
   unchangedNote: string
+  /**
+   * A newer reading for this provider is being fetched right now. The panel
+   * shows the cached one and updates in place when it lands, instead of
+   * holding the request open.
+   */
+  refreshing: boolean
+  /**
+   * The very first read: nothing is cached yet, so the card is loading rather
+   * than reporting an outage.
+   */
+  firstRead: boolean
   rows: QuotaLimitRow[]
   /** Shown instead of rows when the provider reported none. */
   emptyText: string
@@ -296,14 +307,22 @@ export function buildProviderView(
 ): QuotaProviderView {
   const available = provider.available === true
   const reported = normalizeState(provider.state)
+  const limits = Array.isArray(provider.limits) ? provider.limits : []
+  const refreshing = provider.refreshing === true
+  const wasConfigured = reported !== 'not_configured'
+  // A provider with nothing cached yet is loading, not failing: its probe is
+  // still running, so an "unavailable" badge would report an outage that has
+  // not happened.
+  const firstRead = refreshing && !available && wasConfigured && limits.length === 0
   // A provider this deployment never configured is not a failed one: the
   // state survives `available: false` instead of collapsing into an outage.
-  const state = reported === 'not_configured'
-    ? 'not_configured'
-    : available ? reported : 'unavailable'
+  const state = firstRead
+    ? (reported === 'no_data' ? 'no_data' : 'unknown')
+    : reported === 'not_configured'
+      ? 'not_configured'
+      : available ? reported : 'unavailable'
   const configured = state !== 'not_configured'
   const stale = provider.stale === true
-  const limits = Array.isArray(provider.limits) ? provider.limits : []
   const rows = limits.map((limit, index) => buildLimitRow(limit, index, now))
   const taken = parseTime(provider.as_of)
   // A provider that already declared the reading invalid says the stronger
@@ -317,12 +336,12 @@ export function buildProviderView(
     key: provider.provider || `provider-${state}`,
     title: PROVIDER_TITLES[provider.provider] || provider.provider || 'Unknown provider',
     state,
-    statusText: STATE_LABELS[state],
+    statusText: firstRead ? 'Reading' : STATE_LABELS[state],
     message: provider.message || fallbackMessage,
-    messageTone: configured ? 'error' : 'neutral',
+    messageTone: configured && !firstRead ? 'error' : 'neutral',
     // An unconfigured provider has no reading at all, so "Reading time
     // unknown" would be noise suggesting something should have been there.
-    asOfText: configured ? formatAsOf(provider.as_of, now) : '',
+    asOfText: configured && !firstRead ? formatAsOf(provider.as_of, now) : '',
     asOfTitle: provider.as_of || '',
     stale,
     staleNote: stale
@@ -335,8 +354,10 @@ export function buildProviderView(
     unchangedNote: unchanged
       ? UNCHANGED_REASONS[provider.provider] || UNCHANGED_FALLBACK
       : '',
+    refreshing,
+    firstRead,
     rows,
-    emptyText: rows.length || !available ? '' : 'This provider reported no limits.',
+    emptyText: rows.length || !available || firstRead ? '' : 'This provider reported no limits.',
     notes: buildNotes(provider),
   }
 }
@@ -395,12 +416,16 @@ export function summarizeQuota(views: QuotaProviderView[]): string {
     .map(row => row.remainingPercent)
     .filter((value): value is number => value !== null)
   const configured = views.filter(view => view.state !== 'not_configured')
-  const unavailable = configured.filter(view => view.state === 'unavailable').length
+  // A first read has nothing to judge yet; only settled providers can be
+  // counted as unavailable.
+  const settled = configured.filter(view => !view.firstRead)
+  const unavailable = settled.filter(view => view.state === 'unavailable').length
 
   const parts: string[] = []
   if (remaining.length) parts.push(`Lowest ${formatPercent(Math.min(...remaining))} left`)
   else if (!configured.length) parts.push('Not configured')
-  else if (unavailable === configured.length) parts.push('Unavailable')
+  else if (!settled.length) parts.push('Loading')
+  else if (unavailable === settled.length) parts.push('Unavailable')
   else parts.push('No data')
   if (remaining.length && unavailable) {
     parts.push(`${unavailable} provider${unavailable > 1 ? 's' : ''} unavailable`)

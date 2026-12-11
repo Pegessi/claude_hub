@@ -53,7 +53,15 @@ def _parse_iso_epoch(value: str | None) -> float | None:
 
 
 def _is_quota_reading_usable(quota: ProviderQuota | None, *, now: float | None = None) -> bool:
-    """Return True when ``quota`` is fresh or within the trusted soft-TTL window."""
+    """Return True when ``quota`` is fresh or within the trusted soft-TTL window.
+
+    Quota is served stale-while-revalidate, so a reading that is not ``stale``
+    can be a few minutes old: it is the value the provider last published while
+    a newer probe runs. That is still the best evidence routing has — the
+    alternative is probing a slow CLI inside a scheduling decision — and a
+    window that has really rolled over is released by its own ``resets_at``
+    check in ``_is_limit_window_usable`` rather than by the reading's age.
+    """
     if quota is None or not quota.available:
         return False
     if not quota.stale:
