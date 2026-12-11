@@ -190,6 +190,50 @@ _RETRYABLE_TRANSIENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Account-verification challenge.
+#
+# Upstream ``streamGenerateContent`` intermittently answers a fully
+# authenticated consumer account with
+# ``PERMISSION_DENIED (code 403): Verify your account to continue.`` The
+# official ``agy`` CLI maps that response to the bare result error
+# ``"Verification Required"`` (its ``AuthResult_VerificationRequired`` path)
+# and, unlike its 408/429 handling, performs no in-process retry. The
+# challenge is transient: the next freshly spawned ``agy`` process, reusing
+# the same OAuth token with no re-login, serves normally again. We therefore
+# treat only this narrowly-scoped challenge as recoverable and let the
+# bounded in-turn process rotation resume the saved conversation. A genuine
+# permission denial that does not carry the verify wording stays
+# non-retryable via ``_NON_RETRYABLE_ERROR_MARKERS`` / the 403 status rule.
+_VERIFICATION_REQUIRED_MARKERS = (
+    "verification required",
+    "verify your account to continue",
+    "verify your account in your browser",
+    "complete verification in your browser",
+)
+_VERIFICATION_REQUIRED_RE = re.compile(
+    r"\bverification\s+required\b",
+    re.IGNORECASE,
+)
+
+
+def _is_account_verification_challenge(error_message: str) -> bool:
+    """Whether ``error_message`` is the transient upstream verify-account 403.
+
+    Matches both the bare ``agy`` result error ``"Verification Required"`` and
+    the detailed transport form
+    ``PERMISSION_DENIED (code 403): Verify your account to continue.`` so the
+    same classification holds whether the text arrives on a ``result`` record
+    or a stderr diagnostic.
+    """
+    if not isinstance(error_message, str):
+        return False
+    lowered = error_message.strip().lower()
+    if not lowered:
+        return False
+    if any(marker in lowered for marker in _VERIFICATION_REQUIRED_MARKERS):
+        return True
+    return bool(_VERIFICATION_REQUIRED_RE.search(lowered))
+
 
 @dataclass
 class _UsageState:
@@ -583,6 +627,7 @@ class AntigravityEventAdapter(AgentStreamAdapter):
             else:
                 message = error_text or "Antigravity turn failed"
                 message = _actionable_headless_error(message)
+                message = _actionable_verification_error(message)
             events.append(ctx.event(AgentStreamEventType.ERROR, {"message": message}))
             status = "failed"
         elif status_value in {"CANCELLED", "CANCELED", "INTERRUPTED"}:
@@ -1047,6 +1092,11 @@ def _has_non_retryable_antigravity_error(error_message: str) -> bool:
     lowered = error_message.strip().lower()
     if not lowered:
         return False
+    # The transient verify-account 403 also carries PERMISSION_DENIED/403 and
+    # would otherwise match the generic fatal markers below. It is recoverable
+    # via in-turn process rotation, so classify it first.
+    if _is_account_verification_challenge(lowered):
+        return False
     if any(marker in lowered for marker in _NON_RETRYABLE_ERROR_MARKERS):
         return True
     if _NON_RETRYABLE_STATUS_CODE_RE.search(lowered):
@@ -1062,14 +1112,24 @@ def _is_retryable_antigravity_error(error_message: str) -> bool:
     Covers upstream transient ``NOT_FOUND`` (code 404), timeouts
     (``DEADLINE_EXCEEDED`` / ``stream idle timeout``), stream/connection drops
     (``EOF`` / ``connection reset`` / proxy EOF), upstream 5xx
-    (``UNAVAILABLE`` / ``INTERNAL``), and non-cancelled abnormal process exits,
-    while strictly excluding authentication failures, location/eligibility
-    restrictions, tool permission denials, quota exhaustion, and invalid models.
+    (``UNAVAILABLE`` / ``INTERNAL``), the intermittent account-verification
+    challenge (``Verification Required`` / HTTP 403
+    ``Verify your account to continue``), and non-cancelled abnormal process
+    exits, while strictly excluding authentication failures,
+    location/eligibility restrictions, ordinary tool permission denials, quota
+    exhaustion, and invalid models.
     """
     if not isinstance(error_message, str):
         return False
     lowered = error_message.strip().lower()
-    if not lowered or _has_non_retryable_antigravity_error(lowered):
+    if not lowered:
+        return False
+    # Checked before the fatal-marker guard because the verify challenge is a
+    # 403/PERMISSION_DENIED response that is nonetheless transient and
+    # recoverable; ``_has_non_retryable_antigravity_error`` already exempts it.
+    if _is_account_verification_challenge(lowered):
+        return True
+    if _has_non_retryable_antigravity_error(lowered):
         return False
     if any(marker in lowered for marker in _RETRYABLE_TRANSIENT_MARKERS):
         return True
@@ -1172,3 +1232,28 @@ def _actionable_headless_error(message: str) -> str:
             "Enable Solo Mode for this Chat (auto-approves tools) and retry."
         )
     return message
+
+
+# Shown only after the bounded in-turn retries are exhausted. It must not
+# expose credentials, email addresses, or internal host names; it tells the
+# user what happened and the one action that clears a persistent challenge.
+_VERIFICATION_REQUIRED_GUIDANCE = (
+    "Antigravity account verification is required before it can continue. "
+    "This intermittent upstream check usually clears on its own and the turn "
+    "was retried automatically, but it is still being rejected. Open "
+    "Antigravity in a browser, complete the account verification if prompted, "
+    "and then resend your message; your conversation history is preserved."
+)
+
+
+def _actionable_verification_error(message: str) -> str:
+    """Replace a bare/raw verification challenge with actionable guidance.
+
+    Hub only reaches this path once in-turn recovery retries are exhausted, so
+    the user gets a clear next step instead of the opaque literal
+    ``"Verification Required"``. No account identifiers or credentials are
+    included.
+    """
+    if not _is_account_verification_challenge(message):
+        return message
+    return _VERIFICATION_REQUIRED_GUIDANCE
