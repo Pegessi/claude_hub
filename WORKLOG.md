@@ -184,15 +184,9 @@
 
 **Key Lesson**: A document store that rewrites the whole document per mutation makes commit cost follow history size, not change size; give the writer a row-level entry point (and an explicit "cannot express this shape" signal) before adding callers that touch it on a timer. Measured: patrol tick 2,112 ms -> 30.5 ms, `/health` p99 2,070 ms -> 1.43 ms on copies of the production documents.
 
-## Environment Notes
-
-- **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.
-- **ttyd version**: 1.7.7 (Homebrew, macOS ARM). WebSocket subprotocol `tty` is mandatory in this version.
-- **Claude CLI version**: 2.1.77 (Claude Code, installed via nvm/Node.js).
-
 ---
 
-## Bug #10: One Uncertain Hub Message Permanently Blocks a Chat's Queued Messages
+## Bug #11: One Uncertain Hub Message Permanently Blocks a Chat's Queued Messages
 
 **Symptom**: A Hub message that ends up `uncertain` ("Delivery uncertain") is followed by several `queued` messages that never advance, even though the Chat tab completes later turns and is idle. The queue only clears when the cards are dismissed by hand.
 
@@ -210,3 +204,10 @@
 - `frontend/src/features/chat/presentation/chatMessageInbox.ts`
 
 **Key Lesson**: "Might have reached the provider" and "provably never reached the provider" are different durable facts. A queue fence may only be held by a receipt whose delivery is still genuinely unknown, and every non-terminal state needs a durable exit that ends in a terminal state.
+
+## Environment Notes
+
+- **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.
+- **ttyd version**: 1.7.7 (Homebrew, macOS ARM). WebSocket subprotocol `tty` is mandatory in this version.
+- **Claude CLI version**: 2.1.77 (Claude Code, installed via nvm/Node.js).
+
