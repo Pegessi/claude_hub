@@ -258,10 +258,13 @@ async def cancel_provider_catalog_tasks() -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
     await native.cancel_model_catalog_refresh_tasks()
     # Quota readings keep a one-shot warm-up timer chain and detached probes;
-    # both must end with the process that owns them.
+    # both must end with the process that owns them. A probe holds a CLI
+    # subprocess, so its cancellation has to be awaited rather than requested.
     from ..services.provider_quota_cache import cancel_pending_refreshes
 
-    cancel_pending_refreshes()
+    quota_tasks = cancel_pending_refreshes()
+    if quota_tasks:
+        await asyncio.gather(*quota_tasks, return_exceptions=True)
 
 
 def _catalog_model_options_cached(provider: str) -> tuple[list[StreamModelOption], str | None]:
