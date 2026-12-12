@@ -2,8 +2,58 @@
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+from collections.abc import Awaitable, Callable, Iterator
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+
+@dataclass(frozen=True)
+class SubagentGoalHandoff:
+    """Task-scoped inbox handoff passed through a WAITING_SUBAGENTS Goal resume."""
+
+    message_id: str
+    label: str | None = None
+    before_send: Callable[[], Awaitable[None]] | None = None
+    before_delivery: Callable[[], None] | None = None
+
+
+_subagent_goal_handoff: contextvars.ContextVar[SubagentGoalHandoff | None] = contextvars.ContextVar(
+    "subagent_goal_handoff", default=None
+)
+
+
+@contextlib.contextmanager
+def subagent_goal_handoff(
+    message_id: str | None,
+    *,
+    label: str | None = None,
+    before_send: Callable[[], Awaitable[None]] | None = None,
+    before_delivery: Callable[[], None] | None = None,
+) -> Iterator[None]:
+    """Bind a dispatching subagent_result envelope to an automatic Goal continuation."""
+    if not message_id:
+        yield
+        return
+    token = _subagent_goal_handoff.set(
+        SubagentGoalHandoff(
+            message_id=message_id,
+            label=label,
+            before_send=before_send,
+            before_delivery=before_delivery,
+        )
+    )
+    try:
+        yield
+    finally:
+        _subagent_goal_handoff.reset(token)
+
+
+def current_subagent_goal_handoff() -> SubagentGoalHandoff | None:
+    return _subagent_goal_handoff.get()
+
 
 from ..models import SessionKind
 from ..models.subagent import (
@@ -271,6 +321,7 @@ def peek_subagent_context_for_steer(
     active_turn_id: Optional[str] = None,
     active_turn_will_cancel: bool = False,
     user_steered: bool = True,
+    include_dispatching_message_id: Optional[str] = None,
 ) -> Tuple[str, List[SteerAbsorbedTarget]]:
     """Build a bounded subagent status/result context block for a user steer turn.
 
@@ -294,13 +345,19 @@ def peek_subagent_context_for_steer(
                 if item.tab_id != parent_tab_id or item.kind != "subagent_result":
                     continue
                 is_unsent = item.state in {"queued", "waiting"} and not item.submission_started
+                is_handed_off = bool(
+                    include_dispatching_message_id
+                    and item.message_id == include_dispatching_message_id
+                    and item.state == "dispatching"
+                    and not item.submission_started
+                )
                 is_interrupted_inflight = bool(
                     active_turn_will_cancel
                     and active_turn_id
                     and item.turn_id == active_turn_id
                     and item.state in {"dispatching", "accepted"}
                 )
-                if not is_unsent and not is_interrupted_inflight:
+                if not is_unsent and not is_handed_off and not is_interrupted_inflight:
                     continue
                 hub_meta = (
                     (item.turn_metadata or {}).get("hub_message")
@@ -632,6 +689,55 @@ def parent_has_outstanding_subagent_work(tab_id: str) -> bool:
                     and receipt.tab_id == tab_id
                     and receipt.kind == "subagent_result"
                     and receipt.state in {"queued", "waiting", "dispatching", "accepted"}
+                ):
+                    return True
+    return False
+
+
+def has_pending_notifying_subagents(tab_id: str) -> bool:
+    """Return True if ``tab_id`` has running or undelivered auto-notifying Hub subagents."""
+    if not tab_id:
+        return False
+    from ..api.routes.agent_stream import messages
+
+    inbox = getattr(messages, "_inbox", None)
+    if inbox is not None and not getattr(inbox, "_closing", False):
+        for receipt in list(inbox.messages.values()):
+            if (
+                receipt.tab_id == tab_id
+                and receipt.kind == "subagent_result"
+                and receipt.state in {"queued", "waiting", "dispatching"}
+                and not receipt.submission_started
+            ):
+                return True
+    from . import subagents as subagents_module
+
+    service = subagents_module._service
+    if service is None or service._shutting_down:
+        return False
+    for record in list(service._subagents.values()):
+        if record.parent_tab_id != tab_id:
+            continue
+        for turn in record.turns:
+            if turn.notify_parent == "never":
+                continue
+            if (
+                not record.closed
+                and turn.status == SubagentTurnStatus.RUNNING
+                and turn.turn_id in service._tasks
+            ):
+                return True
+            if turn.caller_collected_at is not None:
+                continue
+            if turn.parent_notify_status == "pending":
+                return True
+            if turn.parent_notify_status == "queued" and inbox is not None:
+                receipt = inbox.messages.get(turn.parent_notify_message_id or "")
+                if (
+                    receipt is not None
+                    and receipt.tab_id == tab_id
+                    and receipt.kind == "subagent_result"
+                    and receipt.state in {"queued", "waiting", "dispatching"}
                 ):
                     return True
     return False

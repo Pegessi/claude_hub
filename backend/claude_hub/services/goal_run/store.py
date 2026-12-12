@@ -272,6 +272,8 @@ class GoalRunStore:
                 raise KeyError(f"goal '{goal.id}' not found")
             previous = self._goals[goal.id]
             goal = goal.model_copy(deep=True)
+            if goal.status != GoalRunStatus.BLOCKED:
+                goal.blocked_reason = None
             goal.updated_at = utc_now()
             self._goals[goal.id] = goal.model_copy(deep=True)
             try:

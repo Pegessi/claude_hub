@@ -127,7 +127,8 @@
 </template>
 
 <script setup lang="ts">
-import { onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { inject, onActivated, onDeactivated, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { chatInboxKey } from '../owners'
 import {
   canDismissReceipt,
   canRetryReceipt,
@@ -141,7 +142,8 @@ import { useNativeSubagentDock } from '../controllers/nativeSubagentDock'
 
 const props = withDefaults(defineProps<{ tabId: string; active?: boolean }>(), { active: true })
 const emit = defineEmits<{ retry: []; recovered: [] }>()
-const receipts = ref<PendingMessageReceipt[]>([])
+const sharedInbox = inject(chatInboxKey, null)
+const receipts = sharedInbox ? sharedInbox.receipts : ref<PendingMessageReceipt[]>([])
 const error = ref('')
 const expanded = reactive<Record<string, boolean>>({})
 const actionError = reactive<Record<string, string>>({})
@@ -313,6 +315,9 @@ onMounted(start)
 onActivated(start)
 onDeactivated(stop)
 onUnmounted(stop)
+onUnmounted(() => {
+  receipts.value = []
+})
 </script>
 
 <style scoped>

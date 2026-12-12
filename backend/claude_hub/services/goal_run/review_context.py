@@ -17,6 +17,7 @@ from typing import Any, Awaitable, Callable, Literal, Sequence
 from ...models.goal_run import (
     GOAL_STRICT_REVIEW_MAX_ROUNDS,
     TERMINAL_GOAL_STATUSES,
+    GoalBlockedReason,
     GoalCheckpoint,
     GoalDispatchState,
     GoalRun,
@@ -632,6 +633,7 @@ def invalidate_push_authorization(goal: GoalRun) -> bool:
 
 def block_unverifiable_push(goal: GoalRun, reason: str) -> GoalRun:
     goal.status = GoalRunStatus.BLOCKED
+    goal.blocked_reason = GoalBlockedReason.STRICT_REVIEW_PUSH
     goal.strict_review_in_progress = False
     goal.dispatch_state = GoalDispatchState.IDLE
     goal.status_message = (

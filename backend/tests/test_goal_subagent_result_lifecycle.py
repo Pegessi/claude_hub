@@ -30,7 +30,15 @@ import claude_hub.services.agent_stream.tailer as tailer_module
 import claude_hub.services.subagents as subagents_module
 from claude_hub.api import agent_stream as stream
 from claude_hub.api.routes.agent_stream import messages
-from claude_hub.models import AgentStreamEvent, AgentStreamEventType, AgentType
+from claude_hub.models import (
+    AgentStreamEvent,
+    AgentStreamEventType,
+    AgentType,
+    GoalBlockedReason,
+    GoalDispatchState,
+    GoalRunCreate,
+    GoalRunStatus,
+)
 from claude_hub.services import goal_run
 from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
 from claude_hub.services.chat_message_inbox import (
@@ -39,6 +47,7 @@ from claude_hub.services.chat_message_inbox import (
     InboxEvidence,
     InboxTarget,
 )
+from claude_hub.services.goal_run import GoalRunController, GoalRunStore
 from tests.test_subagent_result_injection import _isolated_tailer_globals  # noqa: F401
 from tests.test_subagent_result_injection import (
     _as_provider_session,
@@ -62,11 +71,17 @@ def _goal(
 ) -> Any:
     values: dict[str, Any] = {
         "status": _status(status),
+        "blocked_reason": None,
+        "status_message": None,
         "dispatch_state": _status(dispatch),
         "execution_owner": owner,
         "current_turn_id": current_turn_id,
         "strict_review_in_progress": False,
         "strict_review": False,
+        "strict_review_rounds": 0,
+        "strict_review_max_rounds": 3,
+        "strict_review_push_branch": False,
+        "strict_review_push_attempts": 0,
         "plan_first": False,
         "plan_pending": False,
         "plan": None,
@@ -224,8 +239,85 @@ def test_hub_goal_gates_a_result_must_not_bypass(tailer_manager: Any) -> None:
             "plan approval",
         ),
         (
-            _goal(status="blocked", dispatch="idle", current_turn_id=None, strict_review=True),
+            _goal(
+                status="blocked",
+                blocked_reason=GoalBlockedReason.PLAN_APPROVAL,
+                dispatch="idle",
+                current_turn_id=None,
+                plan_first=True,
+                plan_pending=False,
+                plan=None,
+            ),
+            "plan approval",
+        ),
+        (
+            _goal(
+                status="blocked",
+                blocked_reason=GoalBlockedReason.STRICT_REVIEW,
+                dispatch="idle",
+                current_turn_id=None,
+                strict_review=True,
+            ),
             "review decision",
+        ),
+        (
+            _goal(
+                status="blocked",
+                blocked_reason=GoalBlockedReason.STRICT_REVIEW_PUSH,
+                dispatch="idle",
+                current_turn_id=None,
+                strict_review=True,
+                strict_review_push_branch=True,
+            ),
+            "branch push decision",
+        ),
+        # Legacy snapshots without blocked_reason still park when evidence shows
+        # a genuine strict-review or branch-push decision block.
+        (
+            _goal(
+                status="blocked",
+                blocked_reason=None,
+                dispatch="idle",
+                current_turn_id=None,
+                strict_review=True,
+                status_message="Strict cross-review reached max rounds (3/3)",
+            ),
+            "review decision",
+        ),
+        (
+            _goal(
+                status="blocked",
+                blocked_reason=None,
+                dispatch="idle",
+                current_turn_id=None,
+                strict_review=True,
+                strict_review_rounds=3,
+                strict_review_max_rounds=3,
+            ),
+            "review decision",
+        ),
+        (
+            _goal(
+                status="blocked",
+                blocked_reason=None,
+                dispatch="idle",
+                current_turn_id=None,
+                strict_review=True,
+                status_message="Automatic branch push could not verify git push",
+            ),
+            "branch push decision",
+        ),
+        (
+            _goal(
+                status="blocked",
+                blocked_reason=None,
+                dispatch="idle",
+                current_turn_id=None,
+                strict_review=True,
+                strict_review_push_branch=True,
+                strict_review_push_attempts=5,
+            ),
+            "branch push decision",
         ),
         (
             _goal(
@@ -247,6 +339,46 @@ def test_hub_goal_gates_a_result_must_not_bypass(tailer_manager: Any) -> None:
         _goal(status="active", dispatch="idle", current_turn_id=None), SESSION, live_turn=True
     )
     assert isinstance(blocked, InboxError) and blocked.status == 409
+
+
+def test_strict_review_non_review_blocked_admits_subagent_result(
+    tailer_manager: Any,
+) -> None:
+    """Enabling strict_review must not turn non-review blocked states into 409 deadlocks."""
+    tailer_manager(_tailer(protocol_turn=False, active_turn_id=None))
+    # Explicit non-review blocked reasons all admit delivery when no turn owns the tab.
+    for reason in (
+        GoalBlockedReason.WORKER,
+        GoalBlockedReason.NEEDS_INPUT,
+        GoalBlockedReason.WAITING_SUBAGENTS,
+        GoalBlockedReason.SIGNAL_RECOVERY,
+    ):
+        goal = _goal(
+            status="blocked",
+            blocked_reason=reason,
+            dispatch="idle",
+            current_turn_id=None,
+            strict_review=True,
+            strict_review_rounds=0,
+        )
+        assert messages._background_result_goal_block(goal, SESSION, live_turn=False) is None
+
+    # Legacy snapshot (blocked_reason=None, strict_review=True, rounds=0): matches
+    # the real incident (tab a5a117e0 / Goal 81df1005) where the worker paused
+    # waiting on 3 background sub-agents before any strict review ran.
+    legacy_non_review = _goal(
+        status="blocked",
+        blocked_reason=None,
+        dispatch="idle",
+        current_turn_id=None,
+        strict_review=True,
+        strict_review_rounds=0,
+        strict_review_max_rounds=3,
+        status_message="Waiting for 3 background sub-agents to finish analysis",
+    )
+    assert (
+        messages._background_result_goal_block(legacy_non_review, SESSION, live_turn=False) is None
+    )
 
 
 def test_provider_native_goal_never_deadlocks_a_result(tailer_manager: Any) -> None:
@@ -580,3 +712,446 @@ async def test_goal_turn_start_wakes_parked_background_results(
     inbox.note_runtime_ready.reset_mock()
     await stream._notify_goal_turn_completed(_event(AgentStreamEventType.TURN_COMPLETED))
     inbox.note_runtime_ready.assert_not_called()
+
+
+# --------------------------------------------------------------------------
+# Blocked reason classification, WAITING_SUBAGENTS auto-resume & wakeup hooks.
+# --------------------------------------------------------------------------
+
+
+async def test_goal_controller_blocked_reason_classification_and_clear(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Every BLOCKED transition records an explicit reason, cleared on leaving BLOCKED."""
+    pending_subagents = {"value": False}
+    monkeypatch.setattr(
+        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
+        lambda tab_id: pending_subagents["value"],
+    )
+    dispatched: list[str] = []
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        dispatched.append(prompt)
+        return goal.pending_step_id or f"turn-{len(dispatched)}"
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+
+    # 1. Worker blocked while background sub-agents are running -> WAITING_SUBAGENTS.
+    pending_subagents["value"] = True
+    goal = await controller.create_and_start(
+        "tab-1",
+        GoalRunCreate(
+            objective="Analyze 3 traces",
+            strict_review=True,
+            client_request_id="req-start-1",
+        ),
+    )
+    assert goal.current_turn_id is not None
+    blocked1 = await controller.on_turn_completed(
+        "tab-1",
+        goal.current_turn_id,
+        "completed",
+        'Dispatched 3 sub-agents.\n<goal-status state="blocked">Waiting on 3 sub-agents</goal-status>',
+    )
+    assert blocked1 is not None
+    assert blocked1.status == GoalRunStatus.BLOCKED
+    assert blocked1.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+
+    # Leaving BLOCKED via pause clears blocked_reason in store.put().
+    paused = await controller.pause(blocked1.id, client_request_id="req-pause-1")
+    assert paused.status == GoalRunStatus.PAUSED
+    assert paused.blocked_reason is None
+    await controller.clear(blocked1.id, client_request_id="req-clear-1")
+
+    # 2. Worker blocked with no pending sub-agents -> WORKER.
+    pending_subagents["value"] = False
+    goal2 = await controller.create_and_start(
+        "tab-1",
+        GoalRunCreate(
+            objective="Fix bug",
+            strict_review=True,
+            client_request_id="req-start-2",
+        ),
+    )
+    assert goal2.current_turn_id is not None
+    blocked2 = await controller.on_turn_completed(
+        "tab-1",
+        goal2.current_turn_id,
+        "completed",
+        'Cannot reach host.\n<goal-status state="blocked">SSH unreachable</goal-status>',
+    )
+    assert blocked2 is not None
+    assert blocked2.status == GoalRunStatus.BLOCKED
+    assert blocked2.blocked_reason == GoalBlockedReason.WORKER
+    await controller.clear(blocked2.id, client_request_id="req-clear-2")
+
+    # 3. Worker asks user for input -> NEEDS_INPUT.
+    goal3 = await controller.create_and_start(
+        "tab-1",
+        GoalRunCreate(
+            objective="Confirm spec",
+            strict_review=True,
+            client_request_id="req-start-3",
+        ),
+    )
+    assert goal3.current_turn_id is not None
+    blocked3 = await controller.on_turn_completed(
+        "tab-1",
+        goal3.current_turn_id,
+        "completed",
+        'Which cluster?\n<goal-status state="needs_input">Need cluster choice</goal-status>',
+    )
+    assert blocked3 is not None
+    assert blocked3.status == GoalRunStatus.BLOCKED
+    assert blocked3.blocked_reason == GoalBlockedReason.NEEDS_INPUT
+    await controller.clear(blocked3.id, client_request_id="req-clear-3")
+
+    # 4. Plan-first turn ending with needs_input -> PLAN_APPROVAL (even without <goal-plan>).
+    goal4 = await controller.create_and_start(
+        "tab-1",
+        GoalRunCreate(
+            objective="Plan refactor",
+            plan_first=True,
+            client_request_id="req-start-4",
+        ),
+    )
+    assert goal4.current_turn_id is not None
+    blocked4 = await controller.on_turn_completed(
+        "tab-1",
+        goal4.current_turn_id,
+        "completed",
+        'Here is my prose plan.\n<goal-status state="needs_input">Please approve</goal-status>',
+    )
+    assert blocked4 is not None
+    assert blocked4.status == GoalRunStatus.BLOCKED
+    assert blocked4.blocked_reason == GoalBlockedReason.PLAN_APPROVAL
+    await controller.clear(blocked4.id, client_request_id="req-clear-4")
+
+    # 5. Missing trailing protocol signal after recovery retry -> SIGNAL_RECOVERY.
+    goal5 = await controller.create_and_start(
+        "tab-1",
+        GoalRunCreate(
+            objective="Recover protocol",
+            strict_review=True,
+            client_request_id="req-start-5",
+        ),
+    )
+    assert goal5.current_turn_id is not None
+    # First missing signal triggers signal-recovery continuation.
+    recovered5 = await controller.on_turn_completed(
+        "tab-1", goal5.current_turn_id, "completed", "No signal here"
+    )
+    assert recovered5 is not None and recovered5.current_turn_id is not None
+    # Second missing signal parks as BLOCKED(SIGNAL_RECOVERY).
+    blocked5 = await controller.on_turn_completed(
+        "tab-1", recovered5.current_turn_id, "completed", "Still no signal"
+    )
+    assert blocked5 is not None
+    assert blocked5.status == GoalRunStatus.BLOCKED
+    assert blocked5.blocked_reason == GoalBlockedReason.SIGNAL_RECOVERY
+    await controller.clear(blocked5.id, client_request_id="req-clear-5")
+
+    # 6. Strict review max rounds reached -> STRICT_REVIEW.
+    goal6 = await controller.create_and_start(
+        "tab-1",
+        GoalRunCreate(
+            objective="Ship strict",
+            strict_review=True,
+            client_request_id="req-start-6",
+        ),
+    )
+    stored6 = store.get(goal6.id)
+    stored6.strict_review_rounds = stored6.strict_review_max_rounds
+    store.put(stored6)
+    assert goal6.current_turn_id is not None
+    blocked6 = await controller.on_turn_completed(
+        "tab-1",
+        goal6.current_turn_id,
+        "completed",
+        'Done.\n<goal-status state="complete">Ready</goal-status>',
+    )
+    assert blocked6 is not None
+    assert blocked6.status == GoalRunStatus.BLOCKED
+    assert blocked6.blocked_reason == GoalBlockedReason.STRICT_REVIEW
+
+
+async def test_submit_auto_resumes_waiting_subagents_strict_goal_and_preserves_review_cycle(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A strict Goal parked on WAITING_SUBAGENTS auto-resumes cleanly on sub-agent completion."""
+    monkeypatch.setattr(
+        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
+        lambda tab_id: True,
+    )
+    store = GoalRunStore(tmp_path / "goals.json")
+    sent_prompts: list[tuple[str, dict[str, Any]]] = []
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget("inc"),
+        AsyncMock(),
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+    monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(return_value=False),
+        can_steer_active_turn_in_place=Mock(return_value=False),
+        send_message=AsyncMock(),
+        get_tailer=Mock(return_value=_tailer(protocol_turn=False, active_turn_id=None)),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+
+    from claude_hub.services.subagent_parent_notify import (
+        complete_steered_subagent_notifications,
+        current_subagent_goal_handoff,
+        peek_subagent_context_for_steer,
+    )
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        handoff = current_subagent_goal_handoff()
+        effective_prompt = prompt
+        turn_id = f"turn-goal-{len(sent_prompts) + 1}"
+        if handoff is not None:
+            context = peek_subagent_context_for_steer(
+                goal.tab_id,
+                include_dispatching_message_id=handoff.message_id,
+            )
+            if context is not None:
+                context_text, message_ids = context
+                effective_prompt = f"{prompt}\n\n{context_text}"
+                if handoff.before_delivery is not None:
+                    handoff.before_delivery()
+                await complete_steered_subagent_notifications(
+                    goal.tab_id,
+                    message_ids,
+                )
+        sent_prompts.append(
+            (effective_prompt, {"handoff": handoff is not None, "turn_id": turn_id})
+        )
+        return turn_id
+
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+    monkeypatch.setattr(goal_run, "get_goal_manager", lambda: controller)
+
+    # Start strict Goal, advance review cycle/rounds to confirm auto-resume preserves them.
+    goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(
+            objective="Audit 3 jobs",
+            strict_review=True,
+            client_request_id="req-start",
+        ),
+    )
+    stored = store.get(goal.id)
+    stored.strict_review_cycle = 2
+    stored.strict_review_rounds = 1
+    store.put(stored)
+
+    blocked = await controller.on_turn_completed(
+        "t",
+        "turn-goal-1",
+        "completed",
+        'Waiting on sub-agents.\n<goal-status state="blocked">Waiting on sub-agents</goal-status>',
+    )
+    assert blocked is not None
+    assert blocked.status == GoalRunStatus.BLOCKED
+    assert blocked.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+
+    # Enqueue sub-agent result and simulate ChatMessageInbox's dispatching state.
+    row = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-1",
+        subagent_name="trace-reader",
+        turn_id="sub-1",
+        source_tab_id=None,
+        call_id="c-sub-1",
+        message="[Hub Sub-Agent Result]\nFound the deadlock.",
+        label="Sub-agent result",
+    )
+    envelope = inbox.messages[row.message_id]
+    envelope.state = "dispatching"
+    before_delivery_called = False
+
+    def _before_delivery() -> None:
+        nonlocal before_delivery_called
+        before_delivery_called = True
+        envelope.submission_started = True
+
+    await messages._submit(envelope, _before_delivery)
+
+    # Verify Goal auto-resumed into ACTIVE(DISPATCHED) preserving strict_review_cycle/rounds.
+    resumed = store.get(goal.id)
+    assert resumed.status == GoalRunStatus.ACTIVE
+    assert resumed.blocked_reason is None
+    assert resumed.dispatch_state == GoalDispatchState.DISPATCHED
+    assert resumed.current_turn_id == "turn-goal-2"
+    assert resumed.strict_review_cycle == 2
+    assert resumed.strict_review_rounds == 1
+
+    # Verify handoff completed cleanly without sending a duplicate standalone turn.
+    assert before_delivery_called is True
+    assert envelope.state == "completed"
+    assert len(sent_prompts) == 2
+    resumed_prompt, meta = sent_prompts[1]
+    assert meta["handoff"] is True
+    assert "<goal-status" in resumed_prompt
+    assert "Found the deadlock." in resumed_prompt
+    manager.send_message.assert_not_awaited()
+
+
+async def test_resume_for_subagent_pre_write_failure_rolls_back_cleanly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A pre-write unaccepted error during auto-resume rolls back to WAITING_SUBAGENTS."""
+    monkeypatch.setattr(
+        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
+        lambda tab_id: True,
+    )
+    fail_next = {"value": False}
+    dispatch_count = {"n": 0}
+
+    async def flaky_dispatch(goal: Any, prompt: str) -> str:
+        dispatch_count["n"] += 1
+        if fail_next["value"]:
+            raise InboxError(409, "Waiting for the current Chat turn", unaccepted=True)
+        return f"turn-{dispatch_count['n']}"
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    controller = GoalRunController(store=store, dispatch=flaky_dispatch)
+    goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(
+            objective="Wait for worker",
+            strict_review=True,
+            client_request_id="req-start",
+        ),
+    )
+    blocked = await controller.on_turn_completed(
+        "t",
+        "turn-1",
+        "completed",
+        '<goal-status state="blocked">Waiting on sub-agent</goal-status>',
+    )
+    assert blocked is not None
+    assert blocked.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+
+    fail_next["value"] = True
+    with pytest.raises(InboxError) as exc:
+        await controller.resume_for_subagent(goal.id, handoff_message_id="msg-1")
+    assert exc.value.unaccepted is True
+
+    rolled_back = store.get(goal.id)
+    assert rolled_back.status == GoalRunStatus.BLOCKED
+    assert rolled_back.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+    assert rolled_back.dispatch_state == GoalDispatchState.IDLE
+    assert rolled_back.current_turn_id is None
+    assert rolled_back.pending_step_id is None
+
+
+async def test_submit_distinguishes_strict_worker_blocked_from_review_blocked(
+    submit_harness: _SubmitHarness,
+) -> None:
+    submit_harness.use_tailer(_tailer(protocol_turn=False, active_turn_id=None, injectable=False))
+
+    # Non-review blocked with strict_review=True delivers an independent turn.
+    submit_harness.use_goal(
+        _goal(
+            status="blocked",
+            blocked_reason=GoalBlockedReason.WORKER,
+            dispatch="idle",
+            current_turn_id=None,
+            strict_review=True,
+        )
+    )
+    await submit_harness.submit(call_id="c-worker")
+    call = submit_harness.sent()
+    assert call.kwargs["delivery"] == "inject"
+    assert "goal_join" not in call.kwargs["turn_metadata"]
+    assert "<goal-status>" not in call.args[1]
+
+    # Genuine strict_review blocked parks with 409 review decision.
+    submit_harness.manager.send_message.reset_mock()
+    submit_harness.use_goal(
+        _goal(
+            status="blocked",
+            blocked_reason=GoalBlockedReason.STRICT_REVIEW,
+            dispatch="idle",
+            current_turn_id=None,
+            strict_review=True,
+        )
+    )
+    with pytest.raises(InboxError) as exc:
+        await submit_harness.submit(call_id="c-review")
+    assert exc.value.status == 409
+    assert "review decision" in exc.value.detail
+    submit_harness.manager.send_message.assert_not_awaited()
+
+    # Genuine strict_review_push blocked parks with 409 branch push decision.
+    submit_harness.use_goal(
+        _goal(
+            status="blocked",
+            blocked_reason=GoalBlockedReason.STRICT_REVIEW_PUSH,
+            dispatch="idle",
+            current_turn_id=None,
+            strict_review=True,
+            strict_review_push_branch=True,
+        )
+    )
+    with pytest.raises(InboxError) as push_exc:
+        await submit_harness.submit(call_id="c-push")
+    assert push_exc.value.status == 409
+    assert "branch push decision" in push_exc.value.detail
+    submit_harness.manager.send_message.assert_not_awaited()
+
+
+async def test_goal_state_release_wakes_parked_inbox(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Releasing Goal ownership notifies the inbox callback immediately."""
+    monkeypatch.setattr(
+        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
+        lambda tab_id: False,
+    )
+    woken_tabs: list[str] = []
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        return "turn-1"
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+    controller.set_on_tab_ready_callback(woken_tabs.append)
+
+    goal = await controller.create_and_start(
+        "tab-wake",
+        GoalRunCreate(
+            objective="Ship fix",
+            strict_review=True,
+            client_request_id="req-start",
+        ),
+    )
+    # Active -> BLOCKED(WORKER) releases the tab -> wakes inbox.
+    await controller.on_turn_completed(
+        "tab-wake",
+        "turn-1",
+        "completed",
+        '<goal-status state="blocked">Waiting on external job</goal-status>',
+    )
+    assert woken_tabs == ["tab-wake"]
+
+    # Force STRICT_REVIEW block, then pause -> releases ownership -> wakes inbox.
+    woken_tabs.clear()
+    stored = store.get(goal.id)
+    stored.blocked_reason = GoalBlockedReason.STRICT_REVIEW
+    store.put(stored)
+    await controller.pause(goal.id, client_request_id="req-pause")
+    assert woken_tabs == ["tab-wake"]
+
+    # Clear wakes inbox as well.
+    woken_tabs.clear()
+    await controller.clear(goal.id, client_request_id="req-clear")
+    assert woken_tabs == ["tab-wake"]

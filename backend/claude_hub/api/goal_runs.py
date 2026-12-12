@@ -530,7 +530,15 @@ async def _dispatch_goal_turn(goal: GoalRun, prompt: str) -> str:
     elif goal.strict_review and goal.strict_review_feedback:
         visible_text = f"Address strict cross-review round {goal.strict_review_rounds} findings"
     else:
-        visible_text = "Continue active Goal"
+        from ..services.subagent_parent_notify import current_subagent_goal_handoff
+
+        handoff = current_subagent_goal_handoff()
+        if handoff is not None and handoff.label:
+            visible_text = f"Continue active Goal ({handoff.label})"
+        elif handoff is not None:
+            visible_text = "Continue active Goal with sub-agent result"
+        else:
+            visible_text = "Continue active Goal"
     manager = _get_tab_tailer_manager()
     active_turn_fn = getattr(manager, "active_turn_id", None)
     active_before = await active_turn_fn(session) if callable(active_turn_fn) else None
@@ -650,10 +658,19 @@ async def _cancel_goal_turn(goal: GoalRun, *, for_steer: bool = False) -> None:
         raise RuntimeError("a newer Chat turn is already in flight")
 
 
+def _notify_inbox_tab_ready(tab_id: str) -> None:
+    from .routes.agent_stream import messages
+
+    inbox = getattr(messages, "_inbox", None)
+    if inbox is not None:
+        inbox.note_runtime_ready(tab_id)
+
+
 configure_goal_dispatch(
     _dispatch_goal_turn,
     cancel=_cancel_goal_turn,
     provider_resolver=resolve_goal_provider,
+    on_tab_ready=_notify_inbox_tab_ready,
 )
 
 

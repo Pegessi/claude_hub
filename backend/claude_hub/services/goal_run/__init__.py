@@ -5,9 +5,16 @@ from .controller import (
     CancelCallback,
     DispatchCallback,
     GoalRunController,
+    TabReadyCallback,
 )
 from .native import NativeGoalResolver
-from .policy import GoalPolicyError
+from .policy import (
+    GoalPolicyError,
+    goal_blocks_for_plan_approval,
+    goal_blocks_for_review_decision,
+    goal_review_decision_wait_reason,
+    goal_waits_for_subagents,
+)
 from .prompts import build_continuation_prompt
 from .store import GoalRunStore
 from .strict_review import (
@@ -33,11 +40,13 @@ def configure_goal_dispatch(
     cancel: CancelCallback | None = None,
     provider_resolver: NativeGoalResolver | None = None,
     strict_reviewer: StrictReviewerCallback | None = None,
+    on_tab_ready: TabReadyCallback | None = None,
 ) -> None:
     goal_run_controller.set_dispatch_callback(callback)
     goal_run_controller.set_cancel_callback(cancel)
     goal_run_controller.native.resolver = provider_resolver
     goal_run_controller.set_strict_reviewer_callback(strict_reviewer)
+    goal_run_controller.set_on_tab_ready_callback(on_tab_ready)
 
 
 def get_goal_manager() -> GoalRunController:
@@ -53,9 +62,14 @@ __all__ = [
     "StrictReviewerCallback",
     "StrictReviewerTarget",
     "StrictReviewOutcome",
+    "TabReadyCallback",
     "configure_goal_dispatch",
     "build_continuation_prompt",
     "get_goal_manager",
     "get_goal_admission_lock",
+    "goal_blocks_for_plan_approval",
+    "goal_blocks_for_review_decision",
+    "goal_review_decision_wait_reason",
     "goal_run_controller",
+    "goal_waits_for_subagents",
 ]

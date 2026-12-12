@@ -195,6 +195,7 @@ class NativeGoalCoordinator:
         goal.provider_status = raw["status"]
         goal.provider_goal_absent = False
         goal.status = GoalRunStatus(raw["status"])
+        goal.blocked_reason = None
         goal.token_usage = raw["tokensUsed"]
         goal.usage_quality = GoalUsageQuality.EXACT
         if active_turn is not None and (

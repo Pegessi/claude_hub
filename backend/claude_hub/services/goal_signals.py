@@ -7,12 +7,15 @@ This does not infer completion from prose or from a checkpoint.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock, html_block
+
+from ..models.goal_run import GoalCheckpoint, GoalPlan, utc_now
 
 GOAL_TAIL_SCAN_CHARS = 64 * 1024 + 4096
 MISSING_GOAL_SIGNAL_MESSAGE = "assistant response omitted a valid trailing goal-status signal"
@@ -178,3 +181,52 @@ def parse_goal_signal(text: str) -> GoalSignal | None:
         start = earlier_start
     protocol_text = normalized[start:end]
     return GoalSignal(match.group(1).lower(), match.group(2).strip() or None, protocol_text)
+
+
+_CHECKPOINT_RE = re.compile(
+    r"<goal-checkpoint>\s*(\{.*?\})\s*</goal-checkpoint>\s*(?=<goal-status\b)",
+    re.IGNORECASE | re.DOTALL,
+)
+_MAX_CHECKPOINT_JSON_CHARS = 64 * 1024
+_PLAN_RE = re.compile(
+    r"<goal-plan>\s*(\{.*?\})\s*</goal-plan>",
+    re.IGNORECASE | re.DOTALL,
+)
+_MAX_PLAN_JSON_CHARS = 16 * 1024
+
+
+def parse_goal_checkpoint(assistant_text: str, turn_id: str) -> GoalCheckpoint | None:
+    start = assistant_text.lower().rfind("<goal-checkpoint>")
+    match = _CHECKPOINT_RE.match(assistant_text[start:]) if start >= 0 else None
+    if match is None:
+        return None
+    raw = match.group(1)
+    if len(raw.encode("utf-8")) > _MAX_CHECKPOINT_JSON_CHARS:
+        raise ValueError("goal checkpoint exceeds 64 KiB")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("goal checkpoint must be a JSON object")
+    if "turn_id" in payload or "created_at" in payload:
+        raise ValueError("goal checkpoint metadata is Hub-managed")
+    payload["turn_id"] = turn_id
+    payload["created_at"] = utc_now()
+    return GoalCheckpoint.model_validate(payload)
+
+
+def parse_goal_plan(assistant_text: str) -> GoalPlan | None:
+    """Read the optional machine-readable plan block from a bounded tail.
+
+    Absent means "no plan"; invalid means the block was ignored. Either way the
+    turn's prose and checkpoint still stand, so a malformed plan can never
+    silently authorize work the user did not approve.
+    """
+    match = _PLAN_RE.search(assistant_text)
+    if match is None:
+        return None
+    raw = match.group(1)
+    if len(raw.encode("utf-8")) > _MAX_PLAN_JSON_CHARS:
+        raise ValueError("goal plan exceeds 16 KiB")
+    payload = json.loads(raw)
+    if not isinstance(payload, dict):
+        raise ValueError("goal plan must be a JSON object")
+    return GoalPlan.model_validate(payload)

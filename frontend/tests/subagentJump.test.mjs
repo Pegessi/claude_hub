@@ -279,4 +279,40 @@ test('delivery projection defaults and terminal eligibility', async () => {
   const collectedNotice = subagentWaitingNotice([collectedFailed])
   assert.deepEqual(collectedNotice.failedDeliveries, [])
   assert.deepEqual(collectedNotice.pendingDeliveries, [])
+
+  // When ChatMessageInbox already owns a subagent_result pill for this tab,
+  // suppress the footer's duplicate pending-delivery pill and surface the
+  // authoritative waiting reason without showing contradictory copy.
+  const heldInInbox = subagentWaitingNotice([queued], {
+    goalDeliveryHoldReason: "Waiting for the Goal's review decision",
+    inboxReceipts: [
+      {
+        kind: 'subagent_result',
+        state: 'waiting',
+        waiting_reason: "Waiting for the Goal's review decision",
+      },
+    ],
+  })
+  assert.equal(heldInInbox.inboxOwnsPendingDelivery, true)
+  assert.equal(heldInInbox.showPendingDeliveryPill, false)
+  assert.equal(heldInInbox.deliveryHoldReason, "the Goal's review decision")
+
+  // During the pre-poll window before the inbox receives the subagent_result,
+  // the footer still renders a pill, but reports the Goal hold reason instead
+  // of claiming "delivering to this chat…".
+  const heldPrePoll = subagentWaitingNotice([pending], {
+    goalDeliveryHoldReason: "Waiting for the Goal's review decision",
+    inboxReceipts: [],
+  })
+  assert.equal(heldPrePoll.inboxOwnsPendingDelivery, false)
+  assert.equal(heldPrePoll.showPendingDeliveryPill, true)
+  assert.equal(heldPrePoll.deliveryHoldReason, "the Goal's review decision")
+
+  // Ordinary queued user messages in the inbox do not hide sub-agent delivery status.
+  const unrelatedInboxMessage = subagentWaitingNotice([pending], {
+    inboxReceipts: [{ kind: 'message', state: 'queued', waiting_reason: null }],
+  })
+  assert.equal(unrelatedInboxMessage.inboxOwnsPendingDelivery, false)
+  assert.equal(unrelatedInboxMessage.showPendingDeliveryPill, true)
+  assert.equal(unrelatedInboxMessage.deliveryHoldReason, null)
 })

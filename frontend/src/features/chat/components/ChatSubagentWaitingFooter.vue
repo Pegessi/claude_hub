@@ -31,7 +31,7 @@
       {{ waitingHint }}
     </div>
     <div
-      v-else-if="notice.pendingDeliveries.length"
+      v-else-if="notice.showPendingDeliveryPill"
       class="waiting-line waiting-pill"
     >
       <span
@@ -39,7 +39,7 @@
         aria-hidden="true"
       />
       <span>Sub-agent result ready</span>
-      <span class="waiting-clock">delivering to this chat…</span>
+      <span class="waiting-clock">{{ pendingDeliveryText }}</span>
     </div>
     <div
       v-for="chip in visibleFailedDeliveries"
@@ -69,31 +69,45 @@
 <script setup lang="ts">
 import { computed, inject, onUnmounted, ref, watch } from 'vue'
 import { formatStopwatch } from '@/utils/duration'
-import { chatDeliveryKey, chatGoalKey, chatIdentityKey, requireChatOwner } from '../owners'
+import { chatDeliveryKey, chatGoalKey, chatIdentityKey, chatInboxKey, requireChatOwner } from '../owners'
 import { useSubagentDock } from '../controllers/subagentDock'
 import { useNativeSubagentDock } from '../controllers/nativeSubagentDock'
 import { subagentDisplayName, subagentWaitingNotice, type SubagentJumpChip } from '../presentation/subagentJump'
+import { goalSubagentDeliveryHoldReason } from '@/utils/chatGoalPolicy'
 
 const dock = useSubagentDock()
 const nativeDock = useNativeSubagentDock()
 const { turnInFlight } = requireChatOwner(chatDeliveryKey)
 const { isManagedChat } = requireChatOwner(chatIdentityKey)
 const goalOwner = inject(chatGoalKey, null)
+const inboxOwner = inject(chatInboxKey, null)
 const goalStrictReviewActive = computed(
   () => Boolean(goalOwner?.goal.value?.status === 'active' && goalOwner.goal.value?.strict_review_in_progress),
 )
+const goalDeliveryHoldReason = computed(() => goalSubagentDeliveryHoldReason(goalOwner?.goal.value))
 const notice = computed(() =>
   subagentWaitingNotice(dock?.chips.value ?? [], {
     goalStrictReviewActive: goalStrictReviewActive.value,
+    goalDeliveryHoldReason: goalDeliveryHoldReason.value,
+    inboxReceipts: inboxOwner?.receipts.value ?? [],
   }),
+)
+const pendingDeliveryText = computed(() =>
+  notice.value.deliveryHoldReason
+    ? `Waiting · ${notice.value.deliveryHoldReason}`
+    : 'delivering to this chat…',
 )
 const waitingHint = computed(() => {
   if (notice.value.goalReviewManaged && !notice.value.running.some(chip => chip.notifyParent !== 'never')) {
     return 'Goal will resume automatically when review finishes'
   }
-  return notice.value.autoResumeExpected
-    ? 'Will resume automatically when done'
-    : 'Auto-resume off · open a sub-agent to deliver its result'
+  if (!notice.value.autoResumeExpected) {
+    return 'Auto-resume off · open a sub-agent to deliver its result'
+  }
+  if (notice.value.deliveryHoldReason) {
+    return `Results will wait · ${notice.value.deliveryHoldReason}`
+  }
+  return 'Will resume automatically when done'
 })
 const dismissed = ref<Record<string, boolean>>({})
 const visibleFailedDeliveries = computed(() =>
@@ -101,7 +115,7 @@ const visibleFailedDeliveries = computed(() =>
     chip => !dismissed.value[`${chip.subagentId}:${chip.lastTurnId ?? ''}`],
   ),
 )
-const visible = computed(() => !isManagedChat.value && !turnInFlight.value && (notice.value.running.length > 0 || notice.value.pendingDeliveries.length > 0 || visibleFailedDeliveries.value.length > 0))
+const visible = computed(() => !isManagedChat.value && !turnInFlight.value && (notice.value.running.length > 0 || notice.value.showPendingDeliveryPill || visibleFailedDeliveries.value.length > 0))
 const clockActive = computed(() => visible.value && notice.value.running.length > 0)
 const now = ref(Date.now())
 const errors = ref<Record<string, string>>({})

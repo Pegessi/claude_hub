@@ -122,6 +122,18 @@ test('native Goal status notifications and completion refresh authoritative stat
   assert.ok(goalController.includes('goalObservationVersion(goal.value)'))
 })
 
+test('Goal status bar and sub-agent waiting footer stay aligned with ChatMessageInbox', () => {
+  const waitingFooter = readChat('components/ChatSubagentWaitingFooter.vue')
+  const inbox = readChat('components/ChatMessageInbox.vue')
+  assert.ok(pane.includes('provide(chatInboxKey'))
+  assert.ok(inbox.includes('inject(chatInboxKey'))
+  assert.ok(waitingFooter.includes('inject(chatInboxKey'))
+  assert.ok(waitingFooter.includes('goalSubagentDeliveryHoldReason'))
+  assert.ok(waitingFooter.includes('notice.showPendingDeliveryPill'))
+  assert.ok(statusBar.includes("blocked_reason === 'waiting_subagents'"))
+  assert.ok(statusBar.includes('Waiting on sub-agents'))
+})
+
 test('Retry stop uses the owner-aware interruption policy', () => {
   assert.ok(statusBar.includes("goalStopRetryAction(props.goal) === 'pause'"))
   assert.match(statusBar, /function retryStop\(\)[\s\S]*emit\('pause'\)[\s\S]*emit\('clear'\)/)

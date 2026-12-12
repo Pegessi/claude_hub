@@ -233,30 +233,63 @@ export function hubSubagentIdFromTool(argsText: string, resultText: string): str
   )
 }
 
+export interface SubagentInboxReceiptSummary {
+  kind: 'message' | 'question_answer' | 'subagent_result'
+  state: 'queued' | 'waiting' | 'dispatching' | 'uncertain'
+  waiting_reason: string | null
+}
+
+function formatHoldReason(reason: string | null | undefined): string | null {
+  const trimmed = typeof reason === 'string' ? reason.trim() : ''
+  if (!trimmed) return null
+  return trimmed.replace(/^Waiting for /i, '')
+}
+
 export function subagentWaitingNotice(
   chips: readonly SubagentJumpChip[],
-  options: { goalStrictReviewActive?: boolean } = {},
+  options: {
+    goalStrictReviewActive?: boolean
+    goalDeliveryHoldReason?: string | null
+    inboxReceipts?: readonly SubagentInboxReceiptSummary[]
+  } = {},
 ) {
   const running = chips.filter(chip => chip.state === 'running')
   const hasAutoNotifyRunning = running.some(chip => chip.notifyParent !== 'never')
   const goalReviewManaged =
     Boolean(options.goalStrictReviewActive) &&
     running.some(chip => chip.notifyParent === 'never' && chip.name.startsWith('Goal Review '))
+  const inboxSubagentReceipts = (options.inboxReceipts ?? []).filter(
+    receipt => receipt.kind === 'subagent_result',
+  )
+  const inboxWaitingReason = formatHoldReason(
+    inboxSubagentReceipts.find(
+      receipt => receipt.state === 'waiting' && Boolean(receipt.waiting_reason?.trim()),
+    )?.waiting_reason,
+  )
+  const deliveryHoldReason = inboxWaitingReason ?? formatHoldReason(options.goalDeliveryHoldReason)
+  const pendingDeliveries = chips.filter(
+    chip =>
+      chip.state !== 'running' &&
+      (chip.parentNotifyStatus === 'pending' || chip.parentNotifyStatus === 'queued') &&
+      !chip.lastCallerCollected,
+  )
+  // Once ChatMessageInbox owns a subagent_result pill for this tab, suppress
+  // the footer's duplicate "delivering to this chat…" pill so both components
+  // never display conflicting delivery states.
+  const inboxOwnsPendingDelivery = inboxSubagentReceipts.length > 0
   return {
     running,
     autoResumeExpected: hasAutoNotifyRunning || goalReviewManaged,
     goalReviewManaged,
+    deliveryHoldReason,
+    inboxOwnsPendingDelivery,
+    showPendingDeliveryPill: pendingDeliveries.length > 0 && !inboxOwnsPendingDelivery,
     failedDeliveries: chips.filter(
       chip =>
         chip.state !== 'running' &&
         chip.parentNotifyStatus === 'failed' &&
         !chip.lastCallerCollected,
     ),
-    pendingDeliveries: chips.filter(
-      chip =>
-        chip.state !== 'running' &&
-        (chip.parentNotifyStatus === 'pending' || chip.parentNotifyStatus === 'queued') &&
-        !chip.lastCallerCollected,
-    ),
+    pendingDeliveries,
   }
 }

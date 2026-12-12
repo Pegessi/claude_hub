@@ -15,6 +15,7 @@ import type { useChatComposer } from './controllers/useChatComposer'
 import type { useChatReview } from './review/useChatReview'
 import type { RuntimeStatusSample } from './worklog/runtimeStatus'
 import type { VoiceMode, VoicePendingText } from './voice/voiceProtocol'
+import type { PendingMessageReceipt } from './presentation/chatMessageInbox'
 
 export interface ChatIdentity {
   connectionState: Ref<'idle' | 'hydrating' | 'live' | 'reconciling' | 'failed'>
@@ -55,6 +56,12 @@ export const chatImagesKey: InjectionKey<ReturnType<typeof useChatImages>> = Sym
 export const chatSettingsKey: InjectionKey<ReturnType<typeof useChatSettings>> = Symbol('chatSettings')
 export const chatComposerKey: InjectionKey<ReturnType<typeof useChatComposer>> = Symbol('chatComposer')
 export const chatReviewKey: InjectionKey<ReturnType<typeof useChatReview>> = Symbol('chatReview')
+
+export interface ChatInboxState {
+  receipts: Ref<PendingMessageReceipt[]>
+}
+
+export const chatInboxKey: InjectionKey<ChatInboxState> = Symbol('chatInbox')
 
 export interface ChatVoice {
   /** Whether this Chat's optional voice mode is open; always starts closed. */

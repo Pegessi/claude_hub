@@ -132,6 +132,15 @@ export type ChatGoalStatus =
   | 'cancelled'
   | 'failed'
 
+export type ChatGoalBlockedReason =
+  | 'worker'
+  | 'needs_input'
+  | 'waiting_subagents'
+  | 'plan_approval'
+  | 'signal_recovery'
+  | 'strict_review'
+  | 'strict_review_push'
+
 export type ChatGoalUsageQuality = 'exact' | 'estimated' | 'unavailable'
 export type ChatGoalDispatchState = 'idle' | 'pending' | 'dispatched' | 'uncertain'
 
@@ -270,6 +279,8 @@ export interface ChatGoal extends StrictReviewOptions {
   tab_id: string
   objective: string
   status: ChatGoalStatus
+  /** Explicit cause when status === 'blocked'; absent on older snapshots. */
+  blocked_reason?: ChatGoalBlockedReason | null
   /** Absent on older Hub-managed snapshots. */
   execution_owner?: 'provider_native' | 'hub_managed'
   provider_thread_id?: string | null

@@ -272,6 +272,9 @@ const detailsId = computed(() => `goal-status-details-${props.goal.id}`)
 const statusText = computed(() => {
   if (needsReconciliation.value) return 'Stop unconfirmed'
   if (props.goal.strict_review_in_progress) return 'Cross-reviewing'
+  if (props.goal.status === 'blocked' && props.goal.blocked_reason === 'waiting_subagents') {
+    return 'Waiting on sub-agents'
+  }
   return goalStatusLabel(props.goal.status) ?? ''
 })
 const strictMaxRounds = computed(() =>

@@ -154,6 +154,7 @@ async def send_to_native(
     is_goal_continuation = bool(
         turn_metadata and turn_metadata.get("origin") == "goal" and not is_readonly_goal_turn
     )
+    subagent_handoff = None
     if (
         payload.delivery == "steer" or is_goal_continuation
     ) and session.id == f"terminal-tab-{session.tab_id}":
@@ -161,9 +162,12 @@ async def send_to_native(
 
         from ....services.subagent_parent_notify import (
             complete_steered_subagent_notifications,
+            current_subagent_goal_handoff,
             peek_subagent_context_for_steer,
         )
 
+        if is_goal_continuation:
+            subagent_handoff = current_subagent_goal_handoff()
         tailer = manager.get_tailer(session.id) if hasattr(manager, "get_tailer") else None
         active_turn_id = getattr(tailer, "_active_turn_id", None) if tailer is not None else None
         tailer_probe = getattr(tailer, "can_steer_active_turn_in_place", None)
@@ -187,10 +191,13 @@ async def send_to_native(
         }
         try:
             peek_params = inspect.signature(peek_subagent_context_for_steer).parameters
-            if "user_steered" in peek_params or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in peek_params.values()
-            ):
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in peek_params.values())
+            if "user_steered" in peek_params or has_var_kw:
                 peek_kwargs["user_steered"] = payload.delivery == "steer"
+            if subagent_handoff is not None and (
+                "include_dispatching_message_id" in peek_params or has_var_kw
+            ):
+                peek_kwargs["include_dispatching_message_id"] = subagent_handoff.message_id
         except (TypeError, ValueError):
             pass
         steer_context, absorbed_targets = peek_subagent_context_for_steer(
@@ -201,14 +208,26 @@ async def send_to_native(
             effective_visible = payload.text if visible_text is None else visible_text
             effective_text = f"{payload.text}\n\n{steer_context}" if payload.text else steer_context
 
+    before_send_guard = question_admission
+    if subagent_handoff is not None and subagent_handoff.before_send is not None:
+        handoff_before_send = subagent_handoff.before_send
+
+        async def _combined_before_send() -> None:
+            await question_admission()
+            await handoff_before_send()
+
+        before_send_guard = _combined_before_send
+
     send_kwargs: Dict[str, Any] = {
         "previews": previews,
         "delivery": payload.delivery,
         "visible_text": effective_visible,
         "turn_metadata": turn_metadata,
         "allow_question_answer": False,
-        "before_send": question_admission,
+        "before_send": before_send_guard,
     }
+    if subagent_handoff is not None and subagent_handoff.before_delivery is not None:
+        send_kwargs["before_delivery"] = subagent_handoff.before_delivery
     if before_steer_fallback is not None:
         send_kwargs["before_steer_fallback"] = before_steer_fallback
     await manager.send_message(

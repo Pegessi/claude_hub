@@ -346,29 +346,28 @@ def _background_result_goal_block(
         # current turn ends. A standalone result turn would collide with that
         # dispatch and pause the Goal as uncertain.
         return InboxError(409, "Waiting for the Goal's continuation turn")
-    if bool(getattr(goal, "plan_first", False)) and (
-        bool(getattr(goal, "plan_pending", False))
-        or (
-            getattr(goal, "plan", None) is not None
-            and not bool(getattr(goal, "plan_answered", False))
-        )
-    ):
+    from ....services.goal_run.policy import (
+        goal_blocks_for_plan_approval,
+        goal_blocks_for_review_decision,
+        goal_review_decision_wait_reason,
+    )
+
+    if goal_blocks_for_plan_approval(goal):
         return InboxError(409, "Waiting for Goal plan approval")
     if _goal_turn_allows_injection(goal, session):
         return None
-    if bool(getattr(goal, "strict_review", False)) and status == "blocked":
-        return InboxError(409, "Waiting for the Goal's review decision")
+    if goal_blocks_for_review_decision(goal):
+        return InboxError(409, goal_review_decision_wait_reason(goal))
     if dispatch_state != "idle":
         # The Goal's own continuation is pending or already live; the result
         # joins that turn instead of opening a competing lane.
         return InboxError(409, "Waiting for the Goal's continuation turn")
     if live_turn:
         return InboxError(409, "Waiting for the current Chat turn")
-    # Neither a dispatch lane nor a live turn owns the tab. A blocked Goal is
-    # still waiting for a user decision, but this result is part of the work the
-    # user already authorized, and the Goal may be blocked precisely because it
-    # is waiting for this child. It runs as its own background turn and never
-    # resumes, rewrites or answers the Goal.
+    # Neither a dispatch lane nor a live turn owns the tab. A Goal parked on
+    # WAITING_SUBAGENTS will seamlessly resume via GoalRunController; other
+    # non-review blocked states (worker / needs_input / signal_recovery) run as
+    # an independent background turn without rewriting or answering the Goal.
     return None
 
 
@@ -393,16 +392,19 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
         session = None
         goal_join = False
         hub_goal_join = False
+        resume_goal_for_subagent = False
         manager = stream._get_tab_tailer_manager()
         if goal is not None and injectable:
+            from ....services.goal_run.policy import goal_waits_for_subagents
+
             session = stream._terminal_tab_session_or_404(item.tab_id)
+            live_turn = await manager.turn_in_flight(session)
             # A finished child result is gated by what the Goal is doing, not by
-            # blanket ownership: it joins the Goal's live turn in place, runs as
-            # its own background turn when no Goal lane exists, and parks only
-            # for a state it must not bypass.
-            blocked = _background_result_goal_block(
-                goal, session, live_turn=await manager.turn_in_flight(session)
-            )
+            # blanket ownership: it joins the Goal's live turn in place, resumes
+            # a Goal parked on WAITING_SUBAGENTS, runs as its own background
+            # turn when no Goal lane exists, and parks only for states it must
+            # not bypass.
+            blocked = _background_result_goal_block(goal, session, live_turn=live_turn)
             if blocked is not None:
                 # Let the released turn guard wake this intent instead of
                 # waiting out its probe backoff.
@@ -410,6 +412,12 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                 raise blocked
             hub_goal_join = _goal_turn_allows_injection(goal, session)
             goal_join = hub_goal_join or _native_goal_turn_allows_injection(goal, session)
+            resume_goal_for_subagent = (
+                not goal_join
+                and not live_turn
+                and goal_waits_for_subagents(goal)
+                and callable(getattr(get_goal_manager(), "resume_for_subagent", None))
+            )
         elif goal is not None and (
             (goal.status.value in ({"active"} if item.scheduled_run_id else {"active", "blocked"}))
             or goal.dispatch_state.value != "idle"
@@ -437,6 +445,58 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             raise InboxError(503, "Waiting for the Chat runtime to start")
         if injectable:
             _bind_turn_guard_listener(item, session)
+        if resume_goal_for_subagent and goal is not None:
+            from ....models.goal_run import GoalDispatchState
+            from ....services.goal_run.policy import GoalPolicyError
+
+            async def check_goal_target() -> None:
+                answers.guard_input(f"terminal-tab-{item.tab_id}", item.turn_id)
+                inbox = get_inbox()
+                _require_actor(item)
+                current = inbox._target(item.tab_id)
+                if current.incarnation != item.incarnation or current.waiting_reason:
+                    raise InboxError(409, "Chat target changed before submission")
+
+            try:
+                resumed = await get_goal_manager().resume_for_subagent(
+                    goal.id,
+                    handoff_message_id=item.message_id,
+                    handoff_label=item.label,
+                    before_send=check_goal_target,
+                    before_delivery=before_delivery,
+                )
+            except GoalPolicyError as exc:
+                raise InboxError(409, str(exc)) from exc
+            except HTTPException as exc:
+                detail = str(exc.detail) if exc.detail else "Waiting for the Goal continuation"
+                raise InboxError(exc.status_code, detail) from exc
+            except NativeSteerUnavailable as exc:
+                raise InboxError(
+                    409,
+                    "Waiting for the current Chat turn",
+                    unaccepted=exc.authoritative_unaccepted,
+                ) from exc
+            except RuntimeError as exc:
+                if "turn is already in flight" in str(exc):
+                    raise InboxError(409, "Waiting for the current Chat turn") from exc
+                raise
+            inbox = _inbox
+            if inbox is not None:
+                live = inbox.messages.get(item.message_id)
+                if live is not None and live.state not in {"completed", "cancelled", "failed"}:
+                    if live.submission_started:
+                        raise InboxError(
+                            503,
+                            resumed.status_message or "Goal continuation delivery uncertain",
+                        )
+                    if resumed.dispatch_state != GoalDispatchState.DISPATCHED:
+                        raise InboxError(
+                            409,
+                            resumed.status_message or "Waiting for the Goal continuation to start",
+                        )
+                    if resumed.current_turn_id:
+                        live.turn_id = resumed.current_turn_id
+            return
         metadata = (
             item.turn_metadata
             if item.scheduled_run_id or (item.kind == "subagent_result" and item.turn_metadata)

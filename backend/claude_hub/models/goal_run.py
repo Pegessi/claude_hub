@@ -50,6 +50,18 @@ class GoalRunStatus(str, Enum):
     FAILED = "failed"
 
 
+class GoalBlockedReason(str, Enum):
+    """Explicit cause for a Hub-managed Goal in ``GoalRunStatus.BLOCKED``."""
+
+    WORKER = "worker"
+    NEEDS_INPUT = "needs_input"
+    WAITING_SUBAGENTS = "waiting_subagents"
+    PLAN_APPROVAL = "plan_approval"
+    SIGNAL_RECOVERY = "signal_recovery"
+    STRICT_REVIEW = "strict_review"
+    STRICT_REVIEW_PUSH = "strict_review_push"
+
+
 TERMINAL_GOAL_STATUSES = frozenset(
     {GoalRunStatus.COMPLETE, GoalRunStatus.CANCELLED, GoalRunStatus.FAILED}
 )
@@ -264,6 +276,8 @@ class GoalRun(StrictReviewOptions):
     pending_image_count: int = Field(default=0, ge=0, le=10)
     pending_image_fingerprint: str = ""
     status: GoalRunStatus = GoalRunStatus.ACTIVE
+    # Explicit reason when status == BLOCKED; cleared automatically on exit.
+    blocked_reason: GoalBlockedReason | None = None
     token_usage: int | None = Field(default=None, ge=0)
     usage_quality: GoalUsageQuality = GoalUsageQuality.UNAVAILABLE
     turns_completed: int = Field(default=0, ge=0)

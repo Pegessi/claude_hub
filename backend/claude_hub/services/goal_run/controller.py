@@ -7,7 +7,6 @@ import contextlib
 import hashlib
 import inspect
 import json
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
@@ -20,9 +19,8 @@ from ...models.goal_run import (
     GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS,
     GOAL_STRICT_REVIEW_HISTORY_LIMIT,
     GOAL_STRICT_REVIEW_MAX_ROUNDS,
-    GoalCheckpoint,
+    GoalBlockedReason,
     GoalDispatchState,
-    GoalPlan,
     GoalRun,
     GoalRunCreate,
     GoalRunStatus,
@@ -31,7 +29,12 @@ from ...models.goal_run import (
     GoalUsageQuality,
     utc_now,
 )
-from ..goal_signals import parse_goal_signal
+from ..goal_signals import parse_goal_checkpoint as _parse_checkpoint
+from ..goal_signals import parse_goal_plan as _parse_plan
+from ..goal_signals import (
+    parse_goal_signal,
+)
+from ..subagent_parent_notify import has_pending_notifying_subagents, subagent_goal_handoff
 from .images import (
     combine_review_images,
     goal_image_input,
@@ -39,7 +42,12 @@ from .images import (
     pending_goal_images,
 )
 from .native import NativeGoalCoordinator
-from .policy import GoalPolicyError, can_complete_protocol_failure, ensure_unfinished
+from .policy import (
+    GoalPolicyError,
+    can_complete_protocol_failure,
+    ensure_unfinished,
+    goal_waits_for_subagents,
+)
 from .prompts import build_dispatch_prompt
 from .store import GoalRunStore
 from .strict_review import (
@@ -57,16 +65,7 @@ from .strict_review import (
 
 DispatchCallback = Callable[[GoalRun, str], Awaitable[str | None] | str | None]
 CancelCallback = Callable[[GoalRun], Awaitable[None] | None]
-_CHECKPOINT_RE = re.compile(
-    r"<goal-checkpoint>\s*(\{.*?\})\s*</goal-checkpoint>\s*(?=<goal-status\b)",
-    re.IGNORECASE | re.DOTALL,
-)
-_MAX_CHECKPOINT_JSON_CHARS = 64 * 1024
-_PLAN_RE = re.compile(
-    r"<goal-plan>\s*(\{.*?\})\s*</goal-plan>",
-    re.IGNORECASE | re.DOTALL,
-)
-_MAX_PLAN_JSON_CHARS = 16 * 1024
+TabReadyCallback = Callable[[str], None]
 
 
 from .review_execution import (
@@ -89,43 +88,6 @@ def _append_pending_input(pending: str | None, text: str) -> str:
     return combined
 
 
-def _parse_checkpoint(assistant_text: str, turn_id: str) -> GoalCheckpoint | None:
-    start = assistant_text.lower().rfind("<goal-checkpoint>")
-    match = _CHECKPOINT_RE.match(assistant_text[start:]) if start >= 0 else None
-    if match is None:
-        return None
-    raw = match.group(1)
-    if len(raw.encode("utf-8")) > _MAX_CHECKPOINT_JSON_CHARS:
-        raise ValueError("goal checkpoint exceeds 64 KiB")
-    payload = json.loads(raw)
-    if not isinstance(payload, dict):
-        raise ValueError("goal checkpoint must be a JSON object")
-    if "turn_id" in payload or "created_at" in payload:
-        raise ValueError("goal checkpoint metadata is Hub-managed")
-    payload["turn_id"] = turn_id
-    payload["created_at"] = utc_now()
-    return GoalCheckpoint.model_validate(payload)
-
-
-def _parse_plan(assistant_text: str) -> GoalPlan | None:
-    """Read the optional machine-readable plan block from a bounded tail.
-
-    Absent means "no plan"; invalid means the block was ignored. Either way the
-    turn's prose and checkpoint still stand, so a malformed plan can never
-    silently authorize work the user did not approve.
-    """
-    match = _PLAN_RE.search(assistant_text)
-    if match is None:
-        return None
-    raw = match.group(1)
-    if len(raw.encode("utf-8")) > _MAX_PLAN_JSON_CHARS:
-        raise ValueError("goal plan exceeds 16 KiB")
-    payload = json.loads(raw)
-    if not isinstance(payload, dict):
-        raise ValueError("goal plan must be a JSON object")
-    return GoalPlan.model_validate(payload)
-
-
 class GoalRunController(GoalStrictReviewExecutionMixin):
     def __init__(
         self,
@@ -139,6 +101,7 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         self.dispatch = dispatch
         self.cancel = cancel
         self.strict_reviewer: StrictReviewerCallback | None = strict_reviewer
+        self._on_tab_ready: TabReadyCallback | None = None
         self._locks: dict[str, asyncio.Lock] = {}
         self._mutation_locks: dict[str, asyncio.Lock] = {}
         # Claim each durable step once. Cancellation waits only for provider
@@ -166,6 +129,15 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
 
     def set_strict_reviewer_callback(self, reviewer: StrictReviewerCallback | None) -> None:
         self.strict_reviewer = reviewer
+
+    def set_on_tab_ready_callback(self, callback: TabReadyCallback | None) -> None:
+        self._on_tab_ready = callback
+
+    def _notify_tab_ready(self, tab_id: str) -> None:
+        if not tab_id or self._on_tab_ready is None:
+            return
+        with contextlib.suppress(Exception):
+            self._on_tab_ready(tab_id)
 
     def create(self, tab_id: str, request: GoalRunCreate) -> GoalRun:
         return self.store.create(
@@ -228,7 +200,19 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         return self.store.current_for_tab(tab_id)
 
     async def refresh_current(self, tab_id: str) -> GoalRun | None:
-        _, goal = await self.native.refresh(tab_id)
+        previous = self.store.current_for_tab(tab_id)
+        handled, goal = await self.native.refresh(tab_id)
+        if handled and previous is not None:
+            was_blocking = (
+                previous.status in {GoalRunStatus.ACTIVE, GoalRunStatus.BLOCKED}
+                or previous.dispatch_state != GoalDispatchState.IDLE
+            )
+            released = goal is None or (
+                goal.status not in {GoalRunStatus.ACTIVE, GoalRunStatus.BLOCKED}
+                and goal.dispatch_state == GoalDispatchState.IDLE
+            )
+            if was_blocking and released:
+                self._notify_tab_ready(tab_id)
         return goal
 
     def has_goal_history(self, tab_id: str) -> bool:
@@ -326,6 +310,8 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
     async def pause(self, goal_id: str, client_request_id: str) -> GoalRun:
         native = await self.native.mutate(goal_id, client_request_id, "pause")
         if native is not None:
+            if native.dispatch_state == GoalDispatchState.IDLE:
+                self._notify_tab_ready(native.tab_id)
             return native
         async with self._mutation_lock_for(goal_id):
             async with self._lock_for(goal_id):
@@ -333,7 +319,10 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
             # Replaying a pause after resume must not cancel the newer turn.
             if goal.status != GoalRunStatus.PAUSED:
                 return goal
-            return await self._cancel_current(goal)
+            cancelled = await self._cancel_current(goal)
+        if cancelled.dispatch_state == GoalDispatchState.IDLE:
+            self._notify_tab_ready(cancelled.tab_id)
+        return cancelled
 
     def _pause_locked(self, goal_id: str, client_request_id: str) -> GoalRun:
         existing = self.store.get(goal_id)
@@ -418,6 +407,66 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 return goal
             return await self._dispatch_prepared(goal, dispatch=dispatch)
         return goal
+
+    async def resume_for_subagent(
+        self,
+        goal_id: str,
+        *,
+        handoff_message_id: str | None = None,
+        handoff_label: str | None = None,
+        before_send: Callable[[], Awaitable[None]] | None = None,
+        before_delivery: Callable[[], None] | None = None,
+    ) -> GoalRun:
+        """Resume a Goal parked on ``WAITING_SUBAGENTS`` to absorb arriving child results.
+
+        Preserves the active strict-review cycle and round counters and rolls back
+        cleanly to ``WAITING_SUBAGENTS`` if a pre-write guard rejects delivery
+        before anything reaches the provider.
+        """
+        async with self._mutation_lock_for(goal_id):
+            async with self._lock_for(goal_id):
+                goal = self.store.get(goal_id)
+                if not goal_waits_for_subagents(goal):
+                    raise GoalPolicyError("Goal is no longer waiting on sub-agents")
+                if goal.pending_image_count:
+                    raise GoalPolicyError(
+                        "Image delivery interrupted. Reattach images and steer the Goal to continue."
+                    )
+                if self.dispatch is None:
+                    raise GoalPolicyError("automatic continuation is not connected")
+                previous_status_message = goal.status_message
+                goal.status = GoalRunStatus.ACTIVE
+                goal.blocked_reason = None
+                goal.paused_at = None
+                goal.status_message = None
+                self.store.put(goal)
+                prepared = self._prepare_dispatch_locked(goal_id)
+        if prepared.dispatch_state != GoalDispatchState.PENDING:
+            return prepared
+        delivery_started = False
+
+        def _wrapped_before_delivery() -> None:
+            nonlocal delivery_started
+            if before_delivery is not None:
+                before_delivery()
+            delivery_started = True
+
+        def _can_rollback(exc: BaseException) -> bool:
+            if getattr(exc, "unaccepted", False) or getattr(exc, "authoritative_unaccepted", False):
+                return True
+            return before_delivery is not None and not delivery_started
+
+        with subagent_goal_handoff(
+            handoff_message_id,
+            label=handoff_label,
+            before_send=before_send,
+            before_delivery=_wrapped_before_delivery if before_delivery is not None else None,
+        ):
+            return await self._dispatch_prepared(
+                prepared,
+                rollback_waiting_subagents=_can_rollback,
+                rollback_status_message=previous_status_message,
+            )
 
     def _resume_locked(
         self,
@@ -689,7 +738,10 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         async with self._mutation_lock_for(goal_id):
             async with self._lock_for(goal_id):
                 goal = self._complete_locked(goal_id, client_request_id)
-            return await self._cancel_current(goal)
+            cancelled = await self._cancel_current(goal)
+        if cancelled.dispatch_state == GoalDispatchState.IDLE:
+            self._notify_tab_ready(cancelled.tab_id)
+        return cancelled
 
     def _complete_locked(self, goal_id: str, client_request_id: str) -> GoalRun:
         existing = self.store.get(goal_id)
@@ -719,11 +771,16 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
     async def clear(self, goal_id: str, client_request_id: str) -> GoalRun:
         native = await self.native.mutate(goal_id, client_request_id, "clear")
         if native is not None:
+            if native.dispatch_state == GoalDispatchState.IDLE:
+                self._notify_tab_ready(native.tab_id)
             return native
         async with self._mutation_lock_for(goal_id):
             async with self._lock_for(goal_id):
                 goal = self._clear_locked(goal_id, client_request_id)
-            return await self._cancel_current(goal)
+            cancelled = await self._cancel_current(goal)
+        if cancelled.dispatch_state == GoalDispatchState.IDLE:
+            self._notify_tab_ready(cancelled.tab_id)
+        return cancelled
 
     def _clear_locked(self, goal_id: str, client_request_id: str) -> GoalRun:
         existing = self.store.get(goal_id)
@@ -782,6 +839,11 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 native.completed_turn_ids = native.completed_turn_ids[-GOAL_RECENT_TURN_IDS_LIMIT:]
                 native.turns_completed += 1
                 native = self.store.put(native)
+            if native is None or (
+                native.status not in {GoalRunStatus.ACTIVE, GoalRunStatus.BLOCKED}
+                and native.dispatch_state == GoalDispatchState.IDLE
+            ):
+                self._notify_tab_ready(tab_id)
             return native
         goal = self.store.current_for_tab(tab_id)
         if goal is None:
@@ -827,7 +889,7 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 delivery_uncertain=delivery_uncertain,
             )
             if push_block_reason is not None and result is not None:
-                return self.store.put(block_unverifiable_push(result, push_block_reason))
+                result = self.store.put(block_unverifiable_push(result, push_block_reason))
 
         if result is not None and result.strict_review_in_progress:
             if (
@@ -851,7 +913,19 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 assistant_text=review_text,
             )
         if result is not None and result.dispatch_state == GoalDispatchState.PENDING:
-            return await self._dispatch_prepared(result)
+            dispatched = await self._dispatch_prepared(result)
+            if (
+                not dispatched.strict_review_in_progress
+                and dispatched.dispatch_state == GoalDispatchState.IDLE
+            ):
+                self._notify_tab_ready(tab_id)
+            return dispatched
+        if (
+            result is not None
+            and not result.strict_review_in_progress
+            and result.dispatch_state == GoalDispatchState.IDLE
+        ):
+            self._notify_tab_ready(tab_id)
         return result
 
     def _on_turn_completed_locked(
@@ -1035,15 +1109,23 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 goal.plan_pending = True
             self.store.put(goal)
             return self._prepare_dispatch_locked(goal.id)
-        if signal in {"blocked", "needs_input"}:
-            goal.status = GoalRunStatus.BLOCKED
-            return self.store.put(goal)
         if planning_turn or planned_now:
             # The Hub, not the model, owns this pause. A plan was produced and
             # the user has not answered it, so the Goal parks even if the model
             # asked to continue or complete: approving is what starts implementation.
             goal.status = GoalRunStatus.BLOCKED
-            goal.status_message = "The plan awaits your approval before the Goal continues"
+            goal.blocked_reason = GoalBlockedReason.PLAN_APPROVAL
+            if signal not in {"blocked", "needs_input"} or not goal.status_message:
+                goal.status_message = "The plan awaits your approval before the Goal continues"
+            return self.store.put(goal)
+        if signal in {"blocked", "needs_input"}:
+            goal.status = GoalRunStatus.BLOCKED
+            if signal == "needs_input":
+                goal.blocked_reason = GoalBlockedReason.NEEDS_INPUT
+            elif has_pending_notifying_subagents(goal.tab_id):
+                goal.blocked_reason = GoalBlockedReason.WAITING_SUBAGENTS
+            else:
+                goal.blocked_reason = GoalBlockedReason.WORKER
             return self.store.put(goal)
         if signal == "complete":
             if goal.strict_review_push_pending:
@@ -1061,6 +1143,7 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 )
                 if next_round > effective_limit:
                     goal.status = GoalRunStatus.BLOCKED
+                    goal.blocked_reason = GoalBlockedReason.STRICT_REVIEW
                     goal.status_message = (
                         f"Strict cross-review reached the {effective_limit}-round "
                         "limit without consensus; inspect findings and steer or complete manually"
@@ -1093,6 +1176,7 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
             goal.completed_at = utc_now()
         elif goal.signal_recovery_attempts or self.dispatch is None:
             goal.status = GoalRunStatus.BLOCKED
+            goal.blocked_reason = GoalBlockedReason.SIGNAL_RECOVERY
             goal.status_message = (
                 "Goal status signal could not be recovered; inspect the delivery and "
                 "provide input, resume, or complete manually"
@@ -1216,7 +1300,12 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         return self.store.put(native) if changed else native
 
     async def _dispatch_prepared(
-        self, prepared: GoalRun, *, dispatch: DispatchCallback | None = None
+        self,
+        prepared: GoalRun,
+        *,
+        dispatch: DispatchCallback | None = None,
+        rollback_waiting_subagents: Callable[[BaseException], bool] | None = None,
+        rollback_status_message: str | None = None,
     ) -> GoalRun:
         handled, native = await self.native.refresh(prepared.tab_id)
         if handled:
@@ -1291,6 +1380,30 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                     goal.pending_image_fingerprint = ""
                 return self.store.put(goal)
         except (Exception, asyncio.CancelledError) as exc:
+            if (
+                not isinstance(exc, asyncio.CancelledError)
+                and rollback_waiting_subagents is not None
+                and rollback_waiting_subagents(exc)
+            ):
+                async with self._lock_for(prepared.id):
+                    goal = self.store.get(prepared.id)
+                    continuation = self._injected_continuations.pop(step_id, None)
+                    if (
+                        goal.dispatch_state == GoalDispatchState.PENDING
+                        and goal.pending_step_id
+                        in {
+                            step_id,
+                            continuation or step_id,
+                        }
+                    ):
+                        goal.status = GoalRunStatus.BLOCKED
+                        goal.blocked_reason = GoalBlockedReason.WAITING_SUBAGENTS
+                        goal.dispatch_state = GoalDispatchState.IDLE
+                        goal.pending_step_id = None
+                        goal.current_turn_id = None
+                        goal.status_message = rollback_status_message
+                        self.store.put(goal)
+                raise
             async with self._lock_for(prepared.id):
                 goal = self.store.get(prepared.id)
                 # A completion observed while dispatch was awaiting the provider

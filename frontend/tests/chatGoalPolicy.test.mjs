@@ -74,3 +74,131 @@ test('terminal and display states cover the public Goal contract', () => {
     assert.equal(policy.goalStatusLabel(status), label)
   }
 })
+
+test('goalSubagentDeliveryHoldReason mirrors backend gates without blocking non-review strict Goals', () => {
+  assert.equal(policy.goalSubagentDeliveryHoldReason(null), null)
+
+  // Non-review blocked reasons with strict_review=true never hold delivery.
+  for (const blocked_reason of ['worker', 'needs_input', 'waiting_subagents', 'signal_recovery']) {
+    assert.equal(
+      policy.goalSubagentDeliveryHoldReason({
+        status: 'blocked',
+        blocked_reason,
+        strict_review: true,
+        strict_review_rounds: 0,
+        dispatch_state: 'idle',
+      }),
+      null,
+      blocked_reason,
+    )
+  }
+
+  // Legacy snapshot (blocked_reason absent, strict_review=true, 0 review rounds):
+  // matches a worker waiting on background sub-agents before review started.
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'blocked',
+      strict_review: true,
+      strict_review_rounds: 0,
+      strict_review_max_rounds: 3,
+      status_message: 'Waiting on 3 background sub-agents',
+      dispatch_state: 'idle',
+    }),
+    null,
+  )
+
+  // Genuine strict review, branch push, plan approval and active review holds.
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'blocked',
+      blocked_reason: 'strict_review',
+      strict_review: true,
+      dispatch_state: 'idle',
+    }),
+    "Waiting for the Goal's review decision",
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'blocked',
+      blocked_reason: 'strict_review_push',
+      strict_review: true,
+      dispatch_state: 'idle',
+    }),
+    "Waiting for the Goal's branch push decision",
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'blocked',
+      strict_review: true,
+      status_message: 'Strict cross-review reached max rounds (3/3)',
+      dispatch_state: 'idle',
+    }),
+    "Waiting for the Goal's review decision",
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'blocked',
+      strict_review: true,
+      status_message: 'Automatic branch push could not verify git push',
+      dispatch_state: 'idle',
+    }),
+    "Waiting for the Goal's branch push decision",
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'blocked',
+      blocked_reason: 'plan_approval',
+      plan_first: true,
+      dispatch_state: 'idle',
+    }),
+    'Waiting for Goal plan approval',
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'active',
+      strict_review_in_progress: true,
+      dispatch_state: 'idle',
+    }),
+    'Waiting for strict Goal review to finish',
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'active',
+      resume_after_turn: true,
+      dispatch_state: 'idle',
+    }),
+    "Waiting for the Goal's continuation turn",
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'paused',
+      dispatch_state: 'idle',
+      plan_first: true,
+      plan_pending: true,
+    }),
+    null,
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'paused',
+      dispatch_state: 'uncertain',
+    }),
+    'Waiting for the Goal stop to confirm',
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'blocked',
+      execution_owner: 'provider_native',
+      dispatch_state: 'idle',
+    }),
+    'Waiting for the provider Goal to release ownership',
+  )
+  assert.equal(
+    policy.goalSubagentDeliveryHoldReason({
+      status: 'paused',
+      execution_owner: 'provider_native',
+      dispatch_state: 'idle',
+    }),
+    null,
+  )
+})

@@ -11,6 +11,7 @@ from ...models.goal_run import (
     GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS,
     GOAL_STRICT_REVIEW_HISTORY_LIMIT,
     GOAL_STRICT_REVIEW_MAX_ROUNDS,
+    GoalBlockedReason,
     GoalDispatchState,
     GoalRun,
     GoalRunStatus,
@@ -72,6 +73,9 @@ class GoalStrictReviewExecutionMixin:
         raise NotImplementedError
 
     async def _dispatch_prepared(self, goal: GoalRun) -> GoalRun:
+        raise NotImplementedError
+
+    def _notify_tab_ready(self, tab_id: str) -> None:
         raise NotImplementedError
 
     async def _inspect_push_candidate(
@@ -184,6 +188,11 @@ class GoalStrictReviewExecutionMixin:
                     ):
                         latest.dispatch_state = GoalDispatchState.IDLE
                     latest = self.store.put(latest)
+            if (
+                not latest.strict_review_in_progress
+                and latest.dispatch_state == GoalDispatchState.IDLE
+            ):
+                self._notify_tab_ready(latest.tab_id)
             caller = asyncio.current_task()
             if caller is not None and caller.cancelling() > 0:
                 raise
@@ -225,14 +234,18 @@ class GoalStrictReviewExecutionMixin:
                 and pre_target != post_target
             )
             retry_changed_target = changed_target and latest.pending_input is None
+            settled: GoalRun | None = None
+            rearmed = None
             if retry_changed_target and not stale_review:
                 latest.strict_review_push_attempts += 1
                 if latest.strict_review_push_attempts >= GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS:
                     latest.strict_review_subagent_id = None
-                    return self.store.put(
+                    settled = self.store.put(
                         block_unverifiable_push(latest, "checkout changed during review")
                     )
-            if retry_changed_target or stale_review:
+            if settled is not None:
+                pass
+            elif retry_changed_target or stale_review:
                 # Objective or cycle changed while reviewer ran: do not charge the new
                 # cycle's round counter or pollute its history with a stale verdict.
                 latest.strict_review_in_progress = False
@@ -285,31 +298,34 @@ class GoalStrictReviewExecutionMixin:
                     prepared = self._prepare_dispatch_locked(latest.id)
                 elif review_error:
                     latest.status = GoalRunStatus.BLOCKED
+                    latest.blocked_reason = GoalBlockedReason.STRICT_REVIEW
                     latest.status_message = round_record.summary
-                    return self.store.put(latest)
+                    settled = self.store.put(latest)
                 elif (
                     round_record.verdict == "PASS"
                     and latest.strict_review_push_branch
                     and not skip_reason
                 ):
                     if latest.strict_review_push_attempts >= GOAL_STRICT_REVIEW_HARD_MAX_ROUNDS:
-                        return self.store.put(
+                        settled = self.store.put(
                             block_unverifiable_push(latest, "automatic push retry limit reached")
                         )
-                    latest.strict_review_push_attempts += 1
-                    latest.strict_review_feedback = None
-                    latest.strict_review_push_pending = True
-                    latest.strict_review_push_target = post_target
-                    latest.status_message = "Review passed; preparing the feature branch push"
-                    if self.dispatch is None:
-                        _invalidate_push_authorization(latest)
-                        latest.status = GoalRunStatus.PAUSED
-                        latest.status_message = (
-                            "Review passed; automatic push continuation is not connected"
-                        )
-                        return self.store.put(latest)
-                    self.store.put(latest)
-                    prepared = self._prepare_dispatch_locked(latest.id)
+                    else:
+                        latest.strict_review_push_attempts += 1
+                        latest.strict_review_feedback = None
+                        latest.strict_review_push_pending = True
+                        latest.strict_review_push_target = post_target
+                        latest.status_message = "Review passed; preparing the feature branch push"
+                        if self.dispatch is None:
+                            _invalidate_push_authorization(latest)
+                            latest.status = GoalRunStatus.PAUSED
+                            latest.status_message = (
+                                "Review passed; automatic push continuation is not connected"
+                            )
+                            settled = self.store.put(latest)
+                        else:
+                            self.store.put(latest)
+                            prepared = self._prepare_dispatch_locked(latest.id)
                 elif round_record.verdict == "PASS":
                     self._review_steer_images.pop(goal_id, None)
                     latest.pending_image_count = 0
@@ -336,7 +352,7 @@ class GoalStrictReviewExecutionMixin:
                     )
                     if skip_reason:
                         latest.status_message += f"; automatic push skipped: {skip_reason}"
-                    return self.store.put(latest)
+                    settled = self.store.put(latest)
                 else:
                     active_cycle_history = [
                         item
@@ -351,6 +367,7 @@ class GoalStrictReviewExecutionMixin:
                     latest.strict_review_feedback = format_strict_review_feedback(round_record)
                     if not decision.should_continue:
                         latest.status = GoalRunStatus.BLOCKED
+                        latest.blocked_reason = GoalBlockedReason.STRICT_REVIEW
                         if decision.reason == "impasse":
                             latest.status_message = (
                                 f"Strict cross-review stopped early on round {round_number}/"
@@ -364,26 +381,35 @@ class GoalStrictReviewExecutionMixin:
                                 f"{latest.strict_review_max_rounds} rounds: "
                                 f"{round_record.summary[:240]}"
                             )
-                        return self.store.put(latest)
-
-                    if decision.reason == "converging_grace":
-                        latest.strict_review_max_rounds = decision.effective_max_rounds
-                        latest.status_message = (
-                            f"Cross-review round {round_number} blockers are converging; "
-                            f"granted grace round {round_number + 1}/"
-                            f"{latest.strict_review_max_rounds} ({round_record.reviewer_provider})…"
-                        )
+                        settled = self.store.put(latest)
                     else:
-                        latest.status_message = (
-                            f"Cross-review round {round_number} requested fixes "
-                            f"({round_record.reviewer_provider}); continuing…"
-                        )
-                    if self.dispatch is None:
-                        latest.status = GoalRunStatus.PAUSED
-                        latest.status_message = "automatic continuation is not connected"
-                        return self.store.put(latest)
-                    self.store.put(latest)
-                    prepared = self._prepare_dispatch_locked(latest.id)
+                        if decision.reason == "converging_grace":
+                            latest.strict_review_max_rounds = decision.effective_max_rounds
+                            latest.status_message = (
+                                f"Cross-review round {round_number} blockers are converging; "
+                                f"granted grace round {round_number + 1}/"
+                                f"{latest.strict_review_max_rounds} "
+                                f"({round_record.reviewer_provider})…"
+                            )
+                        else:
+                            latest.status_message = (
+                                f"Cross-review round {round_number} requested fixes "
+                                f"({round_record.reviewer_provider}); continuing…"
+                            )
+                        if self.dispatch is None:
+                            latest.status = GoalRunStatus.PAUSED
+                            latest.status_message = "automatic continuation is not connected"
+                            settled = self.store.put(latest)
+                        else:
+                            self.store.put(latest)
+                            prepared = self._prepare_dispatch_locked(latest.id)
+        if settled is not None:
+            if (
+                not settled.strict_review_in_progress
+                and settled.dispatch_state == GoalDispatchState.IDLE
+            ):
+                self._notify_tab_ready(settled.tab_id)
+            return settled
         if rearmed is not None and rearmed.strict_review_in_progress:
             return await self._execute_strict_review(
                 goal_id,
@@ -392,4 +418,10 @@ class GoalStrictReviewExecutionMixin:
             )
         if prepared is not None and prepared.dispatch_state == GoalDispatchState.PENDING:
             return await self._dispatch_prepared(prepared)
-        return self.store.get(goal_id)
+        final_goal = self.store.get(goal_id)
+        if (
+            not final_goal.strict_review_in_progress
+            and final_goal.dispatch_state == GoalDispatchState.IDLE
+        ):
+            self._notify_tab_ready(final_goal.tab_id)
+        return final_goal

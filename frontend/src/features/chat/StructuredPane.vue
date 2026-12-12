@@ -130,7 +130,8 @@
 
 <script setup lang="ts">
 import { provide } from 'vue'
-import { chatIdentityKey, chatGoalKey, chatTimelineKey, chatActionsKey, chatDeliveryKey, chatQueueKey, chatAttachmentsKey, chatImagesKey, chatSettingsKey, chatComposerKey, chatReviewKey, chatVoiceKey } from './owners'
+import { chatIdentityKey, chatGoalKey, chatTimelineKey, chatActionsKey, chatDeliveryKey, chatQueueKey, chatAttachmentsKey, chatImagesKey, chatSettingsKey, chatComposerKey, chatReviewKey, chatVoiceKey, chatInboxKey } from './owners'
+import type { PendingMessageReceipt } from './presentation/chatMessageInbox'
 import ChatTimeline from './components/ChatTimeline.vue'
 import ChatNativeSubagentOverlay from './components/ChatNativeSubagentOverlay.vue'
 import ChatMessageInbox from './components/ChatMessageInbox.vue'
@@ -522,6 +523,8 @@ provide(chatImagesKey, images)
 provide(chatSettingsKey, settings)
 provide(chatComposerKey, composer)
 provide(chatReviewKey, review)
+const inboxReceipts = ref<PendingMessageReceipt[]>([])
+provide(chatInboxKey, { receipts: inboxReceipts })
 
 // Native sub-agent rows are a projection of this pane's timeline, and the
 // reducer bumps a turn's revision on every visible child mutation, so the memo
