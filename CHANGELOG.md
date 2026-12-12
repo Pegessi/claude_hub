@@ -7,6 +7,11 @@
 
 ## Released
 
+### feat(workspace): connect ordinary Chats to Workspace projects
+
+- Group Chats by project without changing their runtime, sidebar, or Task ownership. Choose a Workspace and project explicitly, use automatic matching, or opt out.
+- Share bounded, attributed reply excerpts from explicitly linked Chats with the same project and give the existing maintenance Resident a scoped activity view. See the [setup and sharing boundaries](docs/working-logs/2026-12-12-chat-project-bridge.md).
+
 ### feat(timing): catch MASO Code Mode, interrupted-turn, queue and first-turn-injection losses in Execution Efficiency
 
 - Parse MASO `exec`/`wait` payloads instead of counting them as one opaque tool call: single-call `exec` chains, sequential inner calls without `Promise.all`, `yield_time_ms`/`cell_id` polling and internal sleep loops, and `data`/JS/embedded-`python -c` payload retries each become their own detector with a playbook. On the real 7-day window (53 sessions, 948-950 turns) `serial_single_steps` goes 35 -> 3,113 and 8,611 `exec` calls decompose into 4,256 single-call steps, 4,720 unbatched inner calls, 441 polling calls (17.8M ms) and 40 payload errors, none of which the panel could see before. A `wait(cell_id=...)` poll is not counted as an `exec` container, and Python-specific evidence (`file "<string>"`, `Traceback`, `python -c`) is required before a failure is filed as embedded Python, so JavaScript/JSON parse errors in the same text stay JS.
