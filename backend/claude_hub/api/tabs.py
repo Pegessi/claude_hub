@@ -16,11 +16,16 @@ from ..models import (
     TerminalTabUpdate,
     User,
 )
-from ..models.schema_domains.terminal import ChatLinkPreference
+from ..models.schema_domains.terminal import ChatLink, ChatLinkPreference
 from ..services import chat_sidebar_preferences, ttyd_manager, workspace_manager
 from ..services.agent_stream.maso_http import MasoServiceUnavailable
 from ..services.agent_stream.providers.spec import all_specs
-from ..services.chat_links import ChatLink, ChatLinks, ProjectActivity, read_project_activity
+from ..services.chat_links import (
+    ChatLinks,
+    ChatProjectChoice,
+    ProjectActivity,
+    read_project_activity,
+)
 from ..services.ttyd_manager import (
     TabCleanupPendingError,
     TabLimitExceededError,
@@ -186,6 +191,21 @@ def _is_subagent_tab(tab: TerminalTab) -> bool:
     return bool(tab.subagent_id or tab.parent_tab_id)
 
 
+def _attach_project_links(tabs: list[TerminalTab]) -> None:
+    """Ship the projection alongside the existing sidebar refresh, not a second poll."""
+    if not tabs:
+        return
+    try:
+        links = ChatLinks(ttyd_manager, workspace_manager.workspaces)
+        for tab in tabs:
+            process = links.tabs.get(tab.id)
+            if process and not process.archived:
+                tab.project_link = links.resolve(process)
+    except Exception:
+        # An unavailable auxiliary index must not hide the user's original tabs.
+        logger.warning("Chat project index unavailable", exc_info=True)
+
+
 @router.get("", response_model=List[TerminalTab])
 async def list_tabs(
     include_subagents: bool = Query(default=True),
@@ -201,16 +221,19 @@ async def list_tabs(
         process for tab in tabs if (process := ttyd_manager.processes.get(tab.id)) is not None
     ]
     unread_by_id = await ttyd_manager.compute_tabs_unread(processes)
+    _attach_project_links(tabs)
     for tab in tabs:
         if tab.id in unread_by_id:
             tab.is_unread = unread_by_id[tab.id]
     return tabs
 
 
-@router.get("/chat-links")
-async def list_chat_links(current_user: User = Depends(get_current_user)) -> list[ChatLink]:
-    """List organizational links only; never include env, prompts, or runtime settings."""
-    return ChatLinks(ttyd_manager, workspace_manager.workspaces).active()
+@router.get("/chat-projects")
+async def list_chat_projects(
+    current_user: User = Depends(get_current_user),
+) -> list[ChatProjectChoice]:
+    """Options for the Chat picker, without loading the Task board or Workspace env."""
+    return ChatLinks(ttyd_manager, workspace_manager.workspaces).choices()
 
 
 @router.get("/project-activity")
@@ -309,6 +332,14 @@ async def create_tab(
     current_user: User = Depends(get_current_user),
 ) -> TerminalTab:
     """Create a new terminal tab."""
+    if tab.chat_link:
+        if tab.session_kind.value != "chat" or tab.chat_link.mode != "manual":
+            raise HTTPException(status_code=422, detail="A project link requires a direct Chat")
+        if (
+            tab.chat_link.workspace_id
+            not in ChatLinks(ttyd_manager, workspace_manager.workspaces).workspaces
+        ):
+            raise HTTPException(status_code=404, detail="Local Workspace not found")
     logger.info(
         f"Received create_tab request: name={tab.name}, solo_mode={tab.solo_mode}, shell={tab.shell}, cwd={tab.cwd}, agent_type={tab.agent_type}, session_kind={tab.session_kind}, target={tab.target}, remote_profile_id={tab.remote_profile_id}, agent_session_id={tab.agent_session_id}, user={current_user.email}"
     )
@@ -327,6 +358,7 @@ async def create_tab(
             remote_reconnect=tab.remote_reconnect,
             env=tab.env,
             agent_session_id=tab.agent_session_id,
+            chat_link=tab.chat_link,
         )
     )
     disconnect_task = asyncio.create_task(_wait_for_disconnect(request))
@@ -339,7 +371,9 @@ async def create_tab(
             raise HTTPException(
                 status_code=499, detail="Client disconnected; tab creation rolled back"
             )
-        return await create_task
+        created = await create_task
+        _attach_project_links([created])
+        return created
     except asyncio.CancelledError:
         # Server shutdown/reload can cancel the handler without producing an
         # ASGI disconnect event. The child task must not outlive its request.
@@ -463,6 +497,7 @@ async def duplicate_tab(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
+    _attach_project_links([tab])
     return tab
 
 
@@ -490,6 +525,7 @@ async def fork_tab(
         raise HTTPException(status_code=400, detail=str(exc))
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
+    _attach_project_links([tab])
     return tab
 
 
@@ -583,6 +619,7 @@ async def _switch_tab_env_locked(
         if session is not None:
             _get_tab_tailer_manager().set_env(session, dict(tab.env))
 
+    _attach_project_links([tab])
     return tab
 
 
@@ -657,6 +694,7 @@ async def unarchive_tab(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
+        _attach_project_links([tab])
         return tab
 
 
@@ -672,6 +710,7 @@ async def mark_tab_viewed(
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
     tab.is_unread = False
+    _attach_project_links([tab])
     return tab
 
 
@@ -687,6 +726,7 @@ async def get_tab(
     process = ttyd_manager.processes.get(tab_id)
     if process is not None:
         tab.is_unread = await ttyd_manager.compute_tab_unread(process)
+    _attach_project_links([tab])
     return tab
 
 
@@ -719,6 +759,7 @@ async def update_tab(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
+        _attach_project_links([tab])
         return tab
 
 

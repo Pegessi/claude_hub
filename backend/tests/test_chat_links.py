@@ -1,10 +1,12 @@
 """Exercise the same persisted links from the Chat, Workspace and turn entry points."""
 
+import asyncio
 import importlib
+import threading
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from httpx import AsyncClient
@@ -70,32 +72,67 @@ def hub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TTYDManager:
     return manager
 
 
+async def test_create_linked_chat_and_duplicate_keep_direct_identity(
+    hub: TTYDManager, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(TTYDProcess, "ensure_tmux_session", AsyncMock(return_value=False))
+    monkeypatch.setattr(TTYDProcess, "start", AsyncMock())
+    link = dict(mode="manual", workspace_id="evo", project="130B")
+    body = dict(name="130B · New Chat", cwd=str(tmp_path), session_kind="chat", chat_link=link)
+    for invalid, status in (
+        (dict(session_kind="terminal"), 422),
+        (dict(target="remote"), 422),
+        (dict(chat_link={"mode": "auto"}), 422),
+        (dict(chat_link=dict(link, workspace_id="remote")), 404),
+    ):
+        assert (await client.post("/api/tabs", json=body | invalid)).status_code == status
+    assert set(hub.processes) == {"a", "b"}
+    created = await client.post("/api/tabs", json=body)
+    assert created.status_code == 201
+    clone = await client.post(f"/api/tabs/{created.json()['id']}/duplicate")
+    assert clone.status_code == 201
+    assert clone.json()["id"] != created.json()["id"]
+    restored = TTYDManager()
+    for item in (created.json(), clone.json()):
+        assert item["workspace_id"] is None
+        assert item["project_link"] == dict(link, tab_id=item["id"], workspace_name="evo")
+        assert restored.processes[item["id"]].chat_link.model_dump() == link
+
+
 async def test_link_round_trip_retains_direct_identity(
     hub: TTYDManager, client: AsyncClient, tmp_path: Path
 ) -> None:
     chat = hub.processes["a"]
     chat.env["NOT_PUBLIC"] = "sensitive-test-marker"
     before = chat.to_schema()
-    response = await client.get("/api/tabs/chat-links")
+    response = await client.get("/api/tabs/chat-projects")
     assert response.status_code == 200
     assert "sensitive-test-marker" not in response.text
-    assert response.json()[0] == dict(tab_id="a", mode="auto", workspace_id="evo", project=None)
+    assert [ws["workspace_id"] for ws in response.json()] == ["evo", "other"]
+    assert (await client.get("/api/tabs")).json()[0]["project_link"] == dict(
+        tab_id="a", mode="auto", workspace_id="evo", workspace_name="evo", project=None
+    )
     url = "/api/tabs/a/chat-link"
     choice = dict(mode="manual", workspace_id="other", project="  长文   VLM-1M ")
     saved = await client.put(url, json=choice)
     assert saved.json() == dict(
-        tab_id="a", mode="manual", workspace_id="other", project="长文 VLM-1M"
+        tab_id="a",
+        mode="manual",
+        workspace_id="other",
+        workspace_name="other",
+        project="长文 VLM-1M",
     )
+    assert (await client.get("/api/tabs/chat-projects")).json()[1]["projects"] == ["长文 VLM-1M"]
     assert hub.get_tab("a") == before
     assert TTYDManager().processes["a"].chat_link.project == "长文 VLM-1M"
     del tabs.workspace_manager.workspaces["other"]
-    assert (await client.get("/api/tabs/chat-links")).json()[0]["workspace_id"] is None
+    assert (await client.get("/api/tabs")).json()[0]["project_link"]["workspace_id"] is None
     disabled = await client.put(url, json={"mode": "off"})
     assert disabled.json()["workspace_id"] is None
     assert TTYDManager().processes["a"].chat_link.mode == "off"
     assert (await client.put(url, json={"mode": "auto"})).json()["workspace_id"] == "evo"
     tabs.workspace_manager.workspaces["dup"] = workspace("dup", tmp_path)
-    assert (await client.get("/api/tabs/chat-links")).json()[0]["workspace_id"] is None
+    assert (await client.get("/api/tabs")).json()[0]["project_link"]["workspace_id"] is None
 
 
 async def test_unsupported_and_private_conversations(
@@ -114,13 +151,22 @@ async def test_unsupported_and_private_conversations(
     add_chat(hub, "term", tmp_path).session_kind = SessionKind.TERMINAL
     add_chat(hub, "archive", tmp_path).archived = True
     add_chat(hub, "agent", tmp_path).parent_tab_id = "a"
-    assert (await client.get("/api/tabs/chat-links")).json() == [
-        dict(tab_id="managed", mode="managed", workspace_id="evo", project=None)
+    listed = (await client.get("/api/tabs")).json()
+    assert [row["project_link"] for row in listed if row["project_link"]] == [
+        dict(
+            tab_id="managed", mode="managed", workspace_id="evo", workspace_name=None, project=None
+        )
     ]
     for name in ("a", "b", "term", "archive", "agent", "managed", "missing"):
         result = await client.put(f"/api/tabs/{name}/chat-link", json={"mode": "off"})
         assert result.status_code == (409 if name == "managed" else 404)
         assert project_peers(name, "130B") is None
+    # A partial ownership record is still outside the ordinary sidebar.
+    managed.workspace_role = None
+    managed.managed_session_id = None
+    assert (
+        await client.put("/api/tabs/managed/chat-link", json={"mode": "off"})
+    ).status_code == 409
 
 
 async def test_reject_invalid_preferences_and_rollback_failed_write(
@@ -155,12 +201,13 @@ async def test_project_handoff_scope_and_child_inheritance(
     assert project_peers("b", "130B + Omni") is None
     assert project_peers("b", "1130b") is None
     assert project_peers("b", "continue") is None
-    assert project_peers("b", "继续优化130b性能") == ("evo", "130B", [hub.get_tab("a")])
-    assert project_peers("b", "next") == ("evo", "130B", [hub.get_tab("a")])
+    assert project_peers("b", "继续优化130b性能") == ("evo", "130B", [("130B", "a", "a")])
+    assert project_peers("b", "next") == ("evo", "130B", [("130B", "a", "a")])
     assert TTYDManager().processes["b"].chat_link.project == "130B"
     child = add_chat(hub, "child", tmp_path / "other")
     child.parent_tab_id, child.subagent_id = "b", "agent"
-    assert project_peers("child", "Omni") == ("evo", "130B", [hub.get_tab("a")])
+    child.workspace_id = "other"  # Display-only attribution from SubagentService.
+    assert project_peers("child", "Omni") == ("evo", "130B", [("130B", "a", "a")])
     assert project_peers("a", "Omni") == ("evo", "130B", [])
     hub.processes["b"].cwd = str(tmp_path / "other")
     assert project_peers("b", "next") is None
@@ -185,9 +232,8 @@ async def test_archived_explicit_source_and_chat_reference(
     assert links.peers("b", f"https://hub/?tab={source_id}") == (
         "evo",
         "Omni",
-        [source.to_schema()],
+        [("Omni", source_id, source_id)],
     )
-    assert all(link.tab_id != source_id for link in links.active())
     assert links.peers(source_id, "") is None
 
 
@@ -226,3 +272,93 @@ async def test_resident_activity_uses_only_shared_reply_not_raw_transcript(
     assert api not in build_resident_agent_prompt(ws, "http://localhost:9999", "s")
     hub.set_chat_link("a", ChatLinkPreference(mode="off"))
     assert (await client.get(api + "evo")).json() == []
+
+
+async def test_unlink_during_stream_read_discards_handoff(
+    hub: TTYDManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.services import chat_links
+
+    hub.set_chat_link("a", ChatLinkPreference(mode="manual", workspace_id="evo", project="130B"))
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def read(sources: list[tuple[str, str, str]]) -> list[chat_links.ProjectActivity]:
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(3)
+        return [
+            chat_links.ProjectActivity(
+                project="130B", tab_id="a", title="a", written_at=datetime.now(), excerpt="stale"
+            )
+        ]
+
+    monkeypatch.setattr(chat_links, "read_project_activity", read)
+    pending = asyncio.create_task(chat_links.project_context("b", "130B"))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=2)
+        hub.set_chat_link("a", ChatLinkPreference(mode="off"))
+    finally:
+        release.set()
+    assert await pending == ""
+
+
+async def test_project_link_to_real_provider_prompt(
+    hub: TTYDManager, client: AsyncClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.api import agent_stream
+    from claude_hub.services.agent_stream.native import (
+        ClaudeNativeSession,
+        strip_hub_runtime_guidance,
+    )
+
+    monkeypatch.setattr(agent_stream, "ttyd_manager", hub)
+    for project, reply in (("130B", "candidate-v2064"), ("Omni", "unrelated-v341")):
+        add_chat(hub, project, tmp_path)
+        response = await client.put(
+            f"/api/tabs/{project}/chat-link",
+            json={"mode": "manual", "workspace_id": "evo", "project": project},
+        )
+        assert response.status_code == 200
+        store = AgentStreamStore("terminal-tabs", f"terminal-tab-{project}")
+        event = turn_event(store.session_id, project)
+        await store.append(event)
+        await store.append(
+            event.model_copy(
+                update={
+                    "type": AgentStreamEventType.TEXT_DELTA,
+                    "payload": {"text": reply},
+                }
+            )
+        )
+        await store.append(
+            event.model_copy(
+                update={
+                    "type": AgentStreamEventType.TURN_COMPLETED,
+                    "payload": {"assistant_text": reply},
+                }
+            )
+        )
+    session = agent_stream._terminal_tab_stream_session("b")
+    assert session is not None
+    provider = ClaudeNativeSession(session)
+    message = "继续优化130B"
+    with monkeypatch.context() as remote:
+        remote.setattr(provider, "_base", "https://remote.example.test", raising=False)
+        assert await provider._prepare_turn_context(message) == ""
+        assert hub.processes["b"].chat_link.project is None
+    prompt, _ = await provider._with_first_turn_prefixes(message)
+    assert "candidate-v2064" in prompt
+    assert "unrelated-v341" not in prompt
+    assert "private old turn" not in prompt
+    assert strip_hub_runtime_guidance(prompt) == message
+    assert hub.processes["b"].workspace_id is None
+    assert hub.processes["b"].chat_link.project == "130B"
+    # Unacknowledged sends retry. Acknowledged, unchanged context is not replayed.
+    again, _ = await provider._with_first_turn_prefixes("retry")
+    assert "candidate-v2064" in again
+    await provider._on_turn_sent()
+    assert await provider._with_first_turn_prefixes("next") == ("next", False)
+    hub.set_chat_link("b", ChatLinkPreference(mode="manual", workspace_id="evo", project="Omni"))
+    switched, _ = await provider._with_first_turn_prefixes("next")
+    assert "unrelated-v341" in switched and "candidate-v2064" not in switched

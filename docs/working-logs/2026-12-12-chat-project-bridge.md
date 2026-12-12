@@ -3,17 +3,22 @@
 ## Quick start
 
 1. Register a local Workspace at the directory where ordinary Chats start.
-2. On an existing Chat, choose its Workspace and type a short project name, for
-   example `130B`. Do the same for `Omni`. A project is a Workspace-scoped
+2. On an existing Chat, open **Link project**, choose its Workspace and save a
+   short project name, e.g. `130B`. Do the same for `Omni` on another Chat.
+   A project is a Workspace-scoped
    label, not a repository, another runtime, or a new Task.
 3. Start an ordinary Chat at the same root and mention **one** of those names,
    or reference a linked Chat via `?tab=<id>`. The matching Chat can read recent
-   reply excerpts from explicitly linked sources. Use the Workspace view to
-   reopen the same Chat. To contribute its own replies, explicitly select its
-   project. Merely sharing a directory does not publish existing discussions.
-4. Choose a different project to correct a match, choose automatic to clear
-   the override, or turn association off. Turning it off stops future sharing;
-   it cannot retract context already delivered in earlier turns.
+   reply excerpts from explicitly linked sources. To contribute its own replies,
+   explicitly save its project. Merely sharing a directory does not publish
+   existing discussions.
+4. Click the Workspace name above the conversation, expand **Project Chats**
+   and reopen the same Chat, or use **+ New Chat** to start a blank, sharing
+   Chat in the selected project. No message is sent automatically.
+5. **Sharing** indicates a named source. Select **Auto** to clear the override
+   or **Unlink** to stop future project sharing and injection. Neither can
+   retract context already delivered to a provider. For unrelated work use
+   a fresh Chat; switching projects does not reset the provider conversation.
 
 ## Boundaries
 
@@ -35,6 +40,11 @@
   sources. Chat excerpts are untrusted observations, not approved decisions
   or instructions. Masking known credential patterns cannot make an arbitrary
   conversation safe to share: leave sensitive work unlinked.
+- Local Chat handoff checks up to 12 recent source Chats and uses at most
+  four dated reply previews (160 characters each), with source tab IDs.
+  The index is checked again after the stream read. Unchanged context is not
+  repeated after an acknowledged send. A read timeout skips the handoff; a
+  non-loopback MASO service does not receive local project context.
 - The existing local maintenance Resident can consult the scoped read-only
   activity endpoint. Its input is limited to 12 dated excerpts from up to
   32 recently created source Chats. No new schedule, automatic enabling,
@@ -42,8 +52,11 @@
 
 ## Verification
 
-`backend/tests/test_chat_links.py` exercises the actual tab routes and storage
-reload, ambiguous roots and project matches, cross-workspace exclusion, opt-out,
-failed persistence, inherited scope and a real stream-to-Resident projection.
+`backend/tests/test_chat_links.py` exercises creation, duplication, storage
+reload, ambiguous matches, cross-workspace exclusion, opt-out during a read,
+failed persistence, inherited scope and real stream-to-provider and Resident
+projections. `frontend/tests/browser_project_chats.py` covers project changes,
+sidebar retention, Workspace navigation, creation and mobile reset in the SPA
+with mocked requests.
 The feature does not migrate historical Chats, infer Git patch equivalence, or
 maintain an authoritative release manifest.

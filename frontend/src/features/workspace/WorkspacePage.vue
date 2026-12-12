@@ -1,6 +1,7 @@
 <template>
   <section class="workspace-view">
     <WorkspaceHeader />
+    <ProjectChats />
 
     <WorkspaceAgentStatus />
 
@@ -38,6 +39,7 @@
 <script setup lang="ts">
 import TaskCreateDialog from '@/components/TaskCreateDialog.vue'
 import WorkspaceHeader from './components/WorkspaceHeader.vue'
+import ProjectChats from './components/ProjectChats.vue'
 import WorkspaceSummary from './components/WorkspaceSummary.vue'
 import WorkspaceAgentStatus from './components/WorkspaceAgentStatus.vue'
 import WorkspaceBoard from './components/WorkspaceBoard.vue'

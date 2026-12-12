@@ -71,6 +71,12 @@
       </template>
     </div>
 
+    <ChatProjectLink
+      v-if="!isManagedChat && currentTab?.project_link && currentTab.project_link.mode !== 'managed'"
+      :key="currentTab.id"
+      :link="currentTab.project_link"
+    />
+
     <!-- Timeline -->
     <ChatTimeline />
 
@@ -132,6 +138,7 @@
 import { provide } from 'vue'
 import { chatIdentityKey, chatGoalKey, chatTimelineKey, chatActionsKey, chatDeliveryKey, chatQueueKey, chatAttachmentsKey, chatImagesKey, chatSettingsKey, chatComposerKey, chatReviewKey, chatVoiceKey } from './owners'
 import ChatTimeline from './components/ChatTimeline.vue'
+import ChatProjectLink from './components/ChatProjectLink.vue'
 import ChatNativeSubagentOverlay from './components/ChatNativeSubagentOverlay.vue'
 import ChatMessageInbox from './components/ChatMessageInbox.vue'
 import ChatComposer from './components/ChatComposer.vue'

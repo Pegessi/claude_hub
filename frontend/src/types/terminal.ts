@@ -7,8 +7,23 @@ import type {
   WorkspaceSessionRole,
 } from './taskExecution'
 
+export interface ChatProjectLink {
+  tab_id: string
+  mode: 'auto' | 'manual' | 'off' | 'managed'
+  workspace_id: string | null
+  workspace_name: string | null
+  project: string | null
+}
+
+export interface ChatProjectAssignment {
+  mode: 'manual'
+  workspace_id: string
+  project: string | null
+}
+
 export interface TerminalTab {
   id: string
+  project_link?: ChatProjectLink | null
   name: string
   shell?: string
   cwd?: string
@@ -44,6 +59,7 @@ export interface TerminalTab {
 
 export interface TerminalTabCreate {
   name: string
+  chat_link?: ChatProjectAssignment
   shell?: string
   cwd?: string
   solo_mode?: boolean

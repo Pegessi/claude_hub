@@ -152,7 +152,7 @@ test('workspace and task UI expose no resident pool controls, while Resident con
   assert.match(header, /Per-task isolated sessions with contract-driven blind review\./)
   assert.doesNotMatch(page, /WorkspaceAgentDialog/)
   assert.match(page, /<ResidentAgentDialog \/>/)
-  assert.match(page, /<WorkspaceHeader \/>\s*<WorkspaceAgentStatus \/>\s*<WorkspaceTriagePro/)
+  assert.match(page, /<WorkspaceHeader \/>\s*<ProjectChats \/>\s*<WorkspaceAgentStatus \/>\s*<WorkspaceTriagePro/)
   for (const ui of [create, edit, board]) {
     assert.doesNotMatch(ui, /Dispatch agent|Clear context|Dispatch options/)
   }

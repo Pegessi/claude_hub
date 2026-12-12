@@ -36,6 +36,7 @@ class ManagerTabsMixin(ManagerHost):
             process.archived
             or process.target != ExecutionTarget.LOCAL
             or process.session_kind != SessionKind.CHAT
+            or process.workspace_id
             or process.workspace_role is not None
             or process.managed_session_id
             or process.parent_tab_id

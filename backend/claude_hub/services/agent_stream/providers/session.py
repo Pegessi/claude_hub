@@ -205,6 +205,8 @@ class SessionCore(ABC):
         # to avoid re-paying its tokens on every turn. Only native Chat
         # transports reach this class; Terminal sessions never construct one.
         self._hub_runtime_guidance_injected: bool = False
+        self._project_context_delivered = ""
+        self._project_context_pending: str | None = None
         self._guidance_injected_in_active_turn: bool = False
         self._last_cancelled_turn_retained: Optional[bool] = None
         # Dot context is prepared at the shared transport boundary so every
@@ -633,16 +635,24 @@ class SessionCore(ABC):
             text = self._runtime.wrap_runtime_guidance()(text, guidance=None, context=turn_context)
         return prefix + text, seed_included
 
-    async def _collect_startup_env_snapshot(self) -> str:
-        """Collect bounded, fail-silent Turn-1 local environment facts."""
+    def _allows_local_context(self) -> bool:
+        """A local tab can still use a remote MASO transport."""
         if getattr(self.session, "target", ExecutionTarget.LOCAL) != ExecutionTarget.LOCAL:
-            return ""
+            return False
         base_url = getattr(self, "_base", None)
         if isinstance(base_url, str) and base_url:
-            from urllib.parse import urlsplit
+            from ...ttyd_manager import _is_loopback_url
 
-            if urlsplit(base_url).hostname not in {None, "127.0.0.1", "localhost", "::1"}:
-                return ""
+            try:
+                return _is_loopback_url(base_url)
+            except ValueError:
+                return False
+        return True
+
+    async def _collect_startup_env_snapshot(self) -> str:
+        """Collect bounded, fail-silent Turn-1 local environment facts."""
+        if not self._allows_local_context():
+            return ""
         workspace_path = getattr(self.session, "workspace_path", None)
         if not workspace_path:
             return ""
@@ -655,7 +665,8 @@ class SessionCore(ABC):
             return ""
 
     async def _prepare_turn_context(self, text: str) -> str:
-        """Prepares provider-neutral Dot context and conversation rotation."""
+        """Prepare either a direct project handoff or Dot's own context and rotation."""
+        self._project_context_pending = None
         self._dot_delivery_id = None
         self._dot_hidden_system_pack_pending = False
         from ...dot import get_dot_service
@@ -663,7 +674,24 @@ class SessionCore(ABC):
         service = get_dot_service()
         raw_tab_id = getattr(self.session, "tab_id", None)
         if not service.is_dot_tab(raw_tab_id):
-            return ""
+            if (
+                not text
+                or not raw_tab_id
+                or self.session.workspace_id != "terminal-tabs"
+                or not self._allows_local_context()
+            ):
+                return ""
+            from ...chat_links import project_context
+
+            try:
+                context = await asyncio.wait_for(project_context(raw_tab_id, text), timeout=0.35)
+            except Exception:
+                # An unavailable project index must not block the user's message.
+                return ""
+            self._project_context_pending = context
+            if self._hub_runtime_guidance_injected and context == self._project_context_delivered:
+                return ""
+            return context
         tab_id = str(raw_tab_id)
         active_meta = getattr(self, "_active_turn_metadata", None)
         import inspect
@@ -774,7 +802,10 @@ class SessionCore(ABC):
         return "\n\n".join(part for part in (self._dot_system_pack, turn_pack) if part)
 
     async def _on_turn_sent(self) -> None:
-        """Acknowledges Dot context only after the provider accepted the turn."""
+        """Acknowledge context only after the provider accepted the turn."""
+        if self._project_context_pending is not None:
+            self._project_context_delivered = self._project_context_pending
+            self._project_context_pending = None
         if self._dot_hidden_system_pack_pending:
             self._dot_hidden_system_pack_delivered = True
             self._dot_hidden_system_pack_pending = False

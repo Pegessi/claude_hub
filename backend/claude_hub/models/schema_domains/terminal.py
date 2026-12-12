@@ -88,6 +88,7 @@ class TerminalTabCreate(TerminalTabBase):
     behavior).
     """
 
+    chat_link: Optional["ChatLinkPreference"] = None
     agent_session_id: Optional[str] = Field(
         None,
         description=(
@@ -160,6 +161,16 @@ class ChatLinkPreference(BaseModel):
         return self
 
 
+class ChatLink(BaseModel):
+    """Read-only projection; workspace_id here is not the execution owner."""
+
+    tab_id: str
+    mode: Literal["auto", "manual", "off", "managed"]
+    workspace_id: str | None = None
+    workspace_name: str | None = None
+    project: str | None = None
+
+
 class TerminalTabUpdate(BaseModel):
     """Schema for updating a TerminalTab."""
 
@@ -179,6 +190,7 @@ class TerminalTab(TerminalTabBase):
     """Schema for returning a TerminalTab."""
 
     id: str
+    project_link: Optional[ChatLink] = None
     port: int
     created_at: datetime
     is_active: bool

@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT / "frontend"
 REFUSAL_PORT = 59999
 RUNNERS = (
+    ("browser_project_chats.py", ""),
     ("browser_task_execution_panel.py", "/tests/task_execution_panel_harness.html"),
     ("browser_agent_workspace_task_create.py", "/tests/agent_workspace_task_create_harness.html"),
     ("browser_workspace_detail.py", "/tests/agent_workspace_task_create_harness.html"),
