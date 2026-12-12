@@ -11,6 +11,7 @@
 
 - Group Chats by project without changing their runtime, sidebar, or Task ownership. Choose a Workspace and project explicitly, use automatic matching, or opt out.
 - Share bounded, attributed reply excerpts from explicitly linked Chats with the same project and give the existing maintenance Resident a scoped activity view. See the [setup and sharing boundaries](docs/working-logs/2026-12-12-chat-project-bridge.md).
+- Recheck linked Chats against their current directory, batch project reads off the event loop, and allow archived sources to stop sharing without restoring them.
 
 ### feat(timing): catch MASO Code Mode, interrupted-turn, queue and first-turn-injection losses in Execution Efficiency
 

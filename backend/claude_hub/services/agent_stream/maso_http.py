@@ -644,7 +644,7 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
         self._guidance_in_this_send = (
             not guidance_was_injected and self._hub_runtime_guidance_injected
         )
-        if prompt != text and prompt:
+        if self._guidance_in_this_send:
             # A service-side tool process cannot inherit this Hub tab's env.
             prompt = (
                 "MASO HTTP transport: for Hub CLI tool calls, first export "

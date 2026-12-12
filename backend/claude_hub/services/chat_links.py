@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from collections import defaultdict
 from datetime import datetime
-from pathlib import PurePath
 
 from pydantic import BaseModel
 
@@ -33,13 +33,18 @@ class ProjectActivity(BaseModel):
 def read_project_activity(sources: list[tuple[str, str, str]]) -> list[ProjectActivity]:
     """Read only the existing reply projections, off the event loop."""
     from .agent_stream.redaction import mask_secrets
-    from .agent_stream.store import AgentStreamStore, read_stream_summary_sync
+    from .agent_stream.store import AgentStreamStore, read_stream_summaries_batch_sync
     from .terminal_runtime.manager.status import tab_stream_identity
 
+    summaries = read_stream_summaries_batch_sync(
+        {
+            tab_id: AgentStreamStore(*tab_stream_identity(tab_id, None, None)).path
+            for _, tab_id, _ in sources
+        }
+    )
     result = []
     for project, tab_id, title in sources:
-        store = AgentStreamStore(*tab_stream_identity(tab_id, None, None))
-        summary = read_stream_summary_sync(store.path)
+        summary = summaries.get(tab_id)
         excerpt = summary.excerpt if summary else None
         if excerpt and excerpt.written_at and excerpt.text.strip():
             result.append(
@@ -54,21 +59,20 @@ def read_project_activity(sources: list[tuple[str, str, str]]) -> list[ProjectAc
     return sorted(result, key=lambda row: row.written_at.timestamp(), reverse=True)[:12]
 
 
-def _private_tabs() -> set[str]:
+async def _private_tabs() -> set[str]:
     # An external conversation sharing a cwd is not a project participant.
     from ..api.feishu_bot import _entry_bindings, _pool
     from .dot import get_dot_service
 
+    # The pool takes a process lock and may open both current and legacy SQLite
+    # stores. Keep Dot's cached state and the tab manager on their owning loop.
+    pool = await asyncio.to_thread(_pool.snapshot, sync_environment=False)
     state = get_dot_service()._peek_state()
     pending = state.get("pending_execution")
     ids = {state.get("tab_id")}
     if isinstance(pending, dict):
         ids.update([pending.get("previous_tab_id"), pending.get("candidate_tab_id")])
-    ids.update(
-        binding.tab_id
-        for bot in _pool.snapshot(sync_environment=False).bots
-        for binding in _entry_bindings(bot)
-    )
+    ids.update(binding.tab_id for bot in pool.bots for binding in _entry_bindings(bot))
     return {value for value in ids if isinstance(value, str)}
 
 
@@ -78,35 +82,70 @@ def _direct(process: TTYDProcess) -> bool:
     )
 
 
-class ChatLinks:
-    """Short-lived index; build and consume synchronously on the manager's event loop."""
+def _eligible(tab: TTYDProcess) -> bool:
+    return (
+        tab.session_kind == SessionKind.CHAT
+        and tab.target == ExecutionTarget.LOCAL
+        and not tab.parent_tab_id
+        and not tab.subagent_id
+    )
 
-    def __init__(self, manager: TTYDManager, workspaces: dict[str, Workspace]) -> None:
+
+def _root(path: str) -> str:
+    # Lexical only: never walk a filesystem or look up other users on a sidebar poll.
+    if path == "~" or path.startswith("~/"):
+        path = os.path.expanduser(path)
+    return os.path.normpath(path)
+
+
+class ChatLinks:
+    """Read private bindings off-loop, then index the live manager state on-loop."""
+
+    @classmethod
+    async def current(cls) -> ChatLinks:
+        from . import ttyd_manager, workspace_manager
+
+        private = set()
+        if any(
+            ws.target == ExecutionTarget.LOCAL for ws in workspace_manager.workspaces.values()
+        ) and any(_eligible(tab) for tab in ttyd_manager.processes.values()):
+            private = await _private_tabs()
+        return cls(ttyd_manager, workspace_manager.workspaces, private)
+
+    def __init__(
+        self, manager: TTYDManager, workspaces: dict[str, Workspace], private: set[str]
+    ) -> None:
         self.manager = manager
+        self.private = private
         self.workspaces = {
             ws.id: ws for ws in workspaces.values() if ws.target == ExecutionTarget.LOCAL
         }
-        self.roots: dict[PurePath, list[str]] = defaultdict(list)
+        self.roots: dict[str, list[str]] = defaultdict(list)
         for ws in self.workspaces.values():
-            self.roots[PurePath(ws.path)].append(ws.id)
-        self.private = _private_tabs()
+            self.roots[_root(ws.path)].append(ws.id)
         self.tabs: dict[str, TTYDProcess] = {}
         self.projects: dict[str, dict[str, str]] = defaultdict(dict)
+        self.shared: dict[str, list[tuple[str, TTYDProcess]]] = defaultdict(list)
+        if not self.workspaces:
+            return
         for tab in manager.processes.values():
-            if (
-                tab.session_kind != SessionKind.CHAT
-                or tab.target != ExecutionTarget.LOCAL
-                or tab.tab_id in self.private
-                or tab.parent_tab_id
-                or tab.subagent_id
-            ):
+            if not _eligible(tab) or tab.tab_id in private:
                 continue
             self.tabs[tab.tab_id] = tab
             # Only a person naming a project seeds the vocabulary. A title or
             # message can select an existing project, never create one.
             pref = tab.chat_link
-            if _direct(tab) and pref.mode == "manual" and pref.workspace_id and pref.project:
-                self.projects[pref.workspace_id].setdefault(pref.project.casefold(), pref.project)
+            if (
+                pref.mode == "manual"
+                and pref.project
+                and pref.workspace_id
+                and pref.workspace_id in self.workspaces
+                and _direct(tab)
+            ):
+                name = self.projects[pref.workspace_id].setdefault(
+                    pref.project.casefold(), pref.project
+                )
+                self.shared[pref.workspace_id].append((name, tab))
 
     def _infer(self, workspace_id: str, text: str) -> str | None:
         projects = self.projects.get(workspace_id)
@@ -122,39 +161,41 @@ class ChatLinks:
             source = self.tabs.get(source_id)
             if not source or not _direct(source):
                 continue
-            link = source.chat_link
+            # References only use a validated assignment, never recursively infer
+            # from a referenced title (it may contain another ?tab= link).
+            link = self._assignment(source)
+            if not link.workspace_id:
+                continue
             if link.workspace_id != workspace_id:
                 return None
-            if link.project and link.project.casefold() in projects:
-                matches.add(projects[link.project.casefold()])
+            if link.project:
+                matches.add(link.project)
         return next(iter(matches)) if len(matches) == 1 else None
 
-    def resolve(self, tab: TTYDProcess, text: str = "") -> ChatLink:
+    def _assignment(self, tab: TTYDProcess) -> ChatLink:
         if not _direct(tab):
             return ChatLink(tab_id=tab.tab_id, mode="managed", workspace_id=tab.workspace_id)
         pref = tab.chat_link
         link = ChatLink(tab_id=tab.tab_id, mode=pref.mode)
         if pref.mode == "manual":
-            if pref.workspace_id and pref.workspace_id in self.workspaces:
-                link.workspace_id = pref.workspace_id
-                link.workspace_name = self.workspaces[pref.workspace_id].name
-                if pref.project:
-                    link.project = self.projects[pref.workspace_id][pref.project.casefold()]
+            workspace_id = pref.workspace_id
+        elif pref.mode == "auto" and tab.cwd:
+            roots = self.roots.get(_root(tab.cwd), [])
+            workspace_id = roots[0] if len(roots) == 1 else None
+        else:
             return link
-        if pref.mode == "off" or not tab.cwd:
+        if not workspace_id or workspace_id not in self.workspaces:
             return link
-        # An unrelated checkout under a broad root (e.g. the user's home)
-        # must not inherit its conversations. No git probes on every turn.
-        roots = self.roots.get(PurePath(tab.cwd), [])
-        if len(roots) != 1:
-            return link
-        workspace_id = roots[0]
         link.workspace_id = workspace_id
         link.workspace_name = self.workspaces[workspace_id].name
         if pref.workspace_id == workspace_id and pref.project:
             link.project = self.projects[workspace_id].get(pref.project.casefold())
-        if not link.project:
-            link.project = self._infer(workspace_id, f"{tab.name[:256]}\n{text}")
+        return link
+
+    def resolve(self, tab: TTYDProcess, text: str = "") -> ChatLink:
+        link = self._assignment(tab)
+        if link.mode == "auto" and link.workspace_id and not link.project:
+            link.project = self._infer(link.workspace_id, f"{tab.name[:256]}\n{text}")
         return link
 
     def choices(self) -> list[ChatProjectChoice]:
@@ -171,20 +212,13 @@ class ChatLinks:
         self, workspace_id: str, *, project: str | None = None, exclude: str | None = None
     ) -> list[tuple[str, str, str]]:
         """Select bounded, explicitly shared sources before reading any streams."""
-        if workspace_id not in self.workspaces:
-            return []
         sources = [
-            tab
-            for tab in self.tabs.values()
-            if _direct(tab)
-            and tab.chat_link.mode == "manual"
-            and tab.chat_link.workspace_id == workspace_id
-            and tab.chat_link.project
-            and (not project or tab.chat_link.project.casefold() == project.casefold())
-            and tab.tab_id != exclude
+            (name, tab)
+            for name, tab in self.shared.get(workspace_id, [])
+            if tab.tab_id != exclude and (not project or name.casefold() == project.casefold())
         ]
-        sources.sort(key=lambda tab: tab.created_at.timestamp(), reverse=True)
-        return [(tab.chat_link.project or "", tab.tab_id, tab.name) for tab in sources[:32]]
+        sources.sort(key=lambda item: item[1].created_at.timestamp(), reverse=True)
+        return [(name, tab.tab_id, tab.name) for name, tab in sources[:32]]
 
     def peers(self, tab_id: str, text: str) -> tuple[str, str, list[tuple[str, str, str]]] | None:
         tab = self.manager.processes.get(tab_id)
@@ -226,29 +260,31 @@ class ChatLinks:
         )
 
 
-def project_peers(tab_id: str, text: str) -> tuple[str, str, list[tuple[str, str, str]]] | None:
-    from . import ttyd_manager, workspace_manager
+async def project_peers(
+    tab_id: str, text: str
+) -> tuple[str, str, list[tuple[str, str, str]]] | None:
+    from . import ttyd_manager
 
     if tab_id not in ttyd_manager.processes or not any(
         tab.chat_link.mode == "manual" and tab.chat_link.project
         for tab in ttyd_manager.processes.values()
     ):
         return None
-    return ChatLinks(ttyd_manager, workspace_manager.workspaces).peers(tab_id, text)
+    return (await ChatLinks.current()).peers(tab_id, text)
 
 
 async def project_context(tab_id: str, text: str) -> str:
     """No transcript scan or model call. Revalidate sharing after every async read."""
     from .agent_stream.redaction import mask_secrets
 
-    peers = project_peers(tab_id, text)
+    peers = await project_peers(tab_id, text)
     if peers is None:
         return ""
     workspace_id, project, sources = peers
     rows = []
     if sources:
         rows = await asyncio.to_thread(read_project_activity, sources)
-        if project_peers(tab_id, "") != peers:
+        if await project_peers(tab_id, "") != peers:
             return ""
     payload = {
         "workspace_id": workspace_id,

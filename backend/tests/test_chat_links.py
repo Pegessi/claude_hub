@@ -160,7 +160,7 @@ async def test_unsupported_and_private_conversations(
     for name in ("a", "b", "term", "archive", "agent", "managed", "missing"):
         result = await client.put(f"/api/tabs/{name}/chat-link", json={"mode": "off"})
         assert result.status_code == (409 if name == "managed" else 404)
-        assert project_peers(name, "130B") is None
+        assert await project_peers(name, "130B") is None
     # A partial ownership record is still outside the ordinary sidebar.
     managed.workspace_role = None
     managed.managed_session_id = None
@@ -198,28 +198,28 @@ async def test_project_handoff_scope_and_child_inheritance(
             add_chat(hub, name, tmp_path)
         body = dict(mode="manual", workspace_id=ws, project=project)
         assert (await client.put(f"/api/tabs/{name}/chat-link", json=body)).status_code == 200
-    assert project_peers("b", "130B + Omni") is None
-    assert project_peers("b", "1130b") is None
-    assert project_peers("b", "continue") is None
-    assert project_peers("b", "继续优化130b性能") == ("evo", "130B", [("130B", "a", "a")])
-    assert project_peers("b", "next") == ("evo", "130B", [("130B", "a", "a")])
+    assert await project_peers("b", "130B + Omni") is None
+    assert await project_peers("b", "1130b") is None
+    assert await project_peers("b", "continue") is None
+    assert await project_peers("b", "继续优化130b性能") == ("evo", "130B", [("130B", "a", "a")])
+    assert await project_peers("b", "next") == ("evo", "130B", [("130B", "a", "a")])
     assert TTYDManager().processes["b"].chat_link.project == "130B"
     child = add_chat(hub, "child", tmp_path / "other")
     child.parent_tab_id, child.subagent_id = "b", "agent"
     child.workspace_id = "other"  # Display-only attribution from SubagentService.
-    assert project_peers("child", "Omni") == ("evo", "130B", [("130B", "a", "a")])
-    assert project_peers("a", "Omni") == ("evo", "130B", [])
+    assert await project_peers("child", "Omni") == ("evo", "130B", [("130B", "a", "a")])
+    assert await project_peers("a", "Omni") == ("evo", "130B", [])
     hub.processes["b"].cwd = str(tmp_path / "other")
-    assert project_peers("b", "next") is None
-    assert project_peers("child", "Omni") is None
+    assert await project_peers("b", "next") is None
+    assert await project_peers("child", "Omni") is None
     hub.set_chat_link("b", ChatLinkPreference(mode="off"))
-    assert project_peers("b", "130b") is None
+    assert await project_peers("b", "130b") is None
     child.parent_tab_id = "child"
-    assert project_peers("child", "130b") is None
+    assert await project_peers("child", "130b") is None
 
 
 async def test_archived_explicit_source_and_chat_reference(
-    hub: TTYDManager, tmp_path: Path
+    hub: TTYDManager, tmp_path: Path, client: AsyncClient
 ) -> None:
     source_id = "9b11e06d-8138-4737-a73d-755215050137"
     source = add_chat(hub, source_id, tmp_path)
@@ -227,7 +227,7 @@ async def test_archived_explicit_source_and_chat_reference(
     source.archived = True
     inferred = add_chat(hub, "inferred", tmp_path)
     inferred.name = "Omni tuning"
-    links = ChatLinks(hub, tabs.workspace_manager.workspaces)
+    links = await ChatLinks.current()
     assert links.resolve(inferred).project == "Omni"
     assert links.peers("b", f"https://hub/?tab={source_id}") == (
         "evo",
@@ -235,6 +235,116 @@ async def test_archived_explicit_source_and_chat_reference(
         [("Omni", source_id, source_id)],
     )
     assert links.peers(source_id, "") is None
+    assert (await client.get("/api/tabs/archived")).json()[0]["project_link"]["project"] == "Omni"
+    url = f"/api/tabs/{source_id}/chat-link"
+    assert (await client.put(url, json={"mode": "auto"})).status_code == 404
+    assert (await client.put(url, json={"mode": "off"})).status_code == 200
+    assert source.archived and TTYDManager().processes[source_id].chat_link.mode == "off"
+    assert await project_peers("b", "Omni") is None
+
+
+async def test_exact_root_matches_lexical_cwd_variants_only(
+    hub: TTYDManager, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    chat = hub.processes["b"]
+    links = await ChatLinks.current()
+    chat.cwd = "~/other/../"
+    assert links.resolve(chat).workspace_id == "evo"
+    chat.cwd = "~/other"
+    assert links.resolve(chat).workspace_id == "other"
+    chat.cwd = "~/other/child"
+    assert links.resolve(chat).workspace_id is None
+
+
+@pytest.mark.parametrize("mode", ["auto", "off", "moved", "ambiguous", "valid"])
+async def test_reference_uses_current_assignment_not_raw_hint(
+    hub: TTYDManager, tmp_path: Path, mode: str
+) -> None:
+    from claude_hub.services.chat_links import project_context
+
+    hub.set_chat_link("a", ChatLinkPreference(mode="manual", workspace_id="evo", project="Omni"))
+    source = add_chat(hub, "9b11e06d-8138-4737-a73d-755215050137", tmp_path)
+    ref = f"https://hub/?tab={source.tab_id}"
+    if mode in ("auto", "off"):
+        if mode == "off":
+            source.chat_link = ChatLinkPreference(mode="off")
+        assert '"project": "Omni"' in await project_context("b", f"Omni {ref}")
+        return
+
+    source.chat_link = ChatLinkPreference(mode="auto", workspace_id="evo", project="Omni")
+    if mode == "valid":
+        assert '"project": "Omni"' in await project_context("b", ref)
+        return
+    source.cwd = str(tmp_path / "other")
+    if mode == "ambiguous":
+        tabs.workspace_manager.workspaces["dup"] = workspace("dup", tmp_path / "other")
+    assert await project_context("b", ref) == ""
+    assert hub.processes["b"].chat_link.project is None
+    # A different current Workspace vetoes the match; no unique root is just unlinked.
+    assert bool(await project_context("b", f"Omni {ref}")) == (mode == "ambiguous")
+
+
+async def test_binding_lookup_off_loop_and_not_needed_without_local_chats(
+    hub: TTYDManager, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.api import feishu_bot
+    from claude_hub.services.chat_links import project_context
+
+    loop_thread = threading.get_ident()
+    threads = []
+
+    def snapshot(*, sync_environment: bool) -> SimpleNamespace:
+        assert not sync_environment
+        threads.append(threading.get_ident())
+        return SimpleNamespace(bots=[])
+
+    monkeypatch.setattr(feishu_bot._pool, "snapshot", snapshot)
+    hub.set_chat_link("a", ChatLinkPreference(mode="manual", workspace_id="evo", project="Omni"))
+    assert (await client.get("/api/tabs")).json()[0]["project_link"]["project"] == "Omni"
+    assert await project_context("b", "Omni")
+    assert threads and loop_thread not in threads
+    threads.clear()
+    with monkeypatch.context() as empty:
+        empty.setattr(tabs.workspace_manager, "workspaces", {})
+        assert (await client.get("/api/tabs")).status_code == 200
+    hub.processes.clear()
+    assert (await client.get("/api/tabs/chat-projects")).status_code == 200
+    assert not threads
+
+
+async def test_activity_batches_streams_and_uses_one_project_spelling(
+    hub: TTYDManager, tmp_path: Path, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.services.agent_stream import store
+    from claude_hub.services.chat_links import project_context
+
+    for i in range(32):
+        tab_id = f"source-{i}"
+        add_chat(hub, tab_id, tmp_path).chat_link = ChatLinkPreference(
+            mode="manual", workspace_id="evo", project="Omni" if i == 0 else "omni"
+        )
+        stream = AgentStreamStore("terminal-tabs", f"terminal-tab-{tab_id}")
+        event = turn_event(stream.session_id, tab_id)
+        await stream.append(event)
+        await stream.append(
+            event.model_copy(
+                update={
+                    "type": AgentStreamEventType.TURN_COMPLETED,
+                    "payload": {"assistant_text": tab_id},
+                }
+            )
+        )
+    connections = Mock(wraps=store.connection)
+    monkeypatch.setattr(store, "connection", connections)
+    rows = (await client.get("/api/tabs/project-activity?workspace_id=evo")).json()
+    assert connections.call_count == 1
+    assert len(rows) == 12
+    assert all(row["project"] == "Omni" and row["excerpt"] == row["tab_id"] for row in rows)
+    connections.reset_mock()
+    context = await project_context("b", "omni")
+    assert connections.call_count == 1
+    assert context.count('"excerpt"') == 4
 
 
 async def test_resident_activity_uses_only_shared_reply_not_raw_transcript(
@@ -360,5 +470,31 @@ async def test_project_link_to_real_provider_prompt(
     await provider._on_turn_sent()
     assert await provider._with_first_turn_prefixes("next") == ("next", False)
     hub.set_chat_link("b", ChatLinkPreference(mode="manual", workspace_id="evo", project="Omni"))
+    provider._begin_turn()
     switched, _ = await provider._with_first_turn_prefixes("next")
     assert "unrelated-v341" in switched and "candidate-v2064" not in switched
+    await provider._on_turn_sent()
+    provider._finalize_cancelled_turn_retention(False)
+    provider._end_turn()
+    retry, _ = await provider._with_first_turn_prefixes("retry")
+    assert "unrelated-v341" in retry
+
+
+async def test_maso_banner_only_on_first_guidance(
+    hub: TTYDManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.api import agent_stream
+    from claude_hub.services import chat_links
+    from claude_hub.services.agent_stream.maso_http import MasoHttpSession
+
+    monkeypatch.setattr(agent_stream, "ttyd_manager", hub)
+    monkeypatch.setattr(chat_links, "project_context", AsyncMock(side_effect=["first", "update"]))
+    session = agent_stream._terminal_tab_stream_session("b")
+    assert session is not None
+    session.env["MASO_BASE_URL"] = "http://127.0.0.1:9999"
+    provider = MasoHttpSession(session)
+    first, _ = await provider._with_first_turn_prefixes("one")
+    assert first.startswith("MASO HTTP transport:")
+    await provider._on_turn_sent()
+    second, _ = await provider._with_first_turn_prefixes("two")
+    assert "update" in second and "MASO HTTP transport:" not in second

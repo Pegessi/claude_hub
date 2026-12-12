@@ -206,6 +206,7 @@ class SessionCore(ABC):
         # transports reach this class; Terminal sessions never construct one.
         self._hub_runtime_guidance_injected: bool = False
         self._project_context_delivered = ""
+        self._project_context_before_turn = ""
         self._project_context_pending: str | None = None
         self._guidance_injected_in_active_turn: bool = False
         self._last_cancelled_turn_retained: Optional[bool] = None
@@ -251,6 +252,8 @@ class SessionCore(ABC):
                 "sending another message"
             )
         self._turn_in_flight = True
+        # Steering can update the handoff more than once within one turn.
+        self._project_context_before_turn = self._project_context_delivered
         loop = asyncio.get_running_loop()
         self._turn_completion = loop.create_future()
 
@@ -320,9 +323,11 @@ class SessionCore(ABC):
     def _finalize_cancelled_turn_retention(self, retained: bool) -> None:
         """Record whether the provider retained the just-cancelled turn."""
         self._last_cancelled_turn_retained = bool(retained)
-        if not retained and self._guidance_injected_in_active_turn:
-            self._hub_runtime_guidance_injected = False
-            self._dot_hidden_system_pack_delivered = False
+        if not retained:
+            self._project_context_delivered = self._project_context_before_turn
+            if self._guidance_injected_in_active_turn:
+                self._hub_runtime_guidance_injected = False
+                self._dot_hidden_system_pack_delivered = False
         self._guidance_injected_in_active_turn = False
 
     async def cancel_active_turn(self) -> None:

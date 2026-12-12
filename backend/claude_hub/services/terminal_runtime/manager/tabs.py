@@ -33,7 +33,7 @@ class ManagerTabsMixin(ManagerHost):
         """Persist a direct Chat preference without touching the execution owner."""
         process = self.processes[tab_id]
         if (
-            process.archived
+            (process.archived and link.mode != "off")
             or process.target != ExecutionTarget.LOCAL
             or process.session_kind != SessionKind.CHAT
             or process.workspace_id
@@ -42,7 +42,9 @@ class ManagerTabsMixin(ManagerHost):
             or process.parent_tab_id
             or process.subagent_id
         ):
-            raise ValueError("Only active standalone Chats can change project links")
+            raise ValueError(
+                "Only standalone Chats can change project links; archives can only unlink"
+            )
         previous = process.chat_link
         if previous == link:
             return

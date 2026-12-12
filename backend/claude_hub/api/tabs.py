@@ -8,7 +8,9 @@ from pydantic import BaseModel
 
 from ..auth.dependencies import get_current_user
 from ..models import (
+    ExecutionTarget,
     ManagedSession,
+    SessionKind,
     SwitchEnvRequest,
     TerminalAgentStatus,
     TerminalTab,
@@ -191,15 +193,15 @@ def _is_subagent_tab(tab: TerminalTab) -> bool:
     return bool(tab.subagent_id or tab.parent_tab_id)
 
 
-def _attach_project_links(tabs: list[TerminalTab]) -> None:
+async def _attach_project_links(tabs: list[TerminalTab]) -> None:
     """Ship the projection alongside the existing sidebar refresh, not a second poll."""
-    if not tabs:
+    if not any(tab.session_kind == SessionKind.CHAT and not _is_subagent_tab(tab) for tab in tabs):
         return
     try:
-        links = ChatLinks(ttyd_manager, workspace_manager.workspaces)
+        links = await ChatLinks.current()
         for tab in tabs:
             process = links.tabs.get(tab.id)
-            if process and not process.archived:
+            if process and (not process.archived or process.chat_link.mode == "manual"):
                 tab.project_link = links.resolve(process)
     except Exception:
         # An unavailable auxiliary index must not hide the user's original tabs.
@@ -221,7 +223,7 @@ async def list_tabs(
         process for tab in tabs if (process := ttyd_manager.processes.get(tab.id)) is not None
     ]
     unread_by_id = await ttyd_manager.compute_tabs_unread(processes)
-    _attach_project_links(tabs)
+    await _attach_project_links(tabs)
     for tab in tabs:
         if tab.id in unread_by_id:
             tab.is_unread = unread_by_id[tab.id]
@@ -233,7 +235,7 @@ async def list_chat_projects(
     current_user: User = Depends(get_current_user),
 ) -> list[ChatProjectChoice]:
     """Options for the Chat picker, without loading the Task board or Workspace env."""
-    return ChatLinks(ttyd_manager, workspace_manager.workspaces).choices()
+    return (await ChatLinks.current()).choices()
 
 
 @router.get("/project-activity")
@@ -241,15 +243,15 @@ async def project_activity(
     workspace_id: str, current_user: User = Depends(get_current_user)
 ) -> list[ProjectActivity]:
     """A bounded read-only handoff for the maintenance Resident."""
-    links = ChatLinks(ttyd_manager, workspace_manager.workspaces)
+    links = await ChatLinks.current()
     if workspace_id not in links.workspaces:
         raise HTTPException(status_code=404, detail="Local Workspace not found")
     sources = links.activity_sources(workspace_id)
     if not sources:
         return []
     rows = await asyncio.to_thread(read_project_activity, sources)
-    current = ChatLinks(ttyd_manager, workspace_manager.workspaces).activity_sources(workspace_id)
-    allowed = {tab_id for project, tab_id, title in current if (project, tab_id, title) in sources}
+    current = (await ChatLinks.current()).activity_sources(workspace_id)
+    allowed = {tab_id for _, tab_id, _ in set(current).intersection(sources)}
     return [row for row in rows if row.tab_id in allowed]
 
 
@@ -259,9 +261,9 @@ async def update_chat_link(
     preference: ChatLinkPreference,
     current_user: User = Depends(get_current_user),
 ) -> ChatLink:
-    links = ChatLinks(ttyd_manager, workspace_manager.workspaces)
+    links = await ChatLinks.current()
     tab = links.tabs.get(tab_id)
-    if not tab or tab.archived:
+    if not tab or (tab.archived and (preference.mode != "off" or tab.chat_link.mode != "manual")):
         raise HTTPException(status_code=404, detail="Active Chat not found")
     if preference.mode == "manual":
         if preference.workspace_id not in links.workspaces:
@@ -274,7 +276,7 @@ async def update_chat_link(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (OSError, TabStateError) as exc:
         raise HTTPException(status_code=503, detail="Cannot persist Chat link") from exc
-    return ChatLinks(ttyd_manager, workspace_manager.workspaces).resolve(tab)
+    return ChatLinks(ttyd_manager, links.workspaces, links.private).resolve(tab)
 
 
 @router.get("/status", response_model=List[TerminalAgentStatus])
@@ -333,12 +335,10 @@ async def create_tab(
 ) -> TerminalTab:
     """Create a new terminal tab."""
     if tab.chat_link:
-        if tab.session_kind.value != "chat" or tab.chat_link.mode != "manual":
+        if tab.session_kind != SessionKind.CHAT or tab.chat_link.mode != "manual":
             raise HTTPException(status_code=422, detail="A project link requires a direct Chat")
-        if (
-            tab.chat_link.workspace_id
-            not in ChatLinks(ttyd_manager, workspace_manager.workspaces).workspaces
-        ):
+        workspace = workspace_manager.workspaces.get(tab.chat_link.workspace_id or "")
+        if not workspace or workspace.target != ExecutionTarget.LOCAL:
             raise HTTPException(status_code=404, detail="Local Workspace not found")
     logger.info(
         f"Received create_tab request: name={tab.name}, solo_mode={tab.solo_mode}, shell={tab.shell}, cwd={tab.cwd}, agent_type={tab.agent_type}, session_kind={tab.session_kind}, target={tab.target}, remote_profile_id={tab.remote_profile_id}, agent_session_id={tab.agent_session_id}, user={current_user.email}"
@@ -372,7 +372,7 @@ async def create_tab(
                 status_code=499, detail="Client disconnected; tab creation rolled back"
             )
         created = await create_task
-        _attach_project_links([created])
+        await _attach_project_links([created])
         return created
     except asyncio.CancelledError:
         # Server shutdown/reload can cancel the handler without producing an
@@ -497,7 +497,7 @@ async def duplicate_tab(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
-    _attach_project_links([tab])
+    await _attach_project_links([tab])
     return tab
 
 
@@ -525,7 +525,7 @@ async def fork_tab(
         raise HTTPException(status_code=400, detail=str(exc))
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
-    _attach_project_links([tab])
+    await _attach_project_links([tab])
     return tab
 
 
@@ -619,7 +619,7 @@ async def _switch_tab_env_locked(
         if session is not None:
             _get_tab_tailer_manager().set_env(session, dict(tab.env))
 
-    _attach_project_links([tab])
+    await _attach_project_links([tab])
     return tab
 
 
@@ -635,6 +635,7 @@ async def list_archived_tabs(
     archived = ttyd_manager.list_archived_tabs()
     if not include_subagents:
         archived = [tab for tab in archived if not _is_subagent_tab(tab)]
+    await _attach_project_links(archived)
     return archived
 
 
@@ -671,6 +672,7 @@ async def archive_tab(
             )
         except Exception:
             logger.exception("Failed to settle initiator tasks for archived tab %s", tab_id)
+        await _attach_project_links([tab])
         return tab
 
 
@@ -694,7 +696,7 @@ async def unarchive_tab(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
-        _attach_project_links([tab])
+        await _attach_project_links([tab])
         return tab
 
 
@@ -710,7 +712,7 @@ async def mark_tab_viewed(
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
     tab.is_unread = False
-    _attach_project_links([tab])
+    await _attach_project_links([tab])
     return tab
 
 
@@ -726,7 +728,7 @@ async def get_tab(
     process = ttyd_manager.processes.get(tab_id)
     if process is not None:
         tab.is_unread = await ttyd_manager.compute_tab_unread(process)
-    _attach_project_links([tab])
+    await _attach_project_links([tab])
     return tab
 
 
@@ -759,7 +761,7 @@ async def update_tab(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
-        _attach_project_links([tab])
+        await _attach_project_links([tab])
         return tab
 
 

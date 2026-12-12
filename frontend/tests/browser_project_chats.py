@@ -148,6 +148,7 @@ async def main(run: BrowserRun) -> None:
             }
         )
         assert writes[1]["session_kind"] == "chat" and "workspace_id" not in writes[1]
+        assert not writes[1].get("solo_mode")
         await page.locator(".project-strip .workspace-name").click()
         await projects.locator("summary").click()
         await projects.get_by_role("button", name="Decode baseline").click()

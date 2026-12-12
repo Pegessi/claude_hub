@@ -50,12 +50,6 @@
           </span>
         </button>
       </section>
-      <p
-        v-if="error"
-        role="alert"
-      >
-        {{ error }}
-      </p>
     </div>
   </details>
 </template>
@@ -71,7 +65,6 @@ const app = useAppStore()
 const terminal = useTerminalStore()
 const workspace = useWorkspaceStore()
 const creating = ref(false)
-const error = ref('')
 const groups = computed(() => groupProjectChats(terminal.tabs, workspace.activeWorkspaceId))
 const statuses = computed(() => new Map(terminal.agentStatuses.map(status => [status.tab_id, status])))
 const count = computed(() => groups.value.reduce((sum, group) => sum + group.chats.length, 0))
@@ -86,7 +79,6 @@ async function create(project: string) {
   const ws = workspace.workspaces.find(item => item.id === workspace.activeWorkspaceId)
   if (creating.value || !ws || ws.target !== 'local') return
   creating.value = true
-  error.value = ''
   try {
     const tab = await terminal.createTab({
       name: `${project} · New Chat`,
@@ -95,8 +87,7 @@ async function create(project: string) {
       target: 'local',
       chat_link: { mode: 'manual', workspace_id: ws.id, project },
     })
-    if (!tab) error.value = 'Could not create the Chat. Please try again.'
-    else if (app.mode === 'workspace' && ws.id === workspace.activeWorkspaceId) open(tab.id)
+    if (tab && app.mode === 'workspace' && ws.id === workspace.activeWorkspaceId) open(tab.id)
   } finally {
     creating.value = false
   }
