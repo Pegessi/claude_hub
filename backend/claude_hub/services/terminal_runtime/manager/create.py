@@ -34,6 +34,7 @@ def _copied_launch_env(env: Optional[Dict[str, str]]) -> Optional[Dict[str, str]
 
 
 if TYPE_CHECKING:
+    from ....models.schema_domains.terminal import ChatLinkPreference
     from ...ttyd_manager import TTYDProcess
 
 
@@ -88,6 +89,7 @@ class ManagerCreateMixin(ManagerHost):
         chat_mode: ChatMode = ChatMode.DEFAULT,
         parent_tab_id: Optional[str] = None,
         subagent_id: Optional[str] = None,
+        chat_link: Optional[ChatLinkPreference] = None,
     ) -> TerminalTab:
         # Global backstop: bound the total number of live tabs so even
         # non-fork creation cannot grow without limit. The per-source fork
@@ -191,6 +193,8 @@ class ManagerCreateMixin(ManagerHost):
             parent_tab_id=parent_tab_id,
             subagent_id=subagent_id,
         )
+        if chat_link is not None:
+            process.chat_link = chat_link
         logger.info(
             f"Created TTYDProcess with solo_mode={process.solo_mode}, agent_type={process.agent_type}"
         )
@@ -352,6 +356,7 @@ class ManagerCreateMixin(ManagerHost):
             remote_reconnect=source.remote_reconnect,
             remote_forward_port=source.remote_forward_port,
             env=_copied_launch_env(source.env),
+            chat_link=source.chat_link,
         )
 
     def _check_live_tab_capacity(self) -> None:
@@ -475,6 +480,7 @@ class ManagerCreateMixin(ManagerHost):
                 remote_reconnect=source.remote_reconnect,
                 remote_forward_port=source.remote_forward_port,
                 env=_copied_launch_env(source.env),
+                chat_link=source.chat_link,
                 # Copy the Cursor launch mode so a forked Cursor tab streams the
                 # same way, but omit the transcript path/schema: those identify
                 # the source conversation, and the fork starts a fresh one.

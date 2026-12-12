@@ -17,6 +17,7 @@ from ....models import (
     TerminalTab,
     WorkspaceSessionRole,
 )
+from ....models.schema_domains.terminal import ChatLinkPreference
 from ..records import ScanEntry
 from .host import ProcessHost
 
@@ -74,6 +75,7 @@ class ProcessStateMixin(ProcessHost):
         self.agent_type = agent_type
         self.session_kind = session_kind
         self.chat_mode = chat_mode
+        self.chat_link = ChatLinkPreference(mode="auto")
         self.forked_from_tab_id = forked_from_tab_id
         self.forked_from_ordinal = forked_from_ordinal
         # Hub subagent link; legacy records lack both keys and normalize to None.
@@ -285,6 +287,7 @@ class ProcessStateMixin(ProcessHost):
             "chat_mode": (
                 self.chat_mode.value if isinstance(self.chat_mode, ChatMode) else self.chat_mode
             ),
+            "chat_link": self.chat_link.model_dump(),
             "target": (
                 self.target.value if isinstance(self.target, ExecutionTarget) else self.target
             ),

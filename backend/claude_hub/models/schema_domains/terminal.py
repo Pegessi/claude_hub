@@ -129,6 +129,37 @@ class SwitchEnvRequest(BaseModel):
     )
 
 
+class ChatLinkPreference(BaseModel):
+    """Organizational metadata only. Never grants Workspace session ownership."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: Literal["manual", "auto", "off"]
+    workspace_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    project: Optional[str] = Field(default=None, max_length=64)
+
+    @field_validator("project")
+    @classmethod
+    def normalize_project(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or not value.strip():
+            return None
+        if not re.fullmatch(r"[\w .+-]+", value) or not any(c.isalnum() for c in value):
+            raise ValueError("Use letters, numbers, spaces, '.', '_', '+' or '-' in a project")
+        return " ".join(value.split())
+
+    @model_validator(mode="after")
+    def validate_link(self) -> "ChatLinkPreference":
+        if self.mode == "manual":
+            if not self.workspace_id:
+                raise ValueError("A manual link requires a workspace")
+        elif self.mode == "auto" and self.workspace_id and self.project:
+            # An inferred project hint is only valid within its original Workspace.
+            return self
+        elif self.workspace_id or self.project:
+            raise ValueError("Invalid automatic or disabled link")
+        return self
+
+
 class TerminalTabUpdate(BaseModel):
     """Schema for updating a TerminalTab."""
 

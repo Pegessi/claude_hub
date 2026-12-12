@@ -17,6 +17,7 @@ from ....models import (
     TerminalAgentStatus,
     WorkspaceSessionRole,
 )
+from ....models.schema_domains.terminal import ChatLinkPreference
 from ....models.subagent import SUBAGENT_ID_ENV
 from ...local_storage import document_exists, read_document, write_document
 from ...maso_session_archive import MasoArchiveSource, References, session_reference
@@ -209,6 +210,16 @@ class ManagerStateMixin(ManagerHost):
                             tab_data.get("last_viewed_at")
                         ),
                     )
+                    if "chat_link" in tab_data:
+                        try:
+                            process.chat_link = ChatLinkPreference.model_validate(
+                                tab_data["chat_link"]
+                            )
+                        except ValueError:
+                            logger.warning(
+                                "Disabling invalid project link for tab %s", process.tab_id
+                            )
+                            process.chat_link = ChatLinkPreference(mode="off")
                     loaded[process.tab_id] = process
                     if process.port > max_port:
                         max_port = process.port

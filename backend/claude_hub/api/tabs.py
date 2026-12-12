@@ -16,9 +16,11 @@ from ..models import (
     TerminalTabUpdate,
     User,
 )
+from ..models.schema_domains.terminal import ChatLinkPreference
 from ..services import chat_sidebar_preferences, ttyd_manager, workspace_manager
 from ..services.agent_stream.maso_http import MasoServiceUnavailable
 from ..services.agent_stream.providers.spec import all_specs
+from ..services.chat_links import ChatLink, ChatLinks, ProjectActivity, read_project_activity
 from ..services.ttyd_manager import (
     TabCleanupPendingError,
     TabLimitExceededError,
@@ -203,6 +205,53 @@ async def list_tabs(
         if tab.id in unread_by_id:
             tab.is_unread = unread_by_id[tab.id]
     return tabs
+
+
+@router.get("/chat-links")
+async def list_chat_links(current_user: User = Depends(get_current_user)) -> list[ChatLink]:
+    """List organizational links only; never include env, prompts, or runtime settings."""
+    return ChatLinks(ttyd_manager, workspace_manager.workspaces).active()
+
+
+@router.get("/project-activity")
+async def project_activity(
+    workspace_id: str, current_user: User = Depends(get_current_user)
+) -> list[ProjectActivity]:
+    """A bounded read-only handoff for the maintenance Resident."""
+    links = ChatLinks(ttyd_manager, workspace_manager.workspaces)
+    if workspace_id not in links.workspaces:
+        raise HTTPException(status_code=404, detail="Local Workspace not found")
+    sources = links.activity_sources(workspace_id)
+    if not sources:
+        return []
+    rows = await asyncio.to_thread(read_project_activity, sources)
+    current = ChatLinks(ttyd_manager, workspace_manager.workspaces).activity_sources(workspace_id)
+    allowed = {tab_id for project, tab_id, title in current if (project, tab_id, title) in sources}
+    return [row for row in rows if row.tab_id in allowed]
+
+
+@router.put("/{tab_id}/chat-link")
+async def update_chat_link(
+    tab_id: str,
+    preference: ChatLinkPreference,
+    current_user: User = Depends(get_current_user),
+) -> ChatLink:
+    links = ChatLinks(ttyd_manager, workspace_manager.workspaces)
+    tab = links.tabs.get(tab_id)
+    if not tab or tab.archived:
+        raise HTTPException(status_code=404, detail="Active Chat not found")
+    if preference.mode == "manual":
+        if preference.workspace_id not in links.workspaces:
+            raise HTTPException(status_code=404, detail="Local Workspace not found")
+    elif preference.workspace_id:
+        raise HTTPException(status_code=422, detail="Only manual links take a Workspace")
+    try:
+        ttyd_manager.set_chat_link(tab_id, preference)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (OSError, TabStateError) as exc:
+        raise HTTPException(status_code=503, detail="Cannot persist Chat link") from exc
+    return ChatLinks(ttyd_manager, workspace_manager.workspaces).resolve(tab)
 
 
 @router.get("/status", response_model=List[TerminalAgentStatus])

@@ -27,6 +27,7 @@ from ..records import (
 )
 
 if TYPE_CHECKING:
+    from ....models.schema_domains.terminal import ChatLinkPreference
     from ...ttyd_manager import TTYDProcess
     from ..bindings import RuntimeBindings
 
@@ -167,6 +168,7 @@ class ManagerHost(ABC):
         chat_mode: ChatMode = ...,
         parent_tab_id: Optional[str] = ...,
         subagent_id: Optional[str] = ...,
+        chat_link: Optional[ChatLinkPreference] = ...,
     ) -> TerminalTab:
         raise NotImplementedError()
 

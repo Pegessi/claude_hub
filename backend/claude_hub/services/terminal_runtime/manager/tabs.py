@@ -15,6 +15,7 @@ from ....models import (
     TerminalTab,
     WorkspaceSessionRole,
 )
+from ....models.schema_domains.terminal import ChatLinkPreference
 from ....models.schemas import CHAT_REMOTE_UNSUPPORTED
 from ...remote_profiles import reject_unsupported_interactive, remote_profile_manager
 from ..records import CursorPosition
@@ -28,6 +29,29 @@ logger = logging.getLogger("claude_hub.services.ttyd_manager")
 
 
 class ManagerTabsMixin(ManagerHost):
+    def set_chat_link(self, tab_id: str, link: ChatLinkPreference) -> None:
+        """Persist a direct Chat preference without touching the execution owner."""
+        process = self.processes[tab_id]
+        if (
+            process.archived
+            or process.target != ExecutionTarget.LOCAL
+            or process.session_kind != SessionKind.CHAT
+            or process.workspace_role is not None
+            or process.managed_session_id
+            or process.parent_tab_id
+            or process.subagent_id
+        ):
+            raise ValueError("Only active standalone Chats can change project links")
+        previous = process.chat_link
+        if previous == link:
+            return
+        process.chat_link = link
+        try:
+            self._persist_state()
+        except BaseException:
+            process.chat_link = previous
+            raise
+
     def set_tab_workspace_metadata(
         self,
         tab_id: str,

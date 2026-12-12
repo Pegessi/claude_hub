@@ -21,6 +21,7 @@ from ....models import (
 from ..records import CursorPosition, ScanEntry
 
 if TYPE_CHECKING:
+    from ....models.schema_domains.terminal import ChatLinkPreference
     from ..bindings import RuntimeBindings
 
 
@@ -35,6 +36,7 @@ class ProcessHost(ABC):
     agent_type: AgentType
     session_kind: SessionKind
     chat_mode: ChatMode
+    chat_link: ChatLinkPreference
     forked_from_tab_id: Optional[str]
     forked_from_ordinal: Optional[int]
     parent_tab_id: Optional[str]
