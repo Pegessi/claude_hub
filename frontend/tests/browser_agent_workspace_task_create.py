@@ -295,6 +295,15 @@ async def main(browser_run: BrowserRun) -> None:
             body = None
             if method == "GET" and path == "/api/env-presets" and not parsed.query:
                 body = {"custom_presets": [], "hidden_builtin_ids": []}
+            elif (
+                method == "GET"
+                and path == "/api/token-usage"
+                and parsed.query in {
+                    f"task_id={task['id']}" for tasks in board_tasks.values() for task in tasks
+                }
+            ):
+                # Opening a task on the same board also mounts TaskOverview.
+                body = {"by_task": []}
             elif method == "GET" and path == "/api/models/catalog" and not parsed.query:
                 body = {
                     "quota_reserve_percent": 15,
