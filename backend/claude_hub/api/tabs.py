@@ -195,9 +195,9 @@ def _is_subagent_tab(tab: TerminalTab) -> bool:
 
 async def _attach_project_links(tabs: list[TerminalTab]) -> None:
     """Ship the projection alongside the existing sidebar refresh, not a second poll."""
-    if not any(tab.session_kind == SessionKind.CHAT and not _is_subagent_tab(tab) for tab in tabs):
-        return
     try:
+        if not any(tab.session_kind == SessionKind.CHAT for tab in tabs):
+            return
         links = await ChatLinks.current()
         for tab in tabs:
             process = links.tabs.get(tab.id)
@@ -544,7 +544,9 @@ async def switch_tab_env(
     Returns 400 for non-Claude/Codex, remote, or stopped tabs.
     """
     async with _dot_tab_mutation_guard(tab_id):
-        return await _switch_tab_env_locked(tab_id, req, current_user)
+        tab = await _switch_tab_env_locked(tab_id, req, current_user)
+    await _attach_project_links([tab])
+    return tab
 
 
 async def _switch_tab_env_locked(
@@ -619,7 +621,6 @@ async def _switch_tab_env_locked(
         if session is not None:
             _get_tab_tailer_manager().set_env(session, dict(tab.env))
 
-    await _attach_project_links([tab])
     return tab
 
 
@@ -672,8 +673,8 @@ async def archive_tab(
             )
         except Exception:
             logger.exception("Failed to settle initiator tasks for archived tab %s", tab_id)
-        await _attach_project_links([tab])
-        return tab
+    await _attach_project_links([tab])
+    return tab
 
 
 @router.post("/{tab_id}/unarchive", response_model=TerminalTab)
@@ -696,8 +697,8 @@ async def unarchive_tab(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
-        await _attach_project_links([tab])
-        return tab
+    await _attach_project_links([tab])
+    return tab
 
 
 @router.post("/{tab_id}/view", response_model=TerminalTab)
@@ -761,8 +762,8 @@ async def update_tab(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
-        await _attach_project_links([tab])
-        return tab
+    await _attach_project_links([tab])
+    return tab
 
 
 @router.delete("/{tab_id}", status_code=204)

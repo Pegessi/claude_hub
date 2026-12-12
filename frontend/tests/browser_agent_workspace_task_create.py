@@ -298,9 +298,8 @@ async def main(browser_run: BrowserRun) -> None:
             elif (
                 method == "GET"
                 and path == "/api/token-usage"
-                and parsed.query in {
-                    f"task_id={task['id']}" for tasks in board_tasks.values() for task in tasks
-                }
+                and parsed.query
+                in {f"task_id={task['id']}" for tasks in board_tasks.values() for task in tasks}
             ):
                 # Opening a task on the same board also mounts TaskOverview.
                 body = {"by_task": []}
