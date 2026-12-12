@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import importlib
 import weakref
+from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List
@@ -1155,3 +1157,327 @@ async def test_goal_state_release_wakes_parked_inbox(
     woken_tabs.clear()
     await controller.clear(goal.id, client_request_id="req-clear")
     assert woken_tabs == ["tab-wake"]
+
+
+def test_compact_structured_handoff_bounds_large_output_and_preserves_key_fields() -> None:
+    """Large sub-agent raw output compacts into a structured handoff with on-demand pointer."""
+    from claude_hub.models.schemas import AgentType
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services.subagent_parent_notify import (
+        PARENT_WAKEUP_RESULT_MAX_CHARS,
+        format_coalesced_subagent_wakeup,
+        format_parent_wakeup_message,
+    )
+
+    ts = datetime(2026, 12, 12, tzinfo=timezone.utc)
+
+    def _mk(
+        sid: str,
+        name: str,
+        text: str,
+        *,
+        status: SubagentTurnStatus = SubagentTurnStatus.COMPLETED,
+        error: str | None = None,
+    ) -> tuple[Subagent, SubagentTurn]:
+        rec = Subagent(
+            id=sid,
+            name=name,
+            agent_type=AgentType.CODEX,
+            model="gpt-5.4",
+            cwd="/tmp",
+            created_at=ts,
+            parent_tab_id="tab-1",
+        )
+        turn = SubagentTurn(
+            turn_id=f"turn-{sid}",
+            status=status,
+            started_at=ts,
+            timeout_seconds=120,
+            final_text=text,
+            error=error,
+        )
+        return rec, turn
+
+    noisy_text = (
+        "Root cause identified in backend/claude_hub/api/routes/agent_stream/messages.py.\n\n"
+        "```python\n" + ("debug_line = 'verbose payload'\n" * 600) + "```\n\n"
+        "Verified commit deadbeef1234.\n"
+        "- Risk: lock ordering with goal admission must stay acyclic.\n"
+        "- Decision needed: keep legacy blocked_reason fallback for persisted snapshots.\n"
+    )
+    r1, t1 = _mk("sa-1", "backend-audit", noisy_text)
+    single = format_parent_wakeup_message(r1, t1)
+    assert len(single) < PARENT_WAKEUP_RESULT_MAX_CHARS + 900
+    assert "debug_line = 'verbose payload'" not in single
+    assert "[code/log block omitted]" in single
+    assert "Conclusion:" in single
+    assert "Artifacts / evidence:" in single
+    assert "backend/claude_hub/api/routes/agent_stream/messages.py" in single
+    assert "commit deadbeef1234" in single
+    assert "Risks / decisions:" in single
+    assert "lock ordering with goal admission must stay acyclic" in single
+    assert "Full output: claude-hub agent result sa-1 turn-sa-1" in single
+    assert "Treat this handoff as async evidence" in single
+
+    r2, t2 = _mk(
+        "sa-2",
+        "frontend-audit",
+        "Checked frontend/src/features/chat/StructuredPane.vue and aligned pill state.",
+    )
+    r3, t3 = _mk(
+        "sa-3",
+        "db-scan",
+        "",
+        status=SubagentTurnStatus.TIMEOUT,
+        error="Timed out after 120s scanning archive",
+    )
+    entries = [
+        {
+            "subagent_id": rec.id,
+            "subagent_name": rec.name,
+            "subagent_turn_id": turn.turn_id,
+            "status": turn.status.value,
+            "provider": rec.agent_type.value,
+            "model": rec.model,
+            "message": format_parent_wakeup_message(rec, turn),
+        }
+        for rec, turn in [(r1, t1), (r2, t2), (r3, t3)]
+    ]
+    combined, label = format_coalesced_subagent_wakeup(entries)
+    assert label == "Sub-agent results (3): backend-audit, frontend-audit, db-scan"
+    assert "[Hub Sub-agent Results (3)]" in combined
+    assert "3 sub-agents finished — consolidated handoff:" in combined
+    assert (
+        "--- [1/3] sa-1 (backend-audit) | completed | codex/gpt-5.4 | turn turn-sa-1 ---"
+        in combined
+    )
+    assert "--- [3/3] sa-3 (db-scan) | timeout | codex/gpt-5.4 | turn turn-sa-3 ---" in combined
+    assert "Error: Timed out after 120s scanning archive" in combined
+    assert "[Hub Sub-agent Result]" not in combined
+    assert combined.count("Treat these handoffs as async evidence") == 1
+    assert len(combined.encode("utf-8")) <= 16_000
+
+
+async def test_inbox_pump_coalesces_consecutive_subagent_envelopes_and_repoints_tracking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Separate queued subagent_result envelopes merge into one delivery at pump time."""
+    from claude_hub.models.chat_message import ChatMessageEnvelope
+    from claude_hub.models.schemas import AgentType
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services import subagents as subagents_module
+    from claude_hub.services.chat_delivery_evidence import InboxEvidence
+
+    ts = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    submitted: list[ChatMessageEnvelope] = []
+
+    async def fake_submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
+        before_delivery()
+        submitted.append(item)
+
+    async def fake_evidence(item: ChatMessageEnvelope) -> InboxEvidence:
+        return InboxEvidence(state="completed")
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget(incarnation="inc-1", conversation_id="conv-1"),
+        fake_submit,
+        fake_evidence,
+    )
+    first = await inbox.enqueue_subagent_result(
+        "tab-coalesce",
+        subagent_id="sa-1",
+        subagent_name="worker-1",
+        turn_id="t-1",
+        source_tab_id=None,
+        call_id="c-1",
+        message="[Hub Sub-agent Result]\nSubagent: sa-1\nName: worker-1\nTurn: t-1\nStatus: completed\n\nConclusion: First done\nFull output: claude-hub agent result sa-1 t-1",
+        label="Sub-agent result: worker-1",
+        status="completed",
+    )
+    # Simulate first envelope temporarily dispatching while second arrives, then
+    # returning to waiting pre-write before both become ready to deliver.
+    first_env = inbox.messages[first.message_id]
+    first_env.state = "dispatching"
+    second = await inbox.enqueue_subagent_result(
+        "tab-coalesce",
+        subagent_id="sa-2",
+        subagent_name="worker-2",
+        turn_id="t-2",
+        source_tab_id=None,
+        call_id="c-2",
+        message="[Hub Sub-agent Result]\nSubagent: sa-2\nName: worker-2\nTurn: t-2\nStatus: completed\n\nConclusion: Second done\nFull output: claude-hub agent result sa-2 t-2",
+        label="Sub-agent result: worker-2",
+        status="completed",
+    )
+    assert second.message_id != first.message_id
+    first_env.state = "waiting"
+
+    # Attach fake subagent service tracking so we verify repointing before cancellation.
+    rec1 = Subagent(
+        id="sa-1",
+        name="worker-1",
+        agent_type=AgentType.CODEX,
+        cwd="/tmp",
+        created_at=ts,
+        parent_tab_id="tab-coalesce",
+        turns=[
+            SubagentTurn(
+                turn_id="t-1",
+                status=SubagentTurnStatus.COMPLETED,
+                started_at=ts,
+                timeout_seconds=60,
+                parent_notify_status="queued",
+                parent_notify_message_id=first.message_id,
+            )
+        ],
+    )
+    rec2 = Subagent(
+        id="sa-2",
+        name="worker-2",
+        agent_type=AgentType.CODEX,
+        cwd="/tmp",
+        created_at=ts,
+        parent_tab_id="tab-coalesce",
+        turns=[
+            SubagentTurn(
+                turn_id="t-2",
+                status=SubagentTurnStatus.COMPLETED,
+                started_at=ts,
+                timeout_seconds=60,
+                parent_notify_status="queued",
+                parent_notify_message_id=second.message_id,
+            )
+        ],
+    )
+    fake_service = SimpleNamespace(_shutting_down=False, _subagents={"sa-1": rec1, "sa-2": rec2})
+    monkeypatch.setattr(subagents_module, "_service", fake_service)
+
+    await inbox.pump("tab-coalesce")
+
+    assert len(submitted) == 1
+    assert "[Hub Sub-agent Results (2)]" in submitted[0].message
+    assert "First done" in submitted[0].message
+    assert "Second done" in submitted[0].message
+    assert inbox.messages[second.message_id].state == "cancelled"
+    assert rec2.turns[0].parent_notify_message_id == first.message_id
+
+    # Idempotent replay of the absorbed call_id resolves to the surviving batch receipt.
+    replayed = await inbox.enqueue_subagent_result(
+        "tab-coalesce",
+        subagent_id="sa-2",
+        subagent_name="worker-2",
+        turn_id="t-2",
+        source_tab_id=None,
+        call_id="c-2",
+        message="[Hub Sub-agent Result]\nSubagent: sa-2\nName: worker-2\nTurn: t-2\nStatus: completed\n\nConclusion: Second done\nFull output: claude-hub agent result sa-2 t-2",
+        label="Sub-agent result: worker-2",
+        status="completed",
+    )
+    assert replayed.message_id == first.message_id
+
+
+async def test_inbox_adaptive_burst_coalesce_batches_concurrent_siblings_and_flushes_last(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Short burst window batches sibling completions without delaying standalone results."""
+    import asyncio
+
+    from claude_hub.models.chat_message import ChatMessageEnvelope
+    from claude_hub.services.chat_delivery_evidence import InboxEvidence
+
+    submitted: list[ChatMessageEnvelope] = []
+    submitted_event = asyncio.Event()
+
+    async def fake_submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
+        before_delivery()
+        submitted.append(item)
+        submitted_event.set()
+
+    async def fake_evidence(item: ChatMessageEnvelope) -> InboxEvidence:
+        return InboxEvidence(state="completed")
+
+    active_siblings: set[str] = {"sa-1", "sa-2"}
+    monkeypatch.setattr(
+        "claude_hub.services.subagent_parent_notify.has_other_active_subagents",
+        lambda tab_id, *, exclude_subagent_ids=None: bool(
+            active_siblings - (exclude_subagent_ids or set())
+        ),
+    )
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox-burst.json",
+        lambda tab_id: InboxTarget(incarnation="inc-1", conversation_id="conv-1"),
+        fake_submit,
+        fake_evidence,
+    )
+    inbox.subagent_coalesce_seconds = 0.4
+    await inbox.start()
+    try:
+        # First sibling finishes while sa-2 is still active -> brief coalesce holds dispatch.
+        active_siblings.discard("sa-1")
+        await inbox.enqueue_subagent_result(
+            "tab-burst",
+            subagent_id="sa-1",
+            subagent_name="w1",
+            turn_id="t1",
+            source_tab_id=None,
+            call_id="cb-1",
+            message="Conclusion: w1 ready",
+            label="Sub-agent result: w1",
+            status="completed",
+        )
+        await asyncio.sleep(0.05)
+        assert submitted == []
+
+        # Second (last) sibling finishes -> cancels timer and flushes ONE batch immediately.
+        active_siblings.discard("sa-2")
+        await inbox.enqueue_subagent_result(
+            "tab-burst",
+            subagent_id="sa-2",
+            subagent_name="w2",
+            turn_id="t2",
+            source_tab_id=None,
+            call_id="cb-2",
+            message="Conclusion: w2 ready",
+            label="Sub-agent result: w2",
+            status="completed",
+        )
+        await asyncio.wait_for(submitted_event.wait(), timeout=0.25)
+        assert len(submitted) == 1
+        assert "[Hub Sub-agent Results (2)]" in submitted[0].message
+        assert "w1 ready" in submitted[0].message
+        assert "w2 ready" in submitted[0].message
+
+        # Standalone result with no active sibling dispatches immediately (no 0.4s delay).
+        submitted_event.clear()
+        await inbox.enqueue_subagent_result(
+            "tab-burst",
+            subagent_id="sa-solo",
+            subagent_name="solo",
+            turn_id="t-solo",
+            source_tab_id=None,
+            call_id="cb-solo",
+            message="Conclusion: solo done",
+            label="Sub-agent result: solo",
+            status="completed",
+        )
+        await asyncio.wait_for(submitted_event.wait(), timeout=0.15)
+        assert len(submitted) == 2
+        assert "solo done" in submitted[1].message
+    finally:
+        await inbox.stop()
+
+
+def test_goal_and_runtime_guidance_align_on_async_structured_handoffs() -> None:
+    """Guidance texts explain async coalesced handoffs and reserve needs_input for real user input."""
+    from claude_hub.models.goal_run import GoalRun
+    from claude_hub.services.agent_stream.providers.guidance import HUB_RUNTIME_GUIDANCE
+    from claude_hub.services.goal_run.prompts import build_continuation_prompt
+
+    prompt = build_continuation_prompt(GoalRun(tab_id="tab", objective="Ship fix"))
+    assert "purely asynchronous" in prompt
+    assert "compact structured handoff" in prompt
+    assert "claude-hub agent result <id> <turn_id>" in prompt
+    assert "Reserve `needs_input` for real user decisions" in prompt
+    assert "compact structured handoffs" in HUB_RUNTIME_GUIDANCE

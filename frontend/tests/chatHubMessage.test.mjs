@@ -267,6 +267,50 @@ test('expanded child result strips provider protocol scaffolding and keeps the a
   ].join('\n')
   assert.match(subagentDeliveryBody(batch), /--- \[1\/2\] sa-1 \(reviewer\) ---/)
   assert.doesNotMatch(subagentDeliveryBody(batch), /Hub Sub-agent Results|Integrate these/)
+
+  const structuredSingle = [
+    '[Hub Sub-agent Result]',
+    'Subagent: sa-9',
+    'Name: auditor',
+    'Provider/model: codex/gpt-5.4',
+    'Turn: turn-9',
+    'Status: completed',
+    '',
+    'Conclusion: Found deadlock in messages.py.',
+    'Artifacts / evidence:',
+    '- backend/claude_hub/api/routes/agent_stream/messages.py',
+    'Full output: claude-hub agent result sa-9 turn-9',
+    '',
+    'Treat this handoff as async evidence, integrate it on your own judgment, and continue the task or reply to the user. Fetch full output via `claude-hub agent result <id> <turn_id>` only when needed.',
+  ].join('\n')
+  assert.equal(
+    subagentDeliveryBody(structuredSingle),
+    [
+      'Conclusion: Found deadlock in messages.py.',
+      'Artifacts / evidence:',
+      '- backend/claude_hub/api/routes/agent_stream/messages.py',
+      'Full output: claude-hub agent result sa-9 turn-9',
+    ].join('\n'),
+  )
+
+  const structuredBatch = [
+    '[Hub Sub-agent Results (2)]',
+    '2 sub-agents finished — consolidated handoff:',
+    '',
+    '--- [1/2] sa-1 (worker-1) | completed | codex/gpt-5.4 | turn t-1 ---',
+    'Conclusion: First done.',
+    'Full output: claude-hub agent result sa-1 t-1',
+    '',
+    '--- [2/2] sa-2 (worker-2) | timeout | codex/gpt-5.4 | turn t-2 ---',
+    'Error: Timed out after 120s',
+    'Full output: claude-hub agent result sa-2 t-2',
+    '',
+    'Treat these handoffs as async evidence, integrate them on your own judgment, and continue the task or reply to the user. Fetch full output via `claude-hub agent result <id> <turn_id>` only when needed.',
+  ].join('\n')
+  const renderedBatch = subagentDeliveryBody(structuredBatch)
+  assert.match(renderedBatch, /--- \[1\/2\] sa-1 \(worker-1\)/)
+  assert.match(renderedBatch, /Error: Timed out after 120s/)
+  assert.doesNotMatch(renderedBatch, /consolidated handoff|Treat these handoffs/)
 })
 
 test('pending delivery wording distinguishes live injection from a turn-end handoff', () => {

@@ -31,6 +31,13 @@ results within the user's existing authority. Batch independent read-only lookup
 parallel, avoid long synchronous `sleep`/`while` polling or blocking `agent result --wait` (use
 `agent run --background` or `schedule create --delay 5m`), and in MASO `exec` pass multiline or
 backtick text via `data: [{{name, content}}]` (`DATA[name]`).
+Background Hub sub-agents (`claude-hub agent run --background`) are purely asynchronous: their
+results coalesce automatically into a compact structured handoff back to this Chat (run
+`claude-hub agent result <id> <turn_id>` only when you need full raw output). Keep advancing
+independent local work with `continue`, or emit `<goal-status state="blocked">Waiting on
+background sub-agents: ...</goal-status>` when nothing else can proceed yet — Hub resumes this
+Goal automatically when results arrive. Reserve `needs_input` for real user decisions or missing
+credentials.
 
 {_plan_revision_prompt(goal)}{_strict_review_prompt(goal)}Before the final status, emit this bounded JSON working-memory block:
 <goal-checkpoint>

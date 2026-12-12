@@ -1,4 +1,12 @@
-"""Lifecycle guards for Chat Goals."""
+"""Lifecycle guards for Chat Goals.
+
+Sub-agent delivery follows a guidance-first policy with only a narrow set of
+hard rules: Hub blocks background sub-agent handoffs only when delivery would
+corrupt a live protocol turn or override an explicit human decision
+(``strict_review_in_progress``, unapproved ``plan_first`` approval, true
+``strict_review`` / ``strict_review_push`` decision blocks, or a non-steerable
+/ protocol-isolated turn lane). All other pauses allow async handoffs by default.
+"""
 
 from __future__ import annotations
 

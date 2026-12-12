@@ -128,8 +128,12 @@ class ChatMessageInbox(ChatInboxActions):
         # also cancels any pending backoff so the handoff is immediate.
         self._ready_seq: dict[str, int] = {}
         self._ready_handles: dict[str, asyncio.TimerHandle] = {}
+        self._coalesce_handles: dict[str, asyncio.TimerHandle] = {}
         self._probe_attempts: dict[str, int] = {}
         self.redrain_seconds = 3.0
+        # Short bounded burst-coalescing window used only when another sibling
+        # sub-agent for the same parent tab is still running or pending.
+        self.subagent_coalesce_seconds = 0.35
         # An unprovable ambiguous receipt leaves the FIFO after this window; it
         # stays visible and is never replayed without an explicit user action.
         self.uncertain_release_seconds = 600.0
@@ -331,8 +335,6 @@ class ChatMessageInbox(ChatInboxActions):
         model: str | None = None,
         summary: str | None = None,
     ) -> ChatMessageReceipt:
-        from .subagent_parent_notify import format_coalesced_subagent_wakeup
-
         actor = f"Sub-agent: {subagent_name}"
         payload = ChatMessageCreate(message=message, call_id=call_id, source_tab_id=source_tab_id)
         entry: dict[str, Any] = {
@@ -417,68 +419,15 @@ class ChatMessageInbox(ChatInboxActions):
             ):
                 raise InboxError(429, "Chat inbox backlog limit reached")
             if existing is not None:
-                hub_meta = dict((existing.turn_metadata or {}).get("hub_message") or {})
-                results = list(hub_meta.get("subagent_results") or [])
-                if not results:
-                    results = [
-                        {
-                            "subagent_id": hub_meta.get("subagent_id"),
-                            "subagent_name": str(hub_meta.get("actor") or "").removeprefix(
-                                "Sub-agent: "
-                            ),
-                            "subagent_turn_id": hub_meta.get("subagent_turn_id"),
-                            "source_tab_id": existing.source_tab_id,
-                            "call_id": existing.call_id,
-                            "fingerprint": existing.fingerprint,
-                            "label": existing.label,
-                            "message": existing.message,
-                        }
-                    ]
-                same_turn = any(
-                    prev.get("subagent_id") == subagent_id
-                    and prev.get("subagent_turn_id") == turn_id
-                    for prev in results
+                from .subagent_parent_notify import merge_subagent_envelope_entries
+
+                results, changed = merge_subagent_envelope_entries(
+                    self._subagent_entries(existing), [entry]
                 )
-                if not same_turn:
-                    replaced = False
-                    for idx, prev in enumerate(results):
-                        if prev.get("subagent_id") == subagent_id:
-                            results[idx] = entry
-                            replaced = True
-                            break
-                    if not replaced:
-                        results.append(entry)
-                    combined_message, combined_label = format_coalesced_subagent_wakeup(results)
-                    pending_other_bytes = sum(
-                        len(m.message.encode())
-                        for m in self.messages.values()
-                        if m.tab_id == tab_id
-                        and m.blocks_queue
-                        and m.message_id != existing.message_id
-                    )
-                    if pending_other_bytes + len(combined_message.encode()) > self.max_bytes:
-                        raise InboxError(429, "Chat inbox backlog limit reached")
-                    hub_meta.update(
-                        {
-                            "message_id": existing.message_id,
-                            "actor": actor if len(results) == 1 else f"Sub-agents ({len(results)})",
-                            "source_tab_id": source_tab_id,
-                            "subagent_id": subagent_id,
-                            "subagent_turn_id": turn_id,
-                            "subagent_results": results,
-                        }
-                    )
-                    existing.turn_metadata = {
-                        **(existing.turn_metadata or {}),
-                        "origin": "hub_message",
-                        "hub_message": hub_meta,
-                    }
-                    existing.message = combined_message
-                    existing.label = combined_label
-                    existing.actor = hub_meta["actor"]
-                    existing.updated_at = utc_now()
+                if changed:
+                    self._apply_subagent_entries(existing, results, check_backlog=True)
                     self._save(dirty=(existing.message_id,))
-                    self.wake()
+                    self._schedule_subagent_wake(tab_id, results)
                 return existing.receipt()
             message_id, now = str(uuid.uuid4()), utc_now()
             turn_metadata["hub_message"]["message_id"] = message_id
@@ -505,8 +454,113 @@ class ChatMessageInbox(ChatInboxActions):
             )
             self.messages[message_id] = item
             self._save(dirty=(message_id,))
-            self.wake()
+            self._schedule_subagent_wake(tab_id, [entry])
             return item.receipt()
+
+    @staticmethod
+    def _subagent_entries(item: ChatMessageEnvelope) -> list[dict[str, Any]]:
+        from .subagent_parent_notify import extract_subagent_envelope_entries
+
+        return extract_subagent_envelope_entries(item)
+
+    def _apply_subagent_entries(
+        self,
+        item: ChatMessageEnvelope,
+        results: list[dict[str, Any]],
+        *,
+        update_call_id: bool = False,
+        check_backlog: bool = False,
+    ) -> None:
+        from .subagent_parent_notify import build_subagent_envelope_update
+
+        combined_message, combined_label, actor, turn_metadata = build_subagent_envelope_update(
+            item, results
+        )
+        if check_backlog:
+            pending_other_bytes = sum(
+                len(m.message.encode())
+                for m in self.messages.values()
+                if m.tab_id == item.tab_id and m.blocks_queue and m.message_id != item.message_id
+            )
+            if pending_other_bytes + len(combined_message.encode()) > self.max_bytes:
+                raise InboxError(429, "Chat inbox backlog limit reached")
+        item.turn_metadata = turn_metadata
+        item.message, item.label, item.actor = combined_message, combined_label, actor
+        if update_call_id:
+            last = results[-1]
+            item.call_id = str(last.get("call_id") or item.call_id)
+            item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
+        item.updated_at = utc_now()
+
+    def _cancel_coalesce(self, tab_id: str) -> None:
+        handle = self._coalesce_handles.pop(tab_id, None)
+        if handle is not None:
+            handle.cancel()
+
+    def _schedule_subagent_wake(self, tab_id: str, entries: list[dict[str, Any]]) -> None:
+        if self._closing:
+            return
+        if self._runner is None or self.subagent_coalesce_seconds <= 0:
+            self._cancel_coalesce(tab_id)
+            self.wake()
+            return
+        from .subagent_parent_notify import has_other_active_subagents
+
+        delivered_ids = {
+            str(e.get("subagent_id")) for e in entries if isinstance(e.get("subagent_id"), str)
+        }
+        if not has_other_active_subagents(tab_id, exclude_subagent_ids=delivered_ids):
+            self._cancel_coalesce(tab_id)
+            self.wake()
+            return
+        if tab_id in self._coalesce_handles:
+            return
+
+        def flush() -> None:
+            self._coalesce_handles.pop(tab_id, None)
+            self.wake()
+
+        self._coalesce_handles[tab_id] = asyncio.get_running_loop().call_later(
+            self.subagent_coalesce_seconds, flush
+        )
+
+    def _only_coalescing_subagent_head(self, tab_id: str) -> bool:
+        active = sorted(
+            (m for m in self.messages.values() if m.tab_id == tab_id and m.blocks_queue),
+            key=lambda m: m.sequence,
+        )
+        return bool(active) and active[0].kind == "subagent_result" and active[0].state == "queued"
+
+    def _coalesce_ready_subagent_envelopes_locked(self, pending: list[ChatMessageEnvelope]) -> None:
+        item = pending[0]
+        if item.kind != "subagent_result" or item.submission_started or len(pending) < 2:
+            return
+        from .subagent_parent_notify import (
+            merge_subagent_envelope_entries,
+            repoint_subagent_notification,
+        )
+
+        merged = self._subagent_entries(item)
+        absorbed: list[ChatMessageEnvelope] = []
+        for other in pending[1:]:
+            if (
+                other.kind != "subagent_result"
+                or other.state not in {"queued", "waiting"}
+                or other.submission_started
+                or other.incarnation != item.incarnation
+            ):
+                break
+            merged, _ = merge_subagent_envelope_entries(merged, self._subagent_entries(other))
+            absorbed.append(other)
+        if not absorbed:
+            return
+        self._apply_subagent_entries(item, merged)
+        for other in absorbed:
+            repoint_subagent_notification(other.message_id, item.message_id)
+            other.call_id = f"coalesced:{item.message_id}:{other.message_id}"
+            other.turn_metadata = {}
+            self._change(other.message_id, "cancelled", "Coalesced into sub-agent batch")
+        self._save(dirty=(item.message_id,))
 
     async def retire_subagent_result(
         self,
@@ -517,8 +571,6 @@ class ChatMessageInbox(ChatInboxActions):
         turn_id: str,
     ) -> bool:
         """Retire an unsent auto-notified subagent result when collected directly by the caller."""
-        from .subagent_parent_notify import format_coalesced_subagent_wakeup
-
         async with self._lock:
             if self._closing:
                 return False
@@ -570,32 +622,7 @@ class ChatMessageInbox(ChatInboxActions):
                     self._change(item.message_id, "cancelled")
                     self.wake()
                     return True
-                combined_message, combined_label = format_coalesced_subagent_wakeup(kept)
-                last = kept[-1]
-                hub_meta.update(
-                    {
-                        "actor": (
-                            f"Sub-agent: {last.get('subagent_name') or last.get('subagent_id')}"
-                            if len(kept) == 1
-                            else f"Sub-agents ({len(kept)})"
-                        ),
-                        "source_tab_id": last.get("source_tab_id"),
-                        "subagent_id": last.get("subagent_id"),
-                        "subagent_turn_id": last.get("subagent_turn_id"),
-                        "subagent_results": kept,
-                    }
-                )
-                item.turn_metadata = {
-                    **(item.turn_metadata or {}),
-                    "origin": "hub_message",
-                    "hub_message": hub_meta,
-                }
-                item.message = combined_message
-                item.label = combined_label
-                item.actor = hub_meta["actor"]
-                item.call_id = str(last.get("call_id") or item.call_id)
-                item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
-                item.updated_at = utc_now()
+                self._apply_subagent_entries(item, kept, update_call_id=True)
                 self._save(dirty=(item.message_id,))
                 self.wake()
                 return True
@@ -606,18 +633,7 @@ class ChatMessageInbox(ChatInboxActions):
         tab_id: str,
         absorbed_targets: list[tuple[str, str | None, str | None]],
     ) -> list[tuple[str, str, str]]:
-        """Settle subagent_result entries absorbed into a user steer turn.
-
-        Only marks an envelope ``completed`` when all of its current entries were
-        absorbed by the steer. If new subagent results coalesced into the same
-        unsent envelope while ``send_message`` was in flight, rewrites the envelope
-        to retain only the unabsorbed entries in ``queued``/``waiting`` state and
-        returns the ``(message_id, subagent_id, turn_id)`` tuples that were
-        stripped from still-pending envelopes so the caller can mark those
-        specific ``SubagentTurn`` records ``delivered``.
-        """
-        from .subagent_parent_notify import format_coalesced_subagent_wakeup
-
+        """Settle subagent_result entries absorbed into a user steer turn."""
         partially_absorbed: list[tuple[str, str, str]] = []
         by_msg: dict[str, set[tuple[str | None, str | None]]] = {}
         for msg_id, sub_id, turn_id in absorbed_targets:
@@ -634,23 +650,7 @@ class ChatMessageInbox(ChatInboxActions):
                     or item.state == "completed"
                 ):
                     continue
-                hub_meta = dict((item.turn_metadata or {}).get("hub_message") or {})
-                results = list(hub_meta.get("subagent_results") or [])
-                if not results:
-                    results = [
-                        {
-                            "subagent_id": hub_meta.get("subagent_id"),
-                            "subagent_name": str(hub_meta.get("actor") or "").removeprefix(
-                                "Sub-agent: "
-                            ),
-                            "subagent_turn_id": hub_meta.get("subagent_turn_id"),
-                            "source_tab_id": item.source_tab_id,
-                            "call_id": item.call_id,
-                            "fingerprint": item.fingerprint,
-                            "label": item.label,
-                            "message": item.message,
-                        }
-                    ]
+                results = self._subagent_entries(item)
                 match_all = (None, None) in pair_set
                 kept: list[dict[str, Any]] = []
                 removed: list[tuple[str, str, str]] = []
@@ -672,32 +672,7 @@ class ChatMessageInbox(ChatInboxActions):
                     continue
                 if not removed:
                     continue
-                combined_message, combined_label = format_coalesced_subagent_wakeup(kept)
-                last = kept[-1]
-                hub_meta.update(
-                    {
-                        "actor": (
-                            f"Sub-agent: {last.get('subagent_name') or last.get('subagent_id')}"
-                            if len(kept) == 1
-                            else f"Sub-agents ({len(kept)})"
-                        ),
-                        "source_tab_id": last.get("source_tab_id"),
-                        "subagent_id": last.get("subagent_id"),
-                        "subagent_turn_id": last.get("subagent_turn_id"),
-                        "subagent_results": kept,
-                    }
-                )
-                item.turn_metadata = {
-                    **(item.turn_metadata or {}),
-                    "origin": "hub_message",
-                    "hub_message": hub_meta,
-                }
-                item.message = combined_message
-                item.label = combined_label
-                item.actor = hub_meta["actor"]
-                item.call_id = str(last.get("call_id") or item.call_id)
-                item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
-                item.updated_at = utc_now()
+                self._apply_subagent_entries(item, kept, update_call_id=True)
                 self._save(dirty=(message_id,))
                 self.wake()
                 partially_absorbed.extend(removed)
@@ -787,6 +762,7 @@ class ChatMessageInbox(ChatInboxActions):
             )
             self.messages[message_id] = item
             self._save(dirty=(message_id,))
+            self._cancel_coalesce(tab_id)
             self.wake()
             return item.receipt()
 
@@ -1143,6 +1119,7 @@ class ChatMessageInbox(ChatInboxActions):
                 self._save(dirty=tuple(expired))
 
     async def pump(self, tab_id: str) -> None:
+        self._cancel_coalesce(tab_id)
         async with self._pump_locks.setdefault(tab_id, asyncio.Lock()):
             while not self._closing:
                 async with self._lock:
@@ -1201,6 +1178,7 @@ class ChatMessageInbox(ChatInboxActions):
                     if target.waiting_reason:
                         self._change(item.message_id, "waiting", target.waiting_reason)
                         return
+                    self._coalesce_ready_subagent_envelopes_locked(pending)
                     item.attempts += 1
                     self._change(item.message_id, "dispatching")
                 ready_before = self._ready_seq.get(tab_id, 0)
@@ -1453,6 +1431,8 @@ class ChatMessageInbox(ChatInboxActions):
                 for tab in {m.tab_id for m in self.messages.values() if m.blocks_queue}:
                     if self._closing:
                         break
+                    if tab in self._coalesce_handles and self._only_coalescing_subagent_head(tab):
+                        continue
                     # Submission can wait on readiness, Goal admission, or a
                     # provider acknowledgement. It never owns the coordinator:
                     # new tabs, completion wakeups and recovery keep advancing.
@@ -1475,6 +1455,9 @@ class ChatMessageInbox(ChatInboxActions):
         for handle in self._ready_handles.values():
             handle.cancel()
         self._ready_handles.clear()
+        for handle in self._coalesce_handles.values():
+            handle.cancel()
+        self._coalesce_handles.clear()
         self.wake()
         if self._runner:
             await self._runner  # do not cancel provider submission

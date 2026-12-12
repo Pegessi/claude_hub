@@ -164,6 +164,8 @@ export function statusText(event: AgentStreamEvent): string {
 }
 
 const WAKEUP_CLOSING_INSTRUCTIONS = [
+  'Treat this handoff as async evidence, integrate it on your own judgment, and continue the task or reply to the user. Fetch full output via `claude-hub agent result <id> <turn_id>` only when needed.',
+  'Treat these handoffs as async evidence, integrate them on your own judgment, and continue the task or reply to the user. Fetch full output via `claude-hub agent result <id> <turn_id>` only when needed.',
   'Integrate this result and continue the task or reply to the user.',
   'Integrate these sub-agent results and continue the task or reply to the user.',
 ]
@@ -174,7 +176,11 @@ function stripWakeupHeader(body: string): string {
   const first = (lines[0] ?? '').trim()
   if (first === '[Hub Sub-agent Result]' || /^\[Hub Sub-agent Results \(\d+\)\]$/.test(first)) {
     index = 1
-    if (/^\d+ sub-agents finished while this Chat was busy or waiting:$/.test((lines[1] ?? '').trim())) {
+    if (
+      /^\d+ sub-agents finished (?:while this Chat was busy or waiting|— consolidated handoff):$/.test(
+        (lines[1] ?? '').trim(),
+      )
+    ) {
       index = 2
     }
   }

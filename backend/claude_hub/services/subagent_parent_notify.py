@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import re
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -63,26 +64,133 @@ from ..models.subagent import (
     subagent_summary_text,
 )
 
-PARENT_WAKEUP_RESULT_MAX_CHARS = 12_000
-_COALESCED_TOTAL_MAX_CHARS = 42_000
-_COALESCED_MIN_ITEM_CHARS = 800
+# Compact structured handoff budgets: parent Chats receive concise evidence
+# plus an on-demand ``claude-hub agent result`` pointer instead of raw output dumps.
+PARENT_WAKEUP_RESULT_MAX_CHARS = 1_600
+_COALESCED_TOTAL_MAX_CHARS = 4_800
+_COALESCED_MIN_ITEM_CHARS = 600
+_WAKEUP_HARD_MAX_BYTES = 16_000
 _SUMMARY_MAX_CHARS = 240
-_CLOSING_INSTRUCTION_SINGLE = "Integrate this result and continue the task or reply to the user."
-_CLOSING_INSTRUCTION_BATCH = (
+_HANDOFF_CONCLUSION_MAX_CHARS = 900
+_HANDOFF_ERROR_MAX_CHARS = 500
+_HANDOFF_MAX_ARTIFACTS = 5
+_HANDOFF_MAX_RISKS = 4
+_HANDOFF_ITEM_MAX_CHARS = 160
+_HANDOFF_FENCE_INLINE_MAX_CHARS = 160
+
+_LEGACY_CLOSING_INSTRUCTION_SINGLE = (
+    "Integrate this result and continue the task or reply to the user."
+)
+_LEGACY_CLOSING_INSTRUCTION_BATCH = (
     "Integrate these sub-agent results and continue the task or reply to the user."
+)
+_CLOSING_INSTRUCTION_SINGLE = (
+    "Treat this handoff as async evidence, integrate it on your own judgment, and continue "
+    "the task or reply to the user. Fetch full output via `claude-hub agent result <id> <turn_id>` "
+    "only when needed."
+)
+_CLOSING_INSTRUCTION_BATCH = (
+    "Treat these handoffs as async evidence, integrate them on your own judgment, and continue "
+    "the task or reply to the user. Fetch full output via `claude-hub agent result <id> <turn_id>` "
+    "only when needed."
+)
+_ALL_CLOSING_INSTRUCTIONS = (
+    _CLOSING_INSTRUCTION_SINGLE,
+    _CLOSING_INSTRUCTION_BATCH,
+    _LEGACY_CLOSING_INSTRUCTION_SINGLE,
+    _LEGACY_CLOSING_INSTRUCTION_BATCH,
 )
 # An in-place join lands inside a live Goal continuation whose next turn boundary
 # is owned by the Goal protocol. Without this line the model may treat the result
 # as a standalone request and end the turn without the trailing status block,
 # which costs a protocol-repair turn.
 _GOAL_CONTINUATION_REMINDER = (
-    "The active Goal continuation is still running. Treat this result as evidence "
-    "for that Goal, keep its objective, and finish the turn with the trailing "
-    "<goal-status> block and checkpoint the Goal turn requires."
+    "The active Goal continuation is still running. Treat this handoff as async evidence "
+    "for that Goal, integrate it on your own judgment, keep the Goal objective, and finish "
+    "the turn with the trailing <goal-status> block and checkpoint the Goal turn requires."
 )
 # Envelope-only fields: the provider prompt body never needs to be duplicated
 # into every persisted timeline turn event.
 _ENVELOPE_ONLY_ENTRY_KEYS = ("message", "fingerprint")
+
+_WAKEUP_HEADER_KEYS = ("Subagent:", "Name:", "Provider/model:", "Turn:", "Status:")
+_CONCLUSION_HEADINGS = frozenset(
+    {
+        "conclusion",
+        "summary",
+        "tl;dr",
+        "tldr",
+        "result",
+        "outcome",
+        "verdict",
+        "answer",
+        "结论",
+        "总结",
+        "核心结论",
+        "摘要",
+    }
+)
+_ARTIFACT_HEADINGS = frozenset(
+    {
+        "artifacts",
+        "artifact",
+        "artifacts / evidence",
+        "files",
+        "changed files",
+        "files changed",
+        "evidence",
+        "commits",
+        "outputs",
+        "deliverables",
+        "产物",
+        "关键产物",
+        "变更文件",
+        "证据",
+        "提交",
+    }
+)
+_RISK_HEADINGS = frozenset(
+    {
+        "risks",
+        "risk",
+        "risks / decisions",
+        "blockers",
+        "blocker",
+        "decisions",
+        "decision",
+        "open questions",
+        "questions",
+        "caveats",
+        "warnings",
+        "unverified",
+        "风险",
+        "待决策",
+        "风险与待决策",
+        "阻塞",
+        "未验证",
+        "注意事项",
+    }
+)
+_RISK_PREFIX_RE = re.compile(
+    r"^(?:[-*+]\s+|\d+\.\s+)?(?:\*\*)?"
+    r"(?:risk|blocker|decision(?:\s+needed)?|open question|caveat|warning|unverified|need(?:s)?\s+decision"
+    r"|风险|待决策|阻塞|未验证|注意)"
+    r"(?:\*\*)?\s*[:：]\s*(.+)$",
+    re.IGNORECASE,
+)
+_INLINE_LABEL_RE = re.compile(
+    r"^(?:[-*+]\s+)?(?:\*\*)?"
+    r"(conclusion|summary|tl;dr|tldr|artifacts?|evidence|files changed|changed files"
+    r"|risks?|blockers?|decisions?|open questions?|caveats?|unverified"
+    r"|结论|总结|核心结论|关键产物|产物|变更文件|证据|风险|待决策|阻塞|未验证)"
+    r"(?:\*\*)?\s*[:：]\s*(.*)$",
+    re.IGNORECASE,
+)
+_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
+_COMMIT_RE = re.compile(r"\b(?:commit|sha)\s+`?([0-9a-f]{7,40})`?\b", re.IGNORECASE)
+_PATH_RE = re.compile(
+    r"(?<![\w./:-])(?:/?)(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]{0,9}\b"
+)
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -90,6 +198,241 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _full_output_command(subagent_id: str, turn_id: str) -> str:
+    sid = subagent_id.strip()
+    tid = turn_id.strip()
+    if not sid:
+        return ""
+    return f"claude-hub agent result {sid} {tid}".strip()
+
+
+def _clean_bullet(raw: str, max_chars: int = _HANDOFF_ITEM_MAX_CHARS) -> str:
+    text = re.sub(r"^\s*(?:[-*+]\s+|\d+\.\s+)", "", raw).strip()
+    text = " ".join(text.split())
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 1].rstrip() + "…"
+
+
+def _append_unique(items: List[str], value: str, limit: int) -> None:
+    cleaned = value.strip()
+    if not cleaned or len(items) >= limit:
+        return
+    lowered = cleaned.lower()
+    if any(existing.lower() == lowered for existing in items):
+        return
+    items.append(cleaned)
+
+
+def _normalize_heading(line: str) -> Optional[str]:
+    stripped = line.strip()
+    if not stripped or len(stripped) > 80:
+        return None
+    if stripped.startswith("#"):
+        candidate = stripped.lstrip("#").strip().strip("*").rstrip(":：").strip().lower()
+        return candidate or None
+    if stripped.endswith((":", "：")) and not stripped.startswith(("-", "*", "+")):
+        candidate = stripped.strip("*").rstrip(":：").strip().lower()
+        return candidate or None
+    return None
+
+
+def _heading_bucket(heading: str) -> Optional[str]:
+    if heading in _CONCLUSION_HEADINGS:
+        return "conclusion"
+    if heading in _ARTIFACT_HEADINGS:
+        return "artifacts"
+    if heading in _RISK_HEADINGS:
+        return "risks"
+    return None
+
+
+def _condense_block(text: str, max_chars: int, *, max_bytes: Optional[int] = None) -> str:
+    cleaned = re.sub(r"\n{3,}", "\n\n", text.replace("\r\n", "\n").strip())
+    if not cleaned:
+        return ""
+    byte_cap = max_bytes if max_bytes is not None else max_chars * 3
+    if len(cleaned) <= max_chars and len(cleaned.encode("utf-8")) <= byte_cap:
+        return cleaned
+    note = f" (condensed from {len(cleaned)} chars)"
+    budget = max(80, max_chars - len(note) - 5)
+    head_len = max(40, int(budget * 0.65))
+    tail_len = max(20, budget - head_len)
+    head = cleaned[:head_len].rstrip()
+    tail = cleaned[-tail_len:].lstrip()
+    condensed = f"{head}\n…\n{tail}{note}" if tail and tail not in head else f"{head}…{note}"
+    if len(condensed.encode("utf-8")) > byte_cap:
+        trimmed = _truncate_utf8(cleaned, max(64, byte_cap - len(note) - 4)).rstrip()
+        return f"{trimmed}…{note}"
+    return condensed
+
+
+def _strip_large_code_fences(text: str) -> str:
+    lines = text.replace("\r\n", "\n").split("\n")
+    out: List[str] = []
+    in_fence = False
+    fence_lines: List[str] = []
+    for line in lines:
+        if line.strip().startswith("```"):
+            if not in_fence:
+                in_fence = True
+                fence_lines = [line]
+            else:
+                fence_lines.append(line)
+                block = "\n".join(fence_lines)
+                if len(block) > _HANDOFF_FENCE_INLINE_MAX_CHARS:
+                    out.append("[code/log block omitted]")
+                else:
+                    out.extend(fence_lines)
+                in_fence = False
+                fence_lines = []
+            continue
+        if in_fence:
+            fence_lines.append(line)
+        else:
+            out.append(line)
+    if in_fence:
+        out.append("[code/log block omitted]")
+    return "\n".join(out)
+
+
+def _extract_handoff_parts(text: str) -> Tuple[str, List[str], List[str]]:
+    """Deterministically extract conclusion, artifacts/evidence, and risks/decisions."""
+    normalized = text.replace("\r\n", "\n").strip()
+    if not normalized:
+        return "", [], []
+    conclusion_lines: List[str] = []
+    artifacts: List[str] = []
+    risks: List[str] = []
+    current_bucket: Optional[str] = None
+    in_fence = False
+
+    for raw_line in normalized.split("\n"):
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        heading = _normalize_heading(stripped)
+        if heading is not None:
+            bucket = _heading_bucket(heading)
+            if bucket is not None:
+                current_bucket = bucket
+                continue
+            if stripped.startswith("#"):
+                current_bucket = None
+                continue
+        inline = _INLINE_LABEL_RE.match(stripped)
+        if inline:
+            bucket = _heading_bucket(inline.group(1).strip().lower())
+            rest = inline.group(2).strip()
+            if bucket == "conclusion":
+                current_bucket = "conclusion"
+                if rest:
+                    conclusion_lines.append(rest)
+                continue
+            if bucket == "artifacts":
+                current_bucket = "artifacts"
+                if rest:
+                    _append_unique(artifacts, _clean_bullet(rest), _HANDOFF_MAX_ARTIFACTS)
+                continue
+            if bucket == "risks":
+                current_bucket = "risks"
+                if rest:
+                    _append_unique(risks, _clean_bullet(rest), _HANDOFF_MAX_RISKS)
+                continue
+        if not stripped:
+            if current_bucket == "conclusion" and conclusion_lines:
+                conclusion_lines.append("")
+            continue
+        if current_bucket == "conclusion":
+            conclusion_lines.append(stripped)
+        elif current_bucket == "artifacts":
+            _append_unique(artifacts, _clean_bullet(stripped), _HANDOFF_MAX_ARTIFACTS)
+        elif current_bucket == "risks":
+            _append_unique(risks, _clean_bullet(stripped), _HANDOFF_MAX_RISKS)
+        else:
+            risk_match = _RISK_PREFIX_RE.match(stripped)
+            if risk_match:
+                _append_unique(risks, _clean_bullet(stripped), _HANDOFF_MAX_RISKS)
+
+        # Collect concrete file/commit/URL pointers across non-fenced prose lines.
+        if len(artifacts) < _HANDOFF_MAX_ARTIFACTS:
+            line_no_urls = stripped
+            for url_match in _URL_RE.finditer(stripped):
+                url = url_match.group(0).rstrip(".,;:)")
+                _append_unique(artifacts, url[:_HANDOFF_ITEM_MAX_CHARS], _HANDOFF_MAX_ARTIFACTS)
+                line_no_urls = line_no_urls.replace(url_match.group(0), " ")
+            for commit_match in _COMMIT_RE.finditer(line_no_urls):
+                _append_unique(artifacts, f"commit {commit_match.group(1)}", _HANDOFF_MAX_ARTIFACTS)
+            for path_match in _PATH_RE.finditer(line_no_urls):
+                _append_unique(
+                    artifacts,
+                    path_match.group(0)[:_HANDOFF_ITEM_MAX_CHARS],
+                    _HANDOFF_MAX_ARTIFACTS,
+                )
+
+    explicit_conclusion = "\n".join(conclusion_lines).strip()
+    conclusion_source = (
+        explicit_conclusion if explicit_conclusion else _strip_large_code_fences(normalized)
+    )
+    return conclusion_source, artifacts, risks
+
+
+def format_subagent_handoff_body(
+    *,
+    final_text: Optional[str],
+    error: Optional[str],
+    subagent_id: str,
+    turn_id: str,
+    max_chars: int = PARENT_WAKEUP_RESULT_MAX_CHARS,
+) -> str:
+    """Render one sub-agent outcome as a compact, structured handoff body."""
+    cmd = _full_output_command(subagent_id, turn_id)
+    pointer_line = f"Full output: {cmd}" if cmd else ""
+    sections: List[str] = []
+    if error and error.strip():
+        sections.append(
+            f"Error: {_condense_block(error.strip(), min(_HANDOFF_ERROR_MAX_CHARS, max_chars // 2))}"
+        )
+
+    conclusion_source, artifacts, risks = _extract_handoff_parts(final_text or "")
+    extra_sections: List[str] = []
+    if artifacts:
+        extra_sections.append(
+            "Artifacts / evidence:\n" + "\n".join(f"- {item}" for item in artifacts)
+        )
+    if risks:
+        extra_sections.append("Risks / decisions:\n" + "\n".join(f"- {item}" for item in risks))
+
+    reserved = sum(len(part) + 1 for part in sections + extra_sections)
+    if pointer_line:
+        reserved += len(pointer_line) + 1
+    conclusion_budget = max(180, min(_HANDOFF_CONCLUSION_MAX_CHARS, max_chars - reserved - 14))
+    if conclusion_source:
+        condensed = _condense_block(
+            conclusion_source, conclusion_budget, max_bytes=conclusion_budget * 3
+        )
+        if "\n" in condensed:
+            sections.append(f"Conclusion:\n{condensed}")
+        else:
+            sections.append(f"Conclusion: {condensed}")
+    elif not sections:
+        sections.append("Conclusion: (No answer returned)")
+
+    sections.extend(extra_sections)
+    if pointer_line:
+        sections.append(pointer_line)
+    body = "\n".join(sections)
+    if len(body) <= max_chars:
+        return body
+    # Final safety clamp while keeping the error/full-output pointer intact.
+    tail = f"\n{pointer_line}" if pointer_line else ""
+    budget = max(120, max_chars - len(tail) - 1)
+    return body[:budget].rstrip() + "…" + tail
 
 
 def format_sibling_subagent_status(
@@ -156,41 +499,61 @@ def format_parent_wakeup_message(
     *,
     sibling_status_text: str = "",
 ) -> str:
-    """Format a bounded wakeup turn delivered into the parent Chat inbox."""
-    answer = turn.final_text or turn.error or "(No answer returned)"
-    if len(answer) > PARENT_WAKEUP_RESULT_MAX_CHARS:
-        answer = (
-            answer[:PARENT_WAKEUP_RESULT_MAX_CHARS]
-            + f"\n[Excerpt truncated; run claude-hub agent result {record.id} {turn.turn_id} for the full result.]"
-        )
+    """Format a compact structured wakeup handoff delivered into the parent Chat inbox."""
+    handoff_body = format_subagent_handoff_body(
+        final_text=turn.final_text,
+        error=turn.error,
+        subagent_id=record.id,
+        turn_id=turn.turn_id,
+        max_chars=PARENT_WAKEUP_RESULT_MAX_CHARS,
+    )
     status_block = f"{sibling_status_text.strip()}\n\n" if sibling_status_text.strip() else ""
-    return (
+    rendered = (
         "[Hub Sub-agent Result]\n"
         f"Subagent: {record.id}\nName: {record.name[:200]}\n"
         f"Provider/model: {record.agent_type.value}/{(record.model or 'default')[:200]}\n"
-        f"Turn: {turn.turn_id}\nStatus: {turn.status.value}\n\n{answer}\n\n"
+        f"Turn: {turn.turn_id}\nStatus: {turn.status.value}\n\n{handoff_body}\n\n"
         f"{status_block}{_CLOSING_INSTRUCTION_SINGLE}"
     )
+    return _truncate_utf8(rendered, _WAKEUP_HARD_MAX_BYTES)
 
 
-def _trim_single_entry_body(
-    raw_message: str, max_chars: int, subagent_id: str, turn_id: str
-) -> str:
+def _strip_wakeup_envelope(raw_message: str, *, strip_header: bool = False) -> str:
     msg = raw_message.strip()
-    for footer in (_CLOSING_INSTRUCTION_SINGLE, _CLOSING_INSTRUCTION_BATCH):
+    for footer in _ALL_CLOSING_INSTRUCTIONS:
         if msg.endswith(footer):
             msg = msg[: -len(footer)].rstrip()
     marker = "\n\n[Parent Sub-agents Status]\n"
     if marker in msg:
         msg = msg.split(marker, 1)[0].rstrip()
+    if strip_header:
+        lines = msg.split("\n")
+        idx = 0
+        if lines and lines[0].strip() == "[Hub Sub-agent Result]":
+            idx = 1
+            while idx < len(lines) and lines[idx].startswith(_WAKEUP_HEADER_KEYS):
+                idx += 1
+            while idx < len(lines) and not lines[idx].strip():
+                idx += 1
+            msg = "\n".join(lines[idx:]).strip()
+    return msg
+
+
+def _trim_single_entry_body(
+    raw_message: str,
+    max_chars: int,
+    subagent_id: str,
+    turn_id: str,
+    *,
+    strip_header: bool = False,
+) -> str:
+    msg = _strip_wakeup_envelope(raw_message, strip_header=strip_header)
     if len(msg) <= max_chars:
         return msg
-    suffix = (
-        f"\n[Excerpt truncated; run claude-hub agent result {subagent_id} {turn_id} "
-        "for the full result.]"
-    )
-    budget = max(200, max_chars - len(suffix))
-    return msg[:budget] + suffix
+    cmd = _full_output_command(subagent_id, turn_id)
+    suffix = f"\nFull output: {cmd}" if cmd else "\n[Excerpt truncated]"
+    budget = max(200, max_chars - len(suffix) - 1)
+    return msg[:budget].rstrip() + "…" + suffix
 
 
 def format_coalesced_subagent_wakeup(
@@ -198,7 +561,7 @@ def format_coalesced_subagent_wakeup(
     *,
     sibling_status_text: str = "",
 ) -> Tuple[str, str]:
-    """Coalesce one or more pending subagent result entries into one bounded wakeup turn."""
+    """Coalesce one or more pending subagent result entries into one compact handoff turn."""
     items = [dict(e) for e in entries]
     if not items:
         return "", "Sub-agent result"
@@ -211,7 +574,7 @@ def format_coalesced_subagent_wakeup(
             or f"Sub-agent result: {only.get('subagent_name') or only.get('subagent_id') or 'subagent'}"
         )[:200]
         if not status_block and "\n\n[Parent Sub-agents Status]\n" not in raw:
-            return _truncate_utf8(raw, 60_000), label
+            return _truncate_utf8(raw, _WAKEUP_HARD_MAX_BYTES), label
         trimmed = _trim_single_entry_body(
             raw,
             _COALESCED_TOTAL_MAX_CHARS,
@@ -219,31 +582,45 @@ def format_coalesced_subagent_wakeup(
             str(only.get("subagent_turn_id") or ""),
         )
         combined = f"{trimmed}\n\n{status_block}{_CLOSING_INSTRUCTION_SINGLE}"
-        return _truncate_utf8(combined, 60_000), label
+        return _truncate_utf8(combined, _WAKEUP_HARD_MAX_BYTES), label
 
     count = len(items)
     per_item_chars = max(_COALESCED_MIN_ITEM_CHARS, _COALESCED_TOTAL_MAX_CHARS // count)
     blocks: List[str] = [
         f"[Hub Sub-agent Results ({count})]",
-        f"{count} sub-agents finished while this Chat was busy or waiting:",
+        f"{count} sub-agents finished — consolidated handoff:",
     ]
     names: List[str] = []
     for idx, entry in enumerate(items, start=1):
         sub_id = str(entry.get("subagent_id") or f"subagent-{idx}")
         sub_name = str(entry.get("subagent_name") or sub_id)
         turn_id = str(entry.get("subagent_turn_id") or "")
+        raw_status = entry.get("status")
+        raw_provider = entry.get("provider")
+        status = str(getattr(raw_status, "value", raw_status) or "").strip()
+        provider = str(getattr(raw_provider, "value", raw_provider) or "").strip()
+        model = str(entry.get("model") or "").strip()
         names.append(sub_name[:40])
+        meta_parts: List[str] = []
+        if status:
+            meta_parts.append(status)
+        if provider:
+            meta_parts.append(f"{provider}/{model}" if model else provider)
+        if turn_id:
+            meta_parts.append(f"turn {turn_id}")
+        meta_suffix = f" | {' | '.join(meta_parts)}" if meta_parts else ""
         body = _trim_single_entry_body(
             str(entry.get("message") or ""),
             per_item_chars,
             sub_id,
             turn_id,
+            strip_header=True,
         )
-        blocks.append(f"--- [{idx}/{count}] {sub_id} ({sub_name[:120]}) ---\n{body}")
+        blocks.append(f"--- [{idx}/{count}] {sub_id} ({sub_name[:120]}){meta_suffix} ---\n{body}")
     if status_block:
         blocks.append(status_block.rstrip())
     blocks.append(_CLOSING_INSTRUCTION_BATCH)
-    combined_message = _truncate_utf8("\n\n".join(blocks), 60_000)
+    combined_message = _truncate_utf8("\n\n".join(blocks), _WAKEUP_HARD_MAX_BYTES)
     shown_names = ", ".join(names[:3])
     if count > 3:
         shown_names += f" +{count - 3} more"
@@ -403,20 +780,21 @@ def peek_subagent_context_for_steer(
     context_note = (
         (
             "The user steered this Chat. Prioritize the user's message above; use the "
-            "sub-agent results and status above as current context."
+            "sub-agent handoffs and status above as current context."
         )
         if user_steered
         else (
-            "The Hub sub-agent result(s) above completed during the previous Goal "
-            "turn. Incorporate these results as current context while continuing "
-            "the active Goal."
+            "The Hub sub-agent handoff(s) above arrived asynchronously during or after the "
+            "previous Goal turn. Integrate this evidence on your own judgment while continuing "
+            "the active Goal; fetch full output via `claude-hub agent result <id> <turn_id>` "
+            "only if needed."
         )
     )
     if absorbed_entries:
         wakeup_body, _ = format_coalesced_subagent_wakeup(
             absorbed_entries, sibling_status_text=sibling_status
         )
-        for footer in (_CLOSING_INSTRUCTION_SINGLE, _CLOSING_INSTRUCTION_BATCH):
+        for footer in _ALL_CLOSING_INSTRUCTIONS:
             if wakeup_body.endswith(footer):
                 wakeup_body = wakeup_body[: -len(footer)].rstrip()
         return f"{wakeup_body}\n\n{context_note}", absorbed_targets
@@ -692,6 +1070,141 @@ def parent_has_outstanding_subagent_work(tab_id: str) -> bool:
                 ):
                     return True
     return False
+
+
+def extract_subagent_envelope_entries(item: Any) -> List[Dict[str, Any]]:
+    """Return the normalized subagent_results list from a ChatMessageEnvelope."""
+    hub_meta = (item.turn_metadata or {}).get("hub_message") or {}
+    results = [dict(e) for e in (hub_meta.get("subagent_results") or []) if isinstance(e, dict)]
+    if results:
+        for entry in results:
+            if not entry.get("fingerprint") and entry.get("call_id") == item.call_id:
+                entry["fingerprint"] = item.fingerprint
+        return results
+    return [
+        {
+            "subagent_id": hub_meta.get("subagent_id"),
+            "subagent_name": str(hub_meta.get("actor") or "").removeprefix("Sub-agent: "),
+            "subagent_turn_id": hub_meta.get("subagent_turn_id"),
+            "source_tab_id": item.source_tab_id,
+            "call_id": item.call_id,
+            "fingerprint": item.fingerprint,
+            "label": item.label,
+            "message": item.message,
+        }
+    ]
+
+
+def build_subagent_envelope_update(
+    item: Any, results: List[Dict[str, Any]]
+) -> Tuple[str, str, str, Dict[str, Any]]:
+    """Build combined message, label, actor, and turn_metadata for a subagent batch."""
+    combined_message, combined_label = format_coalesced_subagent_wakeup(results)
+    last = results[-1]
+    hub_meta = dict((item.turn_metadata or {}).get("hub_message") or {})
+    actor = (
+        f"Sub-agent: {last.get('subagent_name') or last.get('subagent_id')}"
+        if len(results) == 1
+        else f"Sub-agents ({len(results)})"
+    )
+    hub_meta.update(
+        {
+            "message_id": item.message_id,
+            "actor": actor,
+            "source_tab_id": last.get("source_tab_id"),
+            "subagent_id": last.get("subagent_id"),
+            "subagent_turn_id": last.get("subagent_turn_id"),
+            "subagent_results": results,
+        }
+    )
+    turn_metadata = {
+        **(item.turn_metadata or {}),
+        "origin": "hub_message",
+        "hub_message": hub_meta,
+    }
+    return combined_message, combined_label, actor, turn_metadata
+
+
+def merge_subagent_envelope_entries(
+    existing_results: Iterable[Dict[str, Any]],
+    incoming_entries: Iterable[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], bool]:
+    """Merge incoming sub-agent result entries into an existing batch without duplicates."""
+    merged = [dict(e) for e in existing_results if isinstance(e, dict)]
+    changed = False
+    for raw in incoming_entries:
+        if not isinstance(raw, dict):
+            continue
+        entry = dict(raw)
+        sub_id = entry.get("subagent_id")
+        turn_id = entry.get("subagent_turn_id")
+        same_turn = bool(sub_id and turn_id) and any(
+            prev.get("subagent_id") == sub_id and prev.get("subagent_turn_id") == turn_id
+            for prev in merged
+        )
+        if same_turn:
+            continue
+        replaced = False
+        if sub_id:
+            for idx, prev in enumerate(merged):
+                if prev.get("subagent_id") == sub_id:
+                    merged[idx] = entry
+                    replaced = True
+                    break
+        if not replaced:
+            merged.append(entry)
+        changed = True
+    return merged, changed
+
+
+def has_other_active_subagents(
+    parent_tab_id: str, *, exclude_subagent_ids: Optional[Set[str]] = None
+) -> bool:
+    """Return True if another auto-notifying sibling sub-agent is still running or pending."""
+    if not parent_tab_id:
+        return False
+    from . import subagents as subagents_module
+
+    service = subagents_module._service
+    if service is None or service._shutting_down:
+        return False
+    excluded = exclude_subagent_ids or set()
+    for record in list(service._subagents.values()):
+        if record.parent_tab_id != parent_tab_id or record.id in excluded:
+            continue
+        for turn in record.turns:
+            if turn.notify_parent == "never":
+                continue
+            if (
+                not record.closed
+                and turn.status == SubagentTurnStatus.RUNNING
+                and turn.turn_id in service._tasks
+            ):
+                return True
+            if turn.caller_collected_at is None and turn.parent_notify_status == "pending":
+                return True
+    return False
+
+
+def repoint_subagent_notification(old_message_id: str, new_message_id: str) -> bool:
+    """Re-point queued sub-agent turn tracking when envelopes coalesce before dispatch."""
+    if not old_message_id or not new_message_id or old_message_id == new_message_id:
+        return False
+    from . import subagents as subagents_module
+
+    service = subagents_module._service
+    if service is None or service._shutting_down:
+        return False
+    changed = False
+    for record in list(service._subagents.values()):
+        for turn in record.turns:
+            if (
+                turn.parent_notify_message_id == old_message_id
+                and turn.parent_notify_status == "queued"
+            ):
+                turn.parent_notify_message_id = new_message_id
+                changed = True
+    return changed
 
 
 def has_pending_notifying_subagents(tab_id: str) -> bool:

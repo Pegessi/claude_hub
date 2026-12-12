@@ -61,9 +61,10 @@ _IMAGE_ATTACHMENT_GUIDANCE = (
 # the guidance without the ``agent run`` CLI recipe (while keeping short native
 # exploratory fan-out freedom); the server also enforces a nesting depth limit.
 _AGENT_RUN_GUIDANCE = (
-    "Hub subagents (`claude-hub agent run --background`) run through Subagent Priority and wake this "
-    "Chat when done; never wrap `agent run` in a background shell and end the turn, and never block "
-    "in `agent result`. Reserve Workspace Tasks for tracked, reviewed work (`task run`).\n"
+    "Hub subagents (`claude-hub agent run --background`) run async via Subagent Priority and "
+    "coalesce compact structured handoffs back to this Chat (`agent result` only for full raw "
+    "output); never wrap `agent run` in a background shell and end the turn, and never block in "
+    "`agent result`. Reserve Workspace Tasks for tracked, reviewed work (`task run`).\n"
 )
 
 

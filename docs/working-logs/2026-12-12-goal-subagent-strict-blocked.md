@@ -153,18 +153,46 @@ Leaving `GoalRunStatus.BLOCKED` via `GoalRunStore.put()` unconditionally resets
      `"Results will wait · <reason>"`).
    - `GoalStatusBar.vue` displays `"Waiting on sub-agents"` when
      `status === 'blocked' && blocked_reason === 'waiting_subagents'`.
+6. **Compact structured handoff, multi-result coalescing, and guidance-first boundary**:
+   - **Hard Rules vs Guidance-first**: Hard delivery blocks remain strictly
+     limited to active protocol turns (`strict_review_in_progress`, `plan_only`,
+     `signal_recovery`, or non-steerable live turns) and explicit human-decision
+     holds (`plan_approval`, `strict_review`, `strict_review_push`). All other
+     states allow asynchronous sub-agent handoffs by default, and Goal / runtime
+     prompts (`goal_run/prompts.py`, `agent_stream/providers/guidance.py`) guide
+     the parent agent to treat handoffs as async evidence rather than locking
+     itself on background work.
+   - **Compact structured handoff (`subagent_parent_notify.py`)**: Replaced large
+     raw-output dumps (previously up to 12k chars single / 42k coalesced / 60k
+     bytes) with a deterministic compact handoff (`1.6k` single / `4.8k`
+     coalesced / `16k` UTF-8 hard ceiling) that omits large fenced code/log
+     blocks and formats `Error` (on failures), `Conclusion`, `Artifacts /
+     evidence` (paths, commits, URLs), `Risks / decisions`, and an on-demand
+     `Full output: claude-hub agent result <id> <turn_id>` command. Coalesced
+     batches strip repeated per-item envelope headers in favor of single-line
+     `--- [i/N] <id> (<name>) | <status> | <provider>/<model> | turn <turn_id> ---`
+     separators; `frontend/src/features/chat/timeline/eventValues.ts` strips
+     both new and legacy envelope framing.
+   - **Stronger multi-result coalescing (`chat_message_inbox.py`)**: Extracted
+     shared entry/envelope helpers into `subagent_parent_notify.py`, fixed a
+     pre-existing missing nested `fingerprint` on single-entry envelopes, added
+     pump-time consolidation of consecutive ready `subagent_result` envelopes
+     (with `repoint_subagent_notification` before cancelling absorbed envelopes),
+     and added a bounded `0.35s` sibling burst window active only while another
+     auto-notifying sibling sub-agent is running or pending (standalone results
+     and the last finishing sibling flush immediately with zero extra wait).
 
 ## Verification
 
 Executed in `~/claude_hub_worktree/goal-sub-agent-strict-blocked-804a9268`:
 
-- `env -u FORCE_COLOR ./scripts/verify.sh all` — **PASS (exit 0, 9/9 targets)**:
-  - `docs` PASS (3.750s)
+- `env -u FORCE_COLOR ./scripts/verify.sh all` — **PASS (exit 0, 9/9 targets, 163.853s wall clock)**:
+  - `docs` PASS (3.734s)
   - `checkout-safety` PASS (0.089s)
-  - `backend-format` PASS (6.052s)
-  - `backend-types` PASS (13.570s)
-  - `backend-tests` PASS (190.286s — **9,292 / 9,292 passed**, 85% coverage; includes 24/24 in `tests/test_goal_subagent_result_lifecycle.py`)
-  - `frontend-lint` PASS (9.593s)
-  - `frontend-types` PASS (8.624s)
-  - `frontend-tests` PASS (43.356s — **1,730 / 1,730 passed**; includes 49/49 across `chatGoalPolicy.test.mjs`, `subagentJump.test.mjs`, `chatGoalWiring.test.mjs`)
-  - `frontend-build` PASS (13.041s)
+  - `backend-format` PASS (5.903s)
+  - `backend-types` PASS (8.461s — 0 errors in 822 source files)
+  - `backend-tests` PASS (163.839s — **9,296 / 9,296 passed**, 85% coverage; includes 28/28 in `tests/test_goal_subagent_result_lifecycle.py`)
+  - `frontend-lint` PASS (9.743s)
+  - `frontend-types` PASS (8.832s)
+  - `frontend-tests` PASS (44.327s — **1,730 / 1,730 passed**; includes 69/69 across `chatHubMessage.test.mjs`, `chatGoalPolicy.test.mjs`, `subagentJump.test.mjs`, `chatGoalWiring.test.mjs`)
+  - `frontend-build` PASS (12.792s)
