@@ -20,7 +20,7 @@ from ..models.goal_run import GoalCheckpoint, GoalPlan, utc_now
 GOAL_TAIL_SCAN_CHARS = 64 * 1024 + 4096
 MISSING_GOAL_SIGNAL_MESSAGE = "assistant response omitted a valid trailing goal-status signal"
 GOAL_STATUS_RE = re.compile(
-    r'<goal-status\s+state=["\'](continue|complete|blocked|needs_input)["\']\s*>'
+    r'<goal-status\s+state=["\'](continue|complete|blocked|needs_input|waiting_subagents)["\']\s*>'
     r"([^<]*(?:<(?!/?goal-status\b)[^<]*)*)</goal-status>\s*$",
     re.IGNORECASE | re.DOTALL,
 )

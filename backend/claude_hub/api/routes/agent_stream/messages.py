@@ -460,6 +460,7 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             try:
                 resumed = await get_goal_manager().resume_for_subagent(
                     goal.id,
+                    step_id=item.turn_id,
                     handoff_message_id=item.message_id,
                     handoff_label=item.label,
                     before_send=check_goal_target,
@@ -494,8 +495,9 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                             409,
                             resumed.status_message or "Waiting for the Goal continuation to start",
                         )
-                    if resumed.current_turn_id:
+                    if resumed.current_turn_id and live.turn_id != resumed.current_turn_id:
                         live.turn_id = resumed.current_turn_id
+                        inbox._save(dirty=(item.message_id,))
             return
         metadata = (
             item.turn_metadata

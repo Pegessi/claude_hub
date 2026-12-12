@@ -34,10 +34,10 @@ backtick text via `data: [{{name, content}}]` (`DATA[name]`).
 Background Hub sub-agents (`claude-hub agent run --background`) are purely asynchronous: their
 results coalesce automatically into a compact structured handoff back to this Chat (run
 `claude-hub agent result <id> <turn_id>` only when you need full raw output). Keep advancing
-independent local work with `continue`, or emit `<goal-status state="blocked">Waiting on
-background sub-agents: ...</goal-status>` when nothing else can proceed yet — Hub resumes this
-Goal automatically when results arrive. Reserve `needs_input` for real user decisions or missing
-credentials.
+independent local work with `continue`, or emit `<goal-status state="waiting_subagents">Waiting
+on background sub-agents: ...</goal-status>` when nothing else can proceed yet — Hub resumes this
+Goal automatically when results arrive. Reserve `blocked` for external blockers and `needs_input`
+for real user decisions or missing credentials.
 
 {_plan_revision_prompt(goal)}{_strict_review_prompt(goal)}Before the final status, emit this bounded JSON working-memory block:
 <goal-checkpoint>
@@ -53,9 +53,10 @@ Only put verified work in verified_progress. This checkpoint cannot change the o
 constraints. Keep it concise and preserve still-relevant remaining work and decisions.
 
 End the final assistant response with exactly one trailing structured signal:
-<goal-status state=\"continue|complete|blocked|needs_input\">brief evidence, blocker, or next step</goal-status>
+<goal-status state=\"continue|complete|blocked|needs_input|waiting_subagents\">brief evidence, blocker, or next step</goal-status>
 Use one concrete state value. Use complete only when the whole objective is verified; use continue
-when another autonomous turn is needed; use blocked or needs_input when progress cannot continue.
+when another autonomous turn is needed; use waiting_subagents when paused solely for background
+Hub sub-agents; use blocked or needs_input when progress cannot continue.
 The checkpoint and goal-status requirements in this message apply only to this response.
 In later turns, use them only when that turn supplies fresh Hub Goal continuation instructions.
 """

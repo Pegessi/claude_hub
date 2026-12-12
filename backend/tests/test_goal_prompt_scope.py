@@ -20,7 +20,7 @@ def test_hub_continuation_formatting_is_explicitly_scoped_to_its_response():
     assert "requirements in this message apply only to this response" in prompt
     assert "only when that turn supplies fresh Hub Goal continuation instructions" in prompt
     assert "<goal-checkpoint>" in prompt
-    assert '<goal-status state="continue|complete|blocked|needs_input">' in prompt
+    assert '<goal-status state="continue|complete|blocked|needs_input|waiting_subagents">' in prompt
 
 
 def test_runtime_guidance_revokes_historical_formatting_without_nested_frames():

@@ -34,7 +34,7 @@ from ..goal_signals import parse_goal_plan as _parse_plan
 from ..goal_signals import (
     parse_goal_signal,
 )
-from ..subagent_parent_notify import has_pending_notifying_subagents, subagent_goal_handoff
+from ..subagent_parent_notify import subagent_goal_handoff
 from .images import (
     combine_review_images,
     goal_image_input,
@@ -412,6 +412,7 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
         self,
         goal_id: str,
         *,
+        step_id: str | None = None,
         handoff_message_id: str | None = None,
         handoff_label: str | None = None,
         before_send: Callable[[], Awaitable[None]] | None = None,
@@ -440,7 +441,7 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
                 goal.paused_at = None
                 goal.status_message = None
                 self.store.put(goal)
-                prepared = self._prepare_dispatch_locked(goal_id)
+                prepared = self._prepare_dispatch_locked(goal_id, step_id=step_id)
         if prepared.dispatch_state != GoalDispatchState.PENDING:
             return prepared
         delivery_started = False
@@ -1115,14 +1116,17 @@ class GoalRunController(GoalStrictReviewExecutionMixin):
             # asked to continue or complete: approving is what starts implementation.
             goal.status = GoalRunStatus.BLOCKED
             goal.blocked_reason = GoalBlockedReason.PLAN_APPROVAL
-            if signal not in {"blocked", "needs_input"} or not goal.status_message:
+            if (
+                signal not in {"blocked", "needs_input", "waiting_subagents"}
+                or not goal.status_message
+            ):
                 goal.status_message = "The plan awaits your approval before the Goal continues"
             return self.store.put(goal)
-        if signal in {"blocked", "needs_input"}:
+        if signal in {"blocked", "needs_input", "waiting_subagents"}:
             goal.status = GoalRunStatus.BLOCKED
             if signal == "needs_input":
                 goal.blocked_reason = GoalBlockedReason.NEEDS_INPUT
-            elif has_pending_notifying_subagents(goal.tab_id):
+            elif signal == "waiting_subagents":
                 goal.blocked_reason = GoalBlockedReason.WAITING_SUBAGENTS
             else:
                 goal.blocked_reason = GoalBlockedReason.WORKER

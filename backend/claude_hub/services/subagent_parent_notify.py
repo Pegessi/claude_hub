@@ -68,8 +68,11 @@ from ..models.subagent import (
 # plus an on-demand ``claude-hub agent result`` pointer instead of raw output dumps.
 PARENT_WAKEUP_RESULT_MAX_CHARS = 1_600
 _COALESCED_TOTAL_MAX_CHARS = 4_800
-_COALESCED_MIN_ITEM_CHARS = 600
 _WAKEUP_HARD_MAX_BYTES = 16_000
+_WAKEUP_SIBLING_STATUS_MAX_BYTES = 1_600
+_WAKEUP_COALESCE_RESERVE_BYTES = 2_000
+_WAKEUP_COALESCE_BUDGET_BYTES = _WAKEUP_HARD_MAX_BYTES - _WAKEUP_COALESCE_RESERVE_BYTES
+_MIN_COALESCED_SUMMARY_BYTES = 32
 _SUMMARY_MAX_CHARS = 240
 _HANDOFF_CONCLUSION_MAX_CHARS = 900
 _HANDOFF_ERROR_MAX_CHARS = 500
@@ -539,6 +542,10 @@ def _strip_wakeup_envelope(raw_message: str, *, strip_header: bool = False) -> s
     return msg
 
 
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
 def _trim_single_entry_body(
     raw_message: str,
     max_chars: int,
@@ -546,89 +553,236 @@ def _trim_single_entry_body(
     turn_id: str,
     *,
     strip_header: bool = False,
+    max_bytes: Optional[int] = None,
 ) -> str:
     msg = _strip_wakeup_envelope(raw_message, strip_header=strip_header)
-    if len(msg) <= max_chars:
-        return msg
     cmd = _full_output_command(subagent_id, turn_id)
-    suffix = f"\nFull output: {cmd}" if cmd else "\n[Excerpt truncated]"
-    budget = max(200, max_chars - len(suffix) - 1)
-    return msg[:budget].rstrip() + "…" + suffix
+    pointer = f"Full output: {cmd}" if cmd else ""
+    over = len(msg) > max_chars or (max_bytes is not None and _utf8_len(msg) > max_bytes)
+    if over and not any(
+        ln.lstrip().startswith(("Conclusion:", "Error:")) for ln in msg.splitlines()
+    ):
+        msg = format_subagent_handoff_body(
+            final_text=msg,
+            error=None,
+            subagent_id=subagent_id,
+            turn_id=turn_id,
+            max_chars=max(240, max_chars),
+        )
+    if pointer and pointer not in msg:
+        msg = f"{msg}\n{pointer}" if msg else pointer
+    if len(msg) <= max_chars and (max_bytes is None or _utf8_len(msg) <= max_bytes):
+        return msg
+    tail = f"\n{pointer}" if pointer else "\n[Excerpt truncated]"
+    lines = msg.splitlines()
+    while pointer and lines and lines[-1].strip().startswith("Full output:"):
+        lines.pop()
+    core = "\n".join(lines).rstrip() if pointer else msg
+    char_budget = max(0, max_chars - len(tail) - 1)
+    byte_budget = (
+        None if max_bytes is None else max(0, max_bytes - _utf8_len(tail) - _utf8_len("…"))
+    )
+    fallback = pointer or "[Excerpt truncated]"
+    if char_budget <= 0 or (byte_budget is not None and byte_budget < 4):
+        return _truncate_utf8(fallback, max_bytes) if max_bytes is not None else fallback
+    head = core[:char_budget]
+    head = (_truncate_utf8(head, byte_budget) if byte_budget is not None else head).rstrip()
+    if not head:
+        return _truncate_utf8(fallback, max_bytes) if max_bytes is not None else fallback
+    return f"{head}…{tail}"
+
+
+def _coalesced_entry_meta(entry: Dict[str, Any], idx: int) -> Tuple[str, str, str, str]:
+    sub_id = str(entry.get("subagent_id") or f"subagent-{idx}")
+    sub_name = str(entry.get("subagent_name") or sub_id)
+    turn_id = str(entry.get("subagent_turn_id") or "")
+    status = str(getattr(entry.get("status"), "value", entry.get("status")) or "").strip()
+    provider = str(getattr(entry.get("provider"), "value", entry.get("provider")) or "").strip()
+    model = str(entry.get("model") or "").strip()
+    parts = [
+        p
+        for p in (
+            status,
+            (f"{provider}/{model}" if model else provider) if provider else "",
+            f"turn {turn_id}" if turn_id else "",
+        )
+        if p
+    ]
+    return sub_id, sub_name, turn_id, (f" | {' | '.join(parts)}" if parts else "")
+
+
+def format_coalesced_subagent_wakeup_bounded(
+    entries: Iterable[Dict[str, Any]],
+    *,
+    sibling_status_text: str = "",
+    max_bytes: Optional[int] = None,
+) -> Tuple[str, str, List[int]]:
+    """Coalesce pending sub-agent results strictly within ``max_bytes`` UTF-8.
+
+    Returns ``(combined_message, combined_label, included_indices)`` so callers
+    confirm only entries that actually fit and leave overflow entries queued.
+    """
+    budget = _WAKEUP_HARD_MAX_BYTES if max_bytes is None else max_bytes
+    items = [dict(e) for e in entries]
+    if not items:
+        return "", "Sub-agent result", []
+    status_clean = sibling_status_text.strip()
+    if status_clean:
+        status_clean = _truncate_utf8(
+            status_clean, min(_WAKEUP_SIBLING_STATUS_MAX_BYTES, max(256, budget // 4))
+        )
+
+    def _deferred_note(deferred: int) -> str:
+        return (
+            f"({deferred} more finished sub-agent result(s) remain queued for the next turn.)"
+            if deferred > 0
+            else ""
+        )
+
+    def _format_single(entry: Dict[str, Any], *, deferred: int = 0) -> Tuple[str, str]:
+        raw = str(entry.get("message") or "").strip()
+        label = str(
+            entry.get("label")
+            or f"Sub-agent result: {entry.get('subagent_name') or entry.get('subagent_id') or 'subagent'}"
+        )[:200]
+        note = _deferred_note(deferred)
+        if (
+            not status_clean
+            and not note
+            and "\n\n[Parent Sub-agents Status]\n" not in raw
+            and _utf8_len(raw) <= budget
+        ):
+            return raw, label
+        tail_block = "\n\n".join(p for p in (status_clean, note, _CLOSING_INSTRUCTION_SINGLE) if p)
+        trimmed = _trim_single_entry_body(
+            raw,
+            _COALESCED_TOTAL_MAX_CHARS,
+            str(entry.get("subagent_id") or ""),
+            str(entry.get("subagent_turn_id") or ""),
+            max_bytes=max(64, budget - _utf8_len(tail_block) - 2),
+        )
+        combined = f"{trimmed}\n\n{tail_block}"
+        return (
+            _truncate_utf8(combined, budget) if _utf8_len(combined) > budget else combined
+        ), label
+
+    if len(items) == 1:
+        msg, label = _format_single(items[0])
+        return msg, label, [0]
+
+    metas = [_coalesced_entry_meta(entry, idx + 1) for idx, entry in enumerate(items)]
+    min_bodies = [
+        (
+            (_utf8_len(f"Full output: {cmd}") + 1 + _MIN_COALESCED_SUMMARY_BYTES)
+            if (cmd := _full_output_command(sid, tid))
+            else (_MIN_COALESCED_SUMMARY_BYTES + 20)
+        )
+        for sid, _, tid, _ in metas
+    ]
+
+    def _header(pos: int, total: int) -> str:
+        sid, sname, _, suffix = metas[pos]
+        return f"--- [{pos + 1}/{total}] {sid} ({sname[:120]}){suffix} ---"
+
+    chosen_k, chosen_avail, chosen_floors = 1, 0, []
+    for k in range(len(items), 1, -1):
+        fixed = [
+            f"[Hub Sub-agent Results ({k})]",
+            f"{k} sub-agents finished — consolidated handoff:",
+        ]
+        fixed.extend(
+            p
+            for p in (
+                status_clean,
+                _deferred_note(len(items) - k),
+                _CLOSING_INSTRUCTION_BATCH,
+            )
+            if p
+        )
+        avail = budget - sum(_utf8_len(b) for b in fixed) - 2 * (len(fixed) + k - 1)
+        floors = [_utf8_len(_header(i, k)) + 1 + min_bodies[i] for i in range(k)]
+        if sum(floors) <= avail:
+            chosen_k, chosen_avail, chosen_floors = k, avail, floors
+            break
+
+    if chosen_k == 1:
+        msg, label = _format_single(items[0], deferred=len(items) - 1)
+        return msg, label, [0]
+
+    rendered: List[str] = []
+    remaining = chosen_avail
+    for pos in range(chosen_k):
+        floor_rest = sum(chosen_floors[pos + 1 :])
+        max_allowed = remaining - floor_rest
+        item_budget = max(chosen_floors[pos], min(max_allowed, remaining // (chosen_k - pos)))
+        hdr = _header(pos, chosen_k)
+        body_bytes = max(1, min(max_allowed, item_budget) - _utf8_len(hdr) - 1)
+        sid, _, tid, _ = metas[pos]
+        body = _trim_single_entry_body(
+            str(items[pos].get("message") or ""),
+            max(120, min(_COALESCED_TOTAL_MAX_CHARS, body_bytes)),
+            sid,
+            tid,
+            strip_header=True,
+            max_bytes=body_bytes,
+        )
+        block = f"{hdr}\n{body}"
+        rendered.append(block)
+        remaining -= _utf8_len(block)
+
+    blocks = [
+        f"[Hub Sub-agent Results ({chosen_k})]",
+        f"{chosen_k} sub-agents finished — consolidated handoff:",
+        *rendered,
+    ]
+    blocks.extend(
+        p
+        for p in (
+            status_clean,
+            _deferred_note(len(items) - chosen_k),
+            _CLOSING_INSTRUCTION_BATCH,
+        )
+        if p
+    )
+    names = [metas[i][1][:40] for i in range(chosen_k)]
+    shown = ", ".join(names[:3]) + (f" +{chosen_k - 3} more" if chosen_k > 3 else "")
+    return (
+        "\n\n".join(blocks),
+        f"Sub-agent results ({chosen_k}): {shown}"[:200],
+        list(range(chosen_k)),
+    )
+
+
+def can_coalesce_subagent_entries(
+    entries: Iterable[Dict[str, Any]],
+    *,
+    max_bytes: Optional[int] = None,
+) -> bool:
+    """Return True when every entry fits inside the reserved coalescing byte budget."""
+    items = [dict(e) for e in entries]
+    if len(items) <= 1:
+        return True
+    budget = _WAKEUP_COALESCE_BUDGET_BYTES if max_bytes is None else max_bytes
+    _, _, included = format_coalesced_subagent_wakeup_bounded(items, max_bytes=budget)
+    return len(included) == len(items)
 
 
 def format_coalesced_subagent_wakeup(
     entries: Iterable[Dict[str, Any]],
     *,
     sibling_status_text: str = "",
+    max_bytes: Optional[int] = None,
 ) -> Tuple[str, str]:
     """Coalesce one or more pending subagent result entries into one compact handoff turn."""
-    items = [dict(e) for e in entries]
-    if not items:
-        return "", "Sub-agent result"
-    status_block = f"{sibling_status_text.strip()}\n\n" if sibling_status_text.strip() else ""
-    if len(items) == 1:
-        only = items[0]
-        raw = str(only.get("message") or "").strip()
-        label = str(
-            only.get("label")
-            or f"Sub-agent result: {only.get('subagent_name') or only.get('subagent_id') or 'subagent'}"
-        )[:200]
-        if not status_block and "\n\n[Parent Sub-agents Status]\n" not in raw:
-            return _truncate_utf8(raw, _WAKEUP_HARD_MAX_BYTES), label
-        trimmed = _trim_single_entry_body(
-            raw,
-            _COALESCED_TOTAL_MAX_CHARS,
-            str(only.get("subagent_id") or ""),
-            str(only.get("subagent_turn_id") or ""),
-        )
-        combined = f"{trimmed}\n\n{status_block}{_CLOSING_INSTRUCTION_SINGLE}"
-        return _truncate_utf8(combined, _WAKEUP_HARD_MAX_BYTES), label
-
-    count = len(items)
-    per_item_chars = max(_COALESCED_MIN_ITEM_CHARS, _COALESCED_TOTAL_MAX_CHARS // count)
-    blocks: List[str] = [
-        f"[Hub Sub-agent Results ({count})]",
-        f"{count} sub-agents finished — consolidated handoff:",
-    ]
-    names: List[str] = []
-    for idx, entry in enumerate(items, start=1):
-        sub_id = str(entry.get("subagent_id") or f"subagent-{idx}")
-        sub_name = str(entry.get("subagent_name") or sub_id)
-        turn_id = str(entry.get("subagent_turn_id") or "")
-        raw_status = entry.get("status")
-        raw_provider = entry.get("provider")
-        status = str(getattr(raw_status, "value", raw_status) or "").strip()
-        provider = str(getattr(raw_provider, "value", raw_provider) or "").strip()
-        model = str(entry.get("model") or "").strip()
-        names.append(sub_name[:40])
-        meta_parts: List[str] = []
-        if status:
-            meta_parts.append(status)
-        if provider:
-            meta_parts.append(f"{provider}/{model}" if model else provider)
-        if turn_id:
-            meta_parts.append(f"turn {turn_id}")
-        meta_suffix = f" | {' | '.join(meta_parts)}" if meta_parts else ""
-        body = _trim_single_entry_body(
-            str(entry.get("message") or ""),
-            per_item_chars,
-            sub_id,
-            turn_id,
-            strip_header=True,
-        )
-        blocks.append(f"--- [{idx}/{count}] {sub_id} ({sub_name[:120]}){meta_suffix} ---\n{body}")
-    if status_block:
-        blocks.append(status_block.rstrip())
-    blocks.append(_CLOSING_INSTRUCTION_BATCH)
-    combined_message = _truncate_utf8("\n\n".join(blocks), _WAKEUP_HARD_MAX_BYTES)
-    shown_names = ", ".join(names[:3])
-    if count > 3:
-        shown_names += f" +{count - 3} more"
-    combined_label = f"Sub-agent results ({count}): {shown_names}"[:200]
+    combined_message, combined_label, _ = format_coalesced_subagent_wakeup_bounded(
+        entries, sibling_status_text=sibling_status_text, max_bytes=max_bytes
+    )
     return combined_message, combined_label
 
 
-def strip_subagent_prompt_bodies(turn_metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def strip_subagent_prompt_bodies(
+    turn_metadata: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
     """Copy ``turn_metadata`` without the bulky per-entry provider prompts.
 
     The envelope keeps the full text so a retry can rebuild the exact prompt;
@@ -718,7 +872,16 @@ def peek_subagent_context_for_steer(
 
         inbox = getattr(messages_module, "_inbox", None)
         if inbox is not None and not getattr(inbox, "_closing", False):
-            for item in sorted(inbox.messages.values(), key=lambda m: m.sequence):
+            for item in sorted(
+                inbox.messages.values(),
+                key=lambda m: (
+                    bool(
+                        include_dispatching_message_id
+                        and m.message_id != include_dispatching_message_id
+                    ),
+                    m.sequence,
+                ),
+            ):
                 if item.tab_id != parent_tab_id or item.kind != "subagent_result":
                     continue
                 is_unsent = item.state in {"queued", "waiting"} and not item.submission_started
@@ -791,13 +954,28 @@ def peek_subagent_context_for_steer(
         )
     )
     if absorbed_entries:
-        wakeup_body, _ = format_coalesced_subagent_wakeup(
-            absorbed_entries, sibling_status_text=sibling_status
+        note_overhead = max(0, _utf8_len(context_note) - _utf8_len(_CLOSING_INSTRUCTION_BATCH))
+        wakeup_body, _, included_indices = format_coalesced_subagent_wakeup_bounded(
+            absorbed_entries,
+            sibling_status_text=sibling_status,
+            max_bytes=max(512, _WAKEUP_HARD_MAX_BYTES - note_overhead),
         )
+        confirmed_targets = [absorbed_targets[i] for i in included_indices]
+        if len(included_indices) < len(absorbed_entries):
+            confirmed_ids = {t[1] for t in confirmed_targets if t[1]}
+            sibling_status = format_sibling_subagent_status(
+                parent_tab_id, exclude_subagent_ids=confirmed_ids
+            )
+            wakeup_body, _, included_indices = format_coalesced_subagent_wakeup_bounded(
+                absorbed_entries,
+                sibling_status_text=sibling_status,
+                max_bytes=max(512, _WAKEUP_HARD_MAX_BYTES - note_overhead),
+            )
+            confirmed_targets = [absorbed_targets[i] for i in included_indices]
         for footer in _ALL_CLOSING_INSTRUCTIONS:
             if wakeup_body.endswith(footer):
                 wakeup_body = wakeup_body[: -len(footer)].rstrip()
-        return f"{wakeup_body}\n\n{context_note}", absorbed_targets
+        return f"{wakeup_body}\n\n{context_note}", confirmed_targets
     return f"{sibling_status}\n{context_note}", []
 
 
@@ -1205,55 +1383,6 @@ def repoint_subagent_notification(old_message_id: str, new_message_id: str) -> b
                 turn.parent_notify_message_id = new_message_id
                 changed = True
     return changed
-
-
-def has_pending_notifying_subagents(tab_id: str) -> bool:
-    """Return True if ``tab_id`` has running or undelivered auto-notifying Hub subagents."""
-    if not tab_id:
-        return False
-    from ..api.routes.agent_stream import messages
-
-    inbox = getattr(messages, "_inbox", None)
-    if inbox is not None and not getattr(inbox, "_closing", False):
-        for receipt in list(inbox.messages.values()):
-            if (
-                receipt.tab_id == tab_id
-                and receipt.kind == "subagent_result"
-                and receipt.state in {"queued", "waiting", "dispatching"}
-                and not receipt.submission_started
-            ):
-                return True
-    from . import subagents as subagents_module
-
-    service = subagents_module._service
-    if service is None or service._shutting_down:
-        return False
-    for record in list(service._subagents.values()):
-        if record.parent_tab_id != tab_id:
-            continue
-        for turn in record.turns:
-            if turn.notify_parent == "never":
-                continue
-            if (
-                not record.closed
-                and turn.status == SubagentTurnStatus.RUNNING
-                and turn.turn_id in service._tasks
-            ):
-                return True
-            if turn.caller_collected_at is not None:
-                continue
-            if turn.parent_notify_status == "pending":
-                return True
-            if turn.parent_notify_status == "queued" and inbox is not None:
-                receipt = inbox.messages.get(turn.parent_notify_message_id or "")
-                if (
-                    receipt is not None
-                    and receipt.tab_id == tab_id
-                    and receipt.kind == "subagent_result"
-                    and receipt.state in {"queued", "waiting", "dispatching"}
-                ):
-                    return True
-    return False
 
 
 def active_parent_wait_by_tab() -> Dict[str, Tuple[str, datetime]]:

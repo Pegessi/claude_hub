@@ -182,17 +182,22 @@ Leaving `GoalRunStatus.BLOCKED` via `GoalRunStore.put()` unconditionally resets
      auto-notifying sibling sub-agent is running or pending (standalone results
      and the last finishing sibling flush immediately with zero extra wait).
 
+7. **Independent blind-review fixes (Rework Round 1)**:
+   - **UTF-8 byte-exact coalescing and only-included confirmation (`subagent_parent_notify.py`, `chat_message_inbox.py`)**: Replaced character-floor allocation plus trailing 16 KB truncation with `format_coalesced_subagent_wakeup_bounded` and `can_coalesce_subagent_entries`. Each included entry receives an explicit UTF-8 byte budget preserving its header, structured summary excerpt, and `Full output: claude-hub agent result <id> <turn_id>` pointer, with the closing instruction intact. When pending entries exceed the byte budget, `ChatMessageInbox` splits overflow into subsequent queued envelopes and `peek_subagent_context_for_steer` confirms only the `included_indices` actually written into the prompt while leaving unincluded entries queued.
+   - **Explicit `waiting_subagents` worker intent (`goal_signals.py`, `goal_run/controller.py`, `goal_run/prompts.py`)**: Extended `GOAL_STATUS_RE` to accept `<goal-status state="waiting_subagents">` (already matched by `goal_protocol._STRICT_STATUS_OPENER_RE`) and removed the implicit tab-wide `has_pending_notifying_subagents` heuristic from `controller.py`. Ordinary `<goal-status state="blocked">` turns now remain `GoalBlockedReason.WORKER` even if unrelated sub-agents are pending on the same tab; unrelated sub-agent results still deliver asynchronously as standalone turns without deadlocking or falsely auto-resuming an externally blocked Goal.
+   - **Pre-write turn ID persistence during auto-resume (`goal_run/controller.py`, `api/routes/agent_stream/messages.py`)**: Added `step_id` to `GoalRunController.resume_for_subagent` and passed `step_id=item.turn_id` from `messages._submit`. Both `GoalRun.pending_step_id` / `current_turn_id` and the inbox envelope persisted in `_before_delivery` now carry the exact provider `client_turn_id` before any write crosses the transport boundary, so recovery after a post-write interruption correlates directly with provider delivery evidence.
+
 ## Verification
 
 Executed in `~/claude_hub_worktree/goal-sub-agent-strict-blocked-804a9268`:
 
-- `env -u FORCE_COLOR ./scripts/verify.sh all` — **PASS (exit 0, 9/9 targets, 163.853s wall clock)**:
-  - `docs` PASS (3.734s)
-  - `checkout-safety` PASS (0.089s)
-  - `backend-format` PASS (5.903s)
-  - `backend-types` PASS (8.461s — 0 errors in 822 source files)
-  - `backend-tests` PASS (163.839s — **9,296 / 9,296 passed**, 85% coverage; includes 28/28 in `tests/test_goal_subagent_result_lifecycle.py`)
-  - `frontend-lint` PASS (9.743s)
-  - `frontend-types` PASS (8.832s)
-  - `frontend-tests` PASS (44.327s — **1,730 / 1,730 passed**; includes 69/69 across `chatHubMessage.test.mjs`, `chatGoalPolicy.test.mjs`, `subagentJump.test.mjs`, `chatGoalWiring.test.mjs`)
-  - `frontend-build` PASS (12.792s)
+- `env -u FORCE_COLOR ./scripts/verify.sh all` — **PASS (exit 0, 9/9 targets, 179.204s wall clock)**:
+  - `docs` PASS (3.878s)
+  - `checkout-safety` PASS (0.091s)
+  - `backend-format` PASS (6.204s)
+  - `backend-types` PASS (1.649s — 0 errors in 822 source files)
+  - `backend-tests` PASS (179.190s — **9,300 / 9,300 passed**, 85% coverage; includes 32/32 in `tests/test_goal_subagent_result_lifecycle.py`)
+  - `frontend-lint` PASS (10.312s)
+  - `frontend-types` PASS (8.971s)
+  - `frontend-tests` PASS (45.247s — **1,730 / 1,730 passed**; includes 69/69 across `chatHubMessage.test.mjs`, `chatGoalPolicy.test.mjs`, `subagentJump.test.mjs`, `chatGoalWiring.test.mjs`)
+  - `frontend-build` PASS (12.709s)

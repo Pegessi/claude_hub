@@ -403,7 +403,7 @@ class ChatMessageInbox(ChatInboxActions):
             existing = next(
                 (
                     m
-                    for m in sorted(self.messages.values(), key=lambda m: m.sequence)
+                    for m in sorted(self.messages.values(), key=lambda m: m.sequence, reverse=True)
                     if m.tab_id == tab_id
                     and m.kind == "subagent_result"
                     and m.incarnation == target.incarnation
@@ -419,16 +419,21 @@ class ChatMessageInbox(ChatInboxActions):
             ):
                 raise InboxError(429, "Chat inbox backlog limit reached")
             if existing is not None:
-                from .subagent_parent_notify import merge_subagent_envelope_entries
+                from .subagent_parent_notify import (
+                    can_coalesce_subagent_entries,
+                    merge_subagent_envelope_entries,
+                )
 
                 results, changed = merge_subagent_envelope_entries(
                     self._subagent_entries(existing), [entry]
                 )
-                if changed:
+                if not changed:
+                    return existing.receipt()
+                if can_coalesce_subagent_entries(results):
                     self._apply_subagent_entries(existing, results, check_backlog=True)
                     self._save(dirty=(existing.message_id,))
                     self._schedule_subagent_wake(tab_id, results)
-                return existing.receipt()
+                    return existing.receipt()
             message_id, now = str(uuid.uuid4()), utc_now()
             turn_metadata["hub_message"]["message_id"] = message_id
             item = ChatMessageEnvelope(
@@ -536,6 +541,7 @@ class ChatMessageInbox(ChatInboxActions):
         if item.kind != "subagent_result" or item.submission_started or len(pending) < 2:
             return
         from .subagent_parent_notify import (
+            can_coalesce_subagent_entries,
             merge_subagent_envelope_entries,
             repoint_subagent_notification,
         )
@@ -550,7 +556,10 @@ class ChatMessageInbox(ChatInboxActions):
                 or other.incarnation != item.incarnation
             ):
                 break
-            merged, _ = merge_subagent_envelope_entries(merged, self._subagent_entries(other))
+            candidate, _ = merge_subagent_envelope_entries(merged, self._subagent_entries(other))
+            if not can_coalesce_subagent_entries(candidate):
+                break
+            merged = candidate
             absorbed.append(other)
         if not absorbed:
             return

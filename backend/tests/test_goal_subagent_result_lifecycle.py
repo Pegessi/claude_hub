@@ -121,7 +121,9 @@ def tailer_manager(monkeypatch: pytest.MonkeyPatch) -> Any:
         return holder["tailer"]
 
     monkeypatch.setattr(
-        stream, "_get_tab_tailer_manager", lambda: SimpleNamespace(get_tailer=_get_tailer)
+        stream,
+        "_get_tab_tailer_manager",
+        lambda: SimpleNamespace(get_tailer=_get_tailer),
     )
 
     def use_tailer(tailer: Any) -> None:
@@ -140,7 +142,9 @@ def test_hub_goal_live_continuation_absorbs_result(tailer_manager: Any) -> None:
     assert messages._joins_live_goal_turn(goal, SESSION) is True
 
 
-def test_between_turn_hub_goal_parks_then_joins_its_continuation(tailer_manager: Any) -> None:
+def test_between_turn_hub_goal_parks_then_joins_its_continuation(
+    tailer_manager: Any,
+) -> None:
     # The controller has a dispatch prepared but the provider turn is not live.
     tailer_manager(_tailer(protocol_turn=False, active_turn_id=None))
     goal = _goal(dispatch="pending", current_turn_id="turn-goal")
@@ -338,7 +342,9 @@ def test_hub_goal_gates_a_result_must_not_bypass(tailer_manager: Any) -> None:
     # An ordinary user turn is live while the Goal waits to resume: the result
     # waits for the Goal's own lane instead of competing with that turn.
     blocked = messages._background_result_goal_block(
-        _goal(status="active", dispatch="idle", current_turn_id=None), SESSION, live_turn=True
+        _goal(status="active", dispatch="idle", current_turn_id=None),
+        SESSION,
+        live_turn=True,
     )
     assert isinstance(blocked, InboxError) and blocked.status == 409
 
@@ -405,10 +411,17 @@ def test_provider_native_goal_never_deadlocks_a_result(tailer_manager: Any) -> N
     tailer_manager(_tailer(protocol_turn=False, active_turn_id=None))
     for goal, reason in (
         (
-            _goal(owner="provider_native", dispatch="uncertain", provider_stop_pending=True),
+            _goal(
+                owner="provider_native",
+                dispatch="uncertain",
+                provider_stop_pending=True,
+            ),
             "stop",
         ),
-        (_goal(owner="provider_native", status="blocked", dispatch="idle"), "provider Goal"),
+        (
+            _goal(owner="provider_native", status="blocked", dispatch="idle"),
+            "provider Goal",
+        ),
     ):
         blocked = messages._background_result_goal_block(goal, SESSION, live_turn=False)
         assert isinstance(blocked, InboxError) and blocked.status == 409
@@ -639,7 +652,9 @@ async def test_goal_join_parks_when_the_turn_ends_before_the_write(
         await tailer.stop()
 
 
-async def test_goal_join_still_joins_a_live_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_goal_join_still_joins_a_live_turn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from claude_hub.services.agent_stream.codex_jsonl import CodexJsonlAdapter
     from claude_hub.services.agent_stream.store import AgentStreamStore
     from claude_hub.services.agent_stream.tailer import SessionTailer
@@ -722,14 +737,9 @@ async def test_goal_turn_start_wakes_parked_background_results(
 
 
 async def test_goal_controller_blocked_reason_classification_and_clear(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     """Every BLOCKED transition records an explicit reason, cleared on leaving BLOCKED."""
-    pending_subagents = {"value": False}
-    monkeypatch.setattr(
-        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
-        lambda tab_id: pending_subagents["value"],
-    )
     dispatched: list[str] = []
 
     async def fake_dispatch(goal: Any, prompt: str) -> str:
@@ -739,8 +749,7 @@ async def test_goal_controller_blocked_reason_classification_and_clear(
     store = GoalRunStore(tmp_path / "goals.json")
     controller = GoalRunController(store=store, dispatch=fake_dispatch)
 
-    # 1. Worker blocked while background sub-agents are running -> WAITING_SUBAGENTS.
-    pending_subagents["value"] = True
+    # 1. Worker explicitly declares waiting_subagents -> WAITING_SUBAGENTS.
     goal = await controller.create_and_start(
         "tab-1",
         GoalRunCreate(
@@ -754,7 +763,7 @@ async def test_goal_controller_blocked_reason_classification_and_clear(
         "tab-1",
         goal.current_turn_id,
         "completed",
-        'Dispatched 3 sub-agents.\n<goal-status state="blocked">Waiting on 3 sub-agents</goal-status>',
+        'Dispatched 3 sub-agents.\n<goal-status state="waiting_subagents">Waiting on 3 sub-agents</goal-status>',
     )
     assert blocked1 is not None
     assert blocked1.status == GoalRunStatus.BLOCKED
@@ -766,8 +775,7 @@ async def test_goal_controller_blocked_reason_classification_and_clear(
     assert paused.blocked_reason is None
     await controller.clear(blocked1.id, client_request_id="req-clear-1")
 
-    # 2. Worker blocked with no pending sub-agents -> WORKER.
-    pending_subagents["value"] = False
+    # 2. Worker explicitly emits blocked -> WORKER (never silently reclassified).
     goal2 = await controller.create_and_start(
         "tab-1",
         GoalRunCreate(
@@ -882,10 +890,6 @@ async def test_submit_auto_resumes_waiting_subagents_strict_goal_and_preserves_r
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """A strict Goal parked on WAITING_SUBAGENTS auto-resumes cleanly on sub-agent completion."""
-    monkeypatch.setattr(
-        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
-        lambda tab_id: True,
-    )
     store = GoalRunStore(tmp_path / "goals.json")
     sent_prompts: list[tuple[str, dict[str, Any]]] = []
 
@@ -917,7 +921,7 @@ async def test_submit_auto_resumes_waiting_subagents_strict_goal_and_preserves_r
     async def fake_dispatch(goal: Any, prompt: str) -> str:
         handoff = current_subagent_goal_handoff()
         effective_prompt = prompt
-        turn_id = f"turn-goal-{len(sent_prompts) + 1}"
+        turn_id = goal.pending_step_id or f"turn-goal-{len(sent_prompts) + 1}"
         if handoff is not None:
             context = peek_subagent_context_for_steer(
                 goal.tab_id,
@@ -953,12 +957,13 @@ async def test_submit_auto_resumes_waiting_subagents_strict_goal_and_preserves_r
     stored.strict_review_cycle = 2
     stored.strict_review_rounds = 1
     store.put(stored)
+    assert goal.current_turn_id is not None
 
     blocked = await controller.on_turn_completed(
         "t",
-        "turn-goal-1",
+        goal.current_turn_id,
         "completed",
-        'Waiting on sub-agents.\n<goal-status state="blocked">Waiting on sub-agents</goal-status>',
+        'Waiting on sub-agents.\n<goal-status state="waiting_subagents">Waiting on sub-agents</goal-status>',
     )
     assert blocked is not None
     assert blocked.status == GoalRunStatus.BLOCKED
@@ -986,12 +991,13 @@ async def test_submit_auto_resumes_waiting_subagents_strict_goal_and_preserves_r
 
     await messages._submit(envelope, _before_delivery)
 
-    # Verify Goal auto-resumed into ACTIVE(DISPATCHED) preserving strict_review_cycle/rounds.
+    # Verify Goal auto-resumed into ACTIVE(DISPATCHED) reusing the envelope's turn_id
+    # and preserving strict_review_cycle/rounds.
     resumed = store.get(goal.id)
     assert resumed.status == GoalRunStatus.ACTIVE
     assert resumed.blocked_reason is None
     assert resumed.dispatch_state == GoalDispatchState.DISPATCHED
-    assert resumed.current_turn_id == "turn-goal-2"
+    assert resumed.current_turn_id == envelope.turn_id
     assert resumed.strict_review_cycle == 2
     assert resumed.strict_review_rounds == 1
 
@@ -1007,13 +1013,9 @@ async def test_submit_auto_resumes_waiting_subagents_strict_goal_and_preserves_r
 
 
 async def test_resume_for_subagent_pre_write_failure_rolls_back_cleanly(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     """A pre-write unaccepted error during auto-resume rolls back to WAITING_SUBAGENTS."""
-    monkeypatch.setattr(
-        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
-        lambda tab_id: True,
-    )
     fail_next = {"value": False}
     dispatch_count = {"n": 0}
 
@@ -1037,7 +1039,7 @@ async def test_resume_for_subagent_pre_write_failure_rolls_back_cleanly(
         "t",
         "turn-1",
         "completed",
-        '<goal-status state="blocked">Waiting on sub-agent</goal-status>',
+        '<goal-status state="waiting_subagents">Waiting on sub-agent</goal-status>',
     )
     assert blocked is not None
     assert blocked.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
@@ -1112,13 +1114,9 @@ async def test_submit_distinguishes_strict_worker_blocked_from_review_blocked(
 
 
 async def test_goal_state_release_wakes_parked_inbox(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    tmp_path: Path,
 ) -> None:
     """Releasing Goal ownership notifies the inbox callback immediately."""
-    monkeypatch.setattr(
-        "claude_hub.services.goal_run.controller.has_pending_notifying_subagents",
-        lambda tab_id: False,
-    )
     woken_tabs: list[str] = []
 
     async def fake_dispatch(goal: Any, prompt: str) -> str:
@@ -1470,7 +1468,7 @@ async def test_inbox_adaptive_burst_coalesce_batches_concurrent_siblings_and_flu
 
 
 def test_goal_and_runtime_guidance_align_on_async_structured_handoffs() -> None:
-    """Guidance texts explain async coalesced handoffs and reserve needs_input for real user input."""
+    """Guidance texts explain async coalesced handoffs and explicit waiting_subagents signal."""
     from claude_hub.models.goal_run import GoalRun
     from claude_hub.services.agent_stream.providers.guidance import HUB_RUNTIME_GUIDANCE
     from claude_hub.services.goal_run.prompts import build_continuation_prompt
@@ -1479,5 +1477,336 @@ def test_goal_and_runtime_guidance_align_on_async_structured_handoffs() -> None:
     assert "purely asynchronous" in prompt
     assert "compact structured handoff" in prompt
     assert "claude-hub agent result <id> <turn_id>" in prompt
-    assert "Reserve `needs_input` for real user decisions" in prompt
+    assert 'state="waiting_subagents"' in prompt
+    assert "Reserve `blocked` for external blockers" in prompt
     assert "compact structured handoffs" in HUB_RUNTIME_GUIDANCE
+
+
+def test_coalesced_multibyte_wakeup_preserves_every_item_and_pointer_within_byte_budget() -> None:
+    """Multi-byte batch coalescing enforces UTF-8 byte budgets per entry without dropping items."""
+    from claude_hub.services.subagent_parent_notify import (
+        _CLOSING_INSTRUCTION_BATCH,
+        _WAKEUP_HARD_MAX_BYTES,
+        format_coalesced_subagent_wakeup_bounded,
+    )
+
+    entries = [
+        {
+            "subagent_id": f"sa-zh-{idx}",
+            "subagent_name": f"中文排查子代理-{idx}",
+            "subagent_turn_id": f"turn-zh-{idx}",
+            "status": "completed",
+            "provider": "claude",
+            "model": "opus",
+            # Raw unstructured multi-byte output exceeding single-item share (~3.6 KB each).
+            "message": f"第{idx}路任务分析完成：" + ("定位到锁顺序冲突与慢日志细节。" * 120),
+        }
+        for idx in range(1, 13)
+    ]
+
+    combined, label, included = format_coalesced_subagent_wakeup_bounded(entries)
+    assert len(combined.encode("utf-8")) <= _WAKEUP_HARD_MAX_BYTES
+    assert included == list(range(12))
+    assert "[Hub Sub-agent Results (12)]" in combined
+    assert combined.endswith(_CLOSING_INSTRUCTION_BATCH)
+    assert "Sub-agent results (12):" in label
+    for idx in range(1, 13):
+        assert f"sa-zh-{idx}" in combined
+        assert f"Full output: claude-hub agent result sa-zh-{idx} turn-zh-{idx}" in combined
+
+
+async def test_coalesced_overflow_confirms_only_included_entries_and_leaves_rest_queued(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """When pending sub-agent batches exceed byte capacity, overflow stays queued and unconfirmed."""
+    from claude_hub.services import subagent_parent_notify
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget("inc"),
+        AsyncMock(),
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+    # Tighten both coalescing and steer budgets to force deterministic multi-batch spillover.
+    monkeypatch.setattr(subagent_parent_notify, "_WAKEUP_HARD_MAX_BYTES", 1_400)
+    monkeypatch.setattr(subagent_parent_notify, "_WAKEUP_COALESCE_BUDGET_BYTES", 1_100)
+    monkeypatch.setattr(
+        subagent_parent_notify,
+        "format_sibling_subagent_status",
+        lambda tab_id, exclude_subagent_ids=None: "",
+    )
+
+    # Enqueue 8 multi-byte results; inbox must split across multiple queued envelopes instead of
+    # cramming all 8 into one overflowing envelope.
+    envelopes_by_sub: dict[str, str] = {}
+    for idx in range(1, 9):
+        receipt = await inbox.enqueue_subagent_result(
+            "tab-overflow",
+            subagent_id=f"sa-ov-{idx}",
+            subagent_name=f"worker-{idx}",
+            turn_id=f"t-ov-{idx}",
+            source_tab_id=None,
+            call_id=f"call-ov-{idx}",
+            message=f"Conclusion: 第{idx}路结果已产出 " + ("证据详情" * 80),
+            label=f"Sub-agent result: worker-{idx}",
+            status="completed",
+        )
+        envelopes_by_sub[f"sa-ov-{idx}"] = receipt.message_id
+
+    # Overflow created more than one queued envelope so later batches stay preserved.
+    distinct_envelopes = set(envelopes_by_sub.values())
+    assert len(distinct_envelopes) >= 2
+
+    # Steer peek must stay within the hard byte cap and confirm ONLY entries actually included.
+    context_text, confirmed_targets = subagent_parent_notify.peek_subagent_context_for_steer(
+        "tab-overflow", user_steered=True
+    )
+    assert len(context_text.encode("utf-8")) <= 1_400
+    assert 0 < len(confirmed_targets) < 8
+    confirmed_ids = [sub_id for _, sub_id, _ in confirmed_targets if sub_id]
+    unconfirmed_ids = [f"sa-ov-{idx}" for idx in range(1, 9) if f"sa-ov-{idx}" not in confirmed_ids]
+    assert unconfirmed_ids
+    for sub_id in confirmed_ids:
+        suffix = sub_id.rsplit("-", 1)[-1]
+        assert f"Full output: claude-hub agent result {sub_id} t-ov-{suffix}" in context_text
+    for sub_id in unconfirmed_ids:
+        assert sub_id not in context_text
+
+    # Completing only the confirmed targets must leave unconfirmed sub-agent results queued.
+    await subagent_parent_notify.complete_steered_subagent_notifications(
+        "tab-overflow", confirmed_targets
+    )
+    remaining_sub_ids: list[str] = []
+    for item in inbox.messages.values():
+        if item.tab_id == "tab-overflow" and item.state in {"queued", "waiting"}:
+            for entry in subagent_parent_notify.extract_subagent_envelope_entries(item):
+                if entry.get("subagent_id"):
+                    remaining_sub_ids.append(str(entry["subagent_id"]))
+    assert set(remaining_sub_ids) == set(unconfirmed_ids)
+
+
+async def test_external_blocked_goal_ignores_unrelated_pending_subagent_and_never_auto_resumes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An unrelated pending sub-agent on the tab cannot reclassify or auto-resume a blocked Goal."""
+    from claude_hub.services.agent_stream.runtime.goal_protocol import (
+        _GoalProtocolSanitizer,
+    )
+
+    # Verify streaming sanitizer strips the explicit waiting_subagents tag cleanly too.
+    sanitizer = _GoalProtocolSanitizer(trailing_only=True)
+    visible = sanitizer.feed(
+        'Spawned helpers.\n<goal-status state="waiting_subagents">Waiting on helpers</goal-status>',
+        final=True,
+    )
+    assert visible == "Spawned helpers.\n"
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    dispatch_calls: list[str] = []
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        dispatch_calls.append(prompt)
+        return goal.pending_step_id or f"turn-{len(dispatch_calls)}"
+
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+    monkeypatch.setattr(goal_run, "get_goal_manager", lambda: controller)
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget("inc"),
+        AsyncMock(),
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+    monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(return_value=False),
+        can_steer_active_turn_in_place=Mock(return_value=False),
+        send_message=AsyncMock(),
+        get_tailer=Mock(return_value=_tailer(protocol_turn=False, active_turn_id=None)),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+
+    # Start strict Goal while an unrelated sub-agent result is already queued on the same tab.
+    goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(
+            objective="Deploy staging patch",
+            strict_review=True,
+            client_request_id="req-ext-block",
+        ),
+    )
+    unrelated = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-unrelated",
+        subagent_name="docs-helper",
+        turn_id="t-unrelated",
+        source_tab_id=None,
+        call_id="call-unrelated",
+        message="Conclusion: Docs link checked",
+        label="Sub-agent result: docs-helper",
+        status="completed",
+    )
+
+    # Worker reports an EXTERNAL blocker -> must stay WORKER, NOT WAITING_SUBAGENTS.
+    assert goal.current_turn_id is not None
+    blocked = await controller.on_turn_completed(
+        "t",
+        goal.current_turn_id,
+        "completed",
+        'Staging DB is down.\n<goal-status state="blocked">Staging DB unreachable</goal-status>',
+    )
+    assert blocked is not None
+    assert blocked.status == GoalRunStatus.BLOCKED
+    assert blocked.blocked_reason == GoalBlockedReason.WORKER
+    assert len(dispatch_calls) == 1
+
+    # Unrelated sub-agent delivers asynchronously as a standalone turn, without deadlocking
+    # and without auto-resuming the externally blocked Goal.
+    envelope = inbox.messages[unrelated.message_id]
+    envelope.state = "dispatching"
+    await messages._submit(envelope, lambda: None)
+
+    still_blocked = store.get(goal.id)
+    assert still_blocked.status == GoalRunStatus.BLOCKED
+    assert still_blocked.blocked_reason == GoalBlockedReason.WORKER
+    assert still_blocked.status_message == "Staging DB unreachable"
+    assert len(dispatch_calls) == 1
+    manager.send_message.assert_awaited_once()
+    assert manager.send_message.await_args is not None
+    assert manager.send_message.await_args.kwargs["delivery"] == "inject"
+
+
+async def test_auto_resume_persists_real_turn_id_before_write_and_recovers_after_interrupt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Auto-resume reuses the inbox turn_id as Goal step_id so crash recovery matches provider evidence."""
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    inbox_path = tmp_path / "inbox.json"
+    wire_turn_ids: list[str] = []
+    persisted_turn_id_before_write: list[str] = []
+
+    inbox = ChatMessageInbox(
+        inbox_path,
+        lambda tab_id: InboxTarget("inc"),
+        AsyncMock(),
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+    monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(return_value=False),
+        can_steer_active_turn_in_place=Mock(return_value=False),
+        send_message=AsyncMock(),
+        get_tailer=Mock(return_value=_tailer(protocol_turn=False, active_turn_id=None)),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+
+    from claude_hub.services.subagent_parent_notify import current_subagent_goal_handoff
+
+    async def crashing_dispatch(goal: Any, prompt: str) -> str:
+        handoff = current_subagent_goal_handoff()
+        client_turn_id = goal.pending_step_id or "unexpected"
+        if handoff is None:
+            return client_turn_id
+        # 1. Pre-write hook persists inbox envelope before provider write.
+        assert handoff.before_delivery is not None
+        handoff.before_delivery()
+        disk_inbox = ChatMessageInbox(
+            inbox_path,
+            lambda tab_id: InboxTarget("inc"),
+            AsyncMock(),
+            AsyncMock(return_value=InboxEvidence("absent")),
+        )
+        saved = disk_inbox.messages[handoff.message_id]
+        persisted_turn_id_before_write.append(saved.turn_id)
+        assert saved.submission_started is True
+        # 2. Provider receives client_turn_id on the wire, then process/transport fails before ack.
+        wire_turn_ids.append(client_turn_id)
+        raise RuntimeError("transport dropped after provider write")
+
+    controller = GoalRunController(store=store, dispatch=crashing_dispatch)
+    monkeypatch.setattr(goal_run, "get_goal_manager", lambda: controller)
+
+    goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(
+            objective="Merge child outputs",
+            strict_review=True,
+            client_request_id="req-crash-recovery",
+        ),
+    )
+    assert goal.current_turn_id is not None
+    blocked = await controller.on_turn_completed(
+        "t",
+        goal.current_turn_id,
+        "completed",
+        'Waiting on helper.\n<goal-status state="waiting_subagents">Waiting on helper</goal-status>',
+    )
+    assert blocked is not None
+    assert blocked.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+
+    receipt = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-crash",
+        subagent_name="helper",
+        turn_id="t-crash",
+        source_tab_id=None,
+        call_id="call-crash",
+        message="Conclusion: Helper finished",
+        label="Sub-agent result: helper",
+        status="completed",
+    )
+    envelope = inbox.messages[receipt.message_id]
+    envelope.state = "dispatching"
+    inbox._save(dirty=(envelope.message_id,))
+
+    # Submit hits post-write interruption -> raises 503 so inbox marks envelope uncertain.
+    with pytest.raises(InboxError) as exc:
+        await messages._submit(envelope, lambda: inbox._before_delivery(envelope.message_id))
+    assert exc.value.status == 503
+
+    # Verify the turn_id persisted BEFORE provider write matches the exact wire client_turn_id.
+    assert len(wire_turn_ids) == 1
+    assert persisted_turn_id_before_write == wire_turn_ids
+    assert envelope.turn_id == wire_turn_ids[0]
+    uncertain_goal = store.get(goal.id)
+    assert uncertain_goal.status == GoalRunStatus.PAUSED
+    assert uncertain_goal.dispatch_state == GoalDispatchState.UNCERTAIN
+    assert uncertain_goal.pending_step_id == wire_turn_ids[0]
+
+    # Persist uncertain state as pump() does, then reload inbox from disk and reconcile
+    # against provider evidence keyed strictly by wire_turn_ids[0].
+    inbox._change(
+        envelope.message_id,
+        "uncertain",
+        "Submission may have reached provider; no automatic replay",
+    )
+    evidence_queries: list[str] = []
+
+    async def provider_evidence(item: Any) -> InboxEvidence:
+        evidence_queries.append(item.turn_id)
+        if item.turn_id == wire_turn_ids[0]:
+            return InboxEvidence("completed")
+        return InboxEvidence("absent")
+
+    restarted_inbox = ChatMessageInbox(
+        inbox_path,
+        lambda tab_id: InboxTarget("inc"),
+        AsyncMock(),
+        provider_evidence,
+    )
+    await restarted_inbox.reconcile(restarting=True)
+
+    assert evidence_queries == [wire_turn_ids[0]]
+    recovered = restarted_inbox.messages[receipt.message_id]
+    assert recovered.state == "completed"
+    assert not recovered.blocks_queue
