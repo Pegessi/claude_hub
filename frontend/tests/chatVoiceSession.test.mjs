@@ -422,6 +422,16 @@ test('barge_in ignore cancels pending duck, restores playback gain immediately, 
     assert.equal(env.contexts[0].levels.at(-1), 1)
     assert.equal(env.session.bargeInNotice.value, 'Background noise ignored')
 
+    // Standby wake rejections explain themselves in the standby hint, so they do
+    // not raise the interruption notice.
+    env.session.bargeInNotice.value = null
+    env.sockets[0].emit({ type: 'barge_in', action: 'ignore', reason: 'wake_word_unconfirmed' })
+    assert.equal(env.session.bargeInNotice.value, null)
+    env.sockets[0].emit({ type: 'barge_in', action: 'ignore', reason: 'wake_word_ambient' })
+    assert.equal(env.session.bargeInNotice.value, null)
+    env.sockets[0].emit({ type: 'barge_in', action: 'ignore', reason: 'echo' })
+    assert.equal(env.session.bargeInNotice.value, 'Background noise ignored')
+
     // Also cancels a pending duckTimer before 180ms elapses.
     const countBefore = env.contexts[0].levels.length
     env.sockets[0].emit({ type: 'vad', speaking: true })

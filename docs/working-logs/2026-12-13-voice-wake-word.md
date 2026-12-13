@@ -137,6 +137,52 @@ A mis-decoded wake prefix therefore stays in the delivered command
   `./scripts/verify.sh browser-mocks` run (21/26 runners pass; the five failures
   are unrelated panels that need live Hub data).
 
+## Review round 1 (independent blind review)
+
+Three blocking findings, all re-measured on the real chain before changing code:
+
+1. **Short greeted/Mandarin wake words rejected** — confirmed at the code level:
+   `match_wake_utterance` already matched `泰德`, `你好 Ted`, `Hi Ted`,
+   `Hey Fairy` (canonical/alias/greeting surfaces) but the sub-0.9 s guard
+   compared the transcript to the raw configured strings, so all of them fell
+   into `wake_word_unconfirmed`. Fixed by matching in `strict` mode (canonical
+   words, greeting forms and the alias table stay; only the Mandarin homophone
+   skeleton is disabled, so "态得" is still rejected). The spotter now also gets
+   the stem and the transliterations, which is what actually makes `泰德` and
+   `菲莉` wake: measured before/after on the same fixtures, `泰德` 0 -> hit,
+   `菲莉` 0 -> hit, `你好泰德` 0 -> hit; mixed "你好 Ted" and "Hi Ted" still miss
+   on the TTS fixtures (ASR "你好的。"/"佢以且。") but wake from a correct
+   transcript, covered by tests.
+2. **Mid-sentence / prefix-collision leak** — reproduced for real:
+   "Did you ask Fairy about the meeting?" fires the spotter 1.62 s in and
+   "Let me ask Ted about that tomorrow." 1.62 s in, both then delivered the whole
+   sentence as a chat turn. Fixed with a `wake_word_ambient` guard: a hit that
+   lands later than `WAKE_KICKOFF_MAX_SECONDS` (0.9 s) into the phrase, or whose
+   transcript merely extends a wake word ("Teddy" for "Ted"), reverts to
+   `standby` and drops the utterance. E2E: both sentences now end in `standby`
+   with zero turns, while "Hey Ted, help me with the report." and the garbled
+   "Fy, what is the weather today?" (hit at the phrase start) still deliver.
+   "Teddy bear is on the sofa." never fires the spotter at all; the guard is the
+   second line of defence there.
+3. **Cached failures and a shared decoder stream** — confirmed by reading
+   `engine.py` (a `_MissingSpotter` was stored under the word key, so the 60 s
+   retry could never rebuild) and by construction (`keyword_spotter` returned the
+   same wrapper, hence the same `_stream`, to every session). Fixed: only usable
+   spotters are cached and each caller gets `WakeKeywordSpotter.duplicate()` with
+   its own stream, stream state is reset on `_enter_awake`, `_enter_standby`,
+   wake-policy changes and session `close()`. The reviewer also spotted a stray
+   `/tmp` symlink my earlier lab run left in `~/.cache/claude-hub/voice-models/`;
+   it is now a real model directory.
+4. **P2 notice ordering** — `matched` frames are no longer throttled, the
+   state-changing rejections (`wake_word_unconfirmed`, `wake_word_ambient`) force
+   their notice, and the frontend no longer raises "Background noise ignored" for
+   standby rejections.
+
+Re-validation after the rework: 74 focused wake/KWS tests, 382 voice tests, the
+extended real-chain E2E at 22/25 (the three misses are the same TTS fixtures:
+`Hey Ted` sid=50, `Hi Ted` sid=1, `你好 Ted` sid=50 — ASR/KWS quality on
+synthetic clips, not the state machine).
+
 ## Risks and follow-ups
 
 - The KWS model is an extra download (~`3 MB`) and one streaming decode per
@@ -144,5 +190,12 @@ A mis-decoded wake prefix therefore stays in the delivered command
   path (measured 13% recall on isolated words).
 - Single-syllable wake words remain unreliable; multi-syllable phrases are
   recommended and the panel hint now suggests the longest configured word.
+- Ambient speech that *starts* with a wake word but is not addressed to the
+  assistant ("Ted, my brother, called yesterday ...") is still delivered; only
+  mid-sentence hits and prefix collisions are filtered.
+- A mis-decoded wake prefix at the start of a real command ("Fy, what is the
+  weather today?") keeps the garbled word in the prompt instead of stripping it;
+  stripping was measured to eat real first words ("open the settings panel" ->
+  "settings panel").
 - The worktree `frontend/node_modules` was symlinked to the primary checkout for
   test runs; it is gitignored and must not be committed.

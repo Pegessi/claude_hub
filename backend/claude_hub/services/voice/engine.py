@@ -690,28 +690,35 @@ class SherpaSpeechEngine:
         return self.settings.tts_speaker_id
 
     def keyword_spotter(self, wake_words: Sequence[str]) -> Any:
-        """Build (and cache) the streaming wake-word spotter for ``wake_words``."""
+        """Build the streaming wake-word spotter for ``wake_words``.
+
+        Only usable spotters are cached: a missing model must stay retryable
+        (``VoiceSession`` re-checks every 60 s), and each caller gets its own
+        stream wrapper so two sessions never interleave audio in one decoder
+        stream while sharing the loaded onnx model.
+        """
         words = tuple(str(word) for word in wake_words if str(word).strip())
         if not words or not self.settings.enabled:
             return None
         key = words
         with self._lock:
             cached = self._spotters.get(key)
-            if cached is not None:
-                return cached
-        spotter = create_keyword_spotter(
-            model_dir=self.settings.model_path(self.settings.kws_model_dir),
-            words=words,
-            cache_dir=resolve_runtime_home() / "voice",
-            threshold=self.settings.kws_threshold,
-            score=self.settings.kws_score,
-            num_threads=min(4, max(1, self.settings.num_threads // 4)),
-        )
-        if not spotter.available:
-            logger.info("Wake keyword spotter unavailable: %s", spotter.reason)
-        with self._lock:
-            self._spotters[key] = spotter
-        return spotter
+        if cached is None:
+            spotter = create_keyword_spotter(
+                model_dir=self.settings.model_path(self.settings.kws_model_dir),
+                words=words,
+                cache_dir=resolve_runtime_home() / "voice",
+                threshold=self.settings.kws_threshold,
+                score=self.settings.kws_score,
+                num_threads=min(4, max(1, self.settings.num_threads // 4)),
+            )
+            if not spotter.available:
+                logger.info("Wake keyword spotter unavailable: %s", spotter.reason)
+                return spotter
+            with self._lock:
+                cached = self._spotters.setdefault(key, spotter)
+        duplicate = getattr(cached, "duplicate", None)
+        return duplicate() if callable(duplicate) else cached
 
     def _required_files(self) -> List[str]:
         s = self.settings

@@ -551,7 +551,12 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     if (message.type === 'barge_in') {
       if (message.action === 'ignore') {
         setPlaybackLevel(1)
-        if (message.reason !== 'wake_word_standby') {
+        // Standby rejections are expected events, not interruptions worth a notice.
+        if (
+          message.reason !== 'wake_word_standby' &&
+          message.reason !== 'wake_word_unconfirmed' &&
+          message.reason !== 'wake_word_ambient'
+        ) {
           clearTimeout(bargeInNoticeTimer)
           bargeInNotice.value = 'Background noise ignored'
           bargeInNoticeTimer = setTimeout(() => {

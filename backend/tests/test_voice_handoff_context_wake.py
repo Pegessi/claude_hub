@@ -890,15 +890,18 @@ async def test_direct_mode_waits_for_worker_turn_completion_and_tts_before_follo
 class _StubKeywordSpotter:
     """Stands in for ``services.voice.kws.WakeKeywordSpotter`` in session tests."""
 
-    def __init__(self, hits=(), *, available=True, reason=""):
+    def __init__(self, hits=(), *, available=True, reason="", after_frames=1):
         self._hits = list(hits)
         self.available = available
         self.reason = reason
+        self.after_frames = after_frames
         self.resets = 0
         self.frames = 0
 
     def accept(self, samples):
         self.frames += 1
+        if self.frames < self.after_frames:
+            return []
         return [self._hits.pop(0)] if self._hits else []
 
     def reset(self):
@@ -1002,7 +1005,9 @@ async def test_keyword_hit_wakes_before_asr_and_drops_the_wake_only_utterance():
         await asyncio.sleep(0.05)
         assert not _has(sent, "transcript")
         assert session.inputs.empty()
-        assert engine.requested_words == [("Ted", "Hey Ted", "Fairy")]
+        # Canonical words, the greeting-stripped stem and Mandarin forms, so the
+        # spotter can hear "泰德"/"菲莉" that the ASR path would render differently.
+        assert engine.requested_words == [("Ted", "泰德", "Hey Ted", "Fairy", "菲莉")]
     finally:
         await _stop(session, runner)
 
@@ -1028,7 +1033,9 @@ async def test_keyword_hit_keeps_a_trailing_command(monkeypatch):
 
 
 async def test_short_fuzzy_wake_transcript_is_rejected_when_the_spotter_is_loaded(monkeypatch):
-    engine = KeywordEngine(["泰德", "Ted"])
+    # "态得" only matches through the Mandarin homophone skeleton, not the alias
+    # table; the sub-second clip must stay rejected while the spotter is loaded.
+    engine = KeywordEngine(["态得", "泰德"])
     session, sent = _wake_session(engine)
     # Real sub-second segments always report a duration; the fake segmenter emits
     # the closing silence frame instead.
@@ -1038,7 +1045,7 @@ async def test_short_fuzzy_wake_transcript_is_rejected_when_the_spotter_is_loade
     )
     runner = asyncio.create_task(session.run())
     try:
-        # Fuzzy homophone on a sub-second clip: the spotter is authoritative, ignore.
+        # Skeleton-only homophone on a sub-second clip: the spotter is authoritative.
         await session.accept_audio(LOUD)
         await session.accept_audio(QUIET)
         await _until(
@@ -1046,11 +1053,82 @@ async def test_short_fuzzy_wake_transcript_is_rejected_when_the_spotter_is_loade
         )
         assert session.wake_state == "standby"
         assert not _has(sent, "transcript")
-        # An exact wake-word transcript is still accepted as a safety net.
+        # A canonical alias (here the Mandarin transliteration 泰德, not the
+        # English spelling) still wakes: a real "泰德" must not be rejected just
+        # because it is short.
         await session.accept_audio(LOUD)
         await session.accept_audio(QUIET)
         await _until(lambda: session.wake_state == "awake")
         assert _has(sent, "wake_state", state="awake", matched_wake_word="Ted")
+    finally:
+        await _stop(session, runner)
+
+
+async def test_short_greeted_wake_phrases_are_accepted_when_the_spotter_is_loaded(monkeypatch):
+    # Regression: the sub-0.9 s guard used to compare the transcript to the raw
+    # configured words, so correctly transcribed greeting forms ("Hi Ted",
+    # "你好 Ted") were rejected as wake_word_unconfirmed.
+    monkeypatch.setattr(
+        "claude_hub.services.voice.session._segment_acoustics",
+        lambda samples, capture_rms=None: (0.2, 0.55),
+    )
+    for transcript, expected in (("Hi Ted", "Ted"), ("你好 Ted", "Ted"), ("Hey Fairy", "Fairy")):
+        session, sent = _wake_session(KeywordEngine([transcript]))
+        runner = asyncio.create_task(session.run())
+        try:
+            await session.accept_audio(LOUD)
+            await session.accept_audio(QUIET)
+            await _until(lambda: session.wake_state == "awake")
+            assert _has(sent, "wake_state", state="awake", matched_wake_word=expected)
+            assert not _has(sent, "wake_heard", matched=False, reason="wake_word_unconfirmed")
+            assert not _has(sent, "transcript")
+        finally:
+            await _stop(session, runner)
+
+
+async def test_keyword_hit_mid_sentence_does_not_send_ambient_speech(monkeypatch):
+    # Real measurement: "Did you ask Fairy about the meeting?" fires the spotter
+    # 1.6 s in. The keyword was mentioned, not used to address the session, so the
+    # sentence must not become a user turn.
+    engine = KeywordEngine(
+        ["Did you ask Fery about the meeting?"],
+        spotter=_StubKeywordSpotter(["Fairy"], after_frames=17),
+    )
+    session, sent = _wake_session(engine)
+    monkeypatch.setattr(
+        "claude_hub.services.voice.session._segment_acoustics",
+        lambda samples, capture_rms=None: (0.2, 3.3),
+    )
+    runner = asyncio.create_task(session.run())
+    try:
+        for _ in range(17):
+            await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(lambda: _has(sent, "wake_heard", matched=False, reason="wake_word_ambient"))
+        assert session.wake_state == "standby"
+        assert _has(sent, "wake_state", state="standby", reason="ambient_keyword")
+        assert not _has(sent, "transcript")
+        assert session.inputs.empty()
+    finally:
+        await _stop(session, runner)
+
+
+async def test_keyword_hit_inside_a_prefix_collision_word_is_ignored(monkeypatch):
+    # "Teddy" starts with "Ted": even a spotter hit at the very start of the
+    # phrase must not turn "Teddy bear is on the sofa." into a chat turn.
+    engine = KeywordEngine(["Teddy bear is on the sofa."], hits=["Ted"])
+    session, sent = _wake_session(engine)
+    monkeypatch.setattr(
+        "claude_hub.services.voice.session._segment_acoustics",
+        lambda samples, capture_rms=None: (0.2, 2.6),
+    )
+    runner = asyncio.create_task(session.run())
+    try:
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(lambda: _has(sent, "wake_heard", matched=False, reason="wake_word_ambient"))
+        assert session.wake_state == "standby"
+        assert not _has(sent, "transcript")
     finally:
         await _stop(session, runner)
 

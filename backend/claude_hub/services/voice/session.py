@@ -194,6 +194,10 @@ class VoiceSession(_SessionWorkerWatcherMixin, _SessionWakeWordMixin):
         self._wake_spotter_retry_at = 0.0
         self._wake_keyword_pending = False
         self._wake_keyword_at = 0.0
+        self._wake_keyword_at_sample = 0
+        self._wake_audio_samples = 0
+        self._wake_speech_active = False
+        self._wake_speech_offset = 0
         self._wake_heard_at = 0.0
         self._wake_heard_skipped = 0
 
@@ -1468,6 +1472,7 @@ class VoiceSession(_SessionWorkerWatcherMixin, _SessionWakeWordMixin):
     def close(self) -> None:
         self._closed = True
         self._cancel_wake_timer()
+        self._reset_wake_keyword_state()
         self._speech_epoch += 1
         for audio_id in list(self._unplayed_audio):
             self.audio_played(audio_id)

@@ -42,6 +42,7 @@ DEFAULT_KWS_MAX_ACTIVE_PATHS = 4
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _LATIN_WORD_RE = re.compile(r"^[A-Za-z0-9'’.-]+$")
 _LABEL_SEPARATOR_RE = re.compile(r"[_\s]+")
+_SEPARATOR_CHARS = " \t,，、.。!！?？:：;；~～—-\"'“”‘’()（）"
 
 
 def _load_phone_lexicon(path: Path) -> dict[str, tuple[str, ...]]:
@@ -79,21 +80,27 @@ def _pinyin_tokens(word: str) -> Optional[List[str]]:
 
 
 def keyword_tokens(word: str, phone_table: dict[str, tuple[str, ...]]) -> Optional[List[str]]:
-    """Convert one wake word into sherpa ``phone+ppinyin`` keyword tokens."""
+    """Convert one wake word into sherpa ``phone+ppinyin`` keyword tokens.
+
+    Mixed-script phrases ("你好 Ted", "Hi 泰德") are encoded run by run: Chinese
+    runs become ``ppinyin`` tokens and Latin runs become ``en.phone`` tokens, the
+    same mixture the model's bundled ``test_wavs/keywords.txt`` uses (its zh
+    entries are ``w én s ēn ...`` and its en entries are ``L AY1 T AH1 P``).
+    """
     cleaned = " ".join(str(word).split())
     if not cleaned:
         return None
-    if _CJK_RE.search(cleaned):
-        if not _CJK_RE.sub("", cleaned).strip():
-            return _pinyin_tokens(cleaned)
-        # Mixed scripts are not supported by the bilingual lexicon; keep the
-        # Chinese part only when the rest is separators/punctuation.
-        stripped = re.sub(r"[\s,，、.。!！?？:：;；~～—\-]+", "", cleaned)
-        if _CJK_RE.sub("", stripped):
-            return None
-        return _pinyin_tokens(stripped)
     tokens: List[str] = []
-    for part in cleaned.split():
+    for chunk in re.findall(r"[\u4e00-\u9fff]+|[^\u4e00-\u9fff\s]+", cleaned):
+        if _CJK_RE.search(chunk):
+            pinyin = _pinyin_tokens(chunk)
+            if not pinyin:
+                return None
+            tokens.extend(pinyin)
+            continue
+        part = chunk.strip(_SEPARATOR_CHARS)
+        if not part:
+            continue
         if not _LATIN_WORD_RE.match(part):
             return None
         phones = phone_table.get(part.upper())
@@ -200,6 +207,17 @@ class WakeKeywordSpotter:
                 self._spotter.reset_stream(self._stream)
             except Exception:  # pragma: no cover - sherpa guard
                 self._stream = None
+
+    def duplicate(self) -> "WakeKeywordSpotter":
+        """Per-caller wrapper: the onnx model is shared, the decoder stream is not.
+
+        ``sherpa_onnx.KeywordSpotter`` supports many streams, so two voice
+        sessions with the same wake words keep one loaded model but must never
+        interleave their audio in a single stream.
+        """
+        clone = WakeKeywordSpotter(self._spotter, (), reason=self._reason)
+        clone._by_label = dict(self._by_label)
+        return clone
 
 
 class _MissingSpotter(WakeKeywordSpotter):

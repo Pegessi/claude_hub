@@ -13,6 +13,23 @@
 - Fix the three real causes of "wake word does nothing": the wake gate was skipped entirely for utterances the intent layer classified as filler noise (`session.py` gated on `action != "ignore"`, so an isolated `Ted`/`Fairy` never reached the matcher); `vad_min_speech_seconds` was hardcoded to `0.25`, which dropped isolated wake words that Silero segments at `0.28-0.73 s` (now configurable, default `0.12`); and enabling **Wake word** with the microphone off left Standby with no audio at all (`onWakeEnabledChange` now starts capture).
 - Make Standby observable instead of silently dropping speech: `wake_heard` frames (`text`, `matched`, `source`, `reason`), the panel's `Heard "…"` notice, per-utterance INFO logs, rejection of sub-second text-only matches (`wake_word_unconfirmed`) while the spotter is loaded, and a standby hint that suggests the longest (most reliable) configured wake word. `teddy` was demoted to a greeting-only alias so "Teddy bear is on the sofa." no longer wakes the session, and `pypinyin` is added to the `voice` extra so Mandarin wake words can be encoded phonetically.
 - Keep the wider gate bounded: `_wake_gate_needed(...)` matches filler utterances only in standby and only when the clip is short (`<= 1.2 s`), so long ambient speech never re-enters the fuzzy matcher, and `HybridSpeechEngine.keyword_spotter(...)` delegates to the CPU engine so the GPU voice service keeps handling ASR and TTS only. The panel acceptance (`frontend/tests/browser_chat_voice.py`) passes in an owned Vite + Chromium run.
+- Keep the keyword spotter honest about *addressing* the assistant and make its
+  wake coverage bilingual: the spotter is armed with the greeting-stripped stem
+  plus Mandarin transliterations (`Ted` -> `泰德`, `Fairy` -> `菲莉`) and encodes
+  mixed phrases ("你好 Ted") by running `en.phone` and `ppinyin` per script run,
+  matching the model's own keyword format. A hit whose transcript neither starts
+  with a wake word nor is a short isolated phrase — "I talked to Ted yesterday
+  about the project." (spotter fires 1.6 s in), "Did you ask Fairy about the
+  meeting?", or the prefix collision "Teddy bear is on the sofa." — now reports
+  `wake_word_ambient`, returns to Standby and drops the utterance instead of
+  sending ambient speech as a chat turn. A short text-only match is rejected only
+  when it comes from the Mandarin homophone skeleton, so correctly transcribed
+  greeting forms ("Hi Ted", "你好 Ted") and transliterations ("泰德") wake. The
+  engine caches one spotter per word set but hands every session its own decoder
+  stream, no longer caches a missing model (the 60 s retry works again), resets
+  the stream on wake/standby/policy changes and session teardown, never throttles
+  matched `wake_heard` frames, and Standby rejections no longer raise the
+  "Background noise ignored" interruption notice.
 - Verified with the real chain (Silero VAD + SenseVoice + KWS through `VoiceSession.accept_audio`): 17/18 scripted cases behaved as expected, ambient EN/ZH chatter produced 0 wakes, and commands keep their trailing instruction. See the [working log](docs/working-logs/2026-12-13-voice-wake-word.md).
 
 ### feat(subagents): activity-aware time budget, wind-down, salvage summary and hot resume

@@ -122,6 +122,33 @@ def test_spotter_maps_labels_back_to_configured_wake_words():
     assert spotter.accept(samples) == ["Mystery Word"]
 
 
+def test_duplicate_shares_the_model_but_keeps_its_own_stream():
+    stub = _StubSpotter(["TED"])
+    spotter = kws.WakeKeywordSpotter(stub, [("TED", "Ted")])
+    clone = spotter.duplicate()
+    assert clone is not spotter
+    assert clone.available is True
+    assert clone.keywords == ("Ted",)
+    assert clone._stream is None
+    assert spotter.accept(np.zeros(320, dtype=np.float32)) == ["Ted"]
+    assert spotter._stream is not None
+    assert clone._stream is None
+    stub._labels = ["TED"]
+    assert clone.accept(np.zeros(320, dtype=np.float32)) == ["Ted"]
+    assert clone._stream is not spotter._stream
+
+
+def test_mixed_script_wake_words_encode_every_run(tmp_path):
+    pytest.importorskip("pypinyin")
+    table = kws._load_phone_lexicon(_model_dir(tmp_path) / kws.KWS_PHONE_LEXICON)
+    tokens = kws.keyword_tokens("你好 Ted", table)
+    assert tokens is not None
+    assert tokens[-3:] == ["T", "EH1", "D"]  # Chinese run + English phones
+    assert tokens[:-3] == kws._pinyin_tokens("你好")
+    # A Latin word missing from the lexicon still fails closed.
+    assert kws.keyword_tokens("你好 nope", table) is None
+
+
 def test_spotter_reset_drops_decoder_state():
     stub = _StubSpotter([])
     spotter = kws.WakeKeywordSpotter(stub, [("TED", "Ted")])
@@ -140,7 +167,7 @@ def test_engine_keyword_spotter_requires_enabled_settings_and_words(tmp_path):
     assert engine.keyword_spotter(["Ted"]).available is False
 
 
-def test_engine_keyword_spotter_is_cached_per_word_set(tmp_path, monkeypatch):
+def test_engine_keyword_spotter_caches_the_model_but_not_the_stream(tmp_path, monkeypatch):
     settings = VoiceSettings(_env_file=None, enabled=True, models_dir=tmp_path)
     engine = SherpaSpeechEngine(settings)
     created = []
@@ -153,9 +180,28 @@ def test_engine_keyword_spotter_is_cached_per_word_set(tmp_path, monkeypatch):
     first = engine.keyword_spotter(["Ted"])
     second = engine.keyword_spotter(["Ted"])
     third = engine.keyword_spotter(["Ted", "Fairy"])
-    assert first is second
-    assert third is not first
+    # One loaded model per word set, but every caller gets its own decoder stream:
+    # two voice sessions must never interleave audio in a shared stream.
+    assert first is not second
+    assert first._spotter is second._spotter
+    assert third._spotter is not first._spotter
     assert created == [("Ted",), ("Ted", "Fairy")]
+
+
+def test_engine_does_not_cache_a_missing_spotter(tmp_path, monkeypatch):
+    settings = VoiceSettings(_env_file=None, enabled=True, models_dir=tmp_path)
+    engine = SherpaSpeechEngine(settings)
+    attempts = []
+
+    def fake_create(**kwargs):
+        attempts.append(kwargs["words"])
+        return kws.WakeKeywordSpotter(None, [], reason="KWS model missing: tokens.txt")
+
+    monkeypatch.setattr(voice_engine, "create_keyword_spotter", fake_create)
+    assert engine.keyword_spotter(["Ted"]).available is False
+    # The session retries every 60 s; a permanently cached failure would defeat it.
+    assert engine.keyword_spotter(["Ted"]).available is False
+    assert attempts == [("Ted",), ("Ted",)]
 
 
 def test_mandarin_wake_word_encoding_needs_pypinyin(tmp_path):

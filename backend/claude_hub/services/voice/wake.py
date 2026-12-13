@@ -41,6 +41,8 @@ WAKE_ONLY_MAX_SECONDS = 1.2
 # segment may only wake the session on an exact wake-word transcript, because
 # SenseVoice hallucinates unrelated text for sub-second isolated words.
 WAKE_EMBEDDED_MIN_SECONDS = 0.9
+# A spotter hit later than this into the phrase is a mention, not an address.
+WAKE_KICKOFF_MAX_SECONDS = 0.9
 # Fallback for segments whose duration is unknown: a bare wake word decodes to at
 # most one Latin token or a couple of CJK characters.
 MAX_WAKE_ONLY_CJK_CHARS = 3
@@ -379,15 +381,34 @@ def looks_like_wake_only_transcript(text: str) -> bool:
     return len(_LATIN_TOKEN_RE.findall(body)) <= 1
 
 
-def is_exact_wake_word(text: str, wake_words: Sequence[str]) -> bool:
-    """True when ``text`` is *only* one configured wake word (no fuzzy aliasing)."""
-    cleaned, rejected = _clean_wake_text(str(text))
-    if rejected or not cleaned:
-        return False
-    candidate = _wake_word_key(cleaned)
-    if not candidate:
-        return False
-    return any(_wake_word_key(word) == candidate for word in wake_words if _wake_word_key(word))
+# Mandarin transliterations worth encoding for the streaming spotter. ASR
+# tolerance needs the full alias table, but the spotter only needs the form a
+# Chinese speaker actually says out loud.
+_WAKE_KWS_TRANSLITERATIONS: dict[str, tuple[str, ...]] = {
+    "ted": ("泰德",),
+    "fairy": ("菲莉",),
+}
+
+
+def wake_keyword_variants(wake_words: Sequence[str]) -> tuple[str, ...]:
+    """Wake phrases handed to the streaming spotter, including Mandarin forms.
+
+    The ASR path accepts many misspellings per wake word; encoding all of them
+    would multiply decoder paths for no gain, so the spotter gets the canonical
+    word plus its Mandarin transliteration (and the greeting-stripped stem, so
+    "Hey Ted" also arms "Ted").
+    """
+    variants: list[str] = []
+    for word in normalize_wake_words(wake_words):
+        for candidate in (word, _strip_greeting_prefix(word)):
+            cleaned = " ".join(str(candidate).split())
+            if cleaned and cleaned not in variants:
+                variants.append(cleaned)
+        stem = _strip_greeting_prefix(word)
+        for transliteration in _WAKE_KWS_TRANSLITERATIONS.get(stem.casefold(), ()):
+            if transliteration not in variants:
+                variants.append(transliteration)
+    return tuple(variants)
 
 
 def is_wake_dismiss_phrase(text: str) -> bool:
@@ -466,8 +487,16 @@ def _extract_remainder(raw_tail: str) -> str:
 def match_wake_utterance(
     text: str,
     wake_words: Sequence[str] = DEFAULT_WAKE_WORDS,
+    *,
+    strict: bool = False,
 ) -> WakeMatch:
-    """Check whether ``text`` begins with any configured wake word (with ASR tolerance)."""
+    """Check whether ``text`` begins with any configured wake word (with ASR tolerance).
+
+    ``strict=True`` keeps canonical words, greeting forms and the explicit alias
+    table but disables the Mandarin homophone skeleton, so a short clip that
+    merely *sounds* like a transliteration ("態度" for "泰德") cannot stand in
+    for a real wake word.
+    """
     cleaned, rejected = _clean_wake_text(str(text))
     if rejected or not cleaned:
         return WakeMatch(matched=False)
@@ -512,12 +541,12 @@ def match_wake_utterance(
         for canonical, alias, requires_greeting in alias_entries:
             if requires_greeting and not surface_has_greeting:
                 continue
-            matched_len = _match_single_alias(surface, alias)
+            matched_len = _match_single_alias(surface, alias, allow_cjk_homophone=not strict)
             if matched_len is None:
                 continue
             remainder = _extract_remainder(surface[matched_len:])
             if remainder:
-                repeat_len = _match_single_alias(remainder, alias)
+                repeat_len = _match_single_alias(remainder, alias, allow_cjk_homophone=not strict)
                 if repeat_len is not None:
                     remainder = _extract_remainder(remainder[repeat_len:])
             if remainder and re.fullmatch(
@@ -584,6 +613,10 @@ class _SessionWakeWordMixin:
     _wake_heard_skipped: int
     _wake_keyword_pending: bool
     _wake_keyword_at: float
+    _wake_keyword_at_sample: int
+    _wake_audio_samples: int
+    _wake_speech_active: bool
+    _wake_speech_offset: int
     _wake_spotter: Any
     _wake_spotter_words: tuple[str, ...]
     _wake_spotter_checked: bool
@@ -668,14 +701,25 @@ class _SessionWakeWordMixin:
         matched: bool,
         source: str,
         reason: str = "",
+        force: bool = False,
     ) -> None:
-        """Report what standby actually recognized (throttled) for troubleshooting."""
+        """Report what standby actually recognized (throttled) for troubleshooting.
+
+        ``matched`` frames always go out (a later unmatched notice must never
+        mask the wake), and ``force`` keeps state-changing rejections visible
+        even when they follow another notice within the throttle window.
+        """
         cleaned = " ".join(str(text or "").split())[:120]
         if not matched and len(cleaned) < 2:
             return
         loop = asyncio.get_running_loop()
         now = loop.time()
-        if self._wake_heard_at and now - self._wake_heard_at < WAKE_HEARD_MIN_INTERVAL:
+        if (
+            not matched
+            and not force
+            and self._wake_heard_at
+            and now - self._wake_heard_at < WAKE_HEARD_MIN_INTERVAL
+        ):
             self._wake_heard_skipped += 1
             return
         skipped = self._wake_heard_skipped
@@ -745,7 +789,12 @@ class _SessionWakeWordMixin:
 
     async def _enter_standby(self, *, reason: str = "standby") -> None:
         self._cancel_wake_timer()
+        self._reset_wake_spotter_stream()
         self._wake_keyword_pending = False
+        self._wake_audio_samples = 0
+        self._wake_speech_active = False
+        self._wake_speech_offset = 0
+        self._wake_keyword_at_sample = 0
         self._woken_turn_active = False
         self._ptt_bypass_active = False
         self._capture_bypass_wake = False
@@ -760,7 +809,7 @@ class _SessionWakeWordMixin:
 
     def _wake_spotter_for_policy(self) -> Any:
         """Lazily build the streaming spotter for the active wake words."""
-        words = tuple(self._wake_policy.wake_words)
+        words = wake_keyword_variants(self._wake_policy.wake_words)
         if self._wake_spotter is not None and self._wake_spotter_words == words:
             return self._wake_spotter
         now = asyncio.get_running_loop().time()
@@ -789,15 +838,52 @@ class _SessionWakeWordMixin:
         self._wake_spotter_checked = True
         return self._wake_spotter
 
+    def _reset_wake_spotter_stream(self) -> None:
+        """Drop decoder state without touching the pending keyword flag."""
+        spotter = self._wake_spotter
+        if spotter is None:
+            return
+        try:
+            spotter.reset()
+        except Exception:  # pragma: no cover - sherpa guard
+            pass
+
     def _reset_wake_keyword_state(self) -> None:
         self._wake_keyword_pending = False
         self._wake_keyword_at = 0.0
+        self._wake_keyword_at_sample = 0
+        self._wake_audio_samples = 0
+        self._wake_speech_active = False
+        self._wake_speech_offset = 0
         spotter = self._wake_spotter
         if spotter is not None:
             try:
                 spotter.reset()
             except Exception:  # pragma: no cover - sherpa guard
                 pass
+
+    def _wake_keyword_offset_seconds(self) -> float:
+        """Seconds between the start of the current phrase and the KWS hit."""
+        return max(0.0, (self._wake_keyword_at_sample - self._wake_speech_offset) / 16000.0)
+
+    def _wake_word_prefix_collision(self, text: str) -> bool:
+        """True when the transcript's first word merely *extends* a wake word.
+
+        "Teddy bear is on the sofa." and "That fairytale is long." must not open a
+        turn even if the spotter fired on the "Ted"/"Fairy" prefix inside them.
+        """
+        cleaned, rejected = _clean_wake_text(str(text))
+        if rejected or not cleaned:
+            return False
+        first = re.match(r"^([A-Za-z][A-Za-z'’]*)", cleaned)
+        if first is None:
+            return False
+        token = first.group(1).casefold()
+        for word in self._wake_policy.wake_words:
+            stem = _strip_greeting_prefix(word).casefold()
+            if len(stem) >= 2 and token.startswith(stem) and token != stem:
+                return True
+        return False
 
     def _wake_gate_needed(
         self, action: str, *, keyword_pending: bool, duration_seconds: Optional[float]
@@ -827,6 +913,14 @@ class _SessionWakeWordMixin:
             return
         if self._wake_state != "standby" or len(float_samples) < 160:
             return
+        # Remember where this phrase begins in the spotter timeline: a hit deep
+        # inside a longer utterance means the keyword was *mentioned*, not used
+        # to address the session.
+        speaking = bool(getattr(getattr(self, "segmenter", None), "speaking", False))
+        if speaking and not self._wake_speech_active:
+            self._wake_speech_offset = self._wake_audio_samples
+        self._wake_speech_active = speaking
+        self._wake_audio_samples += len(float_samples)
         spotter = self._wake_spotter_for_policy()
         if spotter is None:
             return
@@ -839,6 +933,7 @@ class _SessionWakeWordMixin:
         for word in hits or ():
             if self._wake_state != "standby" or not self._wake_policy.enabled:
                 break
+            self._wake_keyword_at_sample = self._wake_audio_samples
             await self._on_wake_keyword(word)
 
     async def _on_wake_keyword(self, word: str) -> None:
@@ -858,6 +953,7 @@ class _SessionWakeWordMixin:
         if not self._wake_policy.enabled:
             return
         self._cancel_wake_timer()
+        self._reset_wake_spotter_stream()
         self._wake_state = "awake"
         window = self._wake_policy.wake_window_seconds if start_timer else None
         await self.send(
@@ -882,7 +978,14 @@ class _SessionWakeWordMixin:
         self._schedule_wake_expiry(window, expected_state="follow_up")
 
     async def set_wake_policy(self, policy: WakeWordPolicy) -> None:
+        previous_words = tuple(self._wake_policy.wake_words)
         self._wake_policy = policy
+        if tuple(policy.wake_words) != previous_words:
+            # New word set -> new spotter (and a clean decoder stream).
+            self._reset_wake_keyword_state()
+            self._wake_spotter = None
+            self._wake_spotter_words = ()
+            self._wake_spotter_checked = False
         if not policy.enabled:
             self._cancel_wake_timer()
             self._woken_turn_active = False
@@ -950,6 +1053,36 @@ class _SessionWakeWordMixin:
                 await self.state("listening")
             return True, True, "ignore", "wake_word_only", ""
         if (
+            keyword_pending
+            and not ptt_bypass
+            and self._wake_state in ("awake", "follow_up")
+            and not wake_match.matched
+            and (
+                self._wake_word_prefix_collision(utterance_text)
+                or self._wake_keyword_offset_seconds() > WAKE_KICKOFF_MAX_SECONDS
+            )
+        ):
+            # The spotter fired, but inside a longer phrase the ASR transcript
+            # either extends the wake word ("Teddy bear ...") or starts without
+            # it ("I talked to Ted yesterday ..."): the keyword was mentioned,
+            # not used to address the session. Do not send ambient speech.
+            await self.notify_wake_heard(
+                utterance_text,
+                matched=False,
+                source="kws",
+                reason="wake_word_ambient",
+                force=True,
+            )
+            await self._enter_standby(reason="ambient_keyword")
+            if overlapping:
+                await self.send(
+                    {"type": "barge_in", "action": "ignore", "reason": "wake_word_ambient"},
+                    input_generation=generation,
+                )
+            if not self._playing and self._reply is None:
+                await self.state("listening")
+            return True, False, "ignore", "wake_word_ambient", utterance_text
+        if (
             kws_active
             and self._wake_state == "standby"
             and not ptt_bypass
@@ -958,12 +1091,20 @@ class _SessionWakeWordMixin:
             and not wake_match.remainder
             and duration_seconds is not None
             and duration_seconds < WAKE_EMBEDDED_MIN_SECONDS
-            and not is_exact_wake_word(utterance_text, self._wake_policy.wake_words)
+            and not match_wake_utterance(
+                utterance_text, self._wake_policy.wake_words, strict=True
+            ).matched
         ):
-            # The spotter is authoritative for isolated short clips: a fuzzy
-            # ASR alias here is almost always an unrelated word.
+            # The spotter is authoritative for isolated short clips: a clip that
+            # only *sounds* like a transliteration ("態度" for "泰德") is almost
+            # always an unrelated word. Canonical words, greeting forms
+            # ("Hi Ted", "你好泰德") and the explicit alias table still pass.
             await self.notify_wake_heard(
-                utterance_text, matched=False, source="asr", reason="wake_word_unconfirmed"
+                utterance_text,
+                matched=False,
+                source="asr",
+                reason="wake_word_unconfirmed",
+                force=True,
             )
             if overlapping:
                 await self.send(
