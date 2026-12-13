@@ -18,6 +18,7 @@ from ....models.chat_message import (
 )
 from ....services.chat_delivery_evidence import inspect_tab_turn_activity
 from ....services.chat_message_inbox import (
+    GOAL_OWNERSHIP_WAITING_REASON,
     ChatMessageInbox,
     InboxError,
     InboxEvidence,
@@ -422,7 +423,7 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             (goal.status.value in ({"active"} if item.scheduled_run_id else {"active", "blocked"}))
             or goal.dispatch_state.value != "idle"
         ):
-            raise InboxError(409, "Waiting for Goal ownership to be released in Web Chat")
+            raise InboxError(409, GOAL_OWNERSHIP_WAITING_REASON)
         target = _target(item.tab_id)
         if target.waiting_reason:
             raise InboxError(409, target.waiting_reason)
@@ -514,7 +515,7 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
 
         message_text = item.message
         if item.kind == "subagent_result":
-            from ....services.subagent_parent_notify import refresh_subagent_wakeup_message
+            from ....services.subagent_parent_notify import refresh_subagent_wakeup_message_bounded
 
             metadata = {
                 **metadata,
@@ -529,12 +530,23 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
                 # boundary instead of opening a turn that competes with the
                 # Goal's dispatch.
                 metadata = {**metadata, "goal_join": True}
-            message_text = refresh_subagent_wakeup_message(
+            message_text, included_indices = refresh_subagent_wakeup_message_bounded(
                 item.tab_id,
                 metadata,
                 item.message,
                 goal_continuation=hub_goal_join,
             )
+            raw_results = (metadata.get("hub_message") or {}).get("subagent_results")
+            if (
+                isinstance(raw_results, list)
+                and len(included_indices) < len(raw_results)
+                and _inbox is not None
+            ):
+                shrunk_meta = await _inbox.split_unincluded_subagent_entries(
+                    item.message_id, included_indices
+                )
+                if shrunk_meta is not None:
+                    metadata = {**shrunk_meta, **({"goal_join": True} if goal_join else {})}
             # The provider prompt stays in `message_text`; the durable timeline
             # keeps only display fields so a 60-KB body is never duplicated into
             # every replayed turn event.

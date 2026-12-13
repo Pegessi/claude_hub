@@ -31,9 +31,11 @@ from ..models.chat_message import (
 from . import chat_message_inbox_persistence as inbox_persistence
 from .chat_delivery_evidence import InboxEvidence, inspect_chat_delivery
 from .chat_message_inbox_actions import ChatInboxActions, InboxError
+from .chat_message_inbox_subagents import ChatInboxSubagentsMixin
 from .local_storage import document_exists, read_document
 
 RELEASE_REJECTED = "Provider rejected delivery before confirmation; dismiss or retry"
+GOAL_OWNERSHIP_WAITING_REASON = "Waiting for Goal ownership to be released in Web Chat"
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +85,7 @@ class InboxTarget:
     waiting_reason: str | None = None
 
 
-class ChatMessageInbox(ChatInboxActions):
+class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
     def __init__(
         self,
         path: Path,
@@ -266,15 +268,19 @@ class ChatMessageInbox(ChatInboxActions):
         self._save(dirty=(message_id,))
         if state in TERMINAL_STATES:
             self._clear_readiness(item.tab_id)
-        if state in TERMINAL_STATES and self.on_terminal:
+        if state in TERMINAL_STATES:
+            self._notify_terminal(item)
+        if item.scheduled_run_id and self.scheduled_changed:
+            self.scheduled_changed(item)
+
+    def _notify_terminal(self, item: ChatMessageEnvelope) -> None:
+        if self.on_terminal:
             try:
                 self.on_terminal(item)
             except Exception:
                 logger.exception(
                     "Chat inbox terminal observer failed for message %s", item.message_id
                 )
-        if item.scheduled_run_id and self.scheduled_changed:
-            self.scheduled_changed(item)
 
     def admit_scheduled(
         self, item: ChatMessageEnvelope, *, enforce_limit: bool = True
@@ -318,374 +324,6 @@ class ChatMessageInbox(ChatInboxActions):
             target.conversation_id,
             target.waiting_reason,
         )
-
-    async def enqueue_subagent_result(
-        self,
-        tab_id: str,
-        *,
-        subagent_id: str,
-        subagent_name: str,
-        turn_id: str,
-        source_tab_id: str | None,
-        call_id: str,
-        message: str,
-        label: str,
-        status: str | None = None,
-        provider: str | None = None,
-        model: str | None = None,
-        summary: str | None = None,
-    ) -> ChatMessageReceipt:
-        actor = f"Sub-agent: {subagent_name}"
-        payload = ChatMessageCreate(message=message, call_id=call_id, source_tab_id=source_tab_id)
-        entry: dict[str, Any] = {
-            "subagent_id": subagent_id,
-            "subagent_name": subagent_name,
-            "subagent_turn_id": turn_id,
-            "source_tab_id": source_tab_id,
-            "call_id": call_id,
-            "label": label,
-            "message": message,
-        }
-        for key, value in (
-            ("status", status),
-            ("provider", provider),
-            ("model", model),
-            ("summary", summary),
-        ):
-            if isinstance(value, str) and value:
-                entry[key] = value
-        turn_metadata: dict[str, Any] = {
-            "origin": "hub_message",
-            "hub_message": {
-                "actor": actor,
-                "source_tab_id": source_tab_id,
-                "subagent_id": subagent_id,
-                "subagent_turn_id": turn_id,
-                # Even a single result carries the structured list so the
-                # timeline can render one fused card instead of parsing the
-                # provider prompt.
-                "subagent_results": [dict(entry)],
-            },
-        }
-        async with self._lock:
-            if self._closing:
-                raise InboxError(503, "Chat inbox unavailable or shutting down")
-            target = self._target(tab_id)
-            fingerprint_payload = payload.model_dump_json() + json.dumps(
-                ["subagent_result", actor, label, subagent_id, turn_id], sort_keys=True
-            )
-            fingerprint = hashlib.sha256(fingerprint_payload.encode()).hexdigest()
-            entry["fingerprint"] = fingerprint
-            for item in self.messages.values():
-                if (item.principal, item.tab_id, item.incarnation) != (
-                    "subagent",
-                    tab_id,
-                    target.incarnation,
-                ):
-                    continue
-                if item.call_id == call_id:
-                    if item.fingerprint != fingerprint:
-                        raise InboxError(409, "call_id already identifies a different message")
-                    if item.expired:
-                        raise InboxError(410, "Receipt expired; old call_id cannot be replayed")
-                    return item.receipt()
-                hub_meta = (item.turn_metadata or {}).get("hub_message") or {}
-                for prev in hub_meta.get("subagent_results") or []:
-                    if prev.get("call_id") == call_id:
-                        if prev.get("fingerprint") != fingerprint:
-                            raise InboxError(409, "call_id already identifies a different message")
-                        if item.expired:
-                            raise InboxError(410, "Receipt expired; old call_id cannot be replayed")
-                        return item.receipt()
-            if target.waiting_reason == "archived":
-                raise InboxError(409, "Restore this archived Chat before sending")
-            pending = [m for m in self.messages.values() if m.tab_id == tab_id and m.blocks_queue]
-            existing = next(
-                (
-                    m
-                    for m in sorted(self.messages.values(), key=lambda m: m.sequence, reverse=True)
-                    if m.tab_id == tab_id
-                    and m.kind == "subagent_result"
-                    and m.incarnation == target.incarnation
-                    and m.state in {"queued", "waiting"}
-                    and not m.submission_started
-                ),
-                None,
-            )
-            if (
-                len(pending) >= self.max_pending
-                or sum(len(m.message.encode()) for m in pending) + len(payload.message.encode())
-                > self.max_bytes
-            ):
-                raise InboxError(429, "Chat inbox backlog limit reached")
-            if existing is not None:
-                from .subagent_parent_notify import (
-                    can_coalesce_subagent_entries,
-                    merge_subagent_envelope_entries,
-                )
-
-                results, changed = merge_subagent_envelope_entries(
-                    self._subagent_entries(existing), [entry]
-                )
-                if not changed:
-                    return existing.receipt()
-                if can_coalesce_subagent_entries(results):
-                    self._apply_subagent_entries(existing, results, check_backlog=True)
-                    self._save(dirty=(existing.message_id,))
-                    self._schedule_subagent_wake(tab_id, results)
-                    return existing.receipt()
-            message_id, now = str(uuid.uuid4()), utc_now()
-            turn_metadata["hub_message"]["message_id"] = message_id
-            item = ChatMessageEnvelope(
-                kind="subagent_result",
-                label=label,
-                turn_metadata=turn_metadata,
-                message_id=message_id,
-                call_id=payload.call_id,
-                tab_id=tab_id,
-                turn_id=f"hub-message-{message_id}",
-                state="queued",
-                created_at=now,
-                updated_at=now,
-                status_url=f"/api/workspaces/tabs/{tab_id}/messages/{message_id}",
-                principal="subagent",
-                actor=actor,
-                principal_email=None,
-                incarnation=target.incarnation,
-                fingerprint=fingerprint,
-                message=payload.message,
-                source_tab_id=payload.source_tab_id,
-                sequence=max((m.sequence for m in self.messages.values()), default=0) + 1,
-            )
-            self.messages[message_id] = item
-            self._save(dirty=(message_id,))
-            self._schedule_subagent_wake(tab_id, [entry])
-            return item.receipt()
-
-    @staticmethod
-    def _subagent_entries(item: ChatMessageEnvelope) -> list[dict[str, Any]]:
-        from .subagent_parent_notify import extract_subagent_envelope_entries
-
-        return extract_subagent_envelope_entries(item)
-
-    def _apply_subagent_entries(
-        self,
-        item: ChatMessageEnvelope,
-        results: list[dict[str, Any]],
-        *,
-        update_call_id: bool = False,
-        check_backlog: bool = False,
-    ) -> None:
-        from .subagent_parent_notify import build_subagent_envelope_update
-
-        combined_message, combined_label, actor, turn_metadata = build_subagent_envelope_update(
-            item, results
-        )
-        if check_backlog:
-            pending_other_bytes = sum(
-                len(m.message.encode())
-                for m in self.messages.values()
-                if m.tab_id == item.tab_id and m.blocks_queue and m.message_id != item.message_id
-            )
-            if pending_other_bytes + len(combined_message.encode()) > self.max_bytes:
-                raise InboxError(429, "Chat inbox backlog limit reached")
-        item.turn_metadata = turn_metadata
-        item.message, item.label, item.actor = combined_message, combined_label, actor
-        if update_call_id:
-            last = results[-1]
-            item.call_id = str(last.get("call_id") or item.call_id)
-            item.fingerprint = str(last.get("fingerprint") or item.fingerprint)
-        item.updated_at = utc_now()
-
-    def _cancel_coalesce(self, tab_id: str) -> None:
-        handle = self._coalesce_handles.pop(tab_id, None)
-        if handle is not None:
-            handle.cancel()
-
-    def _schedule_subagent_wake(self, tab_id: str, entries: list[dict[str, Any]]) -> None:
-        if self._closing:
-            return
-        if self._runner is None or self.subagent_coalesce_seconds <= 0:
-            self._cancel_coalesce(tab_id)
-            self.wake()
-            return
-        from .subagent_parent_notify import has_other_active_subagents
-
-        delivered_ids = {
-            str(e.get("subagent_id")) for e in entries if isinstance(e.get("subagent_id"), str)
-        }
-        if not has_other_active_subagents(tab_id, exclude_subagent_ids=delivered_ids):
-            self._cancel_coalesce(tab_id)
-            self.wake()
-            return
-        if tab_id in self._coalesce_handles:
-            return
-
-        def flush() -> None:
-            self._coalesce_handles.pop(tab_id, None)
-            self.wake()
-
-        self._coalesce_handles[tab_id] = asyncio.get_running_loop().call_later(
-            self.subagent_coalesce_seconds, flush
-        )
-
-    def _only_coalescing_subagent_head(self, tab_id: str) -> bool:
-        active = sorted(
-            (m for m in self.messages.values() if m.tab_id == tab_id and m.blocks_queue),
-            key=lambda m: m.sequence,
-        )
-        return bool(active) and active[0].kind == "subagent_result" and active[0].state == "queued"
-
-    def _coalesce_ready_subagent_envelopes_locked(self, pending: list[ChatMessageEnvelope]) -> None:
-        item = pending[0]
-        if item.kind != "subagent_result" or item.submission_started or len(pending) < 2:
-            return
-        from .subagent_parent_notify import (
-            can_coalesce_subagent_entries,
-            merge_subagent_envelope_entries,
-            repoint_subagent_notification,
-        )
-
-        merged = self._subagent_entries(item)
-        absorbed: list[ChatMessageEnvelope] = []
-        for other in pending[1:]:
-            if (
-                other.kind != "subagent_result"
-                or other.state not in {"queued", "waiting"}
-                or other.submission_started
-                or other.incarnation != item.incarnation
-            ):
-                break
-            candidate, _ = merge_subagent_envelope_entries(merged, self._subagent_entries(other))
-            if not can_coalesce_subagent_entries(candidate):
-                break
-            merged = candidate
-            absorbed.append(other)
-        if not absorbed:
-            return
-        self._apply_subagent_entries(item, merged)
-        for other in absorbed:
-            repoint_subagent_notification(other.message_id, item.message_id)
-            other.call_id = f"coalesced:{item.message_id}:{other.message_id}"
-            other.turn_metadata = {}
-            self._change(other.message_id, "cancelled", "Coalesced into sub-agent batch")
-        self._save(dirty=(item.message_id,))
-
-    async def retire_subagent_result(
-        self,
-        tab_id: str,
-        *,
-        message_id: str | None = None,
-        subagent_id: str,
-        turn_id: str,
-    ) -> bool:
-        """Retire an unsent auto-notified subagent result when collected directly by the caller."""
-        async with self._lock:
-            if self._closing:
-                return False
-            candidates = (
-                [self.messages[message_id]]
-                if message_id and message_id in self.messages
-                else [
-                    m
-                    for m in self.messages.values()
-                    if m.tab_id == tab_id and m.kind == "subagent_result"
-                ]
-            )
-            for item in candidates:
-                if (
-                    item.tab_id != tab_id
-                    or item.kind != "subagent_result"
-                    or item.state not in {"queued", "waiting"}
-                    or item.submission_started
-                ):
-                    continue
-                hub_meta = dict((item.turn_metadata or {}).get("hub_message") or {})
-                results = list(hub_meta.get("subagent_results") or [])
-                if not results:
-                    if (
-                        hub_meta.get("subagent_id") == subagent_id
-                        and hub_meta.get("subagent_turn_id") == turn_id
-                    ):
-                        if item.call_id.startswith("subagent-result-manual:"):
-                            return False
-                        self._change(item.message_id, "cancelled")
-                        self.wake()
-                        return True
-                    continue
-                kept = []
-                removed = False
-                for entry in results:
-                    if (
-                        entry.get("subagent_id") == subagent_id
-                        and entry.get("subagent_turn_id") == turn_id
-                    ):
-                        if str(entry.get("call_id") or "").startswith("subagent-result-manual:"):
-                            return False
-                        removed = True
-                    else:
-                        kept.append(entry)
-                if not removed:
-                    continue
-                if not kept:
-                    self._change(item.message_id, "cancelled")
-                    self.wake()
-                    return True
-                self._apply_subagent_entries(item, kept, update_call_id=True)
-                self._save(dirty=(item.message_id,))
-                self.wake()
-                return True
-            return False
-
-    async def complete_steered_subagent_results(
-        self,
-        tab_id: str,
-        absorbed_targets: list[tuple[str, str | None, str | None]],
-    ) -> list[tuple[str, str, str]]:
-        """Settle subagent_result entries absorbed into a user steer turn."""
-        partially_absorbed: list[tuple[str, str, str]] = []
-        by_msg: dict[str, set[tuple[str | None, str | None]]] = {}
-        for msg_id, sub_id, turn_id in absorbed_targets:
-            by_msg.setdefault(msg_id, set()).add((sub_id, turn_id))
-        async with self._lock:
-            if self._closing:
-                return partially_absorbed
-            for message_id, pair_set in by_msg.items():
-                item = self.messages.get(message_id)
-                if (
-                    item is None
-                    or item.tab_id != tab_id
-                    or item.kind != "subagent_result"
-                    or item.state == "completed"
-                ):
-                    continue
-                results = self._subagent_entries(item)
-                match_all = (None, None) in pair_set
-                kept: list[dict[str, Any]] = []
-                removed: list[tuple[str, str, str]] = []
-                for entry in results:
-                    esub = entry.get("subagent_id")
-                    eturn = entry.get("subagent_turn_id")
-                    key = (
-                        str(esub) if isinstance(esub, str) and esub else None,
-                        str(eturn) if isinstance(eturn, str) and eturn else None,
-                    )
-                    if match_all or key in pair_set:
-                        if key[0] and key[1]:
-                            removed.append((message_id, key[0], key[1]))
-                    else:
-                        kept.append(entry)
-                if not kept:
-                    item.submission_started = True
-                    self._change(message_id, "completed")
-                    continue
-                if not removed:
-                    continue
-                self._apply_subagent_entries(item, kept, update_call_id=True)
-                self._save(dirty=(message_id,))
-                self.wake()
-                partially_absorbed.extend(removed)
-        return partially_absorbed
 
     async def enqueue(
         self,
@@ -1130,6 +768,7 @@ class ChatMessageInbox(ChatInboxActions):
     async def pump(self, tab_id: str) -> None:
         self._cancel_coalesce(tab_id)
         async with self._pump_locks.setdefault(tab_id, asyncio.Lock()):
+            skipped_goal_head: set[str] = set()
             while not self._closing:
                 async with self._lock:
                     active = sorted(
@@ -1156,12 +795,29 @@ class ChatMessageInbox(ChatInboxActions):
                     pending = [m for m in active if m.state in {"queued", "waiting"}]
                     if not pending:
                         return
-                    item = pending[0]
-                    if (
-                        any(m.state == "accepted" for m in active)
-                        and item.kind != "subagent_result"
-                    ):
-                        return
+                    has_accepted = any(m.state == "accepted" for m in active)
+                    idx = 0
+                    head = pending[0]
+                    if head.kind != "subagent_result":
+                        goal_held = (
+                            head.state == "waiting"
+                            and head.waiting_reason == GOAL_OWNERSHIP_WAITING_REASON
+                        )
+                        if goal_held and (head.message_id in skipped_goal_head or has_accepted):
+                            sub_idx = next(
+                                (
+                                    i
+                                    for i in range(1, len(pending))
+                                    if pending[i].kind == "subagent_result"
+                                ),
+                                None,
+                            )
+                            if sub_idx is None:
+                                return
+                            idx = sub_idx
+                        elif has_accepted:
+                            return
+                    item = pending[idx]
                     if item.scheduled_run_id and self.scheduled_prepare:
                         reason = await self.scheduled_prepare(item)
                         if not item.blocks_queue:
@@ -1187,7 +843,9 @@ class ChatMessageInbox(ChatInboxActions):
                     if target.waiting_reason:
                         self._change(item.message_id, "waiting", target.waiting_reason)
                         return
-                    self._coalesce_ready_subagent_envelopes_locked(pending)
+                    if item.kind == "subagent_result":
+                        if self._split_oversized_subagent_envelope_locked(item) is None:
+                            self._coalesce_ready_subagent_envelopes_locked(pending[idx:])
                     item.attempts += 1
                     self._change(item.message_id, "dispatching")
                 ready_before = self._ready_seq.get(tab_id, 0)
@@ -1246,6 +904,20 @@ class ChatMessageInbox(ChatInboxActions):
                         raise
                     logger.debug("Chat inbox submit deferred", exc_info=True)
                     if self.messages[item.message_id].state == "waiting":
+                        if (
+                            item.kind != "subagent_result"
+                            and self.messages[item.message_id].waiting_reason
+                            == GOAL_OWNERSHIP_WAITING_REASON
+                            and any(
+                                m.tab_id == tab_id
+                                and m.kind == "subagent_result"
+                                and m.state in {"queued", "waiting"}
+                                and m.blocks_queue
+                                for m in self.messages.values()
+                            )
+                        ):
+                            skipped_goal_head.add(item.message_id)
+                            continue
                         if self._ready_seq.get(tab_id, 0) != ready_before:
                             # The turn guard was released while this submission
                             # was unwinding; retry now instead of waiting out a

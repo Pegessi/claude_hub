@@ -1196,32 +1196,40 @@ def test_compact_structured_handoff_bounds_large_output_and_preserves_key_fields
         )
         return rec, turn
 
-    noisy_text = (
-        "Root cause identified in backend/claude_hub/api/routes/agent_stream/messages.py.\n\n"
-        "```python\n" + ("debug_line = 'verbose payload'\n" * 600) + "```\n\n"
-        "Verified commit deadbeef1234.\n"
-        "- Risk: lock ordering with goal admission must stay acyclic.\n"
-        "- Decision needed: keep legacy blocked_reason fallback for persisted snapshots.\n"
+    from claude_hub.services.agent_stream.providers.guidance import (
+        SUBAGENT_HUB_RUNTIME_GUIDANCE,
     )
-    r1, t1 = _mk("sa-1", "backend-audit", noisy_text)
+
+    assert "Handoff format:" in SUBAGENT_HUB_RUNTIME_GUIDANCE
+    assert "conclusion" in SUBAGENT_HUB_RUNTIME_GUIDANCE.lower()
+    assert len(SUBAGENT_HUB_RUNTIME_GUIDANCE.encode("utf-8")) <= 4200
+
+    # Oversized reply triggers hard length circuit breaker and attaches the Full output pointer.
+    oversized_text = (
+        "Root cause identified in backend/claude_hub/api/routes/agent_stream/messages.py.\n\n"
+        + ("verbose log line\n" * 400)
+    )
+    r1, t1 = _mk("sa-1", "backend-audit", oversized_text)
     single = format_parent_wakeup_message(r1, t1)
-    assert len(single) < PARENT_WAKEUP_RESULT_MAX_CHARS + 900
-    assert "debug_line = 'verbose payload'" not in single
-    assert "[code/log block omitted]" in single
-    assert "Conclusion:" in single
-    assert "Artifacts / evidence:" in single
+    assert len(single.encode("utf-8")) <= 16_000
+    assert len(single) < PARENT_WAKEUP_RESULT_MAX_CHARS + 700
     assert "backend/claude_hub/api/routes/agent_stream/messages.py" in single
-    assert "commit deadbeef1234" in single
-    assert "Risks / decisions:" in single
-    assert "lock ordering with goal admission must stay acyclic" in single
+    assert "Conclusion:" not in single
+    assert "Artifacts / evidence:" not in single
     assert "Full output: claude-hub agent result sa-1 turn-sa-1" in single
     assert "Treat this handoff as async evidence" in single
 
-    r2, t2 = _mk(
-        "sa-2",
-        "frontend-audit",
-        "Checked frontend/src/features/chat/StructuredPane.vue and aligned pill state.",
+    # Within-budget reply passes through losslessly (preserving formatting/code with zero rewrite).
+    short_reply = (
+        "Aligned pill state in frontend/src/features/chat/StructuredPane.vue.\n"
+        "```ts\nconst ok = true\n```\n"
+        "- No regressions observed."
     )
+    r2, t2 = _mk("sa-2", "frontend-audit", short_reply)
+    single_short = format_parent_wakeup_message(r2, t2)
+    assert short_reply in single_short
+    assert "Conclusion:" not in single_short
+    assert "Full output: claude-hub agent result sa-2 turn-sa-2" not in single_short
     r3, t3 = _mk(
         "sa-3",
         "db-scan",
@@ -1810,3 +1818,617 @@ async def test_auto_resume_persists_real_turn_id_before_write_and_recovers_after
     recovered = restarted_inbox.messages[receipt.message_id]
     assert recovered.state == "completed"
     assert not recovered.blocks_queue
+
+
+async def test_ordinary_message_head_blocked_by_goal_ownership_yields_to_waking_subagent_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Head-of-line ordinary messages held by Goal ownership yield to a waking sub-agent result."""
+    from claude_hub.models.chat_message import ChatMessageCreate
+    from claude_hub.services.chat_message_inbox import GOAL_OWNERSHIP_WAITING_REASON
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    dispatched_prompts: list[str] = []
+    sent_messages: list[str] = []
+    target_state: dict[str, str | None] = {"waiting_reason": None}
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        dispatched_prompts.append(prompt)
+        return goal.pending_step_id or f"goal-turn-{len(dispatched_prompts)}"
+
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+    monkeypatch.setattr(goal_run, "get_goal_manager", lambda: controller)
+
+    async def fake_send_message(
+        session: Any,
+        text: str,
+        attachments: Any,
+        turn_id: str,
+        *,
+        before_delivery: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        if before_delivery:
+            before_delivery()
+        sent_messages.append(text)
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(return_value=False),
+        can_steer_active_turn_in_place=Mock(return_value=False),
+        send_message=AsyncMock(side_effect=fake_send_message),
+        get_tailer=Mock(return_value=_tailer(protocol_turn=False, active_turn_id=None)),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        messages,
+        "_target",
+        lambda tab_id: InboxTarget("inc", waiting_reason=target_state["waiting_reason"]),
+    )
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget("inc", waiting_reason=target_state["waiting_reason"]),
+        messages._submit,
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    inbox.subagent_coalesce_seconds = 0.0
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    # 1. Goal starts and blocks explicitly on waiting_subagents.
+    goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(
+            objective="Wait on worker then finish",
+            strict_review=True,
+            client_request_id="req-hol-wake",
+        ),
+    )
+    assert goal.current_turn_id is not None
+    blocked = await controller.on_turn_completed(
+        "t",
+        goal.current_turn_id,
+        "completed",
+        'Waiting on helper.\n<goal-status state="waiting_subagents">Waiting</goal-status>',
+    )
+    assert blocked is not None
+    assert blocked.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+
+    # 2. Enqueue TWO ordinary messages BEFORE the waking sub-agent result.
+    m1 = await inbox.enqueue(
+        "t", "user-1", "User", ChatMessageCreate(message="First ordinary", call_id="m-1")
+    )
+    m2 = await inbox.enqueue(
+        "t", "user-1", "User", ChatMessageCreate(message="Second ordinary", call_id="m-2")
+    )
+    sr = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-wake",
+        subagent_name="helper",
+        turn_id="t-wake",
+        source_tab_id=None,
+        call_id="call-wake",
+        message="Helper finished cleanly.",
+        label="Sub-agent result: helper",
+        status="completed",
+    )
+
+    # 3. Transport hard gate (archived) must still block EVERY item including subagent_result.
+    target_state["waiting_reason"] = "archived"
+    await inbox.pump("t")
+    assert inbox.messages[m1.message_id].state == "waiting"
+    assert inbox.messages[m1.message_id].waiting_reason == "archived"
+    assert inbox.messages[sr.message_id].state == "queued"
+    assert len(dispatched_prompts) == 1
+
+    # 4. Release transport gate: M1 hits Goal ownership, so pump selects SR behind it
+    #    (never touching M2) and resumes the WAITING_SUBAGENTS Goal.
+    target_state["waiting_reason"] = None
+    await inbox.pump("t")
+    assert inbox.messages[m1.message_id].state == "waiting"
+    assert inbox.messages[m1.message_id].waiting_reason == GOAL_OWNERSHIP_WAITING_REASON
+    assert inbox.messages[m2.message_id].state == "queued"
+    assert inbox.messages[sr.message_id].state == "accepted"
+    assert len(dispatched_prompts) == 2
+    resumed = store.get(goal.id)
+    assert resumed.status == GoalRunStatus.ACTIVE
+    assert resumed.current_turn_id == inbox.messages[sr.message_id].turn_id
+
+    # 5. Goal finishes -> ordinary messages drain in strict FIFO order (M1 before M2).
+    assert resumed.current_turn_id is not None
+    await inbox.completed("t", resumed.current_turn_id, "completed")
+    assert inbox.messages[sr.message_id].state == "completed"
+    resumed.strict_review = False
+    store.put(resumed)
+    completed_goal = await controller.on_turn_completed(
+        "t",
+        resumed.current_turn_id,
+        "completed",
+        'All done.\n<goal-status state="complete">Done</goal-status>',
+    )
+    assert completed_goal is not None
+    assert completed_goal.status == GoalRunStatus.COMPLETE
+
+    await inbox.pump("t")
+    assert sent_messages == ["First ordinary"]
+    await inbox.completed("t", inbox.messages[m1.message_id].turn_id, "completed")
+    await inbox.pump("t")
+    assert sent_messages == ["First ordinary", "Second ordinary"]
+    await inbox.completed("t", inbox.messages[m2.message_id].turn_id, "completed")
+
+    # 6. Verify strict-review hard gate is STILL enforced behind a Goal-held ordinary head.
+    strict_goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(
+            objective="Strict review gate check",
+            strict_review=True,
+            client_request_id="req-hol-strict",
+        ),
+    )
+    strict_goal.status = GoalRunStatus.BLOCKED
+    strict_goal.blocked_reason = GoalBlockedReason.STRICT_REVIEW
+    strict_goal.dispatch_state = GoalDispatchState.IDLE
+    strict_goal.current_turn_id = None
+    store.put(strict_goal)
+
+    m3 = await inbox.enqueue(
+        "t", "user-1", "User", ChatMessageCreate(message="Third ordinary", call_id="m-3")
+    )
+    sr2 = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-strict",
+        subagent_name="strict-helper",
+        turn_id="t-strict",
+        source_tab_id=None,
+        call_id="call-strict",
+        message="Late helper result.",
+        label="Sub-agent result: strict-helper",
+        status="completed",
+    )
+    await inbox.pump("t")
+    assert inbox.messages[m3.message_id].waiting_reason == GOAL_OWNERSHIP_WAITING_REASON
+    assert inbox.messages[sr2.message_id].state == "waiting"
+    assert inbox.messages[sr2.message_id].waiting_reason == "Waiting for the Goal's review decision"
+
+
+async def test_pump_coalescing_commits_atomically_and_recovers_on_save_fault(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Coalescing writes merged + cancelled envelopes in one atomic transaction before callbacks."""
+    from claude_hub.models.chat_message import ChatMessageEnvelope
+    from claude_hub.models.schemas import AgentType
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services import chat_message_inbox_persistence as persistence
+    from claude_hub.services import subagent_parent_notify, subagents
+
+    ts = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    inbox_path = tmp_path / "inbox.json"
+    terminal_events: list[str] = []
+    delivered_items: list[ChatMessageEnvelope] = []
+
+    async def submit(item: ChatMessageEnvelope, before_delivery: Any) -> None:
+        before_delivery()
+        delivered_items.append(item.model_copy(deep=True))
+
+    inbox = ChatMessageInbox(
+        inbox_path,
+        lambda tab_id: InboxTarget("inc"),
+        submit,
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    inbox.on_terminal = lambda item: terminal_events.append(item.message_id)
+
+    def _mk_env(idx: int) -> ChatMessageEnvelope:
+        mid = f"env-atom-{idx}"
+        entry: dict[str, Any] = {
+            "subagent_id": f"sa-atom-{idx}",
+            "subagent_name": f"worker-{idx}",
+            "subagent_turn_id": f"t-atom-{idx}",
+            "source_tab_id": None,
+            "call_id": f"call-atom-{idx}",
+            "fingerprint": f"fp-atom-{idx}",
+            "label": f"Sub-agent result: worker-{idx}",
+            "message": f"Worker {idx} output.",
+            "status": "completed",
+        }
+        return ChatMessageEnvelope(
+            kind="subagent_result",
+            label=entry["label"],
+            turn_metadata={
+                "origin": "hub_message",
+                "hub_message": {
+                    "message_id": mid,
+                    "actor": f"Sub-agent: worker-{idx}",
+                    "subagent_id": entry["subagent_id"],
+                    "subagent_turn_id": entry["subagent_turn_id"],
+                    "subagent_results": [entry],
+                },
+            },
+            message_id=mid,
+            call_id=entry["call_id"],
+            tab_id="tab-atom",
+            turn_id=f"hub-message-{mid}",
+            state="queued",
+            created_at=ts,
+            updated_at=ts,
+            status_url=f"/api/workspaces/tabs/tab-atom/messages/{mid}",
+            principal="subagent",
+            actor=f"Sub-agent: worker-{idx}",
+            incarnation=inbox._target("tab-atom").incarnation,
+            fingerprint=entry["fingerprint"],
+            message=entry["message"],
+            sequence=idx,
+        )
+
+    e1, e2 = _mk_env(1), _mk_env(2)
+    inbox.messages[e1.message_id] = e1
+    inbox.messages[e2.message_id] = e2
+    inbox._save(dirty=(e1.message_id, e2.message_id))
+
+    def _mk_sub(idx: int, mid: str) -> Subagent:
+        return Subagent(
+            id=f"sa-atom-{idx}",
+            name=f"worker-{idx}",
+            agent_type=AgentType.CODEX,
+            cwd="/tmp",
+            created_at=ts,
+            parent_tab_id="tab-atom",
+            turns=[
+                SubagentTurn(
+                    turn_id=f"t-atom-{idx}",
+                    status=SubagentTurnStatus.COMPLETED,
+                    started_at=ts,
+                    timeout_seconds=60,
+                    parent_notify_status="queued",
+                    parent_notify_message_id=mid,
+                )
+            ],
+        )
+
+    fake_service = SimpleNamespace(
+        _shutting_down=False,
+        _subagents={
+            "sa-atom-1": _mk_sub(1, e1.message_id),
+            "sa-atom-2": _mk_sub(2, e2.message_id),
+        },
+    )
+    monkeypatch.setattr(subagents, "_service", fake_service)
+
+    # Inject a storage failure on the coalescing transaction.
+    real_write_slice = persistence.write_document_slice
+    recorded_dirty_batches: list[set[str]] = []
+    fail_once = {"armed": True}
+
+    def fault_write_slice(path: Path, *args: Any, **kwargs: Any) -> None:
+        msg_items = (kwargs.get("items") or {}).get("messages") or {}
+        if msg_items:
+            recorded_dirty_batches.append(
+                {str(row.get("message_id")) for row in msg_items.values() if isinstance(row, dict)}
+            )
+        if fail_once["armed"] and msg_items:
+            fail_once["armed"] = False
+            raise OSError("simulated disk write failure mid-coalesce")
+        real_write_slice(path, *args, **kwargs)
+
+    monkeypatch.setattr(persistence, "write_document_slice", fault_write_slice)
+
+    with pytest.raises(OSError, match="simulated disk write failure"):
+        await inbox.pump("tab-atom")
+
+    # Fault aborted before callbacks/repointing and rolled back memory + disk cleanly.
+    assert terminal_events == []
+    assert fake_service._subagents["sa-atom-2"].turns[0].parent_notify_message_id == e2.message_id
+    assert inbox.messages[e1.message_id].state == "queued"
+    assert inbox.messages[e2.message_id].state == "queued"
+    assert (
+        len(subagent_parent_notify.extract_subagent_envelope_entries(inbox.messages[e1.message_id]))
+        == 1
+    )
+
+    # Restarting from disk recovers BOTH pending sub-agent results intact.
+    restarted = ChatMessageInbox(
+        inbox_path,
+        lambda tab_id: InboxTarget("inc"),
+        submit,
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    restarted.on_terminal = lambda item: terminal_events.append(item.message_id)
+    assert restarted.messages[e1.message_id].state == "queued"
+    assert restarted.messages[e2.message_id].state == "queued"
+
+    # Now retry pump with healthy storage: both envelopes commit in ONE atomic slice write.
+    recorded_dirty_batches.clear()
+    await restarted.pump("tab-atom")
+
+    coalesce_writes = [
+        keys for keys in recorded_dirty_batches if {e1.message_id, e2.message_id}.issubset(keys)
+    ]
+    assert len(coalesce_writes) == 1
+    assert terminal_events == [e2.message_id]
+    assert fake_service._subagents["sa-atom-2"].turns[0].parent_notify_message_id == e1.message_id
+    assert len(delivered_items) == 1
+    assert "sa-atom-1" in delivered_items[0].message
+    assert "sa-atom-2" in delivered_items[0].message
+
+
+async def test_legacy_oversized_subagent_envelope_splits_before_standalone_delivery_without_loss(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Upgrading/draining a legacy 100-entry oversized envelope splits atomically with zero drops."""
+    from claude_hub.models.chat_message import ChatMessageEnvelope
+    from claude_hub.models.schemas import AgentType
+    from claude_hub.models.subagent import Subagent, SubagentTurn, SubagentTurnStatus
+    from claude_hub.services import subagent_parent_notify, subagents
+
+    ts = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    inbox_path = tmp_path / "inbox.json"
+    legacy_id = "legacy-oversized-100"
+
+    # Build a legacy single envelope carrying 100 sub-agent entries (> 16 KB combined).
+    legacy_entries = [
+        {
+            "subagent_id": f"sa-leg-{i:03d}",
+            "subagent_name": f"worker-{i:03d}",
+            "subagent_turn_id": f"t-leg-{i:03d}",
+            "source_tab_id": None,
+            "call_id": f"call-leg-{i:03d}",
+            "fingerprint": f"fp-leg-{i:03d}",
+            "label": f"Sub-agent result: worker-{i:03d}",
+            "status": "completed",
+            "provider": "codex",
+            "model": "gpt-5.4",
+            "message": (
+                f"第 {i:03d} 路子代理完成全部模块回归校验与日志比对，"
+                f"核心结论与 diff 证据已写入 report_{i:03d}.md，"
+                f"关键变更位于 backend/claude_hub/services/module_{i:03d}.py，无未决阻塞风险。"
+            ),
+        }
+        for i in range(1, 101)
+    ]
+    legacy_env = ChatMessageEnvelope(
+        kind="subagent_result",
+        label="Sub-agent results (100)",
+        turn_metadata={
+            "origin": "hub_message",
+            "hub_message": {
+                "message_id": legacy_id,
+                "actor": "Sub-agents (100)",
+                "subagent_id": "sa-leg-100",
+                "subagent_turn_id": "t-leg-100",
+                "subagent_results": legacy_entries,
+            },
+        },
+        message_id=legacy_id,
+        call_id="call-leg-100",
+        tab_id="t",
+        turn_id=f"hub-message-{legacy_id}",
+        state="queued",
+        created_at=ts,
+        updated_at=ts,
+        status_url=f"/api/workspaces/tabs/t/messages/{legacy_id}",
+        principal="subagent",
+        actor="Sub-agents (100)",
+        incarnation="inc",
+        fingerprint="fp-leg-100",
+        message="legacy oversized batch",
+        sequence=1,
+    )
+
+    # Persist the legacy envelope to disk, then reload in a fresh inbox (upgrade/restart path).
+    seeder = ChatMessageInbox(
+        inbox_path,
+        lambda tab_id: InboxTarget("inc"),
+        AsyncMock(),
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    legacy_env.incarnation = seeder._target("t").incarnation
+    seeder.messages[legacy_id] = legacy_env
+    seeder._save(dirty=(legacy_id,))
+
+    fake_subs = {
+        f"sa-leg-{i:03d}": Subagent(
+            id=f"sa-leg-{i:03d}",
+            name=f"worker-{i:03d}",
+            agent_type=AgentType.CODEX,
+            cwd="/tmp",
+            created_at=ts,
+            parent_tab_id="t",
+            turns=[
+                SubagentTurn(
+                    turn_id=f"t-leg-{i:03d}",
+                    status=SubagentTurnStatus.COMPLETED,
+                    started_at=ts,
+                    timeout_seconds=60,
+                    parent_notify_status="queued",
+                    parent_notify_message_id=legacy_id,
+                )
+            ],
+        )
+        for i in range(1, 101)
+    }
+
+    def observe_terminal(message_id: str, state: str, error: str | None = None) -> None:
+        if state != "completed":
+            return
+        for rec in fake_subs.values():
+            for turn in rec.turns:
+                if turn.parent_notify_message_id == message_id:
+                    turn.parent_notify_status = "delivered"
+
+    fake_service = SimpleNamespace(
+        _shutting_down=False,
+        _subagents=fake_subs,
+        observe_parent_notification_terminal=observe_terminal,
+    )
+    monkeypatch.setattr(subagents, "_service", fake_service)
+
+    delivered_turns: list[tuple[str, str, dict[str, Any]]] = []
+
+    async def fake_send(
+        session: Any,
+        text: str,
+        attachments: Any,
+        turn_id: str,
+        *,
+        turn_metadata: dict[str, Any] | None = None,
+        before_delivery: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        if before_delivery:
+            before_delivery()
+        delivered_turns.append((turn_id, text, dict(turn_metadata or {})))
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(return_value=False),
+        can_steer_active_turn_in_place=Mock(return_value=False),
+        send_message=AsyncMock(side_effect=fake_send),
+        get_tailer=Mock(return_value=_tailer(protocol_turn=False, active_turn_id=None)),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
+    monkeypatch.setattr(
+        goal_run,
+        "get_goal_manager",
+        lambda: SimpleNamespace(
+            active_goal_for_tab=lambda tab_id: None,
+            refresh_current=AsyncMock(return_value=None),
+        ),
+    )
+
+    inbox = ChatMessageInbox(
+        inbox_path,
+        lambda tab_id: InboxTarget("inc"),
+        messages._submit,
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    inbox.on_terminal = messages._observe_terminal
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    # First pump splits the legacy 100-entry envelope BEFORE dispatch into batch 1 + queued overflow.
+    await inbox.pump("t")
+    assert len(delivered_turns) == 1
+    first_turn_id, first_text, first_meta = delivered_turns[0]
+    assert len(first_text.encode("utf-8")) <= 16_000
+    queued_overflows = [
+        m for m in inbox.messages.values() if m.message_id != legacy_id and m.state == "queued"
+    ]
+    assert len(queued_overflows) == 1
+    overflow = queued_overflows[0]
+
+    # Complete batch 1: ONLY batch 1 turns become delivered; deferred turns remain queued on overflow.
+    await inbox.completed("t", first_turn_id, "completed")
+    delivered_after_first = {
+        sid for sid, rec in fake_subs.items() if rec.turns[0].parent_notify_status == "delivered"
+    }
+    queued_after_first = {
+        sid
+        for sid, rec in fake_subs.items()
+        if rec.turns[0].parent_notify_status == "queued"
+        and rec.turns[0].parent_notify_message_id == overflow.message_id
+    }
+    assert 0 < len(delivered_after_first) < 100
+    assert len(delivered_after_first) + len(queued_after_first) == 100
+    assert delivered_after_first.isdisjoint(queued_after_first)
+    first_meta_ids = {
+        e["subagent_id"] for e in (first_meta.get("hub_message") or {}).get("subagent_results", [])
+    }
+    assert first_meta_ids == delivered_after_first
+
+    # Continue draining until every overflow batch has been delivered.
+    for _ in range(10):
+        before = len(delivered_turns)
+        await inbox.pump("t")
+        if len(delivered_turns) == before:
+            break
+        await inbox.completed("t", delivered_turns[-1][0], "completed")
+
+    # Every single one of the 100 legacy entries was delivered across bounded turns with zero loss.
+    assert len(delivered_turns) >= 2
+    delivered_ids_in_prompts: list[str] = []
+    for _, text, meta in delivered_turns:
+        assert len(text.encode("utf-8")) <= 16_000
+        for entry in (meta.get("hub_message") or {}).get("subagent_results", []):
+            sid = str(entry["subagent_id"])
+            assert sid in text
+            delivered_ids_in_prompts.append(sid)
+
+    expected_ids = {f"sa-leg-{i:03d}" for i in range(1, 101)}
+    assert len(delivered_ids_in_prompts) == 100
+    assert set(delivered_ids_in_prompts) == expected_ids
+    assert all(rec.turns[0].parent_notify_status == "delivered" for rec in fake_subs.values())
+    assert not any(m.blocks_queue for m in inbox.messages.values())
+
+    # Direct messages._submit safeguard: if live sibling status shrinks effective budget below
+    # the envelope's entries, _submit splits unincluded entries atomically before send_message.
+    monkeypatch.setattr(subagent_parent_notify, "_WAKEUP_HARD_MAX_BYTES", 1_100)
+    monkeypatch.setattr(
+        subagent_parent_notify,
+        "format_sibling_subagent_status",
+        lambda tab_id, exclude_subagent_ids=None: "[Parent Sub-agents Status]\n"
+        + ("running " * 40),
+    )
+    direct_entries = [
+        {
+            "subagent_id": f"sa-dir-{i}",
+            "subagent_name": f"dir-{i}",
+            "subagent_turn_id": f"t-dir-{i}",
+            "call_id": f"call-dir-{i}",
+            "fingerprint": f"fp-dir-{i}",
+            "message": f"Direct item {i} " + ("细节说明" * 40),
+        }
+        for i in range(1, 7)
+    ]
+    direct_env = ChatMessageEnvelope(
+        kind="subagent_result",
+        label="Sub-agent results (6)",
+        turn_metadata={
+            "origin": "hub_message",
+            "hub_message": {
+                "message_id": "direct-oversized",
+                "actor": "Sub-agents (6)",
+                "subagent_id": "sa-dir-6",
+                "subagent_turn_id": "t-dir-6",
+                "subagent_results": direct_entries,
+            },
+        },
+        message_id="direct-oversized",
+        call_id="call-dir-6",
+        tab_id="t",
+        turn_id="hub-message-direct-oversized",
+        state="dispatching",
+        created_at=ts,
+        updated_at=ts,
+        status_url="/api/workspaces/tabs/t/messages/direct-oversized",
+        principal="subagent",
+        actor="Sub-agents (6)",
+        incarnation=inbox._target("t").incarnation,
+        fingerprint="fp-dir-6",
+        message="direct batch",
+        sequence=500,
+    )
+    inbox.messages[direct_env.message_id] = direct_env
+    inbox._save(dirty=(direct_env.message_id,))
+    delivered_turns.clear()
+    await messages._submit(direct_env, lambda: inbox._before_delivery(direct_env.message_id))
+    assert len(delivered_turns) == 1
+    _, dir_text, dir_meta = delivered_turns[0]
+    assert len(dir_text.encode("utf-8")) <= 1_100
+    sent_dir_ids = {
+        e["subagent_id"] for e in (dir_meta.get("hub_message") or {}).get("subagent_results", [])
+    }
+    overflow_dir = [
+        m
+        for m in inbox.messages.values()
+        if m.state == "queued" and m.message_id != direct_env.message_id
+    ]
+    assert len(overflow_dir) == 1
+    deferred_dir_ids = {
+        e["subagent_id"]
+        for e in subagent_parent_notify.extract_subagent_envelope_entries(overflow_dir[0])
+    }
+    assert 0 < len(sent_dir_ids) < 6
+    assert sent_dir_ids | deferred_dir_ids == {f"sa-dir-{i}" for i in range(1, 7)}
+    assert sent_dir_ids.isdisjoint(deferred_dir_ids)

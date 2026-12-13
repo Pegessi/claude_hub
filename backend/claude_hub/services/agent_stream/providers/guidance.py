@@ -125,8 +125,17 @@ def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> 
     )
 
 
+_SUBAGENT_HANDOFF_GUIDANCE = (
+    "Handoff format: keep your final reply concise and structured — lead with the conclusion, "
+    "list key artifact/evidence paths, and note any risks or open decisions. Write bulky logs "
+    "or full reports to files and link their paths instead of pasting them inline.\n"
+)
+
+
 HUB_RUNTIME_GUIDANCE = _hub_runtime_guidance(_AGENT_RUN_GUIDANCE)
-SUBAGENT_HUB_RUNTIME_GUIDANCE = _hub_runtime_guidance("", policy=SUBAGENT_EXECUTION_POLICY)
+SUBAGENT_HUB_RUNTIME_GUIDANCE = _hub_runtime_guidance(
+    _SUBAGENT_HANDOFF_GUIDANCE, policy=SUBAGENT_EXECUTION_POLICY
+)
 
 
 _HUB_RUNTIME_START = "<claude_hub_instructions>"

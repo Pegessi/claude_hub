@@ -187,17 +187,23 @@ Leaving `GoalRunStatus.BLOCKED` via `GoalRunStore.put()` unconditionally resets
    - **Explicit `waiting_subagents` worker intent (`goal_signals.py`, `goal_run/controller.py`, `goal_run/prompts.py`)**: Extended `GOAL_STATUS_RE` to accept `<goal-status state="waiting_subagents">` (already matched by `goal_protocol._STRICT_STATUS_OPENER_RE`) and removed the implicit tab-wide `has_pending_notifying_subagents` heuristic from `controller.py`. Ordinary `<goal-status state="blocked">` turns now remain `GoalBlockedReason.WORKER` even if unrelated sub-agents are pending on the same tab; unrelated sub-agent results still deliver asynchronously as standalone turns without deadlocking or falsely auto-resuming an externally blocked Goal.
    - **Pre-write turn ID persistence during auto-resume (`goal_run/controller.py`, `api/routes/agent_stream/messages.py`)**: Added `step_id` to `GoalRunController.resume_for_subagent` and passed `step_id=item.turn_id` from `messages._submit`. Both `GoalRun.pending_step_id` / `current_turn_id` and the inbox envelope persisted in `_before_delivery` now carry the exact provider `client_turn_id` before any write crosses the transport boundary, so recovery after a post-write interruption correlates directly with provider delivery evidence.
 
+8. **Round-3 blind-review P1 fixes and handoff simplification (Cycle 4)**:
+   - **Head-of-line Goal-ownership wake bypass (`chat_message_inbox.py`, `messages.py`)**: Shared `GOAL_OWNERSHIP_WAITING_REASON` between `messages._submit` and `ChatMessageInbox.pump`. When the head ordinary message is held strictly by Goal ownership (`GOAL_OWNERSHIP_WAITING_REASON`) and a ready `subagent_result` sits behind it, `pump()` selects the first ready `subagent_result` (and coalesces consecutive sibling results behind it) so it can wake or join the Goal without deadlocking, while preserving `dispatching`/`uncertain` fences, `target.waiting_reason` transport hard gates, and strict FIFO ordering among ordinary messages.
+   - **Single-transaction atomic coalescing (`chat_message_inbox_subagents.py`, `chat_message_inbox.py`)**: Extracted sub-agent inbox lifecycle methods into `ChatInboxSubagentsMixin` (keeping `chat_message_inbox.py` at 1,153 lines and the mixin at 502 lines, well inside the 1,500-line ceiling). `_coalesce_ready_subagent_envelopes_locked` snapshots memory, mutates the master and absorbed envelopes together, commits all dirty rows in a single SQLite `BEGIN IMMEDIATE` transaction via `_save(dirty=...)`, rolls back in-memory state on any commit failure, and runs `repoint_subagent_notification` plus `_notify_terminal` only after the commit succeeds.
+   - **Pre-dispatch atomic splitting of oversized / legacy envelopes (`chat_message_inbox_subagents.py`, `subagent_parent_notify.py`, `messages.py`)**: Added `_split_oversized_subagent_envelope_locked` in `pump()`, `refresh_subagent_wakeup_message_bounded` and `build_overflow_subagent_envelope` in `subagent_parent_notify.py`, entry-filtered `repoint_subagent_notification(..., entries=...)`, and pre-write `split_unincluded_subagent_entries` in `messages._submit`. Oversized legacy envelopes (e.g. 100 entries) split atomically into a bounded current batch and a durable queued overflow envelope in one transaction, confirming only actually sent entries and draining every entry across turns without loss.
+   - **Guidance-first handoff simplification (`guidance.py`, `subagent_parent_notify.py`)**: Added concise handoff guidance (`_SUBAGENT_HANDOFF_GUIDANCE`) to `SUBAGENT_HUB_RUNTIME_GUIDANCE` (4,077 / 4,200 bytes; `HUB_RUNTIME_GUIDANCE` stays 4,418 / 4,500 bytes, verified by `test_context_budget.py`) asking sub-agents to lead with concise conclusions, artifact/evidence paths, and risks/decisions while saving long logs/reports to files. Removed `import re` and all regex heading/bullet/code-fence rewriting from `subagent_parent_notify.py` (1,312 lines), leaving only metadata envelopes, multi-result coalescing, lossless passthrough within budget, and hard character/UTF-8 byte truncation with an intact `Full output: claude-hub agent result <id> <turn_id>` pointer.
+
 ## Verification
 
 Executed in `~/claude_hub_worktree/goal-sub-agent-strict-blocked-804a9268`:
 
-- `env -u FORCE_COLOR ./scripts/verify.sh all` — **PASS (exit 0, 9/9 targets, 179.204s wall clock)**:
-  - `docs` PASS (3.878s)
-  - `checkout-safety` PASS (0.091s)
-  - `backend-format` PASS (6.204s)
-  - `backend-types` PASS (1.649s — 0 errors in 822 source files)
-  - `backend-tests` PASS (179.190s — **9,300 / 9,300 passed**, 85% coverage; includes 32/32 in `tests/test_goal_subagent_result_lifecycle.py`)
-  - `frontend-lint` PASS (10.312s)
-  - `frontend-types` PASS (8.971s)
-  - `frontend-tests` PASS (45.247s — **1,730 / 1,730 passed**; includes 69/69 across `chatHubMessage.test.mjs`, `chatGoalPolicy.test.mjs`, `subagentJump.test.mjs`, `chatGoalWiring.test.mjs`)
-  - `frontend-build` PASS (12.709s)
+- `env -u FORCE_COLOR ./scripts/verify.sh all` — **PASS (exit 0, 9/9 targets, 163.434s wall clock)**:
+  - `docs` PASS (3.898s)
+  - `checkout-safety` PASS (0.088s)
+  - `backend-format` PASS (6.057s)
+  - `backend-types` PASS (8.716s — 0 errors in 823 source files)
+  - `backend-tests` PASS (163.420s — **9,303 / 9,303 passed**, 85% coverage; includes 35/35 in `tests/test_goal_subagent_result_lifecycle.py` and `test_context_budget.py`)
+  - `frontend-lint` PASS (9.525s)
+  - `frontend-types` PASS (9.431s)
+  - `frontend-tests` PASS (43.683s — **1,730 / 1,730 passed**; includes 69/69 across `chatHubMessage.test.mjs`, `chatGoalPolicy.test.mjs`, `subagentJump.test.mjs`, `chatGoalWiring.test.mjs`)
+  - `frontend-build` PASS (13.048s)

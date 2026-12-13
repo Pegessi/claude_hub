@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import re
+import hashlib
+import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
+
+if TYPE_CHECKING:
+    from ..models.chat_message import ChatMessageEnvelope
 
 
 @dataclass(frozen=True)
@@ -64,8 +68,8 @@ from ..models.subagent import (
     subagent_summary_text,
 )
 
-# Compact structured handoff budgets: parent Chats receive concise evidence
-# plus an on-demand ``claude-hub agent result`` pointer instead of raw output dumps.
+# Hard length circuit-breaker budgets: within budget, sub-agent text passes
+# through losslessly; only oversized replies truncate with an on-demand pointer.
 PARENT_WAKEUP_RESULT_MAX_CHARS = 1_600
 _COALESCED_TOTAL_MAX_CHARS = 4_800
 _WAKEUP_HARD_MAX_BYTES = 16_000
@@ -74,12 +78,6 @@ _WAKEUP_COALESCE_RESERVE_BYTES = 2_000
 _WAKEUP_COALESCE_BUDGET_BYTES = _WAKEUP_HARD_MAX_BYTES - _WAKEUP_COALESCE_RESERVE_BYTES
 _MIN_COALESCED_SUMMARY_BYTES = 32
 _SUMMARY_MAX_CHARS = 240
-_HANDOFF_CONCLUSION_MAX_CHARS = 900
-_HANDOFF_ERROR_MAX_CHARS = 500
-_HANDOFF_MAX_ARTIFACTS = 5
-_HANDOFF_MAX_RISKS = 4
-_HANDOFF_ITEM_MAX_CHARS = 160
-_HANDOFF_FENCE_INLINE_MAX_CHARS = 160
 
 _LEGACY_CLOSING_INSTRUCTION_SINGLE = (
     "Integrate this result and continue the task or reply to the user."
@@ -117,83 +115,6 @@ _GOAL_CONTINUATION_REMINDER = (
 _ENVELOPE_ONLY_ENTRY_KEYS = ("message", "fingerprint")
 
 _WAKEUP_HEADER_KEYS = ("Subagent:", "Name:", "Provider/model:", "Turn:", "Status:")
-_CONCLUSION_HEADINGS = frozenset(
-    {
-        "conclusion",
-        "summary",
-        "tl;dr",
-        "tldr",
-        "result",
-        "outcome",
-        "verdict",
-        "answer",
-        "结论",
-        "总结",
-        "核心结论",
-        "摘要",
-    }
-)
-_ARTIFACT_HEADINGS = frozenset(
-    {
-        "artifacts",
-        "artifact",
-        "artifacts / evidence",
-        "files",
-        "changed files",
-        "files changed",
-        "evidence",
-        "commits",
-        "outputs",
-        "deliverables",
-        "产物",
-        "关键产物",
-        "变更文件",
-        "证据",
-        "提交",
-    }
-)
-_RISK_HEADINGS = frozenset(
-    {
-        "risks",
-        "risk",
-        "risks / decisions",
-        "blockers",
-        "blocker",
-        "decisions",
-        "decision",
-        "open questions",
-        "questions",
-        "caveats",
-        "warnings",
-        "unverified",
-        "风险",
-        "待决策",
-        "风险与待决策",
-        "阻塞",
-        "未验证",
-        "注意事项",
-    }
-)
-_RISK_PREFIX_RE = re.compile(
-    r"^(?:[-*+]\s+|\d+\.\s+)?(?:\*\*)?"
-    r"(?:risk|blocker|decision(?:\s+needed)?|open question|caveat|warning|unverified|need(?:s)?\s+decision"
-    r"|风险|待决策|阻塞|未验证|注意)"
-    r"(?:\*\*)?\s*[:：]\s*(.+)$",
-    re.IGNORECASE,
-)
-_INLINE_LABEL_RE = re.compile(
-    r"^(?:[-*+]\s+)?(?:\*\*)?"
-    r"(conclusion|summary|tl;dr|tldr|artifacts?|evidence|files changed|changed files"
-    r"|risks?|blockers?|decisions?|open questions?|caveats?|unverified"
-    r"|结论|总结|核心结论|关键产物|产物|变更文件|证据|风险|待决策|阻塞|未验证)"
-    r"(?:\*\*)?\s*[:：]\s*(.*)$",
-    re.IGNORECASE,
-)
-_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'`]+")
-_COMMIT_RE = re.compile(r"\b(?:commit|sha)\s+`?([0-9a-f]{7,40})`?\b", re.IGNORECASE)
-_PATH_RE = re.compile(
-    r"(?<![\w./:-])(?:/?)(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z][A-Za-z0-9]{0,9}\b"
-)
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -201,6 +122,10 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
 
 
 def _full_output_command(subagent_id: str, turn_id: str) -> str:
@@ -211,178 +136,32 @@ def _full_output_command(subagent_id: str, turn_id: str) -> str:
     return f"claude-hub agent result {sid} {tid}".strip()
 
 
-def _clean_bullet(raw: str, max_chars: int = _HANDOFF_ITEM_MAX_CHARS) -> str:
-    text = re.sub(r"^\s*(?:[-*+]\s+|\d+\.\s+)", "", raw).strip()
-    text = " ".join(text.split())
-    if len(text) <= max_chars:
+def _truncate_with_pointer(
+    text: str,
+    max_chars: int,
+    max_bytes: Optional[int],
+    pointer: str,
+) -> str:
+    """Return ``text`` losslessly within budget, else truncate with a pointer."""
+    if len(text) <= max_chars and (max_bytes is None or _utf8_len(text) <= max_bytes):
         return text
-    return text[: max_chars - 1].rstrip() + "…"
-
-
-def _append_unique(items: List[str], value: str, limit: int) -> None:
-    cleaned = value.strip()
-    if not cleaned or len(items) >= limit:
-        return
-    lowered = cleaned.lower()
-    if any(existing.lower() == lowered for existing in items):
-        return
-    items.append(cleaned)
-
-
-def _normalize_heading(line: str) -> Optional[str]:
-    stripped = line.strip()
-    if not stripped or len(stripped) > 80:
-        return None
-    if stripped.startswith("#"):
-        candidate = stripped.lstrip("#").strip().strip("*").rstrip(":：").strip().lower()
-        return candidate or None
-    if stripped.endswith((":", "：")) and not stripped.startswith(("-", "*", "+")):
-        candidate = stripped.strip("*").rstrip(":：").strip().lower()
-        return candidate or None
-    return None
-
-
-def _heading_bucket(heading: str) -> Optional[str]:
-    if heading in _CONCLUSION_HEADINGS:
-        return "conclusion"
-    if heading in _ARTIFACT_HEADINGS:
-        return "artifacts"
-    if heading in _RISK_HEADINGS:
-        return "risks"
-    return None
-
-
-def _condense_block(text: str, max_chars: int, *, max_bytes: Optional[int] = None) -> str:
-    cleaned = re.sub(r"\n{3,}", "\n\n", text.replace("\r\n", "\n").strip())
-    if not cleaned:
-        return ""
-    byte_cap = max_bytes if max_bytes is not None else max_chars * 3
-    if len(cleaned) <= max_chars and len(cleaned.encode("utf-8")) <= byte_cap:
-        return cleaned
-    note = f" (condensed from {len(cleaned)} chars)"
-    budget = max(80, max_chars - len(note) - 5)
-    head_len = max(40, int(budget * 0.65))
-    tail_len = max(20, budget - head_len)
-    head = cleaned[:head_len].rstrip()
-    tail = cleaned[-tail_len:].lstrip()
-    condensed = f"{head}\n…\n{tail}{note}" if tail and tail not in head else f"{head}…{note}"
-    if len(condensed.encode("utf-8")) > byte_cap:
-        trimmed = _truncate_utf8(cleaned, max(64, byte_cap - len(note) - 4)).rstrip()
-        return f"{trimmed}…{note}"
-    return condensed
-
-
-def _strip_large_code_fences(text: str) -> str:
-    lines = text.replace("\r\n", "\n").split("\n")
-    out: List[str] = []
-    in_fence = False
-    fence_lines: List[str] = []
-    for line in lines:
-        if line.strip().startswith("```"):
-            if not in_fence:
-                in_fence = True
-                fence_lines = [line]
-            else:
-                fence_lines.append(line)
-                block = "\n".join(fence_lines)
-                if len(block) > _HANDOFF_FENCE_INLINE_MAX_CHARS:
-                    out.append("[code/log block omitted]")
-                else:
-                    out.extend(fence_lines)
-                in_fence = False
-                fence_lines = []
-            continue
-        if in_fence:
-            fence_lines.append(line)
-        else:
-            out.append(line)
-    if in_fence:
-        out.append("[code/log block omitted]")
-    return "\n".join(out)
-
-
-def _extract_handoff_parts(text: str) -> Tuple[str, List[str], List[str]]:
-    """Deterministically extract conclusion, artifacts/evidence, and risks/decisions."""
-    normalized = text.replace("\r\n", "\n").strip()
-    if not normalized:
-        return "", [], []
-    conclusion_lines: List[str] = []
-    artifacts: List[str] = []
-    risks: List[str] = []
-    current_bucket: Optional[str] = None
-    in_fence = False
-
-    for raw_line in normalized.split("\n"):
-        stripped = raw_line.strip()
-        if stripped.startswith("```"):
-            in_fence = not in_fence
-            continue
-        if in_fence:
-            continue
-        heading = _normalize_heading(stripped)
-        if heading is not None:
-            bucket = _heading_bucket(heading)
-            if bucket is not None:
-                current_bucket = bucket
-                continue
-            if stripped.startswith("#"):
-                current_bucket = None
-                continue
-        inline = _INLINE_LABEL_RE.match(stripped)
-        if inline:
-            bucket = _heading_bucket(inline.group(1).strip().lower())
-            rest = inline.group(2).strip()
-            if bucket == "conclusion":
-                current_bucket = "conclusion"
-                if rest:
-                    conclusion_lines.append(rest)
-                continue
-            if bucket == "artifacts":
-                current_bucket = "artifacts"
-                if rest:
-                    _append_unique(artifacts, _clean_bullet(rest), _HANDOFF_MAX_ARTIFACTS)
-                continue
-            if bucket == "risks":
-                current_bucket = "risks"
-                if rest:
-                    _append_unique(risks, _clean_bullet(rest), _HANDOFF_MAX_RISKS)
-                continue
-        if not stripped:
-            if current_bucket == "conclusion" and conclusion_lines:
-                conclusion_lines.append("")
-            continue
-        if current_bucket == "conclusion":
-            conclusion_lines.append(stripped)
-        elif current_bucket == "artifacts":
-            _append_unique(artifacts, _clean_bullet(stripped), _HANDOFF_MAX_ARTIFACTS)
-        elif current_bucket == "risks":
-            _append_unique(risks, _clean_bullet(stripped), _HANDOFF_MAX_RISKS)
-        else:
-            risk_match = _RISK_PREFIX_RE.match(stripped)
-            if risk_match:
-                _append_unique(risks, _clean_bullet(stripped), _HANDOFF_MAX_RISKS)
-
-        # Collect concrete file/commit/URL pointers across non-fenced prose lines.
-        if len(artifacts) < _HANDOFF_MAX_ARTIFACTS:
-            line_no_urls = stripped
-            for url_match in _URL_RE.finditer(stripped):
-                url = url_match.group(0).rstrip(".,;:)")
-                _append_unique(artifacts, url[:_HANDOFF_ITEM_MAX_CHARS], _HANDOFF_MAX_ARTIFACTS)
-                line_no_urls = line_no_urls.replace(url_match.group(0), " ")
-            for commit_match in _COMMIT_RE.finditer(line_no_urls):
-                _append_unique(artifacts, f"commit {commit_match.group(1)}", _HANDOFF_MAX_ARTIFACTS)
-            for path_match in _PATH_RE.finditer(line_no_urls):
-                _append_unique(
-                    artifacts,
-                    path_match.group(0)[:_HANDOFF_ITEM_MAX_CHARS],
-                    _HANDOFF_MAX_ARTIFACTS,
-                )
-
-    explicit_conclusion = "\n".join(conclusion_lines).strip()
-    conclusion_source = (
-        explicit_conclusion if explicit_conclusion else _strip_large_code_fences(normalized)
+    tail = f"\n{pointer}" if pointer else "\n[Excerpt truncated]"
+    lines = text.splitlines()
+    while pointer and lines and lines[-1].strip().startswith("Full output:"):
+        lines.pop()
+    core = "\n".join(lines).rstrip() if pointer else text
+    char_budget = max(0, max_chars - len(tail) - 1)
+    byte_budget = (
+        None if max_bytes is None else max(0, max_bytes - _utf8_len(tail) - _utf8_len("…"))
     )
-    return conclusion_source, artifacts, risks
+    fallback = pointer or "[Excerpt truncated]"
+    if char_budget <= 0 or (byte_budget is not None and byte_budget < 4):
+        return _truncate_utf8(fallback, max_bytes) if max_bytes is not None else fallback
+    head = core[:char_budget]
+    head = (_truncate_utf8(head, byte_budget) if byte_budget is not None else head).rstrip()
+    if not head:
+        return _truncate_utf8(fallback, max_bytes) if max_bytes is not None else fallback
+    return f"{head}…{tail}"
 
 
 def format_subagent_handoff_body(
@@ -392,50 +171,22 @@ def format_subagent_handoff_body(
     subagent_id: str,
     turn_id: str,
     max_chars: int = PARENT_WAKEUP_RESULT_MAX_CHARS,
+    max_bytes: Optional[int] = None,
 ) -> str:
-    """Render one sub-agent outcome as a compact, structured handoff body."""
+    """Pass through a sub-agent reply losslessly, truncating only past hard limits."""
+    err_clean = (error or "").strip()
+    text_clean = (final_text or "").replace("\r\n", "\n").strip()
+    if err_clean and text_clean:
+        raw = f"Error: {err_clean}\n\n{text_clean}"
+    elif err_clean:
+        raw = f"Error: {err_clean}"
+    elif text_clean:
+        raw = text_clean
+    else:
+        raw = "(No answer returned)"
     cmd = _full_output_command(subagent_id, turn_id)
-    pointer_line = f"Full output: {cmd}" if cmd else ""
-    sections: List[str] = []
-    if error and error.strip():
-        sections.append(
-            f"Error: {_condense_block(error.strip(), min(_HANDOFF_ERROR_MAX_CHARS, max_chars // 2))}"
-        )
-
-    conclusion_source, artifacts, risks = _extract_handoff_parts(final_text or "")
-    extra_sections: List[str] = []
-    if artifacts:
-        extra_sections.append(
-            "Artifacts / evidence:\n" + "\n".join(f"- {item}" for item in artifacts)
-        )
-    if risks:
-        extra_sections.append("Risks / decisions:\n" + "\n".join(f"- {item}" for item in risks))
-
-    reserved = sum(len(part) + 1 for part in sections + extra_sections)
-    if pointer_line:
-        reserved += len(pointer_line) + 1
-    conclusion_budget = max(180, min(_HANDOFF_CONCLUSION_MAX_CHARS, max_chars - reserved - 14))
-    if conclusion_source:
-        condensed = _condense_block(
-            conclusion_source, conclusion_budget, max_bytes=conclusion_budget * 3
-        )
-        if "\n" in condensed:
-            sections.append(f"Conclusion:\n{condensed}")
-        else:
-            sections.append(f"Conclusion: {condensed}")
-    elif not sections:
-        sections.append("Conclusion: (No answer returned)")
-
-    sections.extend(extra_sections)
-    if pointer_line:
-        sections.append(pointer_line)
-    body = "\n".join(sections)
-    if len(body) <= max_chars:
-        return body
-    # Final safety clamp while keeping the error/full-output pointer intact.
-    tail = f"\n{pointer_line}" if pointer_line else ""
-    budget = max(120, max_chars - len(tail) - 1)
-    return body[:budget].rstrip() + "…" + tail
+    pointer = f"Full output: {cmd}" if cmd else ""
+    return _truncate_with_pointer(raw, max_chars, max_bytes, pointer)
 
 
 def format_sibling_subagent_status(
@@ -502,22 +253,31 @@ def format_parent_wakeup_message(
     *,
     sibling_status_text: str = "",
 ) -> str:
-    """Format a compact structured wakeup handoff delivered into the parent Chat inbox."""
+    """Format a wakeup envelope with lossless body passthrough up to hard limits."""
+    header = (
+        "[Hub Sub-agent Result]\n"
+        f"Subagent: {record.id}\nName: {record.name[:200]}\n"
+        f"Provider/model: {record.agent_type.value}/{(record.model or 'default')[:200]}\n"
+        f"Turn: {turn.turn_id}\nStatus: {turn.status.value}"
+    )
+    status_clean = sibling_status_text.strip()
+    if status_clean:
+        status_clean = _truncate_utf8(status_clean, _WAKEUP_SIBLING_STATUS_MAX_BYTES)
+    footer = (
+        f"{status_clean}\n\n{_CLOSING_INSTRUCTION_SINGLE}"
+        if status_clean
+        else _CLOSING_INSTRUCTION_SINGLE
+    )
+    body_max_bytes = max(64, _WAKEUP_HARD_MAX_BYTES - _utf8_len(header) - _utf8_len(footer) - 4)
     handoff_body = format_subagent_handoff_body(
         final_text=turn.final_text,
         error=turn.error,
         subagent_id=record.id,
         turn_id=turn.turn_id,
         max_chars=PARENT_WAKEUP_RESULT_MAX_CHARS,
+        max_bytes=body_max_bytes,
     )
-    status_block = f"{sibling_status_text.strip()}\n\n" if sibling_status_text.strip() else ""
-    rendered = (
-        "[Hub Sub-agent Result]\n"
-        f"Subagent: {record.id}\nName: {record.name[:200]}\n"
-        f"Provider/model: {record.agent_type.value}/{(record.model or 'default')[:200]}\n"
-        f"Turn: {turn.turn_id}\nStatus: {turn.status.value}\n\n{handoff_body}\n\n"
-        f"{status_block}{_CLOSING_INSTRUCTION_SINGLE}"
-    )
+    rendered = f"{header}\n\n{handoff_body}\n\n{footer}"
     return _truncate_utf8(rendered, _WAKEUP_HARD_MAX_BYTES)
 
 
@@ -542,10 +302,6 @@ def _strip_wakeup_envelope(raw_message: str, *, strip_header: bool = False) -> s
     return msg
 
 
-def _utf8_len(text: str) -> int:
-    return len(text.encode("utf-8"))
-
-
 def _trim_single_entry_body(
     raw_message: str,
     max_chars: int,
@@ -558,38 +314,7 @@ def _trim_single_entry_body(
     msg = _strip_wakeup_envelope(raw_message, strip_header=strip_header)
     cmd = _full_output_command(subagent_id, turn_id)
     pointer = f"Full output: {cmd}" if cmd else ""
-    over = len(msg) > max_chars or (max_bytes is not None and _utf8_len(msg) > max_bytes)
-    if over and not any(
-        ln.lstrip().startswith(("Conclusion:", "Error:")) for ln in msg.splitlines()
-    ):
-        msg = format_subagent_handoff_body(
-            final_text=msg,
-            error=None,
-            subagent_id=subagent_id,
-            turn_id=turn_id,
-            max_chars=max(240, max_chars),
-        )
-    if pointer and pointer not in msg:
-        msg = f"{msg}\n{pointer}" if msg else pointer
-    if len(msg) <= max_chars and (max_bytes is None or _utf8_len(msg) <= max_bytes):
-        return msg
-    tail = f"\n{pointer}" if pointer else "\n[Excerpt truncated]"
-    lines = msg.splitlines()
-    while pointer and lines and lines[-1].strip().startswith("Full output:"):
-        lines.pop()
-    core = "\n".join(lines).rstrip() if pointer else msg
-    char_budget = max(0, max_chars - len(tail) - 1)
-    byte_budget = (
-        None if max_bytes is None else max(0, max_bytes - _utf8_len(tail) - _utf8_len("…"))
-    )
-    fallback = pointer or "[Excerpt truncated]"
-    if char_budget <= 0 or (byte_budget is not None and byte_budget < 4):
-        return _truncate_utf8(fallback, max_bytes) if max_bytes is not None else fallback
-    head = core[:char_budget]
-    head = (_truncate_utf8(head, byte_budget) if byte_budget is not None else head).rstrip()
-    if not head:
-        return _truncate_utf8(fallback, max_bytes) if max_bytes is not None else fallback
-    return f"{head}…{tail}"
+    return _truncate_with_pointer(msg, max_chars, max_bytes, pointer)
 
 
 def _coalesced_entry_meta(entry: Dict[str, Any], idx: int) -> Tuple[str, str, str, str]:
@@ -671,13 +396,20 @@ def format_coalesced_subagent_wakeup_bounded(
         return msg, label, [0]
 
     metas = [_coalesced_entry_meta(entry, idx + 1) for idx, entry in enumerate(items)]
+    stripped_lens = [
+        _utf8_len(_strip_wakeup_envelope(str(entry.get("message") or ""), strip_header=True))
+        for entry in items
+    ]
     min_bodies = [
-        (
-            (_utf8_len(f"Full output: {cmd}") + 1 + _MIN_COALESCED_SUMMARY_BYTES)
-            if (cmd := _full_output_command(sid, tid))
-            else (_MIN_COALESCED_SUMMARY_BYTES + 20)
+        min(
+            stripped_lens[i],
+            (
+                (_utf8_len(f"Full output: {cmd}") + 1 + _MIN_COALESCED_SUMMARY_BYTES)
+                if (cmd := _full_output_command(sid, tid))
+                else (_MIN_COALESCED_SUMMARY_BYTES + 20)
+            ),
         )
-        for sid, _, tid, _ in metas
+        for i, (sid, _, tid, _) in enumerate(metas)
     ]
 
     def _header(pos: int, total: int) -> str:
@@ -808,14 +540,14 @@ def _with_goal_continuation_reminder(message: str, enabled: bool) -> str:
     return f"{message}\n\n{_GOAL_CONTINUATION_REMINDER}" if enabled else message
 
 
-def refresh_subagent_wakeup_message(
+def refresh_subagent_wakeup_message_bounded(
     tab_id: str,
     turn_metadata: Optional[Dict[str, Any]],
     fallback_message: str,
     *,
     goal_continuation: bool = False,
-) -> str:
-    """Refresh a queued subagent_result message with live sibling status at dispatch time."""
+) -> Tuple[str, List[int]]:
+    """Refresh a subagent_result wakeup with live sibling status and return included indices."""
     hub_meta = ((turn_metadata or {}).get("hub_message") or {}) if turn_metadata else {}
     raw_entries = hub_meta.get("subagent_results")
     entries: List[Dict[str, Any]]
@@ -824,7 +556,7 @@ def refresh_subagent_wakeup_message(
     else:
         sub_id = hub_meta.get("subagent_id")
         if not isinstance(sub_id, str) or not sub_id:
-            return _with_goal_continuation_reminder(fallback_message, goal_continuation)
+            return _with_goal_continuation_reminder(fallback_message, goal_continuation), [0]
         entries = [
             {
                 "subagent_id": sub_id,
@@ -839,8 +571,39 @@ def refresh_subagent_wakeup_message(
         if isinstance(e.get("subagent_id"), str) and e.get("subagent_id")
     }
     sibling_status = format_sibling_subagent_status(tab_id, exclude_subagent_ids=delivered_ids)
-    message, _ = format_coalesced_subagent_wakeup(entries, sibling_status_text=sibling_status)
-    return _with_goal_continuation_reminder(message or fallback_message, goal_continuation)
+    reminder_bytes = (_utf8_len(_GOAL_CONTINUATION_REMINDER) + 2) if goal_continuation else 0
+    budget = max(512, _WAKEUP_HARD_MAX_BYTES - reminder_bytes)
+    message, _, included = format_coalesced_subagent_wakeup_bounded(
+        entries, sibling_status_text=sibling_status, max_bytes=budget
+    )
+    if len(included) < len(entries):
+        included_ids = {
+            str(entries[i].get("subagent_id"))
+            for i in included
+            if isinstance(entries[i].get("subagent_id"), str) and entries[i].get("subagent_id")
+        }
+        sibling_status = format_sibling_subagent_status(tab_id, exclude_subagent_ids=included_ids)
+        message, _, included = format_coalesced_subagent_wakeup_bounded(
+            entries, sibling_status_text=sibling_status, max_bytes=budget
+        )
+    return (
+        _with_goal_continuation_reminder(message or fallback_message, goal_continuation),
+        included,
+    )
+
+
+def refresh_subagent_wakeup_message(
+    tab_id: str,
+    turn_metadata: Optional[Dict[str, Any]],
+    fallback_message: str,
+    *,
+    goal_continuation: bool = False,
+) -> str:
+    """Refresh a queued subagent_result message with live sibling status at dispatch time."""
+    message, _ = refresh_subagent_wakeup_message_bounded(
+        tab_id, turn_metadata, fallback_message, goal_continuation=goal_continuation
+    )
+    return message
 
 
 SteerAbsorbedTarget = Tuple[str, Optional[str], Optional[str]]
@@ -1303,6 +1066,58 @@ def build_subagent_envelope_update(
     return combined_message, combined_label, actor, turn_metadata
 
 
+def build_overflow_subagent_envelope(
+    source: ChatMessageEnvelope, deferred: List[Dict[str, Any]], *, sequence: int
+) -> ChatMessageEnvelope:
+    """Create a fresh queued ChatMessageEnvelope holding deferred sub-agent entries."""
+    from ..models.chat_message import ChatMessageEnvelope, utc_now
+
+    overflow_id = str(uuid.uuid4())
+    now = utc_now()
+    last = deferred[-1]
+    call_id = str(last.get("call_id") or f"split:{source.message_id}:{overflow_id}")
+    if call_id == source.call_id:
+        call_id = f"split:{source.message_id}:{overflow_id}"
+    fingerprint = str(last.get("fingerprint") or hashlib.sha256(call_id.encode()).hexdigest())
+    combined_message, combined_label = format_coalesced_subagent_wakeup(deferred)
+    actor = (
+        f"Sub-agent: {last.get('subagent_name') or last.get('subagent_id')}"
+        if len(deferred) == 1
+        else f"Sub-agents ({len(deferred)})"
+    )
+    turn_metadata = {
+        "origin": "hub_message",
+        "hub_message": {
+            "message_id": overflow_id,
+            "actor": actor,
+            "source_tab_id": last.get("source_tab_id"),
+            "subagent_id": last.get("subagent_id"),
+            "subagent_turn_id": last.get("subagent_turn_id"),
+            "subagent_results": deferred,
+        },
+    }
+    return ChatMessageEnvelope(
+        kind="subagent_result",
+        label=combined_label,
+        turn_metadata=turn_metadata,
+        message_id=overflow_id,
+        turn_id=f"hub-message-{overflow_id}",
+        sequence=sequence,
+        tab_id=source.tab_id,
+        incarnation=source.incarnation,
+        principal=source.principal,
+        actor=actor,
+        call_id=call_id,
+        fingerprint=fingerprint,
+        source_tab_id=last.get("source_tab_id") or source.source_tab_id,
+        message=combined_message,
+        state="queued",
+        status_url=f"/api/workspaces/tabs/{source.tab_id}/messages/{overflow_id}",
+        created_at=now,
+        updated_at=now,
+    )
+
+
 def merge_subagent_envelope_entries(
     existing_results: Iterable[Dict[str, Any]],
     incoming_entries: Iterable[Dict[str, Any]],
@@ -1364,8 +1179,13 @@ def has_other_active_subagents(
     return False
 
 
-def repoint_subagent_notification(old_message_id: str, new_message_id: str) -> bool:
-    """Re-point queued sub-agent turn tracking when envelopes coalesce before dispatch."""
+def repoint_subagent_notification(
+    old_message_id: str,
+    new_message_id: str,
+    *,
+    entries: Optional[Iterable[Tuple[str, str]]] = None,
+) -> bool:
+    """Re-point queued sub-agent turn tracking when envelopes coalesce or split before dispatch."""
     if not old_message_id or not new_message_id or old_message_id == new_message_id:
         return False
     from . import subagents as subagents_module
@@ -1373,12 +1193,20 @@ def repoint_subagent_notification(old_message_id: str, new_message_id: str) -> b
     service = subagents_module._service
     if service is None or service._shutting_down:
         return False
+    entry_filter: Optional[Set[Tuple[str, str]]] = (
+        {(sid, tid) for sid, tid in entries if sid} if entries is not None else None
+    )
     changed = False
     for record in list(service._subagents.values()):
         for turn in record.turns:
             if (
                 turn.parent_notify_message_id == old_message_id
                 and turn.parent_notify_status == "queued"
+                and (
+                    entry_filter is None
+                    or (record.id, turn.turn_id) in entry_filter
+                    or (record.id, "") in entry_filter
+                )
             ):
                 turn.parent_notify_message_id = new_message_id
                 changed = True
