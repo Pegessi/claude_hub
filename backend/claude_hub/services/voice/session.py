@@ -187,6 +187,15 @@ class VoiceSession(_SessionWorkerWatcherMixin, _SessionWakeWordMixin):
         self._overlap_probe_samples = 0
         self._early_barge_probed = False
         self._early_barge_task: Optional[asyncio.Task[None]] = None
+        # Streaming keyword spotter for standby wake detection (optional).
+        self._wake_spotter: Any = None
+        self._wake_spotter_words: tuple[str, ...] = ()
+        self._wake_spotter_checked = False
+        self._wake_spotter_retry_at = 0.0
+        self._wake_keyword_pending = False
+        self._wake_keyword_at = 0.0
+        self._wake_heard_at = 0.0
+        self._wake_heard_skipped = 0
 
     def _clear_pending_spoken(self) -> None:
         self._pending_spoken_parts.clear()
@@ -240,6 +249,7 @@ class VoiceSession(_SessionWorkerWatcherMixin, _SessionWakeWordMixin):
             self._ptt_bypass_active = False
             self._capture_bypass_wake = False
             self._cancel_early_barge_probe()
+            self._reset_wake_keyword_state()
             await self.send({"type": "vad", "speaking": False})
             if (
                 self._wake_policy.enabled
@@ -391,6 +401,7 @@ class VoiceSession(_SessionWorkerWatcherMixin, _SessionWakeWordMixin):
             self.segmenter = self.engine.segmenter()
         samples = np.frombuffer(frame[: len(frame) - len(frame) % 2], dtype="<i2")
         float_samples = samples.astype(np.float32) / 32768.0
+        await self._accept_wake_keywords(float_samples)
         segments = self.segmenter.accept(float_samples)
         speaking = self.segmenter.speaking
         if (speaking or segments) and len(float_samples):
@@ -854,7 +865,14 @@ class VoiceSession(_SessionWorkerWatcherMixin, _SessionWakeWordMixin):
                 reason = "background_music"
 
             wake_addressed = False
-            if self._wake_policy.enabled and action != "ignore":
+            keyword_pending = self._consume_wake_keyword_pending()
+            if self._wake_policy.enabled and self._wake_state == "standby":
+                self._wake_spotter_for_policy()
+            # Standby must consult the wake gate even when the intent layer calls the
+            # text filler noise: an isolated "Ted"/"Fairy" is exactly that.
+            if self._wake_gate_needed(
+                action, keyword_pending=keyword_pending, duration_seconds=duration_seconds
+            ):
                 handled, wake_addressed, wake_action, wake_reason, utterance_text = (
                     await self._evaluate_wake_gate(
                         utterance_text,
@@ -867,6 +885,8 @@ class VoiceSession(_SessionWorkerWatcherMixin, _SessionWakeWordMixin):
                         duration_seconds=duration_seconds,
                         generation=item.generation,
                         decide_fn=decide_utterance,
+                        keyword_pending=keyword_pending,
+                        kws_active=self._wake_spotter is not None,
                     )
                 )
                 if handled:

@@ -300,3 +300,43 @@ test('wake-word policy normalization and reducer track standby, awake, and follo
   assert.equal(state.matchedWakeWord, null)
 })
 
+test('standby diagnostics (wake_heard) never disturb the wake state machine', () => {
+  let state = voice.initialVoiceState()
+  state = voice.reduceVoiceMessage(state, {
+    type: 'wake_state',
+    state: 'standby',
+    enabled: true,
+    wake_words: ['Ted', 'Fairy'],
+  })
+  const before = state
+  state = voice.reduceVoiceMessage(state, {
+    type: 'wake_heard',
+    text: '今天中午吃什么',
+    matched: false,
+    source: 'asr',
+    reason: 'wake_word_standby',
+  })
+  assert.equal(state, before, 'diagnostics are display-only and must not mutate view state')
+  assert.equal(state.wakeState, 'standby')
+
+  state = voice.reduceVoiceMessage(state, {
+    type: 'wake_heard',
+    text: 'Fairy',
+    matched: true,
+    source: 'kws',
+  })
+  assert.equal(state.wakeState, 'standby')
+  assert.equal(state.matchedWakeWord, null)
+
+  // Keyword-spotter wakes carry reason=keyword and the matched word.
+  state = voice.reduceVoiceMessage(state, {
+    type: 'wake_state',
+    state: 'awake',
+    enabled: true,
+    matched_wake_word: 'Fairy',
+    reason: 'keyword',
+    expires_in: 8,
+  })
+  assert.equal(state.wakeState, 'awake')
+  assert.equal(state.matchedWakeWord, 'Fairy')
+})

@@ -28,7 +28,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, Iterator, List, Optional
+from typing import Any, Callable, Dict, Generator, Iterator, List, Optional, Sequence
 from urllib.parse import quote
 
 import httpx
@@ -839,6 +839,11 @@ class HybridSpeechEngine:
 
     def segmenter(self) -> SpeechSegmenter:
         return self.local.segmenter()
+
+    def keyword_spotter(self, wake_words: Sequence[str]) -> Any:
+        # Keyword spotting is CPU-only; the GPU service handles ASR/TTS only.
+        fn = getattr(self.local, "keyword_spotter", None)
+        return fn(list(wake_words)) if callable(fn) else None
 
     def warm_up(self) -> None:
         # The CPU models stay loaded so a failing service never silences voice.

@@ -154,6 +154,8 @@ export type VoiceServerMessage =
   | { type: 'state'; state: VoiceStatus }
   | { type: 'vad'; speaking: boolean }
   | { type: 'barge_in'; action: VoiceBargeInAction; reason?: string }
+  // Standby diagnostics: what the wake pipeline actually recognized.
+  | { type: 'wake_heard'; text: string; matched: boolean; source?: string; state?: VoiceWakeState; reason?: string }
   | { type: 'transcript'; role: 'user'; text: string; call_id?: string }
   | { type: 'input_candidate'; text: string }
   | { type: 'reply'; text: string; turn_id?: string }
@@ -352,6 +354,8 @@ export function reduceVoiceMessage(state: VoiceViewState, message: VoiceServerMe
     case 'vad':
       return { ...state, userSpeaking: message.speaking }
     case 'barge_in':
+      return state
+    case 'wake_heard':
       return state
     case 'transcript':
       return { ...state, lines: pushLine(state.lines, { role: 'user', text: message.text }) }

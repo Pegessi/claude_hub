@@ -17,14 +17,16 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Hashable, Iterator, List, Optional, Protocol
+from typing import Any, Callable, Hashable, Iterator, List, Optional, Protocol, Sequence
 
+from ..runtime_isolation import resolve_runtime_home
 from .config import (
     CLASSIC_KOKORO_SPEAKER_ID,
     DISTILLED_FAIRY_MODEL_DIR,
     DISTILLED_FAIRY_SPEAKER_ID,
     VoiceSettings,
 )
+from .kws import create_spotter as create_keyword_spotter
 
 logger = logging.getLogger(__name__)
 
@@ -588,6 +590,9 @@ class SpeechEngine(Protocol):
 
     def segmenter(self) -> SpeechSegmenter: ...
 
+    def keyword_spotter(self, wake_words: Sequence[str]) -> Any:
+        """Streaming wake-word spotter; ``None`` when unsupported or unavailable."""
+
     def transcribe(
         self, samples: Any, *, prefer_cpu: bool = False, overlapping: bool = False
     ) -> str:
@@ -649,6 +654,7 @@ class SherpaSpeechEngine:
         self._warm_lock = threading.Lock()
         self._warmed = False
         self._tts_supports_callback: Optional[bool] = None
+        self._spotters: dict[tuple[str, ...], Any] = {}
 
     def _tts_root(self) -> Path:
         return self.settings.resolved_tts_model_dir()
@@ -682,6 +688,30 @@ class SherpaSpeechEngine:
         if has_fairy and self.settings.tts_speaker_id == CLASSIC_KOKORO_SPEAKER_ID:
             return DISTILLED_FAIRY_SPEAKER_ID
         return self.settings.tts_speaker_id
+
+    def keyword_spotter(self, wake_words: Sequence[str]) -> Any:
+        """Build (and cache) the streaming wake-word spotter for ``wake_words``."""
+        words = tuple(str(word) for word in wake_words if str(word).strip())
+        if not words or not self.settings.enabled:
+            return None
+        key = words
+        with self._lock:
+            cached = self._spotters.get(key)
+            if cached is not None:
+                return cached
+        spotter = create_keyword_spotter(
+            model_dir=self.settings.model_path(self.settings.kws_model_dir),
+            words=words,
+            cache_dir=resolve_runtime_home() / "voice",
+            threshold=self.settings.kws_threshold,
+            score=self.settings.kws_score,
+            num_threads=min(4, max(1, self.settings.num_threads // 4)),
+        )
+        if not spotter.available:
+            logger.info("Wake keyword spotter unavailable: %s", spotter.reason)
+        with self._lock:
+            self._spotters[key] = spotter
+        return spotter
 
     def _required_files(self) -> List[str]:
         s = self.settings
@@ -734,7 +764,7 @@ class SherpaSpeechEngine:
                 model=str(s.model_path(s.vad_model)),
                 threshold=s.vad_threshold,
                 min_silence_duration=s.vad_min_silence_seconds,
-                min_speech_duration=0.25,
+                min_speech_duration=s.vad_min_speech_seconds,
                 max_speech_duration=s.max_utterance_seconds,
                 window_size=VAD_WINDOW,
             ),

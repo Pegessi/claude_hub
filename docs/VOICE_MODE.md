@@ -182,6 +182,28 @@ session runs a three-state state machine (`standby` -> `awake` -> `follow_up`):
    silent timeout returns immediately to `standby`. **Hold to talk** and typed
    text bypass the wake-word requirement automatically.
 
+Standby detection runs a streaming keyword spotter first (`sherpa-onnx`
+bilingual Zipformer KWS, provisioned by `scripts/voice-models.sh`) and only
+falls back to VAD + SenseVoice text matching when the spotter model is absent.
+The spotter catches short wake words that ASR alone renders as filler
+(`"Fairy"` -> `Fy.`, `"Hey Ted"` -> `黑蛋。`) and costs a single lightweight
+streaming decode per audio frame; the original word list, awake window and
+follow-up window are unchanged. Because the text fallback is unreliable below
+one second, a short text-only match is rejected with
+`wake_word_unconfirmed` when the spotter is loaded, and an isolated wake word
+that the intent layer would have discarded as filler noise still reaches the
+wake gate. Multi-syllable phrases such as `Hey Ted` are the most reliable
+choice; a lone syllable (`Ted`) is best effort, and the standby hint suggests
+the longest configured word for that reason.
+
+Standby is diagnostic, not silent: every recognized utterance emits a
+`wake_heard` frame (`text`, `matched`, `source` = `kws` or `asr`, plus a
+`reason` such as `wake_word_standby` or `wake_word_unconfirmed`) and the panel
+shows `Heard "…"` for unmatched speech, so a user can tell whether the
+microphone, ASR or the wake word was at fault. Turning on **Wake word** starts
+the microphone if it was off, since a standby session without live audio can
+never wake.
+
 Stop phrases tolerate filler words, repetition and particle variants ("嗯，停一下",
 "停停停", "你先别说了", "OK stop", "够勒"). "Enough" phrases such as 够了, 好了好了,
 可以了 or "that's enough" stop only while the assistant is speaking; when idle

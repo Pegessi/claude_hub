@@ -341,6 +341,12 @@
               role="status"
             >· {{ bargeInNotice }}</span>
             <span
+              v-if="wakeHeard && !wakeHeard.matched"
+              class="voice-barge-notice voice-wake-heard"
+              role="status"
+              :title="`Standby transcribed this as “${wakeHeard.text}” but no wake word matched`"
+            >· Heard “{{ wakeHeard.text }}”</span>
+            <span
               v-if="view.wakePolicy.enabled && view.wakeState !== 'off'"
               class="voice-badge voice-wake-badge"
               :class="`is-wake-${view.wakeState}`"
@@ -781,7 +787,7 @@ const {
   backendMode, setBackendMode, speechSpeed, setSpeechSpeed,
   wakePolicy, setWakePolicy,
   inputLevel, pushToTalkActive, beginPushToTalk, endPushToTalk,
-  bargeInNotice, companionUpdating, setCompanionLLM,
+  bargeInNotice, wakeHeard, companionUpdating, setCompanionLLM,
   view, muted, microphoneStarting, microphoneError, soundEnabled, connected, capabilities,
   playing, options, pendingText, acknowledgedCallId, start, stop, startMicrophone, stopMicrophone,
   enableSound, disableSound, sendText, interrupt, confirmCandidate, dismissCandidate, takeCandidate,
@@ -1011,7 +1017,16 @@ const activeVoiceShortLabel = computed(() => {
   return dotIdx > 0 ? label.slice(0, dotIdx).trim() : label
 })
 
-const primaryWakeWord = computed(() => view.value.wakePolicy.wake_words[0] || 'Ted')
+/**
+ * Suggest the most reliable configured wake word in the standby hint. Streaming
+ * keyword spotting (and ASR fallback) both do better on multi-syllable phrases
+ * than on a lone syllable, so prefer the longest word instead of the first one.
+ */
+const primaryWakeWord = computed(() => {
+  const words = view.value.wakePolicy.wake_words.filter(word => word.trim())
+  if (!words.length) return 'Hey Ted'
+  return words.reduce((best, word) => (word.length > best.length ? word : best), words[0])
+})
 
 const statusText = computed(() => {
   if (view.value.userSpeaking && !muted.value) return 'Hearing you…'
@@ -1210,6 +1225,11 @@ function saveAsDefaultCompanion() {
 
 function onWakeEnabledChange(enabled: boolean) {
   void setWakePolicy({ enabled })
+  // Turning standby on is an explicit microphone gesture: arm capture right
+  // away, otherwise the backend never receives audio and nothing can wake.
+  if (enabled && muted.value && !microphoneStarting.value) {
+    void startMicrophone()
+  }
 }
 
 function applyWakeWords() {

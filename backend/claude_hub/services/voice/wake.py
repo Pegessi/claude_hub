@@ -14,11 +14,14 @@ Supports optional always-on voice mode with three runtime states when enabled:
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from typing import Any, Callable, Dict, Literal, Mapping, Optional, Sequence, Union
+
+logger = logging.getLogger(__name__)
 
 WakeState = Literal["off", "standby", "awake", "follow_up"]
 
@@ -31,6 +34,21 @@ MIN_FOLLOW_UP_WINDOW_SECONDS = 2.0
 MAX_FOLLOW_UP_WINDOW_SECONDS = 60.0
 MAX_WAKE_WORDS = 16
 MAX_WAKE_WORD_LENGTH = 48
+# A segment shorter than this that follows a keyword-spotter trigger contains
+# only the wake word itself, so it must not become a chat turn.
+WAKE_ONLY_MAX_SECONDS = 1.2
+# With the keyword spotter loaded it is authoritative on short clips; a shorter
+# segment may only wake the session on an exact wake-word transcript, because
+# SenseVoice hallucinates unrelated text for sub-second isolated words.
+WAKE_EMBEDDED_MIN_SECONDS = 0.9
+# Fallback for segments whose duration is unknown: a bare wake word decodes to at
+# most one Latin token or a couple of CJK characters.
+MAX_WAKE_ONLY_CJK_CHARS = 3
+_LATIN_TOKEN_RE = re.compile(r"[A-Za-z0-9']+")
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")
+# Minimum gap between "standby heard ..." diagnostics, so ambient chatter cannot
+# flood the websocket or the log.
+WAKE_HEARD_MIN_INTERVAL = 1.5
 
 _NON_SPEECH_TAG = re.compile(
     r"<\|(?:\s*(?:Laughter|Cough|Applause|Noise|Cry|Sneeze|Breath)\s*)\|>",
@@ -84,7 +102,6 @@ _BUILTIN_WAKE_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
     "ted": {
         "direct": (
             "ted",
-            "teddy",
             "tad",
             "todd",
             "泰德",
@@ -96,6 +113,7 @@ _BUILTIN_WAKE_ALIASES: dict[str, dict[str, tuple[str, ...]]] = {
             "太得",
         ),
         "with_greeting": (
+            "teddy",
             "tech",
             "text",
             "head",
@@ -341,6 +359,37 @@ class WakeMatch:
     dismissed: bool = False
 
 
+_WAKE_PUNCT_ANYWHERE_RE = re.compile(r"[\s,，.。!！?？:：;；、~～—\-\'\"“”‘’]+")
+
+
+def _wake_word_key(text: str) -> str:
+    return " ".join(_WAKE_PUNCT_ANYWHERE_RE.sub(" ", str(text)).split()).casefold()
+
+
+def looks_like_wake_only_transcript(text: str) -> bool:
+    """True when ``text`` is too short to be anything but the wake word itself."""
+    cleaned, rejected = _clean_wake_text(str(text))
+    if rejected:
+        return True
+    body = " ".join(_ANY_SENSEVOICE_TAG.sub(" ", cleaned).split())
+    if not body:
+        return True
+    if len(_CJK_CHAR_RE.findall(body)) > MAX_WAKE_ONLY_CJK_CHARS:
+        return False
+    return len(_LATIN_TOKEN_RE.findall(body)) <= 1
+
+
+def is_exact_wake_word(text: str, wake_words: Sequence[str]) -> bool:
+    """True when ``text`` is *only* one configured wake word (no fuzzy aliasing)."""
+    cleaned, rejected = _clean_wake_text(str(text))
+    if rejected or not cleaned:
+        return False
+    candidate = _wake_word_key(cleaned)
+    if not candidate:
+        return False
+    return any(_wake_word_key(word) == candidate for word in wake_words if _wake_word_key(word))
+
+
 def is_wake_dismiss_phrase(text: str) -> bool:
     """Return True when ``text`` is an explicit exit/sleep phrase returning to Standby."""
     cleaned, rejected = _clean_wake_text(str(text))
@@ -531,6 +580,17 @@ class _SessionWakeWordMixin:
     _playing: bool
     _speech: asyncio.Queue[Any]
     _unplayed_audio: set[int]
+    _wake_heard_at: float
+    _wake_heard_skipped: int
+    _wake_keyword_pending: bool
+    _wake_keyword_at: float
+    _wake_spotter: Any
+    _wake_spotter_words: tuple[str, ...]
+    _wake_spotter_checked: bool
+    _wake_spotter_retry_at: float
+    # Provided by ``VoiceSession``; typed loosely so the mixin stays standalone.
+    muted: bool
+    audio_available: bool
 
     def _has_pending_user_speech(self) -> bool:
         return (
@@ -601,6 +661,45 @@ class _SessionWakeWordMixin:
             payload["reason"] = reason
         return payload
 
+    async def notify_wake_heard(
+        self,
+        text: str,
+        *,
+        matched: bool,
+        source: str,
+        reason: str = "",
+    ) -> None:
+        """Report what standby actually recognized (throttled) for troubleshooting."""
+        cleaned = " ".join(str(text or "").split())[:120]
+        if not matched and len(cleaned) < 2:
+            return
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        if self._wake_heard_at and now - self._wake_heard_at < WAKE_HEARD_MIN_INTERVAL:
+            self._wake_heard_skipped += 1
+            return
+        skipped = self._wake_heard_skipped
+        self._wake_heard_at = now
+        self._wake_heard_skipped = 0
+        logger.info(
+            "Wake standby %s %r (source=%s, state=%s%s)",
+            "matched" if matched else "heard",
+            cleaned,
+            source,
+            self._wake_state,
+            f", {skipped} throttled" if skipped else "",
+        )
+        await self.send(
+            {
+                "type": "wake_heard",
+                "text": cleaned,
+                "matched": bool(matched),
+                "source": source,
+                "state": self._wake_state,
+                **({"reason": reason} if reason else {}),
+            }
+        )
+
     def _cancel_wake_timer(self) -> None:
         self._wake_timer_seq += 1
         if self._wake_timer_task is not None and not self._wake_timer_task.done():
@@ -639,12 +738,14 @@ class _SessionWakeWordMixin:
                 self._capture_bypass_wake = False
                 self._awaiting_direct_reply = False
                 self._wake_state = "standby"
+                self._wake_keyword_pending = False
                 await self.send(self.wake_state_payload(reason="timeout"))
         except asyncio.CancelledError:
             raise
 
     async def _enter_standby(self, *, reason: str = "standby") -> None:
         self._cancel_wake_timer()
+        self._wake_keyword_pending = False
         self._woken_turn_active = False
         self._ptt_bypass_active = False
         self._capture_bypass_wake = False
@@ -656,6 +757,96 @@ class _SessionWakeWordMixin:
         self._wake_state = "standby"
         if changed or reason in ("dismissed", "timeout", "muted", "enabled"):
             await self.send(self.wake_state_payload(reason=reason))
+
+    def _wake_spotter_for_policy(self) -> Any:
+        """Lazily build the streaming spotter for the active wake words."""
+        words = tuple(self._wake_policy.wake_words)
+        if self._wake_spotter is not None and self._wake_spotter_words == words:
+            return self._wake_spotter
+        now = asyncio.get_running_loop().time()
+        if (
+            self._wake_spotter_checked
+            and self._wake_spotter_words == words
+            and now - self._wake_spotter_retry_at < 60.0
+        ):
+            # Do not re-stat/reload a missing model on every audio frame.
+            return None
+        self._wake_spotter_retry_at = now
+        # ``engine`` lives on ``VoiceSession``; read it dynamically so the mixin
+        # stays standalone for type checking.
+        factory = getattr(getattr(self, "engine", None), "keyword_spotter", None)
+        if factory is None:
+            self._wake_spotter = None
+        else:
+            spotter = factory(list(words))
+            self._wake_spotter = spotter if getattr(spotter, "available", False) else None
+            if self._wake_spotter is None:
+                logger.warning(
+                    "Wake keyword spotter unavailable (%s); standby relies on ASR text matching",
+                    getattr(spotter, "reason", "engine does not support KWS"),
+                )
+        self._wake_spotter_words = words
+        self._wake_spotter_checked = True
+        return self._wake_spotter
+
+    def _reset_wake_keyword_state(self) -> None:
+        self._wake_keyword_pending = False
+        self._wake_keyword_at = 0.0
+        spotter = self._wake_spotter
+        if spotter is not None:
+            try:
+                spotter.reset()
+            except Exception:  # pragma: no cover - sherpa guard
+                pass
+
+    def _wake_gate_needed(
+        self, action: str, *, keyword_pending: bool, duration_seconds: Optional[float]
+    ) -> bool:
+        """Whether this utterance should be matched against the wake words.
+
+        ``ignore``/filler utterances reach the gate only in standby and only when
+        they are short enough to be a wake word, so an isolated "Ted"/"Fairy"
+        wakes while long filler noise is not re-admitted to the fuzzy matcher.
+        """
+        if not self._wake_policy.enabled:
+            return False
+        if action != "ignore" or keyword_pending:
+            return True
+        return self._wake_state == "standby" and (
+            duration_seconds is None or duration_seconds <= WAKE_ONLY_MAX_SECONDS
+        )
+
+    def _consume_wake_keyword_pending(self) -> bool:
+        pending = self._wake_keyword_pending
+        self._wake_keyword_pending = False
+        return pending
+
+    async def _accept_wake_keywords(self, float_samples: Any) -> None:
+        """Detect wake words in standby with the streaming spotter, if enabled."""
+        if not self._wake_policy.enabled or self.muted or not self.audio_available:
+            return
+        if self._wake_state != "standby" or len(float_samples) < 160:
+            return
+        spotter = self._wake_spotter_for_policy()
+        if spotter is None:
+            return
+        try:
+            hits = await asyncio.to_thread(spotter.accept, float_samples)
+        except Exception:  # pragma: no cover - defensive: KWS must never break audio
+            logger.warning("Wake keyword spotter failed", exc_info=True)
+            self._wake_spotter = None
+            return
+        for word in hits or ():
+            if self._wake_state != "standby" or not self._wake_policy.enabled:
+                break
+            await self._on_wake_keyword(word)
+
+    async def _on_wake_keyword(self, word: str) -> None:
+        """Open the wake window as soon as the spotter hears the keyword."""
+        self._wake_keyword_pending = True
+        self._wake_keyword_at = asyncio.get_running_loop().time()
+        await self._enter_awake(matched_wake_word=word, reason="keyword", start_timer=True)
+        await self.notify_wake_heard(word, matched=True, source="kws")
 
     async def _enter_awake(
         self,
@@ -729,15 +920,71 @@ class _SessionWakeWordMixin:
         duration_seconds: Optional[float],
         generation: int,
         decide_fn: Callable[..., Any],
+        keyword_pending: bool = False,
+        kws_active: bool = False,
     ) -> tuple[bool, bool, str, str, str]:
         """Apply the wake-word / follow-up state machine to a recognized utterance.
 
         Returns ``(handled, wake_addressed, action, reason, updated_text)``.
         When ``handled`` is True, the caller should return immediately.
+
+        ``keyword_pending`` marks an utterance that started before the streaming
+        keyword spotter opened the window; such a segment usually holds only the
+        wake word and must not be delivered as a chat turn.
         """
         ptt_bypass = bool(bypass_wake)
         wake_match = match_wake_utterance(utterance_text, self._wake_policy.wake_words)
+        if (
+            keyword_pending
+            and not ptt_bypass
+            and self._wake_state in ("awake", "follow_up")
+            and (not wake_match.matched or not wake_match.remainder)
+            and (
+                (duration_seconds is not None and duration_seconds <= WAKE_ONLY_MAX_SECONDS)
+                or (duration_seconds is None and looks_like_wake_only_transcript(utterance_text))
+            )
+        ):
+            # The spotter already woke the session; this was just the wake word.
+            await self.notify_wake_heard(utterance_text, matched=True, source="kws")
+            if not self._playing and self._reply is None:
+                await self.state("listening")
+            return True, True, "ignore", "wake_word_only", ""
+        if (
+            kws_active
+            and self._wake_state == "standby"
+            and not ptt_bypass
+            and wake_match.matched
+            and not wake_match.dismissed
+            and not wake_match.remainder
+            and duration_seconds is not None
+            and duration_seconds < WAKE_EMBEDDED_MIN_SECONDS
+            and not is_exact_wake_word(utterance_text, self._wake_policy.wake_words)
+        ):
+            # The spotter is authoritative for isolated short clips: a fuzzy
+            # ASR alias here is almost always an unrelated word.
+            await self.notify_wake_heard(
+                utterance_text, matched=False, source="asr", reason="wake_word_unconfirmed"
+            )
+            if overlapping:
+                await self.send(
+                    {"type": "barge_in", "action": "ignore", "reason": "wake_word_unconfirmed"},
+                    input_generation=generation,
+                )
+            if not self._playing and self._reply is None:
+                await self.state("listening")
+            return True, False, "ignore", "wake_word_unconfirmed", utterance_text
         if self._wake_state == "standby" and not ptt_bypass:
+            if wake_match.matched:
+                await self.notify_wake_heard(
+                    utterance_text, matched=True, source="asr", reason="wake_word"
+                )
+            elif not overlapping:
+                await self.notify_wake_heard(
+                    utterance_text,
+                    matched=False,
+                    source="asr",
+                    reason="wake_word_standby",
+                )
             if not wake_match.matched:
                 if overlapping:
                     await self.send(

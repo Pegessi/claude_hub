@@ -41,6 +41,8 @@ voice = [
     "sherpa-onnx>=2.0.3",
     # Some sherpa-onnx wheels omit this runtime dependency from their metadata.
     "sherpa-onnx-core>=2.0.3",
+    # Mandarin wake words are encoded as pinyin for the keyword spotter.
+    "pypinyin>=0.53",
 ]
 
 [build-system]
@@ -69,7 +71,7 @@ disallow_untyped_defs = false
 
 [[tool.mypy.overrides]]
 # Optional voice extra; the native package ships no type information.
-module = ["sherpa_onnx", "sherpa_onnx.*"]
+module = ["sherpa_onnx", "sherpa_onnx.*", "pypinyin", "pypinyin.*"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]

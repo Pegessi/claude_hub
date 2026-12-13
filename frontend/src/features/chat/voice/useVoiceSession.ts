@@ -74,6 +74,7 @@ const DUCK_DEBOUNCE_MS = 180
 const BARGE_MUTE_MS = 420
 const DUCK_RESTORE_MS = 2600
 const BARGE_IN_NOTICE_MS = 2500
+const WAKE_HEARD_NOTICE_MS = 4000
 
 function readStoredVoice(): string {
   try { return localStorage.getItem(VOICE_STORAGE_KEY) || 'default' } catch { return 'default' }
@@ -151,6 +152,8 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
   const capabilities = ref<VoiceCapabilities | null>(null)
   const options = ref({ bargeIn: true })
   const bargeInNotice = ref<string | null>(null)
+  // Last thing standby actually recognized, so an unmatched wake attempt is visible.
+  const wakeHeard = ref<{ text: string; matched: boolean } | null>(null)
   const companionUpdating = ref(false)
   // Speaking voice, engine preference and speed; remembered per browser.
   const voices = ref<VoiceOption[]>([])
@@ -193,6 +196,7 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
   let muteTimer: ReturnType<typeof setTimeout> | undefined
   let restoreTimer: ReturnType<typeof setTimeout> | undefined
   let bargeInNoticeTimer: ReturnType<typeof setTimeout> | undefined
+  let wakeHeardTimer: ReturnType<typeof setTimeout> | undefined
   let isDucked = false
 
   function playbackOutput(ctx: AudioContext): GainNode {
@@ -221,6 +225,9 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     clearTimeout(bargeInNoticeTimer)
     bargeInNoticeTimer = undefined
     bargeInNotice.value = null
+    clearTimeout(wakeHeardTimer)
+    wakeHeardTimer = undefined
+    wakeHeard.value = null
   }
 
   function stopPlayback() {
@@ -528,6 +535,17 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
           clearTimeout(restoreTimer)
           restoreTimer = setTimeout(() => setPlaybackLevel(1), DUCK_RESTORE_MS)
         }
+      }
+    }
+    if (message.type === 'wake_heard') {
+      const heard = typeof message.text === 'string' ? message.text.trim() : ''
+      if (heard) {
+        clearTimeout(wakeHeardTimer)
+        wakeHeard.value = { text: heard, matched: Boolean(message.matched) }
+        wakeHeardTimer = setTimeout(() => {
+          wakeHeard.value = null
+          wakeHeardTimer = undefined
+        }, WAKE_HEARD_NOTICE_MS)
       }
     }
     if (message.type === 'barge_in') {
@@ -939,7 +957,7 @@ export function useVoiceSession(tabId: () => string, pendingText: Ref<VoicePendi
     backendMode, setBackendMode, speechSpeed, setSpeechSpeed,
     wakePolicy, setWakePolicy,
     inputLevel, pushToTalkActive, beginPushToTalk, endPushToTalk,
-    bargeInNotice, companionUpdating, setCompanionLLM,
+    bargeInNotice, wakeHeard, companionUpdating, setCompanionLLM,
     view, muted, microphoneStarting, microphoneError, soundEnabled, connected, capabilities,
     playing, options, pendingText, acknowledgedCallId, start, stop, startMicrophone, stopMicrophone,
     enableSound, disableSound, sendText, interrupt, confirmCandidate, dismissCandidate, takeCandidate,

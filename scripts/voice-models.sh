@@ -23,8 +23,12 @@ if [ ! -f silero_vad.onnx ]; then
   fetch "$base/asr-models/silero_vad.onnx" silero_vad.onnx
 fi
 
+# NOTE: sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20 (~25 MB) powers wake-word
+# standby detection. Without it standby still works through VAD + ASR text
+# matching, but isolated short wake words are much less reliable.
 for archive in \
   asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17 \
+  kws-models/sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20 \
   tts-models/kokoro-multi-lang-v1_0; do
   name="$(basename "$archive")"
   if [ -d "$name" ]; then

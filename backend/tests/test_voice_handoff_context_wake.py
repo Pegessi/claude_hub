@@ -5,6 +5,7 @@ and the optional Wake-Word + Follow-Up continuous conversation state machine.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -881,3 +882,203 @@ async def test_direct_mode_waits_for_worker_turn_completion_and_tts_before_follo
         assert "继续下一步" in bridge.directed[1][0]
     finally:
         await _stop(session, runner)
+
+
+# ---- 6. Keyword-spotter wake detection, standby diagnostics ------------------
+
+
+class _StubKeywordSpotter:
+    """Stands in for ``services.voice.kws.WakeKeywordSpotter`` in session tests."""
+
+    def __init__(self, hits=(), *, available=True, reason=""):
+        self._hits = list(hits)
+        self.available = available
+        self.reason = reason
+        self.resets = 0
+        self.frames = 0
+
+    def accept(self, samples):
+        self.frames += 1
+        return [self._hits.pop(0)] if self._hits else []
+
+    def reset(self):
+        self.resets += 1
+
+
+class KeywordEngine(ScriptedEngine):
+    """Scripted ASR plus a deterministic keyword spotter."""
+
+    def __init__(self, transcripts, hits=(), spotter=None):
+        super().__init__(transcripts)
+        self.spotter = spotter or _StubKeywordSpotter(hits)
+        self.requested_words = []
+
+    def keyword_spotter(self, wake_words):
+        self.requested_words.append(tuple(wake_words))
+        return self.spotter
+
+
+def _wake_session(engine, *, replies=("收到。",), **kwargs):
+    async def reply_stream(system, messages):
+        yield replies[0]
+
+    session, sent = _session(
+        reply_stream,
+        FakeBridge(),
+        poll_seconds=60,
+        filler_delay=0,
+        muted=False,
+        audio_output=False,
+        wake_word_enabled=True,
+        wake_words=("Ted", "Hey Ted", "Fairy"),
+        **kwargs,
+    )
+    session.engine = engine
+    return session, sent
+
+
+async def test_standby_reports_recognized_speech_without_waking():
+    session, sent = _wake_session(KeywordEngine(["今天中午吃什么"]))
+    runner = asyncio.create_task(session.run())
+    try:
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(lambda: _has(sent, "wake_heard", text="今天中午吃什么", matched=False))
+        assert _has(sent, "wake_heard", source="asr", reason="wake_word_standby")
+        assert session.wake_state == "standby"
+        assert not _has(sent, "transcript")
+    finally:
+        await _stop(session, runner)
+
+
+def test_wake_gate_scope_keeps_long_filler_noise_out_of_the_matcher():
+    session, _sent = _wake_session(KeywordEngine([]))
+    # An isolated wake word is filler noise to the intent layer but must reach
+    # the matcher, so short standby clips are always gated.
+    assert session._wake_gate_needed("ignore", keyword_pending=False, duration_seconds=0.4) is True
+    assert session._wake_gate_needed("ignore", keyword_pending=False, duration_seconds=None) is True
+    # Long filler noise stays out: before this bound the fuzzy matcher was never
+    # consulted for `ignore` utterances at all.
+    assert session._wake_gate_needed("ignore", keyword_pending=False, duration_seconds=2.4) is False
+    # Any real intent, a keyword hit, and non-standby states keep the gate.
+    assert session._wake_gate_needed("send", keyword_pending=False, duration_seconds=2.4) is True
+    assert session._wake_gate_needed("ignore", keyword_pending=True, duration_seconds=2.4) is True
+    session._wake_state = "awake"
+    assert session._wake_gate_needed("ignore", keyword_pending=False, duration_seconds=0.4) is False
+    session._wake_policy = dataclasses.replace(session._wake_policy, enabled=False)
+    assert session._wake_gate_needed("send", keyword_pending=False, duration_seconds=2.4) is False
+
+
+async def test_standby_still_matches_a_short_wake_word_the_intent_layer_discards():
+    # A bare wake word is filler noise to the intent layer; standby must still wake.
+    engine = KeywordEngine(["Ted", "Ted"])
+    session, sent = _wake_session(engine)
+    runner = asyncio.create_task(session.run())
+    try:
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(lambda: session.wake_state == "awake")
+        assert _has(sent, "wake_state", state="awake", matched_wake_word="Ted")
+        assert not _has(sent, "transcript")
+    finally:
+        await _stop(session, runner)
+
+
+async def test_keyword_hit_wakes_before_asr_and_drops_the_wake_only_utterance():
+    engine = KeywordEngine(["黑蛋。"], hits=["Fairy"])
+    session, sent = _wake_session(engine)
+    runner = asyncio.create_task(session.run())
+    try:
+        assert session.wake_state == "standby"
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(
+            lambda: _has(sent, "wake_state", state="awake", reason="keyword")
+            and session.wake_state == "awake"
+        )
+        assert _has(sent, "wake_state", matched_wake_word="Fairy")
+        # The keyword already woke the session; the mis-decoded echo must not become a turn.
+        assert _has(sent, "wake_heard", matched=True, source="kws")
+        await asyncio.sleep(0.05)
+        assert not _has(sent, "transcript")
+        assert session.inputs.empty()
+        assert engine.requested_words == [("Ted", "Hey Ted", "Fairy")]
+    finally:
+        await _stop(session, runner)
+
+
+async def test_keyword_hit_keeps_a_trailing_command(monkeypatch):
+    # The spotter fires mid-segment; ASR mis-decodes the wake word but the rest of
+    # the sentence must still reach the Chat.
+    engine = KeywordEngine(["Fy, what is the weather today?"], hits=["Fairy"])
+    session, sent = _wake_session(engine)
+    monkeypatch.setattr(
+        "claude_hub.services.voice.session._segment_acoustics",
+        lambda samples, capture_rms=None: (0.2, 1.8),
+    )
+    runner = asyncio.create_task(session.run())
+    try:
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(lambda: _has(sent, "transcript", role="user"))
+        # The mis-decoded wake word stays in the prompt; the command is not lost.
+        assert _has(sent, "transcript", role="user", text="Fy, what is the weather today?")
+    finally:
+        await _stop(session, runner)
+
+
+async def test_short_fuzzy_wake_transcript_is_rejected_when_the_spotter_is_loaded(monkeypatch):
+    engine = KeywordEngine(["泰德", "Ted"])
+    session, sent = _wake_session(engine)
+    # Real sub-second segments always report a duration; the fake segmenter emits
+    # the closing silence frame instead.
+    monkeypatch.setattr(
+        "claude_hub.services.voice.session._segment_acoustics",
+        lambda samples, capture_rms=None: (0.2, 0.4),
+    )
+    runner = asyncio.create_task(session.run())
+    try:
+        # Fuzzy homophone on a sub-second clip: the spotter is authoritative, ignore.
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(
+            lambda: _has(sent, "wake_heard", matched=False, reason="wake_word_unconfirmed")
+        )
+        assert session.wake_state == "standby"
+        assert not _has(sent, "transcript")
+        # An exact wake-word transcript is still accepted as a safety net.
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(lambda: session.wake_state == "awake")
+        assert _has(sent, "wake_state", state="awake", matched_wake_word="Ted")
+    finally:
+        await _stop(session, runner)
+
+
+async def test_unavailable_spotter_falls_back_to_text_matching():
+    spotter = _StubKeywordSpotter(available=False, reason="model missing")
+    engine = KeywordEngine(["Hey Ted"], spotter=spotter)
+    session, sent = _wake_session(engine)
+    runner = asyncio.create_task(session.run())
+    try:
+        await session.accept_audio(LOUD)
+        await session.accept_audio(QUIET)
+        await _until(lambda: _has(sent, "wake_state", state="awake", matched_wake_word="Hey Ted"))
+        assert session._wake_spotter is None
+    finally:
+        await _stop(session, runner)
+
+
+@pytest.mark.parametrize(
+    "phrase",
+    ["Teddy bear is on the sofa.", "teddy", "今天中午吃什么", "fairytale endings are rare"],
+)
+def test_standalone_teddy_is_not_a_wake_word(phrase):
+    assert match_wake_utterance(phrase, ("Ted", "Hey Ted", "Fairy")).matched is False
+
+
+def test_greeted_teddy_still_wakes():
+    matched = match_wake_utterance("Hey teddy, open the panel", ("Ted", "Hey Ted", "Fairy"))
+    assert matched.matched is True
+    assert matched.wake_word == "Ted"
+    assert matched.remainder == "open the panel"

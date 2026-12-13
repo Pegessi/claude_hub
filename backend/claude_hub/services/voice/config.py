@@ -51,6 +51,10 @@ class VoiceSettings(BaseSettings):
     vad_model: str = "silero_vad.onnx"
     vad_threshold: float = Field(default=0.42, gt=0.0, lt=1.0)
     vad_min_silence_seconds: float = Field(default=0.45, ge=0.1, le=5.0)
+    # Shortest voiced span that becomes an utterance. A quick isolated wake word
+    # ("Ted", "Fairy") carries ~0.2 s of voicing, so the old 0.25 s floor dropped
+    # it before ASR ever saw it.
+    vad_min_speech_seconds: float = Field(default=0.12, ge=0.03, le=2.0)
     max_utterance_seconds: float = Field(default=30.0, ge=2.0, le=120.0)
     # Post-VAD breath-hold windows so mid-sentence pauses merge into one turn.
     turn_hold_seconds: float = Field(default=0.75, ge=0.0, le=5.0)
@@ -93,6 +97,11 @@ class VoiceSettings(BaseSettings):
     wake_words: str = "Ted, Hey Ted, Fairy"
     wake_window_seconds: float = Field(default=8.0, ge=2.0, le=60.0)
     follow_up_window_seconds: float = Field(default=10.0, ge=2.0, le=60.0)
+    # Streaming keyword spotting for standby detection. Optional: when the model
+    # is absent the session keeps the slower VAD+ASR text path.
+    kws_model_dir: str = "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20"
+    kws_threshold: float = Field(default=0.2, gt=0.0, lt=1.0)
+    kws_score: float = Field(default=1.0, ge=0.0, le=10.0)
 
     # Companion LLM. Unset fields fall back to the Chat tab's Claude launch env.
     llm_prompt_cache: bool = False

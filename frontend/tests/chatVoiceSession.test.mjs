@@ -829,3 +829,60 @@ test('wake-word mode persists policy, blocks VAD ducking in standby, and bypasse
     assert.ok(env.sockets[0].sent.some(m => m.type === 'ptt' && m.active === false))
   } finally { env.cleanup() }
 })
+
+test('standby shows what the wake pipeline heard and clears it after the notice window', async () => {
+  const env = setup()
+  try {
+    await env.connect('companion')
+    await env.session.setWakePolicy({ enabled: true, wake_words: ['Hey Ted', 'Fairy'] })
+    assert.equal(env.session.wakeHeard.value, null)
+
+    // Unmatched ambient speech surfaces the transcript so users can troubleshoot.
+    env.sockets[0].emit({
+      type: 'wake_heard',
+      text: '今天中午吃什么',
+      matched: false,
+      source: 'asr',
+      reason: 'wake_word_standby',
+    })
+    assert.deepEqual(env.session.wakeHeard.value, { text: '今天中午吃什么', matched: false })
+
+    // A keyword match replaces the notice and does not change the wake state.
+    env.sockets[0].emit({ type: 'wake_heard', text: 'Fairy', matched: true, source: 'kws' })
+    assert.deepEqual(env.session.wakeHeard.value, { text: 'Fairy', matched: true })
+    assert.equal(env.session.view.value.wakeState, 'standby')
+
+    // Empty payloads are ignored instead of rendering an empty bubble.
+    env.sockets[0].emit({ type: 'wake_heard', text: '   ', matched: false })
+    assert.deepEqual(env.session.wakeHeard.value, { text: 'Fairy', matched: true })
+
+    await new Promise(resolve => setTimeout(resolve, 4200))
+    assert.equal(env.session.wakeHeard.value, null)
+
+    // Stopping the session clears the diagnostic as well.
+    env.sockets[0].emit({ type: 'wake_heard', text: 'Fairy', matched: true })
+    await env.session.stop()
+    assert.equal(env.session.wakeHeard.value, null)
+  } finally { env.cleanup() }
+})
+
+test('keyword-spotter wake transitions arrive with reason=keyword and keep the awake window', async () => {
+  const env = setup()
+  try {
+    await env.connect('companion')
+    await env.session.setWakePolicy({ enabled: true, wake_words: ['Hey Ted', 'Fairy'] })
+    env.sockets[0].emit({
+      type: 'wake_state',
+      state: 'awake',
+      enabled: true,
+      matched_wake_word: 'Fairy',
+      reason: 'keyword',
+      expires_in: 8,
+    })
+    assert.equal(env.session.view.value.wakeState, 'awake')
+    assert.equal(env.session.view.value.matchedWakeWord, 'Fairy')
+    env.sockets[0].emit({ type: 'wake_state', state: 'standby', enabled: true, reason: 'timeout' })
+    assert.equal(env.session.view.value.wakeState, 'standby')
+    assert.equal(env.session.view.value.matchedWakeWord, null)
+  } finally { env.cleanup() }
+})
