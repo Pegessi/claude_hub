@@ -296,7 +296,14 @@ def test_shell_auto_cpu_setup_is_lightweight(tmp_path):
     models.mkdir()
     (models / "silero_vad.onnx").touch()
     (models / "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17").mkdir()
+    (models / "sherpa-onnx-kws-zipformer-zh-en-3M-2025-12-20").mkdir()
     (models / "kokoro-multi-lang-v1_0").mkdir()
+    # Every model `voice-models.sh` provisions is pre-created above, so setup must
+    # never reach the network; a download attempt fails the run instead of quietly
+    # turning this test into a multi-megabyte network dependency.
+    curl = bindir / "curl"
+    curl.write_text("#!/bin/sh\nexit 22\n")
+    curl.chmod(0o755)
     result = subprocess.run(
         ["bash", str(SERVER.parent.parent / "voice-service.sh"), "setup"],
         env={
