@@ -933,12 +933,14 @@ class SubagentService:
                 raise SubagentError(
                     409, "Only subagents created with keep=true accept follow-up turns"
                 )
+            lease_turn_id: Optional[str] = None
             if retained is not None:
                 # Hot resume: the lease is replaced by this live turn.
                 task = self._retain_tasks.pop(record.id, None)
                 if task is not None:
                     task.cancel()
                 record.retain_until = None
+                lease_turn_id = record.turns[-1].turn_id if record.turns else None
             turn = self._new_turn(req.call_id, req.timeout_seconds, digest)
             turn.notify_parent = req.notify_parent or record.notify_parent
             record.turns.append(turn)
@@ -946,6 +948,13 @@ class SubagentService:
                 await self._save()
             except BaseException as exc:
                 record.turns.remove(turn)
+                if retained is not None:
+                    # A failed save must not consume the timeout lease: the
+                    # caller retries with the same call_id, and the record has
+                    # to stay resumable (or be reaped) exactly as before.
+                    record.retain_until = retained
+                    if lease_turn_id is not None:
+                        schedule_retention_reaper(self, record, lease_turn_id)
                 if isinstance(exc, (OSError, ValueError, TypeError)):
                     logger.exception("Failed to persist subagent turn on %s", subagent_id)
                     raise SubagentError(

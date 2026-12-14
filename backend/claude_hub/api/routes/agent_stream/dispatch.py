@@ -828,8 +828,13 @@ async def dispatch_tab_chat_and_wait(
             continuation = injected_continuation_turn_id(event)
             if continuation is not None:
                 # A background child result joined this turn while the caller
-                # was waiting; keep waiting on the continuation turn.
+                # was waiting; keep waiting on the continuation turn. The
+                # continuation also becomes the live turn, so the deadline
+                # probes, the wind-down nudge, cancellation and event filtering
+                # all follow the id the provider is actually running.
                 expected_turn_id = continuation
+                live_turn_id = continuation
+                accepted_turn_ids.add(continuation)
                 continue
             if event.type != AgentStreamEventType.TURN_COMPLETED:
                 continue

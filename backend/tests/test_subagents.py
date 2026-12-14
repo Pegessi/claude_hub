@@ -3759,3 +3759,80 @@ def test_turn_budget_mirrors_renewals_onto_the_record(tmp_path: Path) -> None:
     assert turn.renewal_count == 1
     assert turn.timeout_seconds == pytest.approx(controller.effective_timeout_seconds)
     assert turn.timeout_seconds > 2700
+
+
+async def test_failed_save_keeps_the_timeout_lease_and_the_retry_resumes(tmp_path: Path) -> None:
+    """A persistence failure must not consume the hot-resume lease.
+
+    ``send`` drops the lease before its atomic save so the reaper cannot close
+    the Chat under a live turn. When that save fails the documented recovery is
+    "retry with the same call_id", so the lease and its reaper have to come back;
+    otherwise the retry hits 409 and the tab is never archived.
+    """
+    from claude_hub.models.subagent import (
+        SubagentCreate,
+        SubagentTurnCreate,
+        SubagentTurnStatus,
+    )
+    from claude_hub.services.subagents import SubagentError
+
+    chats = FakeChats()
+
+    async def never(tab_id: str, text: str, turn_id: str, timeout: float) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    chats.behavior = never
+    service = SubagentService(
+        tmp_path / "subagents.json",
+        chats.runtime(),
+        archive_grace_seconds=0,
+        timeout_retention_seconds=30,
+    )
+    await service.start()
+    try:
+        record, turn = await service.create(
+            SubagentCreate(
+                agent_type=AgentType.CODEX,
+                prompt="p",
+                cwd=str(tmp_path),
+                timeout_seconds=0.1,
+            )
+        )
+        await service.wait_turn(record.id, turn.turn_id, 5)
+        assert turn.status == SubagentTurnStatus.TIMEOUT
+        lease = record.retain_until
+        assert lease is not None
+        assert record.id in service._retain_tasks
+
+        real_save = service._save
+        fail_next = {"armed": False}
+
+        async def flaky_save(pending: Any = None) -> None:
+            if fail_next["armed"]:
+                fail_next["armed"] = False
+                raise OSError("disk full")
+            await real_save(pending)
+
+        service._save = flaky_save  # type: ignore[method-assign]
+        fail_next["armed"] = True
+        with pytest.raises(SubagentError) as raised:
+            await service.send(
+                record.id, SubagentTurnCreate(prompt="finish the run", call_id="c-resume")
+            )
+        assert raised.value.status == 503
+        assert "Retry with the same call_id" in raised.value.detail
+        # The rejected attempt rolled the lease back exactly as it was.
+        assert record.retain_until == lease
+        assert record.id in service._retain_tasks
+        assert all(item.status != SubagentTurnStatus.RUNNING for item in record.turns)
+
+        chats.behavior = FakeChats.answer
+        resumed, resumed_turn = await service.send(
+            record.id, SubagentTurnCreate(prompt="finish the run", call_id="c-resume")
+        )
+        assert resumed.retain_until is None
+        await service.wait_turn(resumed.id, resumed_turn.turn_id, 5)
+        assert resumed_turn.status == SubagentTurnStatus.COMPLETED
+    finally:
+        await service.stop()

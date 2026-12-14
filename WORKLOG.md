@@ -220,6 +220,23 @@
 
 **Key Lesson**: An HTTP status code alone is not a reliable retry verdict. A `403` can be a transient, recoverable account check when the response carries a specific verification wording, while a `403` without it is a genuine denial. Carve out the known-recoverable form by content first, then let the generic fatal rule handle everything else, and give the exhausted-retry case an actionable message instead of the provider's opaque short label.
 
+## Bug #13: Replaying the Sub-Agent Time Budget Dropped the Injected Continuation Turn and the Timeout Lease
+
+**Symptom**: A Chat turn driven by an external waiter (Feishu bridge, `dispatch_tab_chat_and_wait`) that receives a background child result in place never returns: it runs to its deadline and raises `TimeoutError`, and the cancellation it issues targets a turn that already ended. Separately, when a timed-out sub-agent's resume fails to persist, the documented retry with the same `call_id` is rejected with `409 Only subagents created with keep=true accept follow-up turns`, and the Chat tab is never archived.
+
+**Root Cause**: Two cross-feature seams. (1) `main` closes an injected turn with `status=cancelled, steered, injected, superseded_by_turn_id=<continuation>`; the waiter adopted the continuation only into `expected_turn_id`, while the activity-aware deadline had replaced the event filter with `accepted_turn_ids` and moved progress, wind-down and `cancel_turn` onto `live_turn_id`. Neither was updated, so every continuation event was discarded and every probe asked about the superseded turn. (2) `SubagentService.send()` cleared `record.retain_until` and cancelled the retention reaper before its atomic save so the reaper could not close the Chat under a live turn; the rollback path restored `record.turns` but not the lease, leaving the record unresumable and unreapable.
+
+**Fix**: Adopting an injected continuation now updates `expected_turn_id`, `live_turn_id` and `accepted_turn_ids` together. A failed resume save restores `retain_until` and re-arms `schedule_retention_reaper` for the timed-out turn.
+
+**Files Changed**:
+- `backend/claude_hub/api/routes/agent_stream/dispatch.py`
+- `backend/claude_hub/services/subagents.py`
+- `backend/tests/test_subagent_result_injection.py`
+- `backend/tests/test_subagents.py`
+- `docs/working-logs/2026-12-14-subagent-timeout-rebase.md`
+
+**Key Lesson**: When one branch replaces an identity check with a set plus a "live id" variable, every later handoff point that mutates the original id must mutate all of them; a textual merge cannot see that. And any lease or timer a function clears before its atomic save has to be part of that save's rollback, or a retryable failure becomes a permanent one.
+
 ## Environment Notes
 
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.

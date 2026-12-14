@@ -893,3 +893,114 @@ async def test_injection_preserves_the_goal_protocol_quarantine() -> None:
     finally:
         tailer.unsubscribe(queue)
         await tailer.stop()
+
+
+async def test_external_waiter_follows_the_injected_continuation_turn() -> None:
+    """The dispatch waiter must adopt the continuation id, not the superseded one.
+
+    A background child result injected into a live turn closes that turn with
+    ``status=cancelled, steered, injected`` and names its successor. The
+    activity-aware deadline added turn-id filtering and live-turn probes, so the
+    waiter has to move every id it tracks: the continuation's own events must
+    still be accepted, and cancellation/progress must target the id the provider
+    is actually running instead of the superseded one.
+    """
+    from types import SimpleNamespace
+
+    from claude_hub.api.routes.agent_stream.dispatch import dispatch_tab_chat_and_wait
+    from claude_hub.models.agent_stream import AgentStreamEvent
+    from claude_hub.services.subagent_timeout import TurnDeadlineController
+
+    queue: asyncio.Queue[AgentStreamEvent] = asyncio.Queue()
+    probed: List[Optional[str]] = []
+    cancelled: List[Optional[str]] = []
+    sequence = [0]
+    session = SimpleNamespace(id="session-inject-1")
+
+    def completed(turn_id: str, payload: Dict[str, Any]) -> AgentStreamEvent:
+        sequence[0] += 1
+        return AgentStreamEvent(
+            stream_sequence=sequence[0],
+            session_id="session-inject-1",
+            tab_id="tab-inject-1",
+            agent_type=AgentType.CLAUDE,
+            type=AgentStreamEventType.TURN_COMPLETED,
+            turn_id=turn_id,
+            created_at=datetime(2026, 12, 14, tzinfo=timezone.utc),
+            payload=payload,
+        )
+
+    class _Manager:
+        async def subscribe_completion(self, _session: Any) -> Any:
+            return queue
+
+        def unsubscribe_completion(self, _session_id: str, _queue: Any) -> None:
+            return None
+
+        def turn_progress_snapshot(self, _session: Any, turn_id: Optional[str]) -> Any:
+            probed.append(turn_id)
+            return None
+
+        async def cancel_turn(
+            self, _session: Any, *, expected_turn_id: Optional[str] = None
+        ) -> None:
+            cancelled.append(expected_turn_id)
+
+        async def retire_external_turn(
+            self, _session: Any, *, expected_turn_id: Optional[str]
+        ) -> Any:
+            cancelled.append(expected_turn_id)
+            raise AssertionError("the waiter must not retire a live continuation")
+
+    manager = _Manager()
+
+    async def dispatch_input(_tab_id: str, request: Any, **_options: Any) -> str:
+        return request.client_turn_id or "t-inject"
+
+    bindings = SimpleNamespace(
+        terminal_tab_session_or_404=lambda _tab_id: session,
+        get_tab_tailer_manager=lambda: manager,
+        dispatch_tab_stream_input=dispatch_input,
+        external_shutdown_cancel_timeout_seconds=lambda: 1.0,
+    )
+
+    waiter = asyncio.create_task(
+        dispatch_tab_chat_and_wait(
+            "tab-inject-1",
+            "background work please",
+            "t-inject",
+            cast(Any, bindings),
+            prefer_final_text=True,
+            deadline_controller=TurnDeadlineController(600.0),
+        )
+    )
+    # The child result joins the turn in place: the boundary names "cont-inject".
+    await queue.put(
+        completed(
+            "t-inject",
+            {
+                "status": "cancelled",
+                "steered": True,
+                "injected": True,
+                "superseded_by_turn_id": "cont-inject",
+            },
+        )
+    )
+    await queue.put(
+        completed(
+            "cont-inject",
+            {
+                "status": "completed",
+                "assistant_text": "work finished after the injected child result",
+                "final_text": "work finished after the injected child result",
+            },
+        )
+    )
+
+    assert await asyncio.wait_for(waiter, timeout=5) == (
+        "work finished after the injected child result"
+    )
+    # Progress was probed under the continuation id, and nothing was cancelled.
+    assert "cont-inject" in probed
+    assert probed[-1] == "cont-inject"
+    assert cancelled == []
