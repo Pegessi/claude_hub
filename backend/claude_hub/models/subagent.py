@@ -16,11 +16,27 @@ from .schema_domains.runtime import AgentType
 SubagentNotifyParent = Literal["auto", "always", "never"]
 SubagentParentNotifyStatus = Literal["pending", "queued", "delivered", "skipped", "failed"]
 SubagentPriorityTier = Literal["primary", "lightweight"]
+SubagentSalvageStepStatus = Literal["completed", "failed", "running"]
 
 SUBAGENT_PROMPT_MAX_BYTES = 256 * 1024
-SUBAGENT_DEFAULT_TIMEOUT_SECONDS = 30 * 60
+# A turn starts with this budget. While it keeps producing real tool or model
+# output it renews in bounded steps (see SUBAGENT_RENEWAL_*), so callers no
+# longer have to guess a comfortable upper bound for a coding task.
+SUBAGENT_DEFAULT_TIMEOUT_SECONDS = 45 * 60
 SUBAGENT_MAX_TIMEOUT_SECONDS = 24 * 60 * 60
 SUBAGENT_MAX_WAIT_SECONDS = 60.0
+# Activity renewal applies to real turn budgets; sub-minute bounds stay strict
+# so fast probes and tests never get silently extended.
+SUBAGENT_RENEWAL_MIN_BASE_SECONDS = 60.0
+# Before a turn's final deadline the adapter asks the model to wrap up once.
+SUBAGENT_WINDDOWN_MIN_BASE_SECONDS = 180.0
+SUBAGENT_WINDDOWN_LEAD_SECONDS = 120.0
+# A timed-out subagent stays resumable for this long before its tab is archived.
+SUBAGENT_TIMEOUT_RETENTION_SECONDS = 30 * 60
+# Rendered salvage text attached to a timeout result and its parent wakeup.
+SUBAGENT_SALVAGE_ERROR_MAX_CHARS = 3_200
+SUBAGENT_SALVAGE_MAX_STEPS = 8
+SUBAGENT_SALVAGE_MAX_INFLIGHT = 3
 # A top-level Chat may start a subagent, and that subagent one more level.
 SUBAGENT_MAX_DEPTH = 2
 # Env key carried by a subagent Chat's tab; its guidance omits the `agent run` recipe.
@@ -43,6 +59,21 @@ def subagent_summary_text(final_text: Optional[str]) -> Optional[str]:
 
 def utc_now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def subagent_resume_hint(subagent: "Subagent", turn: Optional["SubagentTurn"]) -> Optional[str]:
+    """Explain how to finish a retained timed-out turn in place, with no guessing."""
+    if turn is None or subagent.closed or subagent.retain_until is None:
+        return None
+    if turn.status != SubagentTurnStatus.TIMEOUT:
+        return None
+    until = subagent.retain_until.isoformat(timespec="seconds")
+    return (
+        f"Resumable until {until}: run `claude-hub agent send {subagent.id} "
+        '--prompt "Continue from the salvage state above and finish."` to add one '
+        "follow-up turn in the same Chat, or `claude-hub agent close "
+        f"{subagent.id}` to release it now."
+    )
 
 
 class SubagentTurnStatus(str, Enum):
@@ -147,6 +178,50 @@ class SubagentCreate(SubagentTurnCreate):
     )(_nonblank)
 
 
+class SubagentSalvageToolStep(BaseModel):
+    """One tool call recovered from a turn that never returned an answer."""
+
+    name: str
+    target: str = ""
+    status: SubagentSalvageStepStatus = "completed"
+    preview: str = ""
+
+
+class SubagentSalvageGitState(BaseModel):
+    """Read-only snapshot of the subagent's working directory at timeout."""
+
+    branch: Optional[str] = None
+    head_commit: Optional[str] = None
+    detached: bool = False
+    dirty_count: int = 0
+    dirty_files: List[str] = Field(default_factory=list)
+    untracked_count: int = 0
+
+
+class SubagentSalvageDigest(BaseModel):
+    """Bounded progress summary captured when a turn hits its deadline.
+
+    ``final_text`` stays empty on a timeout: this digest is evidence of work in
+    progress, not the model's answer. It is rendered into the turn error so a
+    caller sees it without reading logs or git by hand.
+    """
+
+    elapsed_seconds: float = 0.0
+    initial_timeout_seconds: Optional[float] = None
+    effective_timeout_seconds: Optional[float] = None
+    renewal_count: int = 0
+    wind_down_issued: bool = False
+    stream_events_read: int = 0
+    tool_calls_total: int = 0
+    tool_calls_failed: int = 0
+    inflight_tools: List[SubagentSalvageToolStep] = Field(default_factory=list)
+    recent_tools: List[SubagentSalvageToolStep] = Field(default_factory=list)
+    last_assistant_text: Optional[str] = None
+    last_thinking_text: Optional[str] = None
+    git_state: Optional[SubagentSalvageGitState] = None
+    notes: List[str] = Field(default_factory=list)
+
+
 class SubagentTurn(BaseModel):
     notify_parent: SubagentNotifyParent = "auto"
     caller_collected_at: Optional[datetime] = None
@@ -163,6 +238,12 @@ class SubagentTurn(BaseModel):
     started_at: datetime
     completed_at: Optional[datetime] = None
     timeout_seconds: float
+    # The caller's requested budget; ``timeout_seconds`` grows past it as the
+    # turn proves it is still active. Kept so a report stays interpretable.
+    initial_timeout_seconds: Optional[float] = None
+    renewal_count: int = 0
+    wind_down_issued: bool = False
+    salvage: Optional[SubagentSalvageDigest] = None
     request_digest: str = ""
 
 
@@ -188,6 +269,9 @@ class Subagent(BaseModel):
     closed: bool = False
     closed_at: Optional[datetime] = None
     close_reason: Optional[str] = None
+    # A timed-out subagent keeps its Chat open until this moment so the caller
+    # can add one follow-up turn in place. Cleared on resume or on close.
+    retain_until: Optional[datetime] = None
     turns: List[SubagentTurn] = Field(default_factory=list)
 
 
@@ -210,6 +294,13 @@ class SubagentTurnResult(BaseModel):
     error: Optional[str] = None
     started_at: datetime
     completed_at: Optional[datetime] = None
+    timeout_seconds: float = 0.0
+    initial_timeout_seconds: Optional[float] = None
+    renewal_count: int = 0
+    wind_down_issued: bool = False
+    salvage: Optional[SubagentSalvageDigest] = None
+    retain_until: Optional[datetime] = None
+    resume_hint: Optional[str] = None
     keep: bool
     closed: bool
 
@@ -231,6 +322,13 @@ class SubagentTurnResult(BaseModel):
             error=turn.error,
             started_at=turn.started_at,
             completed_at=turn.completed_at,
+            timeout_seconds=turn.timeout_seconds,
+            initial_timeout_seconds=turn.initial_timeout_seconds,
+            renewal_count=turn.renewal_count,
+            wind_down_issued=turn.wind_down_issued,
+            salvage=turn.salvage,
+            retain_until=subagent.retain_until,
+            resume_hint=subagent_resume_hint(subagent, turn),
             keep=subagent.keep,
             closed=subagent.closed,
         )
@@ -258,6 +356,8 @@ class SubagentSummary(BaseModel):
     last_status: Optional[SubagentTurnStatus]
     last_summary: Optional[str] = None
     last_error: Optional[str] = None
+    retain_until: Optional[datetime] = None
+    resume_hint: Optional[str] = None
 
     @classmethod
     def of(cls, subagent: Subagent) -> "SubagentSummary":
@@ -284,4 +384,6 @@ class SubagentSummary(BaseModel):
             last_status=last.status if last else None,
             last_summary=subagent_summary_text(last.final_text or last.error) if last else None,
             last_error=subagent_summary_text(last.error) if (last and last.error) else None,
+            retain_until=subagent.retain_until,
+            resume_hint=subagent_resume_hint(subagent, last) if last else None,
         )

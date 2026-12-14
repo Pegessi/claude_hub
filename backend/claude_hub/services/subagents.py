@@ -22,7 +22,7 @@ import os
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import (
     Any,
@@ -42,9 +42,11 @@ from ..models.subagent import (
     SUBAGENT_ID_ENV,
     SUBAGENT_MAX_DEPTH,
     SUBAGENT_MAX_WAIT_SECONDS,
+    SUBAGENT_TIMEOUT_RETENTION_SECONDS,
     TERMINAL_SUBAGENT_TURN_STATUSES,
     Subagent,
     SubagentCreate,
+    SubagentSalvageDigest,
     SubagentTurn,
     SubagentTurnCreate,
     SubagentTurnStatus,
@@ -60,6 +62,13 @@ from .subagent_parent_notify import (
     deliver_parent_notification,
     format_parent_wakeup_message,
     retire_collected_turn_notification,
+)
+from .subagent_salvage import collect_turn_salvage, format_timeout_error
+from .subagent_timeout import (
+    TurnDeadlineController,
+    build_deadline_controller,
+    close_after_retention,
+    schedule_retention_reaper,
 )
 
 logger = logging.getLogger(__name__)
@@ -121,12 +130,23 @@ class SubagentInteractionRequired(RuntimeError):
     """The provider turn stopped for an approval or question nobody can answer."""
 
 
-RunTurn = Callable[[str, str, str, str, float], Awaitable[str]]
-"""``run_turn(tab_id, text, turn_id, visible_text, timeout_seconds) -> final text``.
+RunTurn = Callable[..., Awaitable[str]]
+"""``run_turn(tab_id, text, turn_id, visible_text, timeout_seconds, *, deadline_controller=None)``.
 
-Must cancel the provider turn itself before raising ``TimeoutError``, retire
-it when the awaiting task is cancelled, and raise
-``SubagentInteractionRequired`` after retiring a turn that awaits input.
+Returns the turn's final text. Must cancel the provider turn itself before
+raising ``TimeoutError``, retire it when the awaiting task is cancelled, and
+raise ``SubagentInteractionRequired`` after retiring a turn that awaits input.
+``deadline_controller`` carries the activity-aware budget; an implementation
+that ignores it keeps the plain wall clock.
+"""
+
+SalvageCollector = Callable[
+    [Subagent, SubagentTurn, "tuple[str, ...]"], Awaitable[SubagentSalvageDigest]
+]
+"""``collect_salvage(record, turn, stream_turn_ids) -> bounded digest``.
+
+Read-only and must never raise: a missing stream or a slow working directory
+degrades to a short explanation, never to a lost timeout report.
 """
 
 # Resolved display-only Agent Workspace attribution for a new subagent tab.
@@ -164,6 +184,8 @@ class SubagentRuntime:
     delete_tab: Optional[Callable[[str], Awaitable[bool]]] = None
     is_tab_busy: Callable[[str], Awaitable[bool]] = _tab_not_busy
     notify_parent_tab: Optional[Callable[..., Awaitable[str]]] = None
+    # Injected in tests; the default reads the subagent Chat's stream and cwd.
+    collect_salvage: Optional[SalvageCollector] = None
 
 
 def _digest(payload: Dict[str, Any]) -> str:
@@ -236,11 +258,14 @@ class SubagentService:
         *,
         archive_grace_seconds: float = _ARCHIVE_GRACE_SECONDS,
         notify_grace_seconds: float = 0.25,
+        timeout_retention_seconds: float = SUBAGENT_TIMEOUT_RETENTION_SECONDS,
     ) -> None:
         self.path = path
         self.runtime = runtime
         self.archive_grace_seconds = archive_grace_seconds
         self.notify_grace_seconds = notify_grace_seconds
+        # How long a timed-out subagent stays resumable before its tab is archived.
+        self.timeout_retention_seconds = timeout_retention_seconds
         self._subagents: Dict[str, Subagent] = {}
         self._tasks: Dict[str, asyncio.Task[None]] = {}  # running turn_id -> task
         self._done: Dict[str, asyncio.Event] = {}  # turn_id -> completion event
@@ -252,6 +277,8 @@ class SubagentService:
         self._archived_lineage: Dict[str, Dict[str, Any]] = {}
         # Records whose close is in progress (claimed before the tab is archived).
         self._closing: set[str] = set()
+        # Timed-out records waiting out their retention lease, keyed by id.
+        self._retain_tasks: Dict[str, asyncio.Task[None]] = {}
         self._save_lock = asyncio.Lock()
         self._save_requested = 0
         self._save_written = 0
@@ -420,6 +447,19 @@ class SubagentService:
                 # Restored by the user as an ordinary Chat; _close keeps the tab.
                 await self._close(record, "subagent tab detached")
             elif not record.keep:
+                if (
+                    record.id not in interrupted
+                    and record.retain_until is not None
+                    and record.turns
+                    and record.turns[-1].status == SubagentTurnStatus.TIMEOUT
+                ):
+                    if record.retain_until > utc_now():
+                        # Still resumable: keep the Chat and its lease alive.
+                        schedule_retention_reaper(self, record, record.turns[-1].turn_id)
+                        continue
+                    record.retain_until = None
+                    await self._close(record, "turn timed out and was not resumed")
+                    continue
                 reason = "Claude Hub restarted" if record.id in interrupted else "turn finished"
                 await self._close(record, reason)
         # A crash between tab creation and record update can leave a tab that
@@ -880,12 +920,25 @@ class SubagentService:
                         return record, turn
             if record.closed or record.id in self._closing:
                 raise SubagentError(409, f"Subagent {subagent_id} is closed")
-            if not record.keep:
+            if any(t.status == SubagentTurnStatus.RUNNING for t in record.turns):
+                raise SubagentError(409, f"Subagent {subagent_id} is still running a turn")
+            retained = record.retain_until
+            if retained is not None and retained <= utc_now():
+                raise SubagentError(
+                    409,
+                    f"Subagent {subagent_id} timed out and its resume window closed at "
+                    f"{retained.isoformat(timespec='seconds')}",
+                )
+            if not record.keep and retained is None:
                 raise SubagentError(
                     409, "Only subagents created with keep=true accept follow-up turns"
                 )
-            if any(t.status == SubagentTurnStatus.RUNNING for t in record.turns):
-                raise SubagentError(409, f"Subagent {subagent_id} is still running a turn")
+            if retained is not None:
+                # Hot resume: the lease is replaced by this live turn.
+                task = self._retain_tasks.pop(record.id, None)
+                if task is not None:
+                    task.cancel()
+                record.retain_until = None
             turn = self._new_turn(req.call_id, req.timeout_seconds, digest)
             turn.notify_parent = req.notify_parent or record.notify_parent
             record.turns.append(turn)
@@ -991,6 +1044,7 @@ class SubagentService:
             status=SubagentTurnStatus.RUNNING,
             started_at=utc_now(),
             timeout_seconds=timeout_seconds,
+            initial_timeout_seconds=timeout_seconds,
             request_digest=digest,
         )
 
@@ -1000,6 +1054,17 @@ class SubagentService:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
         return task
+
+    @staticmethod
+    def _budget_recorder(turn: SubagentTurn) -> Callable[[float, int, bool], None]:
+        """Mirror renewals onto the live turn so readers see the real budget."""
+
+        def publish(effective: float, renewals: int, wind_down: bool) -> None:
+            turn.timeout_seconds = effective
+            turn.renewal_count = renewals
+            turn.wind_down_issued = wind_down
+
+        return publish
 
     def _spawn(self, record: Subagent, turn: SubagentTurn, text: str, visible: str) -> None:
         self._done[turn.turn_id] = asyncio.Event()
@@ -1013,10 +1078,16 @@ class SubagentService:
         final_text: Optional[str] = None
         truncated = False
         error: Optional[str] = None
+        controller = build_deadline_controller(turn, on_change=self._budget_recorder(turn))
         try:
             assert record.tab_id is not None
             answer = await self.runtime.run_turn(
-                record.tab_id, text, turn.turn_id, visible, turn.timeout_seconds
+                record.tab_id,
+                text,
+                turn.turn_id,
+                visible,
+                turn.timeout_seconds,
+                deadline_controller=controller,
             )
             status = SubagentTurnStatus.COMPLETED
             final_text, truncated = _bounded_text(answer)
@@ -1029,13 +1100,22 @@ class SubagentService:
                 status, error = SubagentTurnStatus.CANCELLED, "Cancelled"
         except TimeoutError:
             status = SubagentTurnStatus.TIMEOUT
-            error = (
-                f"No final answer within {turn.timeout_seconds:g} seconds; the turn was cancelled"
-            )
+            turn.status = SubagentTurnStatus.TIMEOUT
+            turn.timeout_seconds = controller.effective_timeout_seconds
+            turn.renewal_count = controller.renewal_count
+            turn.wind_down_issued = controller.wind_down_issued
+            if not record.keep and self.timeout_retention_seconds > 0 and not self._shutting_down:
+                record.retain_until = utc_now() + timedelta(seconds=self.timeout_retention_seconds)
+            turn.salvage = await collect_turn_salvage(self.runtime.collect_salvage, record, turn)
+            error = format_timeout_error(record, turn)
         except SubagentInteractionRequired:
             error = _interaction_error(record)
         except Exception as exc:
             error = _error_text(exc)
+        if status != SubagentTurnStatus.TIMEOUT:
+            turn.timeout_seconds = controller.effective_timeout_seconds
+            turn.renewal_count = controller.renewal_count
+            turn.wind_down_issued = controller.wind_down_issued
         turn.status = status
         turn.final_text = final_text
         turn.final_text_truncated = truncated
@@ -1077,10 +1157,15 @@ class SubagentService:
             and record.id not in self._closing
             and not self._shutting_down
         ):
-            self._track(
-                self._close_after_grace(record, f"turn {status.value}"),
-                f"subagent-close-{record.id}",
-            )
+            if status == SubagentTurnStatus.TIMEOUT and record.retain_until is not None:
+                # Keep the Chat hot for one follow-up turn instead of archiving
+                # work the caller may want to finish seconds later.
+                schedule_retention_reaper(self, record, turn.turn_id)
+            else:
+                self._track(
+                    self._close_after_grace(record, f"turn {status.value}"),
+                    f"subagent-close-{record.id}",
+                )
 
     async def _auto_notify_parent_after_grace(self, record: Subagent, turn: SubagentTurn) -> None:
         await auto_notify_parent_after_grace(self, record, turn, error_text_fn=_error_text)
@@ -1172,6 +1257,10 @@ class SubagentService:
         # (shutdown) leaves the record open for the next start to reconcile.
         self._closing.add(record.id)
         try:
+            task = self._retain_tasks.pop(record.id, None)
+            if task is not None:
+                task.cancel()
+            record.retain_until = None
             await self._cancel_running(record)
             if record.tab_id:
                 tab = self.runtime.get_tab(record.tab_id)
@@ -1295,7 +1384,13 @@ def _default_runtime() -> SubagentRuntime:
     from .env_preset_resolver import merge_env_with_preset
 
     async def run_turn(
-        tab_id: str, text: str, turn_id: str, visible_text: str, timeout_seconds: float
+        tab_id: str,
+        text: str,
+        turn_id: str,
+        visible_text: str,
+        timeout_seconds: float,
+        *,
+        deadline_controller: Optional[TurnDeadlineController] = None,
     ) -> str:
         # Imported lazily: the API facade owns the bound tailer manager.
         from ..api.agent_stream import (
@@ -1311,9 +1406,29 @@ def _default_runtime() -> SubagentRuntime:
                 visible_text=visible_text,
                 timeout_seconds=timeout_seconds,
                 prefer_final_text=True,
+                deadline_controller=deadline_controller,
             )
         except ExternalInteractionRequired as exc:
             raise SubagentInteractionRequired(str(exc)) from exc
+
+    async def collect_salvage(
+        record: Subagent, turn: SubagentTurn, stream_turn_ids: "tuple[str, ...]"
+    ) -> SubagentSalvageDigest:
+        from ..api import agent_stream
+        from .subagent_salvage import collect_salvage as read_salvage
+
+        store = None
+        session = (
+            agent_stream._terminal_tab_stream_session(record.tab_id) if record.tab_id else None
+        )
+        manager = agent_stream._tab_tailer_manager
+        if session is not None and manager is not None:
+            store = manager.get_store(session.workspace_id, session.id)
+        return await read_salvage(
+            store=store,
+            turn_ids=list(stream_turn_ids),
+            cwd=record.cwd,
+        )
 
     def list_tabs() -> Iterable[TerminalTab]:
         return [process.to_schema() for process in list(ttyd_manager.processes.values())]
@@ -1330,6 +1445,7 @@ def _default_runtime() -> SubagentRuntime:
         delete_tab=ttyd_manager.delete_tab,
         is_tab_busy=default_is_tab_busy,
         notify_parent_tab=default_notify_parent_tab,
+        collect_salvage=collect_salvage,
     )
 
 

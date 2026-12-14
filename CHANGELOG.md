@@ -7,6 +7,15 @@
 
 ## Released
 
+### feat(subagents): activity-aware time budget, wind-down, salvage summary and hot resume
+
+- Replace the fixed 30-minute subagent wall clock with a 45-minute initial budget that renews in bounded steps (`min(600s, 50% of base)`, total extension `min(3600s, base)`) while a turn keeps emitting real model or tool output, and pulls the deadline in on model silence (`600s`) or a hung tool call (`1200s`). A 45m turn may earn at most another 45m; a budget below 60s never renews.
+- Ask the model once, two minutes before the final deadline, to stop starting work and answer, through a non-cancelling in-place nudge (`SessionTailer.nudge_active_turn`) that never publishes a superseded turn, never renames the turn id and never falls back to cancelling the running turn; a rejected notice simply leaves the turn running to its deadline.
+- When the deadline still wins, record a bounded salvage summary instead of an empty error: tool counts, the last eight completed tools, up to three in-flight tools, the last visible output and reasoning text, and the working directory's branch, latest commit and dirty files, read with one read-only git probe capped at 0.5s and skipped for non-git directories.
+- Keep a timed-out subagent resumable for 30 minutes (`Subagent.retain_until`) so `claude-hub agent send ID --prompt ...` finishes the job in the same Chat; an unresumed lease archives the tab automatically and startup reconciliation re-arms or closes it, so no tab leaks.
+- Report `delivered` as soon as the parent Chat's inbox receipt is `accepted` or `completed` instead of staying `queued` until the parent turn ends, while liveness still waits for that turn.
+- `claude-hub agent run --timeout` now defaults to 45m, prints budget and renewal progress, follows the server's reported budget instead of abandoning a renewing turn, and prints the salvage summary and resume hint on timeout. See the [design and verification notes](docs/working-logs/2026-12-10-subagent-timeout-lifecycle.md).
+
 ### fix(goal): distinguish Goal blocked reasons so strict-review Goals do not deadlock background sub-agent delivery
 
 - Add an explicit `GoalBlockedReason` (`worker`, `needs_input`, `waiting_subagents`, `plan_approval`, `signal_recovery`, `strict_review`, `strict_review_push`) on `GoalRun`, cleared automatically by `GoalRunStore.put()` whenever a Goal leaves `blocked`. Centralize delivery gating predicates in `services/goal_run/policy.py` so `api/routes/agent_stream/messages.py` blocks `subagent_result` delivery only for actual plan-approval, strict-review decision, or strict-review branch-push holds rather than any `blocked` Goal with `strict_review=True`. Legacy persisted snapshots (`blocked_reason=None`) stay backwards-compatible without DB migration by gating only on explicit review evidence (message prefix or exhausted review/push counts).

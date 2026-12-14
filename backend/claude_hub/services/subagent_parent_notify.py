@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Set, Tuple, cast
 
 if TYPE_CHECKING:
     from ..models.chat_message import ChatMessageEnvelope
@@ -63,7 +63,10 @@ def current_subagent_goal_handoff() -> SubagentGoalHandoff | None:
 from ..models import SessionKind
 from ..models.subagent import (
     Subagent,
+    SubagentParentNotifyStatus,
+    SubagentSummary,
     SubagentTurn,
+    SubagentTurnResult,
     SubagentTurnStatus,
     subagent_summary_text,
 )
@@ -226,7 +229,7 @@ def format_sibling_subagent_status(
                 SubagentTurnStatus.TIMEOUT,
             }
             and last.caller_collected_at is None
-            and last.parent_notify_status in {"pending", "queued"}
+            and effective_parent_notify_status(last)[0] in {"pending", "queued"}
         ):
             brief = subagent_summary_text(last.final_text or last.error) or last.status.value
             uncollected_terminal.append(
@@ -900,6 +903,90 @@ async def retire_collected_turn_notification(
             turn.parent_notify_error = None
             return True
         return False
+
+
+def _parent_notification_receipt(message_id: Optional[str]) -> Any:
+    """Live inbox receipt for a delivered wakeup, or None when unavailable."""
+    if not message_id:
+        return None
+    try:
+        from ..api.routes.agent_stream import messages as messages_module
+
+        inbox = getattr(messages_module, "_inbox", None)
+        if inbox is None or getattr(inbox, "_closing", False):
+            return None
+        return inbox.messages.get(message_id)
+    except Exception:
+        return None
+
+
+def effective_parent_notify_status(turn: Any) -> Tuple[Optional[str], Optional[str]]:
+    """Report what the parent Chat has actually done with a delivered result.
+
+    A stored ``queued`` only says the wakeup was enqueued. The inbox receipt
+    advances to ``accepted`` the moment the parent turn takes it and to
+    ``completed`` when that turn ends, so a parent already working on the
+    result must not keep reporting ``queued``. This projection reads the
+    live/persisted receipt and never rewrites the durable status: the terminal
+    observer remains the only writer.
+    """
+    stored = turn.parent_notify_status
+    if stored != "queued":
+        return stored, turn.parent_notify_error
+    receipt = _parent_notification_receipt(turn.parent_notify_message_id)
+    if receipt is None:
+        return "queued", turn.parent_notify_error
+    state = getattr(receipt, "state", None)
+    if state in {"accepted", "completed"}:
+        return "delivered", None
+    if state == "cancelled":
+        return "skipped", None
+    if state in {"failed", "uncertain"}:
+        return "failed", (
+            getattr(receipt, "error", None)
+            or turn.parent_notify_error
+            or "Parent notification failed"
+        )
+    return "queued", None
+
+
+def project_turn_result(result: SubagentTurnResult) -> SubagentTurnResult:
+    """Apply the effective delivery status to a public turn result."""
+    status, error = effective_parent_notify_status(result)
+    projected = result.model_copy(
+        update={
+            "parent_notify_status": _notify_status(status),
+            "parent_notify_error": error,
+        }
+    )
+    return cast(SubagentTurnResult, projected)
+
+
+def project_summary(summary: SubagentSummary) -> SubagentSummary:
+    """Apply the effective delivery status to a one-line subagent summary."""
+    status, error = effective_parent_notify_status(summary)
+    projected = summary.model_copy(
+        update={
+            "parent_notify_status": _notify_status(status),
+            "parent_notify_error": error,
+        }
+    )
+    return cast(SubagentSummary, projected)
+
+
+def _notify_status(value: Optional[str]) -> Optional[SubagentParentNotifyStatus]:
+    """Narrow a projected status for the Pydantic update mapping."""
+    return cast(Optional[SubagentParentNotifyStatus], value)
+
+
+def project_record_turns(record: Subagent) -> Subagent:
+    """Project every turn of a full subagent record for the API response."""
+    copy = cast(Subagent, record.model_copy(deep=True))
+    for turn in copy.turns:
+        status, error = effective_parent_notify_status(turn)
+        turn.parent_notify_status = _notify_status(status)
+        turn.parent_notify_error = error
+    return copy
 
 
 def apply_parent_notification_terminal(

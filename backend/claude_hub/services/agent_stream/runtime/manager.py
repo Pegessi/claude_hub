@@ -15,6 +15,7 @@ from .edit_resend import EditResendMixin
 from .values import ExternalTurnRetirement, StructuredSourceUnavailable
 
 if TYPE_CHECKING:
+    from ...subagent_timeout import TurnProgressSnapshot
     from ..tailer import SessionTailer
 
 logger = logging.getLogger("claude_hub.services.agent_stream.tailer")
@@ -275,6 +276,35 @@ class TailerManager(EditResendMixin):
         if tailer is None or not tailer.matches_session(session):
             return False
         return tailer.can_steer_active_turn_in_place(expected_turn_id)
+
+    async def nudge_active_turn(
+        self, session: ManagedSession, text: str, expected_turn_id: str
+    ) -> bool:
+        """Deliver a one-shot server-side notice into the active turn, never cancelling it."""
+        if not self.session_is_current(session):
+            return False
+        tailer = self.get_tailer(session.id)
+        if tailer is None or not tailer.matches_session(session):
+            return False
+        probe = getattr(tailer, "nudge_active_turn", None)
+        if not callable(probe):
+            return False
+        return bool(await probe(text, expected_turn_id))
+
+    def turn_progress_snapshot(
+        self, session: ManagedSession, expected_turn_id: Optional[str] = None
+    ) -> Optional["TurnProgressSnapshot"]:
+        """Read-only activity probe for a time-budget policy (no provider calls)."""
+        if not self.session_is_current(session):
+            return None
+        tailer = self.get_tailer(session.id)
+        if tailer is None or not tailer.matches_session(session):
+            return None
+        probe = getattr(tailer, "turn_progress_snapshot", None)
+        if not callable(probe):
+            return None
+        snapshot: Optional[TurnProgressSnapshot] = probe(expected_turn_id)
+        return snapshot
 
     async def accepts_question_followup(
         self,

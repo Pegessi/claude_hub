@@ -5,7 +5,7 @@ import json
 import logging
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import JSONResponse
@@ -27,6 +27,9 @@ from claude_hub.services.agent_stream import (
     TailerManager,
 )
 from claude_hub.services.agent_stream.base import is_substantive_answer
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ....services.subagent_timeout import TurnDeadlineController, TurnProgressSnapshot
 
 logger = logging.getLogger(__name__)
 CHAT_ERROR_REASON_HEADER = "X-Claude-Hub-Error-Reason"
@@ -589,6 +592,52 @@ async def dispatch_tab_stream_input(
         return payload.client_turn_id
 
 
+def loop_now() -> float:
+    """Monotonic now on the running loop; a seam for deterministic tests."""
+    return asyncio.get_running_loop().time()
+
+
+def _turn_progress(
+    manager: TailerManager, session: ManagedSession, turn_id: Optional[str]
+) -> Optional["TurnProgressSnapshot"]:
+    """Read-only activity probe; a manager without the hook reports no progress."""
+    probe = getattr(manager, "turn_progress_snapshot", None)
+    if not callable(probe) or turn_id is None:
+        return None
+    try:
+        snapshot: Optional[TurnProgressSnapshot] = probe(session, turn_id)
+        return snapshot
+    except Exception:
+        logger.debug("Turn progress probe failed", exc_info=True)
+        return None
+
+
+async def _wind_down_nudge(
+    manager: TailerManager, session: ManagedSession, live_turn_id: str
+) -> bool:
+    """Ask the model once to wrap up, without cancelling or renaming the turn.
+
+    A rejected notice is harmless: the wait loop keeps watching the same turn
+    and the caller still receives the salvage summary if the deadline wins.
+    """
+    from ....services.subagent_timeout import SUBAGENT_WINDDOWN_PROMPT
+
+    probe = getattr(manager, "nudge_active_turn", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(await probe(session, SUBAGENT_WINDDOWN_PROMPT, live_turn_id))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning(
+            "Time-budget wind-down notice was not delivered for %s",
+            live_turn_id,
+            exc_info=True,
+        )
+        return False
+
+
 def _answers_last(tab_id: str) -> bool:
     from claude_hub.services.dot import get_dot_service
 
@@ -628,6 +677,7 @@ async def dispatch_tab_chat_and_wait(
     timeout_seconds: float | None = None,
     admission_guard: Optional[ChatAdmissionGuard] = None,
     prefer_final_text: bool = False,
+    deadline_controller: Optional["TurnDeadlineController"] = None,
 ) -> str:
     """Send through an existing Chat tab and return its completed assistant text
     (for Dot, the text after the turn's last tool call).
@@ -635,6 +685,10 @@ async def dispatch_tab_chat_and_wait(
     This is the narrow external-conversation adapter. It shares the same
     ``TailerManager`` and provider session as the Web Chat composer and never
     creates an agent, shell, working directory, or provider conversation.
+
+    ``deadline_controller`` is opt-in. A caller that passes one gets an
+    activity-aware budget and a one-shot warm-up before the deadline; every
+    other caller keeps the plain ``timeout_seconds`` wall clock unchanged.
     """
 
     session = bindings.terminal_tab_session_or_404(tab_id)
@@ -681,27 +735,50 @@ async def dispatch_tab_chat_and_wait(
         else:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + timeout_seconds
+        # A steered turn keeps streaming under its new id, so the loop follows
+        # whichever id the tailer made authoritative.
+        accepted_turn_ids: set[str] = {expected_turn_id} if expected_turn_id else set()
+        live_turn_id = expected_turn_id
+        wind_down_attempted = False
         while True:
-            if deadline is None:
-                event = await queue.get()
-            else:
-                assert loop is not None
-                remaining = deadline - loop.time()
-                if remaining <= 0:
-                    await manager.cancel_turn(session, expected_turn_id=expected_turn_id)
+            wait_seconds: Optional[float]
+            if deadline_controller is not None:
+                assert live_turn_id is not None
+                progress = _turn_progress(manager, session, live_turn_id)
+                decision = deadline_controller.evaluate(loop_now(), progress)
+                if decision.expired:
+                    await manager.cancel_turn(session, expected_turn_id=live_turn_id)
                     raise TimeoutError(
-                        f"Chat turn {expected_turn_id} did not complete within "
+                        f"Chat turn {live_turn_id} reached its time budget of "
+                        f"{decision.effective_deadline - deadline_controller.started_at:g} seconds"
+                    )
+                if decision.wind_down and not wind_down_attempted:
+                    wind_down_attempted = True
+                    await _wind_down_nudge(manager, session, live_turn_id)
+                wait_seconds = decision.wait_seconds
+            elif deadline is None:
+                wait_seconds = None
+            else:
+                remaining = deadline - loop_now()
+                if remaining <= 0:
+                    await manager.cancel_turn(session, expected_turn_id=live_turn_id)
+                    raise TimeoutError(
+                        f"Chat turn {live_turn_id} did not complete within "
                         f"{timeout_seconds} seconds"
                     )
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=remaining)
-                except asyncio.TimeoutError as exc:
-                    await manager.cancel_turn(session, expected_turn_id=expected_turn_id)
-                    raise TimeoutError(
-                        f"Chat turn {expected_turn_id} did not complete within "
-                        f"{timeout_seconds} seconds"
-                    ) from exc
-            if event.turn_id != expected_turn_id:
+                wait_seconds = remaining
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=wait_seconds)
+            except asyncio.TimeoutError as exc:
+                if deadline_controller is not None:
+                    # The next evaluation decides: renew, wind down, or expire.
+                    continue
+                await manager.cancel_turn(session, expected_turn_id=live_turn_id)
+                raise TimeoutError(
+                    f"Chat turn {live_turn_id} did not complete within "
+                    f"{timeout_seconds} seconds"
+                ) from exc
+            if event.turn_id not in accepted_turn_ids:
                 continue
             if event.type == AgentStreamEventType.APPROVAL_REQUIRED:
                 from ....services.agent_stream.question_answers import answers
@@ -757,6 +834,16 @@ async def dispatch_tab_chat_and_wait(
             if event.type != AgentStreamEventType.TURN_COMPLETED:
                 continue
             status_value = event.payload.get("status")
+            if (
+                status_value not in {None, "completed", "success"}
+                and event.payload.get("steered") is True
+                and live_turn_id is not None
+                and wind_down_attempted
+                and event.turn_id != live_turn_id
+            ):
+                # In-place steering superseded this id: the provider turn keeps
+                # running under the adopted id, so this is not a failure.
+                continue
             if status_value not in {None, "completed", "success"}:
                 error_message = event.payload.get("error_message")
                 raise RuntimeError(

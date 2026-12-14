@@ -21,6 +21,11 @@ from ..models.subagent import (
     SubagentTurnCreate,
     SubagentTurnResult,
 )
+from ..services.subagent_parent_notify import (
+    project_record_turns,
+    project_summary,
+    project_turn_result,
+)
 from ..services.subagents import SubagentError, get_subagent_service
 from ..services.ttyd_manager import TabLimitExceededError, TabStartupTimeoutError
 
@@ -53,7 +58,7 @@ async def create_subagent(
         raise HTTPException(status_code=504, detail=str(exc)) from None
     except MasoServiceUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from None
-    return SubagentTurnResult.of(record, turn)
+    return project_turn_result(SubagentTurnResult.of(record, turn))
 
 
 @router.get("", response_model=List[SubagentSummary])
@@ -65,7 +70,7 @@ async def list_subagents(
     rows = get_subagent_service().list_subagents(
         parent_tab_id=parent_tab_id, include_closed=include_closed
     )
-    return [SubagentSummary.of(row) for row in rows]
+    return [project_summary(SubagentSummary.of(row)) for row in rows]
 
 
 @router.get("/{subagent_id}", response_model=Subagent)
@@ -73,7 +78,7 @@ async def get_subagent(
     subagent_id: str, current_user: User = Depends(get_current_user)
 ) -> Subagent:
     try:
-        return get_subagent_service().get(subagent_id)
+        return project_record_turns(get_subagent_service().get(subagent_id))
     except SubagentError as exc:
         raise _http(exc) from None
 
@@ -89,7 +94,7 @@ async def send_subagent_turn(
         record, turn = await get_subagent_service().send(subagent_id, body)
     except SubagentError as exc:
         raise _http(exc) from None
-    return SubagentTurnResult.of(record, turn)
+    return project_turn_result(SubagentTurnResult.of(record, turn))
 
 
 async def _turn_result(subagent_id: str, turn_id: Optional[str], wait: float) -> SubagentTurnResult:
@@ -97,7 +102,7 @@ async def _turn_result(subagent_id: str, turn_id: Optional[str], wait: float) ->
         record, turn = await get_subagent_service().wait_turn(subagent_id, turn_id, wait)
     except SubagentError as exc:
         raise _http(exc) from None
-    return SubagentTurnResult.of(record, turn)
+    return project_turn_result(SubagentTurnResult.of(record, turn))
 
 
 @router.get("/{subagent_id}/turns/latest", response_model=SubagentTurnResult)
@@ -133,8 +138,12 @@ async def cancel_subagent(
     except SubagentError as exc:
         raise _http(exc) from None
     return {
-        "subagent": SubagentSummary.of(record).model_dump(mode="json"),
-        "turn": SubagentTurnResult.of(record, turn).model_dump(mode="json") if turn else None,
+        "subagent": project_summary(SubagentSummary.of(record)).model_dump(mode="json"),
+        "turn": (
+            project_turn_result(SubagentTurnResult.of(record, turn)).model_dump(mode="json")
+            if turn
+            else None
+        ),
     }
 
 
@@ -147,7 +156,7 @@ async def close_subagent(
         record = await get_subagent_service().close(subagent_id)
     except SubagentError as exc:
         raise _http(exc) from None
-    return SubagentSummary.of(record)
+    return project_summary(SubagentSummary.of(record))
 
 
 @router.post("/{subagent_id}/notify-parent", response_model=SubagentTurnResult)
@@ -160,4 +169,4 @@ async def notify_subagent_parent(
         record, turn = await get_subagent_service().notify_parent(subagent_id, turn_id)
     except SubagentError as exc:
         raise _http(exc) from None
-    return SubagentTurnResult.of(record, turn)
+    return project_turn_result(SubagentTurnResult.of(record, turn))

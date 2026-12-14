@@ -156,6 +156,9 @@ class SessionState(ABC):
         # routing for late responses.
         self._active_tool_call_ids: Set[str] = set()
         self._active_tool_call_origins: Dict[str, Tuple[Optional[str], Optional[int]]] = {}
+        # When each live tool call started, so a long test run can be told from
+        # one that hung. Bounded by the live call ids above.
+        self._active_tool_started_at: Dict[str, float] = {}
         self._active_subagent_threads: Set[str] = set()
         # Human label per active tool call ("Running pytest -q"), so a status
         # poll can describe the turn without reading the event stream. Labels

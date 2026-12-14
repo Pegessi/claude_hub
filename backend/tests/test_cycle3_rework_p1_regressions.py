@@ -559,7 +559,13 @@ async def test_subagent_writable_dispatch_and_goal_strict_review_inject_dot_guar
                 tabs[tab_id] = tabs[tab_id].model_copy(update={"archived": True})
 
         async def run_turn(
-            tab_id: str, text: str, turn_id: str, visible: str, timeout: float
+            tab_id: str,
+            text: str,
+            turn_id: str,
+            visible: str,
+            timeout: float,
+            *,
+            deadline_controller: Any = None,
         ) -> str:
             sent_turns.append(
                 {"tab_id": tab_id, "text": text, "turn_id": turn_id, "visible": visible}

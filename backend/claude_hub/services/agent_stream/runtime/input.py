@@ -6,7 +6,7 @@ import asyncio
 import logging
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from ....models import AgentStreamEventType
 from ..base import NativeInputNotSubmittedError, NormalizeContext
@@ -24,6 +24,9 @@ from ..redaction import redact_event
 from ..transcript_fork import hash_provider_text
 from .session_state import SessionState
 from .values import NativeSteerUnavailable, StructuredSourceUnavailable, _PendingApproval
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ...subagent_timeout import TurnProgressSnapshot
 
 logger = logging.getLogger("claude_hub.services.agent_stream.tailer")
 
@@ -188,6 +191,77 @@ class InputMixin(SessionState):
         if transport is not None and getattr(transport, "_pending_confirmations", None):
             return False
         return True
+
+    async def nudge_active_turn(self, text: str, expected_turn_id: str) -> bool:
+        """Inject one server-side notice into the running turn, never cancelling it.
+
+        This is the safe primitive for a time-budget wind-down: the provider
+        either accepts the guidance inside the same turn (Codex ``turn/steer``,
+        Claude persistent stdin, MASO next-turn) or the notice is simply not
+        delivered. Unlike a ``delivery="steer"`` send, it does not publish a
+        superseded turn, does not rename the turn id, and never falls back to
+        cancelling the provider turn. Returns whether it was accepted.
+        """
+        transport = self._native_transport
+        if transport is None or not transport.turn_in_flight:
+            return False
+        if self._active_turn_id != expected_turn_id:
+            return False
+        if is_background_turn_metadata(self._active_turn_id, self._active_turn_metadata):
+            return False
+        if not self.can_steer_active_turn_in_place(expected_turn_id):
+            return False
+        async with self._send_lock:
+            # Re-check under the lock: the turn may have finished while waiting.
+            if not transport.turn_in_flight or self._active_turn_id != expected_turn_id:
+                return False
+            try:
+                accepted = bool(await transport.steer_active_turn(text, []))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    "agent-stream wind-down nudge failed for %s",
+                    self.session_id,
+                    exc_info=True,
+                )
+                return False
+        if accepted:
+            logger.info("agent-stream wind-down nudge accepted for turn %s", expected_turn_id)
+        return accepted
+
+    def turn_progress_snapshot(
+        self, expected_turn_id: Optional[str] = None
+    ) -> Optional["TurnProgressSnapshot"]:
+        """Read-only view of genuine activity for a time-budget policy.
+
+        Only real progress counts: the model's last accepted provider output
+        (capacity-queue heartbeats already excluded upstream), live tool calls
+        with their start times, active child agents, and unanswered approval
+        cards. ``None`` means no turn matching ``expected_turn_id`` is running.
+        """
+        from ...subagent_timeout import TurnProgressSnapshot
+
+        transport = self._native_transport
+        if transport is None or not transport.turn_in_flight:
+            return None
+        if expected_turn_id is not None and self._active_turn_id != expected_turn_id:
+            return None
+        started = [
+            stamp
+            for call_id, stamp in self._active_tool_started_at.items()
+            if call_id in self._active_tool_call_ids
+        ]
+        return TurnProgressSnapshot(
+            last_activity_at=self._last_event_at,
+            active_tool_calls=len(self._active_tool_call_ids),
+            latest_tool_started_at=max(started) if started else None,
+            active_subagent_threads=len(self._active_subagent_threads),
+            blocking_approvals=len(self._blocking_approval_call_ids),
+            waiting_for_capacity=bool(
+                self._waiting_for_model_capacity or self._provider_retry_until
+            ),
+        )
 
     def accepts_question_followup(
         self,

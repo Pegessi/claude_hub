@@ -755,7 +755,15 @@ async def test_legacy_deps_has_running_hub_subagents_side_effect_free_and_accura
     # 2. With a real SubagentService installed via set_subagent_service:
     gate = asyncio.Event()
 
-    async def _run_turn(tab_id: str, text: str, turn_id: str, visible: str, timeout: float) -> str:
+    async def _run_turn(
+        tab_id: str,
+        text: str,
+        turn_id: str,
+        visible: str,
+        timeout: float,
+        *,
+        deadline_controller: Any = None,
+    ) -> str:
         await gate.wait()
         return "subagent finished"
 
@@ -1340,3 +1348,99 @@ async def test_traex_cancel_active_turn_preserves_goal_notifications_and_filters
     while not traex._notification_queue.empty():
         remaining.append(traex._notification_queue.get_nowait())
     assert remaining == [goal_notif]
+
+
+# ── 15. Wind-Down Notice Never Cancels or Renames the Running Turn ───────────
+
+
+@pytest.mark.asyncio
+async def test_nudge_active_turn_delivers_in_place_without_touching_turn_identity() -> None:
+    """The time-budget notice is guidance inside the same turn, not a new turn."""
+    session = _make_session(
+        session_id="sess-nudge-ok",
+        tab_id="tab-nudge-ok",
+        agent_type=AgentType.CODEX,
+    )
+
+    class _NudgeableTransport(_FakeTransport):
+        supports_active_steering = True
+
+        def __init__(self, sess: ManagedSession) -> None:
+            super().__init__(sess, eof_is_fatal=True, active_thread_id="main-n")
+            self.steered_texts: List[str] = []
+
+        async def steer_active_turn(self, text: str, images: Optional[List[bytes]] = None) -> bool:
+            self.steered_texts.append(text)
+            return True
+
+    transport = _NudgeableTransport(session)
+    store = AgentStreamStore(session.workspace_id, session.id)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: session,
+        store=store,
+        native_transport=_as_provider_session(transport),
+    )
+    q = await tailer.subscribe()
+    try:
+        await tailer.send_message("initial prompt", [], client_turn_id="turn-1")
+        await asyncio.wait_for(q.get(), timeout=0.5)
+        assert await tailer.nudge_active_turn("wrap up", "turn-1") is True
+        assert transport.steered_texts == ["wrap up"]
+        assert transport.cancel_called is False
+        assert tailer._active_turn_id == "turn-1"
+        page = await store.read_since(-1, limit=20)
+        assert not [
+            ev
+            for ev in page.events
+            if ev.type == AgentStreamEventType.TURN_COMPLETED and ev.turn_id == "turn-1"
+        ]
+    finally:
+        tailer.unsubscribe(q)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_nudge_active_turn_refuses_when_not_in_place_or_not_the_active_turn() -> None:
+    session = _make_session(
+        session_id="sess-nudge-refused",
+        tab_id="tab-nudge-refused",
+        agent_type=AgentType.CODEX,
+    )
+
+    class _RejectingTransport(_FakeTransport):
+        supports_active_steering = True
+
+        def __init__(self, sess: ManagedSession) -> None:
+            super().__init__(sess, eof_is_fatal=True, active_thread_id="main-x")
+            self.steered_texts: List[str] = []
+
+        def can_steer_in_place(self) -> bool:
+            return False
+
+        async def steer_active_turn(self, text: str, images: Optional[List[bytes]] = None) -> bool:
+            self.steered_texts.append(text)
+            return False
+
+    transport = _RejectingTransport(session)
+    tailer = SessionTailer(
+        workspace_id=session.workspace_id,
+        session_id=session.id,
+        adapter=CodexJsonlAdapter(),
+        session_getter=lambda: session,
+        native_transport=_as_provider_session(transport),
+    )
+    q = await tailer.subscribe()
+    try:
+        await tailer.send_message("initial prompt", [], client_turn_id="turn-1")
+        await asyncio.wait_for(q.get(), timeout=0.5)
+        assert await tailer.nudge_active_turn("wrap up", "turn-1") is False
+        assert await tailer.nudge_active_turn("wrap up", "other-turn") is False
+        assert transport.steered_texts == []
+        assert transport.cancel_called is False
+        assert tailer._active_turn_id == "turn-1"
+    finally:
+        tailer.unsubscribe(q)
+        await tailer.stop()

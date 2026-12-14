@@ -66,6 +66,15 @@ The subagent is a native Hub Chat (visible in the UI) linked to the calling
 Chat ($CLAUDE_HUB_TAB_ID); archiving or deleting that Chat closes it. By
 default it runs in the current directory, blocks until done and is archived
 a few seconds afterwards. --keep leaves it open for `agent send`.
+
+A turn starts with a 45m budget (--timeout) and renews itself in bounded steps
+while it keeps producing tool calls or model output, so pass a larger --timeout
+only when a single step already needs longer. Two minutes before the final
+deadline the model is asked once to stop starting work and summarize. If the
+turn still times out, the result carries a bounded summary of the tools it ran,
+its last output and the working directory's git state, and the Chat stays
+resumable for 30 minutes: `agent send ID --prompt ...` finishes the job in
+place instead of starting over.
 --background prints ids immediately and automatically wakes the parent Chat when done.
 --no-notify-parent disables auto-wakeup; collect with `agent result ID --wait`.
 
@@ -143,8 +152,9 @@ def _wait_for_turn(
 ) -> Dict[str, Any]:
     """Repeated long-polls, each well within the client HTTP timeout."""
     started = time.monotonic()
-    # The server times the turn out itself; this local bound only guards a
-    # Hub that never answers.
+    # The server times the turn out itself and reports the effective budget,
+    # which grows while the turn renews. This local bound only guards a Hub
+    # that never answers.
     hard_deadline = None if timeout_seconds is None else started + timeout_seconds + 120.0
     last_progress = started
     unreachable_since: Optional[float] = None
@@ -171,9 +181,19 @@ def _wait_for_turn(
             result["status"] = "timeout"
             result["error"] = "Gave up waiting for the Hub to report a result"
             return result
+        reported = result.get("timeout_seconds")
+        if isinstance(reported, (int, float)) and not isinstance(reported, bool):
+            if hard_deadline is not None:
+                hard_deadline = max(hard_deadline, started + float(reported) + 120.0)
         if now - last_progress >= _PROGRESS_EVERY_SECONDS:
             last_progress = now
-            _note(f"{subagent_id} still running ({int(now - started)}s)")
+            budget = ""
+            if isinstance(reported, (int, float)) and not isinstance(reported, bool):
+                budget = f" / {int(float(reported))}s budget"
+                renewals = result.get("renewal_count")
+                if isinstance(renewals, int) and renewals > 0:
+                    budget += f", renewed {renewals}x"
+            _note(f"{subagent_id} still running ({int(now - started)}s{budget})")
 
 
 def _cancel_quietly(client: HubClient, subagent_id: str, turn_id: str) -> Optional[Dict[str, Any]]:
@@ -200,7 +220,17 @@ def _finish(result: Dict[str, Any], json_output: bool) -> None:
     elif status == "completed":
         click.echo(result.get("final_text") or "")
     else:
-        _note(f"{result.get('subagent_id')} turn {status}: {result.get('error') or 'no answer'}")
+        detail = str(result.get("error") or "no answer").splitlines() or ["no answer"]
+        rendered = "\n".join(
+            [
+                f"[agent] {result.get('subagent_id')} turn {status}: {detail[0]}",
+                *(f"[agent]   {line}" for line in detail[1:]),
+            ]
+        )
+        click.echo(rendered, err=True)
+        hint = result.get("resume_hint")
+        if status == "timeout" and isinstance(hint, str) and hint:
+            _note(hint)
     if status == "completed":
         return
     code = {
@@ -327,9 +357,13 @@ def _common_turn_options(func: Any) -> Any:
     func = click.option(
         "--timeout",
         "timeout",
-        default="30m",
+        default="45m",
         show_default=True,
-        help="Turn time limit (e.g. 90s, 30m, 2h); the turn is cancelled when it expires.",
+        help=(
+            "Initial turn budget (e.g. 90s, 45m, 2h). A turn that keeps producing tool "
+            "or model output renews itself in bounded steps; omit unless one step "
+            "already needs longer."
+        ),
     )(func)
     func = click.option(
         "--prompt-file", default=None, help="Read the prompt from FILE ('-' for stdin)."

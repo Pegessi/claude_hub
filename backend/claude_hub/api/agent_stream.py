@@ -808,6 +808,7 @@ async def dispatch_tab_chat_and_wait(
     timeout_seconds: float | None = None,
     admission_guard: Optional[_ChatAdmissionGuard] = None,
     prefer_final_text: bool = False,
+    deadline_controller: Optional[Any] = None,
 ) -> str:
     return await dispatch.dispatch_tab_chat_and_wait(
         tab_id,
@@ -820,6 +821,7 @@ async def dispatch_tab_chat_and_wait(
         timeout_seconds=timeout_seconds,
         admission_guard=admission_guard,
         prefer_final_text=prefer_final_text,
+        deadline_controller=deadline_controller,
     )
 
 

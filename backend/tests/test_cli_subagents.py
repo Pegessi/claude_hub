@@ -107,7 +107,7 @@ def test_run_blocks_and_prints_only_final_text(hub: Hub, tmp_path: Path) -> None
     assert body["parent_tab_id"] == "parent-tab"
     assert body["cwd"] == str(tmp_path.resolve())
     assert body["keep"] is False
-    assert body["timeout_seconds"] == 1800
+    assert body["timeout_seconds"] == 2700
     assert body["call_id"].startswith("agent-run-")
     polls = [r for r in hub.requests if r.method == "GET"]
     assert polls[0].url.path == "/api/subagents/sa-1/turns/turn-1"
@@ -418,3 +418,63 @@ def test_notify_parent_client_sends_optional_turn_query() -> None:
     assert requests[0].url.path == "/api/subagents/sa-1/notify-parent"
     assert requests[0].url.params["turn_id"] == "turn-1"
     assert not requests[1].url.params
+
+
+def test_timeout_reports_the_salvage_digest_and_resume_hint(hub: Hub, tmp_path: Path) -> None:
+    error = (
+        "No final answer within 45m; the turn was cancelled.\n"
+        "Progress recovered at timeout:\n"
+        "- Activity: 2 tool call(s)\n"
+        "- In flight at timeout:\n"
+        "  - exec_command (pytest -q tests/b.py) [running]\n"
+        "- Uncommitted work: 2 changed: M a.py"
+    )
+    hub.poll_results = [
+        _turn(
+            "timeout",
+            error=error,
+            salvage={"tool_calls_total": 2, "inflight_tools": []},
+            timeout_seconds=2700,
+            resume_hint="Resumable until ...: run claude-hub agent send sa-1",
+        )
+    ]
+    result = _run(["agent", "run", "--provider", "codex", "--prompt", "x"])
+    assert result.exit_code == 124
+    assert "Progress recovered at timeout:" in result.stderr
+    assert "exec_command (pytest -q tests/b.py) [running]" in result.stderr
+    assert "claude-hub agent send sa-1" in result.stderr
+
+
+def test_wait_for_turn_follows_a_renewed_server_budget(
+    hub: Hub, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A server that renews its budget must not be abandoned at the old bound."""
+    clock = {"now": 1000.0}
+
+    def monotonic() -> float:
+        return clock["now"]
+
+    monkeypatch.setattr(subagent_commands.time, "monotonic", monotonic)
+    hub.poll_results = [
+        _turn("running", timeout_seconds=2700, renewal_count=1),
+        _turn("running", timeout_seconds=2700, renewal_count=1),
+        _turn("running", timeout_seconds=2700, renewal_count=2),
+        _turn("completed", final_text="done", timeout_seconds=2700, renewal_count=2),
+    ]
+
+    original_get = hub.handler
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.startswith("/api/subagents/sa-1/turns/"):
+            clock["now"] += 80.0  # each long-poll spans minutes of wall clock
+        return original_get(request)
+
+    monkeypatch.setattr(
+        cli_main,
+        "get_client",
+        lambda ctx: HubClient(base_url="http://testserver", transport=httpx.MockTransport(handler)),
+    )
+    result = _run(["agent", "run", "--provider", "codex", "--prompt", "x", "--timeout", "5m"])
+    assert result.exit_code == 0, result.output
+    assert result.stdout.strip() == "done"
+    assert "Gave up waiting" not in result.stderr

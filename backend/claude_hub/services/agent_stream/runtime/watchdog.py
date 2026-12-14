@@ -34,6 +34,7 @@ class WatchdogMixin(SessionState):
         """Clear per-turn tool/subagent/approval/queue/goal-grace trackers."""
         self._active_tool_call_ids.clear()
         self._active_tool_call_origins.clear()
+        self._active_tool_started_at.clear()
         self._active_turn_tool_calls.clear()
         self._active_subagent_threads.clear()
         self._blocking_approval_call_ids.clear()
@@ -590,6 +591,7 @@ class WatchdogMixin(SessionState):
         is_subagent = bool(isinstance(event.payload, dict) and event.payload.get("subagent_thread"))
         if event.type == AgentStreamEventType.TOOL_CALL_STARTED:
             self._active_tool_call_ids.add(call_id)
+            self._active_tool_started_at[call_id] = time.monotonic()
             self._active_tool_call_origins[call_id] = (event.turn_id, event.run_epoch)
             if not is_subagent and isinstance(event.payload, dict):
                 raw_args = event.payload.get("args")
@@ -639,6 +641,7 @@ class WatchdogMixin(SessionState):
                 entry["status"] = str(event.payload.get("status") or "completed")
                 entry["result"] = event.payload.get("result")
             self._active_tool_call_ids.discard(call_id)
+            self._active_tool_started_at.pop(call_id, None)
             self._active_tool_labels.pop(call_id, None)
 
     def _note_raw_provider_wait(self, record: Any) -> bool:

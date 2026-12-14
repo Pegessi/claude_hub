@@ -92,9 +92,24 @@ class FakeChats:
         notify_tab_retired(tab_id)
 
     async def run_turn(
-        self, tab_id: str, text: str, turn_id: str, visible: str, timeout: float
+        self,
+        tab_id: str,
+        text: str,
+        turn_id: str,
+        visible: str,
+        timeout: float,
+        *,
+        deadline_controller: Any = None,
     ) -> str:
-        self.sent.append({"tab_id": tab_id, "text": text, "turn_id": turn_id, "visible": visible})
+        self.sent.append(
+            {
+                "tab_id": tab_id,
+                "text": text,
+                "turn_id": turn_id,
+                "visible": visible,
+                "deadline_controller": deadline_controller,
+            }
+        )
         try:
             return await asyncio.wait_for(self.behavior(tab_id, text, turn_id, timeout), timeout)
         except asyncio.TimeoutError:
@@ -130,7 +145,12 @@ class FakeChats:
 async def env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     chats = FakeChats()
     chats.add_tab("parent", cwd=str(tmp_path), solo_mode=True)
-    service = SubagentService(tmp_path / "subagents.json", chats.runtime(), archive_grace_seconds=0)
+    service = SubagentService(
+        tmp_path / "subagents.json",
+        chats.runtime(),
+        archive_grace_seconds=0,
+        timeout_retention_seconds=0,
+    )
     await service.start()
     monkeypatch.setattr(subagents_service, "_service", service)
     app = FastAPI()
@@ -1201,7 +1221,7 @@ def _seed_record(path: Path, tmp_path: Path, *, keep: bool = True) -> None:
 
 
 def _manager_runtime(manager: Any) -> SubagentRuntime:
-    async def no_turns(*_args: Any) -> str:
+    async def no_turns(*_args: Any, **_kwargs: Any) -> str:
         raise AssertionError("no turn expected")
 
     return SubagentRuntime(
@@ -3300,3 +3320,442 @@ async def test_steer_partial_absorption_preserves_late_coalesced_subagent_and_re
     assert tailer._steer_in_progress is False
     assert await mgr.turn_in_flight(real_session) is False
     await inbox.stop()
+
+
+# ── time budget: wind-down steer, salvage, and the retention lease ──────
+
+
+async def test_dispatch_winddown_nudges_the_running_turn_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream as stream_api
+    from claude_hub.models.agent_stream import AgentStreamEventType
+    from claude_hub.services import dot as dot_module
+    from claude_hub.services.subagent_timeout import TurnDeadlineController
+
+    monkeypatch.setattr(
+        dot_module, "get_dot_service", lambda: SimpleNamespace(is_dot_tab=lambda _t: False)
+    )
+
+    class Manager:
+        def __init__(self) -> None:
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            self.nudges: List[Dict[str, Any]] = []
+            self.cancelled: List[Optional[str]] = []
+            self.queue.put_nowait(
+                SimpleNamespace(
+                    turn_id="t-1",
+                    type=AgentStreamEventType.TURN_COMPLETED,
+                    payload={
+                        "status": "completed",
+                        "assistant_text": "Wrapped up: 9 files merged, tests green.",
+                    },
+                )
+            )
+
+        async def subscribe_completion(self, _session: Any) -> asyncio.Queue[Any]:
+            return self.queue
+
+        def unsubscribe_completion(self, _session_id: str, _queue: Any) -> None:
+            pass
+
+        async def nudge_active_turn(self, _session: Any, text: str, turn_id: str) -> bool:
+            self.nudges.append({"text": text, "turn_id": turn_id})
+            return True
+
+        async def cancel_turn(self, _session: Any, expected_turn_id: Any = None) -> bool:
+            self.cancelled.append(expected_turn_id)
+            return True
+
+    manager = Manager()
+
+    async def dispatch(_tab_id: str, request: Any, **_kwargs: Any) -> str:
+        return str(request.client_turn_id)
+
+    session = SimpleNamespace(id="terminal-tab-tab-1", tab_id="tab-1")
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda _tab_id: session)
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream_api, "_dispatch_tab_stream_input", dispatch)
+    controller = TurnDeadlineController(
+        180.0,
+        started_at=asyncio.get_running_loop().time() - 175.0,
+        wind_down_lead_seconds=120.0,
+        max_total_extension_seconds=0.0,
+    )
+    answer = await stream_api.dispatch_tab_chat_and_wait(
+        "tab-1",
+        "hi",
+        "t-1",
+        timeout_seconds=180.0,
+        prefer_final_text=True,
+        deadline_controller=controller,
+    )
+    assert answer == "Wrapped up: 9 files merged, tests green."
+    assert manager.cancelled == []
+    assert len(manager.nudges) == 1
+    nudge = manager.nudges[0]
+    assert nudge["turn_id"] == "t-1"
+    assert "Do not start new file edits" in nudge["text"]
+    assert controller.wind_down_issued is True
+
+
+async def test_dispatch_winddown_is_skipped_when_the_notice_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream as stream_api
+    from claude_hub.services import dot as dot_module
+    from claude_hub.services.subagent_timeout import TurnDeadlineController
+
+    monkeypatch.setattr(
+        dot_module, "get_dot_service", lambda: SimpleNamespace(is_dot_tab=lambda _t: False)
+    )
+
+    class Manager:
+        def __init__(self) -> None:
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            self.cancelled: List[Optional[str]] = []
+            self.nudges = 0
+
+        async def subscribe_completion(self, _session: Any) -> asyncio.Queue[Any]:
+            return self.queue
+
+        def unsubscribe_completion(self, _session_id: str, _queue: Any) -> None:
+            pass
+
+        async def nudge_active_turn(self, _session: Any, text: str, turn_id: str) -> bool:
+            self.nudges += 1
+            return False
+
+        async def cancel_turn(self, _session: Any, expected_turn_id: Any = None) -> bool:
+            self.cancelled.append(expected_turn_id)
+            return True
+
+    manager = Manager()
+
+    async def dispatch(_tab_id: str, request: Any, **_kwargs: Any) -> str:
+        return str(request.client_turn_id)
+
+    session = SimpleNamespace(id="terminal-tab-tab-1", tab_id="tab-1")
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda _tab_id: session)
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream_api, "_dispatch_tab_stream_input", dispatch)
+    controller = TurnDeadlineController(0.05, started_at=asyncio.get_running_loop().time())
+    with pytest.raises(TimeoutError):
+        await stream_api.dispatch_tab_chat_and_wait(
+            "tab-1", "hi", "t-1", timeout_seconds=0.05, deadline_controller=controller
+        )
+    assert manager.nudges == 0  # budget too short for a wind-down
+    assert manager.cancelled == ["t-1"]
+
+
+async def test_plain_dispatch_without_a_controller_keeps_the_wall_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream as stream_api
+    from claude_hub.services import dot as dot_module
+
+    monkeypatch.setattr(
+        dot_module, "get_dot_service", lambda: SimpleNamespace(is_dot_tab=lambda _t: False)
+    )
+
+    class Manager:
+        def __init__(self) -> None:
+            self.queue: asyncio.Queue[Any] = asyncio.Queue()
+            self.cancelled: List[Optional[str]] = []
+
+        async def subscribe_completion(self, _session: Any) -> asyncio.Queue[Any]:
+            return self.queue
+
+        def unsubscribe_completion(self, _session_id: str, _queue: Any) -> None:
+            pass
+
+        async def cancel_turn(self, _session: Any, expected_turn_id: Any = None) -> bool:
+            self.cancelled.append(expected_turn_id)
+            return True
+
+    manager = Manager()
+
+    async def dispatch(_tab_id: str, request: Any, **_kwargs: Any) -> str:
+        return str(request.client_turn_id)
+
+    session = SimpleNamespace(id="terminal-tab-tab-1", tab_id="tab-1")
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda _tab_id: session)
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream_api, "_dispatch_tab_stream_input", dispatch)
+    with pytest.raises(TimeoutError):
+        await stream_api.dispatch_tab_chat_and_wait("tab-1", "hi", "t-1", timeout_seconds=0.05)
+    assert manager.cancelled == ["t-1"]
+
+
+async def test_timeout_returns_a_salvage_digest_and_stays_resumable(tmp_path: Path) -> None:
+    from claude_hub.models.subagent import (
+        SubagentCreate,
+        SubagentSalvageDigest,
+        SubagentSalvageGitState,
+        SubagentSalvageToolStep,
+        SubagentTurnCreate,
+        SubagentTurnStatus,
+    )
+
+    chats = FakeChats()
+    chats.add_tab("parent", cwd=str(tmp_path))
+
+    async def never(tab_id: str, text: str, turn_id: str, timeout: float) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    chats.behavior = never
+    collected: List[Any] = []
+
+    async def collect(record: Any, turn: Any, turn_ids: Any) -> SubagentSalvageDigest:
+        collected.append((turn.turn_id, tuple(turn_ids)))
+        return SubagentSalvageDigest(
+            tool_calls_total=2,
+            tool_calls_failed=0,
+            recent_tools=[
+                SubagentSalvageToolStep(
+                    name="exec_command", target="pytest -q", status="completed", preview="12 passed"
+                )
+            ],
+            inflight_tools=[
+                SubagentSalvageToolStep(
+                    name="exec_command", target="pytest -q tests/b.py", status="running"
+                )
+            ],
+            git_state=SubagentSalvageGitState(
+                branch="feat/x", dirty_count=2, dirty_files=["M a.py"]
+            ),
+        )
+
+    runtime = chats.runtime()
+    runtime.collect_salvage = collect
+    service = SubagentService(
+        tmp_path / "subagents.json",
+        runtime,
+        archive_grace_seconds=0,
+        timeout_retention_seconds=0.5,
+    )
+    await service.start()
+    try:
+        record, turn = await service.create(
+            SubagentCreate(
+                agent_type=AgentType.CODEX,
+                prompt="p",
+                parent_tab_id="parent",
+                timeout_seconds=0.1,
+            )
+        )
+        await service.wait_turn(record.id, turn.turn_id, 5)
+        assert turn.status == SubagentTurnStatus.TIMEOUT
+        # The answer stays empty on a timeout; the digest carries the evidence.
+        assert turn.final_text is None
+        assert turn.salvage is not None
+        assert turn.salvage.tool_calls_total == 2
+        assert turn.salvage.effective_timeout_seconds == pytest.approx(0.1)
+        assert collected and collected[0][1] == (turn.turn_id,)
+        assert "Progress recovered at timeout:" in (turn.error or "")
+        assert "12 passed" in (turn.error or "")
+        assert f"claude-hub agent send {record.id}" in (turn.error or "")
+        assert record.retain_until is not None
+        assert record.closed is False
+        assert chats.tabs[record.tab_id or ""].archived is False
+
+        # Hot resume inside the lease: same Chat, no archive in between.
+        chats.behavior = FakeChats.answer
+        resumed, resumed_turn = await service.send(
+            record.id, SubagentTurnCreate(prompt="finish the run")
+        )
+        assert resumed.retain_until is None
+        await service.wait_turn(resumed.id, resumed_turn.turn_id, 5)
+        assert resumed_turn.status == SubagentTurnStatus.COMPLETED
+    finally:
+        await service.stop()
+
+
+async def test_unresumed_timeout_lease_archives_the_tab(tmp_path: Path) -> None:
+    from claude_hub.models.subagent import SubagentCreate, SubagentTurnStatus
+
+    chats = FakeChats()
+    chats.add_tab("parent", cwd=str(tmp_path))
+
+    async def never(tab_id: str, text: str, turn_id: str, timeout: float) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    chats.behavior = never
+    service = SubagentService(
+        tmp_path / "subagents.json",
+        chats.runtime(),
+        archive_grace_seconds=0,
+        timeout_retention_seconds=0.2,
+    )
+    await service.start()
+    try:
+        record, turn = await service.create(
+            SubagentCreate(
+                agent_type=AgentType.CODEX,
+                prompt="p",
+                parent_tab_id="parent",
+                timeout_seconds=0.1,
+            )
+        )
+        await service.wait_turn(record.id, turn.turn_id, 5)
+        assert turn.status == SubagentTurnStatus.TIMEOUT
+        assert chats.tabs[record.tab_id or ""].archived is False
+        await _eventually(lambda: chats.tabs[record.tab_id or ""].archived)
+        assert record.closed is True
+        assert record.retain_until is None
+    finally:
+        await service.stop()
+
+
+async def test_timeout_lease_reconciles_across_a_restart(tmp_path: Path) -> None:
+    from claude_hub.models.subagent import SubagentCreate, SubagentTurnStatus
+
+    chats = FakeChats()
+    chats.add_tab("parent", cwd=str(tmp_path))
+
+    async def never(tab_id: str, text: str, turn_id: str, timeout: float) -> str:
+        await asyncio.Event().wait()
+        return ""
+
+    chats.behavior = never
+    service = SubagentService(
+        tmp_path / "subagents.json",
+        chats.runtime(),
+        archive_grace_seconds=0,
+        timeout_retention_seconds=0.4,
+    )
+    await service.start()
+    record, turn = await service.create(
+        SubagentCreate(
+            agent_type=AgentType.CODEX,
+            prompt="p",
+            parent_tab_id="parent",
+            timeout_seconds=0.1,
+        )
+    )
+    await service.wait_turn(record.id, turn.turn_id, 5)
+    assert turn.status == SubagentTurnStatus.TIMEOUT
+    await service.stop()  # the reaper is cancelled with the service
+
+    restarted = SubagentService(
+        tmp_path / "subagents.json",
+        chats.runtime(),
+        archive_grace_seconds=0,
+        timeout_retention_seconds=0.4,
+    )
+    await restarted.start()
+    try:
+        assert restarted.get(record.id).closed is False
+        await _eventually(lambda: chats.tabs[record.tab_id or ""].archived, timeout=5.0)
+        assert restarted.get(record.id).closed is True
+    finally:
+        await restarted.stop()
+
+
+def test_parent_notify_status_reflects_an_accepted_wakeup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from claude_hub.api.routes.agent_stream import messages as messages_module
+    from claude_hub.models.subagent import SubagentSummary, SubagentTurnStatus
+    from claude_hub.services import subagent_parent_notify as notify
+
+    started = datetime.now(timezone.utc)
+    record = subagents_service.Subagent(
+        id="sa-notify",
+        parent_tab_id="parent-tab",
+        agent_type=AgentType.CODEX,
+        cwd="/repo",
+        name="codex subagent: x",
+        created_at=started,
+    )
+    turn = subagents_service.SubagentTurn(
+        turn_id="turn-1",
+        status=SubagentTurnStatus.TIMEOUT,
+        started_at=started,
+        completed_at=started,
+        timeout_seconds=60,
+        parent_notify_status="queued",
+        parent_notify_message_id="msg-1",
+        notify_parent="auto",
+    )
+    record.turns.append(turn)
+
+    class Inbox:
+        _closing = False
+        messages = {
+            "msg-1": SimpleNamespace(
+                state="accepted", error=None, tab_id="parent-tab", kind="subagent_result"
+            )
+        }
+
+    monkeypatch.setattr(messages_module, "_inbox", Inbox(), raising=False)
+    assert notify.effective_parent_notify_status(turn) == ("delivered", None)
+    projected = notify.project_summary(SubagentSummary.of(record))
+    assert projected.parent_notify_status == "delivered"
+    # The sibling status must not keep advertising it as pending delivery.
+    assert "msg" not in notify.format_sibling_subagent_status("parent-tab")
+    # Liveness still waits for the parent turn to finish.
+    monkeypatch.setattr(
+        subagents_service,
+        "_service",
+        SimpleNamespace(
+            _shutting_down=False,
+            _subagents={record.id: record},
+            has_running_for_parent=lambda _tab: False,
+        ),
+    )
+    assert notify.parent_has_outstanding_subagent_work("parent-tab") is True
+
+    class Finished(Inbox):
+        messages = {"msg-1": SimpleNamespace(state="failed", error="parent turn failed")}
+
+    monkeypatch.setattr(messages_module, "_inbox", Finished(), raising=False)
+    assert notify.effective_parent_notify_status(turn) == (
+        "failed",
+        "parent turn failed",
+    )
+
+    class Waiting(Inbox):
+        messages = {"msg-1": SimpleNamespace(state="waiting", error=None)}
+
+    monkeypatch.setattr(messages_module, "_inbox", Waiting(), raising=False)
+    assert notify.effective_parent_notify_status(turn) == ("queued", None)
+
+
+def test_turn_budget_mirrors_renewals_onto_the_record(tmp_path: Path) -> None:
+    import time
+
+    from claude_hub.models.subagent import SubagentTurnStatus
+    from claude_hub.services.subagent_timeout import TurnProgressSnapshot
+
+    chats = FakeChats()
+    service = SubagentService(tmp_path / "subagents.json", chats.runtime())
+    turn = subagents_service.SubagentTurn(
+        turn_id="turn-1",
+        status=SubagentTurnStatus.RUNNING,
+        started_at=datetime.now(timezone.utc),
+        timeout_seconds=2700,
+        initial_timeout_seconds=2700,
+    )
+    from claude_hub.services.subagent_timeout import build_deadline_controller
+
+    controller = build_deadline_controller(turn, on_change=service._budget_recorder(turn))
+    now = time.monotonic()
+    controller.started_at = now - 2600.0
+    controller.deadline = now + 200.0
+    decision = controller.evaluate(
+        now,
+        TurnProgressSnapshot(last_activity_at=now, active_tool_calls=1, latest_tool_started_at=now),
+    )
+    assert decision.renewal_count == 1
+    assert turn.renewal_count == 1
+    assert turn.timeout_seconds == pytest.approx(controller.effective_timeout_seconds)
+    assert turn.timeout_seconds > 2700
