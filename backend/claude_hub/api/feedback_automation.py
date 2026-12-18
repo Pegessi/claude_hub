@@ -98,7 +98,9 @@ async def feedback_capture_correction(
             # needs a verified boundary, including linked Git worktrees.
             if not tab.cwd:
                 raise ValueError("Chat tab requires an explicit cwd for workspace feedback")
-            validate_local_agent_cwd_for_workspace(workspace.path, tab.cwd)
+            validate_local_agent_cwd_for_workspace(
+                workspace.path, tab.cwd, member_paths=workspace.member_paths
+            )
         elif (
             workspace.remote_profile_id != tab.remote_profile_id
             or workspace.remote_cwd != tab.remote_cwd

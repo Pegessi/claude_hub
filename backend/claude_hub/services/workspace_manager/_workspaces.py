@@ -3,10 +3,12 @@
 import time
 
 from claude_hub.models.schema_domains.schedules import normalize_schedule_local_naive
+from claude_hub.services.feishu_triage_cleanup import sweep_idle_feishu_triage_tabs
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
 from claude_hub.services.workspace_manager.workspaces.cleanup import _WorkspaceCleanupMixin
 from claude_hub.services.workspace_manager.workspaces.lifecycle import _WorkspaceLifecycleMixin
+from claude_hub.services.workspace_manager.workspaces.merge import _WorkspaceMergeMixin
 from claude_hub.services.workspace_manager.workspaces.prompts import (
     _build_resident_master_prompt as _build_resident_master_prompt,
 )
@@ -84,7 +86,11 @@ class _StepErrorLogState:
 
 
 class _WorkspacesMixin(
-    _WorkspaceLifecycleMixin, _ResidentAgentMixin, _WorkspaceCleanupMixin, _WorkspaceManagerBase
+    _WorkspaceLifecycleMixin,
+    _WorkspaceMergeMixin,
+    _ResidentAgentMixin,
+    _WorkspaceCleanupMixin,
+    _WorkspaceManagerBase,
 ):
     _monitor_task: "asyncio.Task[None] | None"
     tasks: "dict[str, WorkspaceTask]"
@@ -143,6 +149,7 @@ class _WorkspacesMixin(
         # cannot flood the log once per monitor interval; state dies with the
         # monitor task and idle per-scope buckets are pruned every round.
         error_log_state = _StepErrorLogState()
+        last_feishu_triage_sweep = 0.0
         monitor_task = asyncio.current_task()
         cancelling_baseline = monitor_task.cancelling() if monitor_task is not None else 0
 
@@ -410,6 +417,14 @@ class _WorkspacesMixin(
                     self._drain_scheduled_chat_runs(),
                 )
                 _guard_call("kick_feedback_automation", "", self._kick_feedback_automation)
+                now_mono = time.monotonic()
+                if now_mono - last_feishu_triage_sweep >= 300.0:
+                    last_feishu_triage_sweep = now_mono
+                    await _guard_awaitable(
+                        "sweep_feishu_triage_tabs",
+                        "",
+                        sweep_idle_feishu_triage_tabs(manager=self),
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception:

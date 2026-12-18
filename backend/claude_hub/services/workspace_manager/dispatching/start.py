@@ -42,7 +42,9 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                 workspace_identity.reject_relative_local_path(effective_cwd, field="cwd")
                 try:
                     workspace_identity.validate_local_agent_cwd_for_workspace(
-                        workspace.path, effective_cwd
+                        workspace.path,
+                        effective_cwd,
+                        member_paths=workspace.member_paths,
                     )
                 except workspace_identity.InvalidLocalAgentCwdError as exc:
                     raise ValueError(str(exc)) from None

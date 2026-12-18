@@ -9,8 +9,16 @@ import type {
   LayoutType,
   Pane,
 } from '@/types'
-import { groupChatsByCwd, moveCwdGroup, moveTabById } from '@/utils/chatGroups'
 import {
+  DEFAULT_HOT_WINDOW_HOURS,
+  MAX_TOP_BAR_HOT_TABS,
+  groupChatsByCwd,
+  moveCwdGroup,
+  moveTabById,
+  selectTopBarHotTabs,
+} from '@/utils/chatGroups'
+import {
+  isBackgroundTab,
   isManagedChatTab,
   isSubagentTab,
   resolveTabDeletePath,
@@ -62,6 +70,26 @@ export const useTerminalStore = defineStore('terminal', () => {
   const sidebarCollapsed = ref<boolean>(
     localStorage.getItem(STORAGE_KEY_SIDEBAR) === '1'
   )
+  const STORAGE_KEY_HOT_HOURS = 'claude_hub_hot_window_hours'
+  const rawStoredHotHours = localStorage.getItem(STORAGE_KEY_HOT_HOURS)
+  const storedHotHours =
+    rawStoredHotHours !== null && rawStoredHotHours.trim() !== ''
+      ? Number(rawStoredHotHours)
+      : Number.NaN
+  const hotWindowHours = ref<number>(
+    Number.isFinite(storedHotHours) && storedHotHours >= 0
+      ? storedHotHours
+      : DEFAULT_HOT_WINDOW_HOURS
+  )
+  function setHotWindowHours(hours: number) {
+    const normalized = Number.isFinite(hours) && hours >= 0 ? hours : DEFAULT_HOT_WINDOW_HOURS
+    hotWindowHours.value = normalized
+    try {
+      localStorage.setItem(STORAGE_KEY_HOT_HOURS, String(normalized))
+    } catch {
+      // Ignore storage errors in private browsing.
+    }
+  }
   const pinnedChatIds = ref<Set<string>>(new Set())
   const {
     mobileDrawerOpen,
@@ -102,11 +130,31 @@ export const useTerminalStore = defineStore('terminal', () => {
     () => tabs.value.find(tab => tab.id === activeTabId.value && !isSubagentTab(tab)) || null,
   )
   const manualTabs = computed(() =>
-    tabs.value.filter(tab => !tab.workspace_id && !isSubagentTab(tab)),
+    tabs.value.filter(tab => !isBackgroundTab(tab)),
   )
   const managedTabs = computed(() =>
-    tabs.value.filter(tab => Boolean(tab.workspace_id) || isSubagentTab(tab)),
+    tabs.value.filter(tab => isBackgroundTab(tab)),
   )
+  const statusesByTabId = computed<Record<string, TerminalAgentStatus | undefined>>(() => {
+    const map: Record<string, TerminalAgentStatus | undefined> = {}
+    for (const item of agentStatuses.value) {
+      if (item && item.tab_id) map[item.tab_id] = item
+    }
+    return map
+  })
+  const topBarSelection = computed(() =>
+    selectTopBarHotTabs(manualTabs.value, {
+      pinnedIds: pinnedChatIds.value,
+      statusesByTabId: statusesByTabId.value,
+      activeTabId: activeTabId.value,
+      hotWindowHours: hotWindowHours.value,
+      maxTabs: MAX_TOP_BAR_HOT_TABS,
+    }),
+  )
+  const topBarHotTabs = computed(() => topBarSelection.value.visibleTabs)
+  const hotManualTabs = computed(() => topBarSelection.value.hotTabs)
+  const dormantManualTabs = computed(() => topBarSelection.value.dormantTabs)
+  const topBarOverflowHotCount = computed(() => topBarSelection.value.overflowHotCount)
   // Chat sessions only (excludes raw terminal tabs and Hub sub-agents), for the sidebar.
   const chatTabs = computed(() =>
     manualTabs.value.filter(tab => tab.session_kind === 'chat')
@@ -358,17 +406,17 @@ export const useTerminalStore = defineStore('terminal', () => {
           if (activeTabId.value && evicted.has(activeTabId.value)) activeTabId.value = null
         }
         if (manualTabs.value.length && !activeTabId.value) {
-          activeTabId.value = manualTabs.value[0].id
+          activeTabId.value = (topBarHotTabs.value[0] ?? manualTabs.value[0]).id
         }
         // Initialize panes after fetching tabs
         if (panes.value.length === 0) {
           initializePanes()
         }
-        // Auto-assign first tab to first pane if available
+        // Auto-assign first hot tab to first pane if available
         if (manualTabs.value.length > 0 && panes.value.length > 0) {
           const firstPane = panes.value[0]
           if (!firstPane.tabId) {
-            firstPane.tabId = manualTabs.value[0].id
+            firstPane.tabId = (topBarHotTabs.value[0] ?? manualTabs.value[0]).id
           }
         }
         if (replacementId) setActiveTab(replacementId)
@@ -612,7 +660,7 @@ export const useTerminalStore = defineStore('terminal', () => {
         }
       }
       if (activeTabId.value === tabId) {
-        const fallback = manualTabs.value[0]
+        const fallback = topBarHotTabs.value[0] ?? manualTabs.value[0]
         if (fallback) {
           if (orphanedPaneId) {
             assignTabToPane(fallback.id, orphanedPaneId)
@@ -626,6 +674,44 @@ export const useTerminalStore = defineStore('terminal', () => {
       void fetchArchivedTabs()
     } catch (e) {
       notifyError(e instanceof Error ? e.message : 'Unknown error')
+    } finally {
+      isLoading.value = false
+    }
+  }
+
+  async function bulkArchiveTabs(tabIds: string[]): Promise<number> {
+    const cleanIds = [...new Set(tabIds.map(id => id.trim()).filter(Boolean))]
+    if (!cleanIds.length) return 0
+    isLoading.value = true
+    try {
+      const response = await fetch(`${API_BASE}/tabs/bulk-archive`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tab_ids: cleanIds }),
+      })
+      if (!response.ok) throw await tabRequestError(response, 'Failed to archive tabs')
+      const data = await response.json() as { archived_ids?: string[] }
+      const archivedSet = new Set(data.archived_ids || [])
+      if (archivedSet.size > 0) {
+        invalidateTabSnapshots()
+        tabs.value = tabs.value.filter(tab => !archivedSet.has(tab.id))
+        for (const id of archivedSet) discardQueuedChat(id)
+        for (const pane of panes.value) {
+          if (pane.tabId && archivedSet.has(pane.tabId)) pane.tabId = null
+        }
+        if (activeTabId.value && archivedSet.has(activeTabId.value)) {
+          const fallback = topBarHotTabs.value[0] ?? manualTabs.value[0]
+          activeTabId.value = fallback ? fallback.id : null
+          if (fallback && panes.value[0] && !panes.value[0].tabId) {
+            panes.value[0].tabId = fallback.id
+          }
+        }
+        void fetchArchivedTabs()
+      }
+      return archivedSet.size
+    } catch (e) {
+      notifyError(e instanceof Error ? e.message : 'Unknown error')
+      return 0
     } finally {
       isLoading.value = false
     }
@@ -707,15 +793,43 @@ export const useTerminalStore = defineStore('terminal', () => {
   }
 
   // Best-effort: tell the backend the user opened this tab so its unread flag
-  // clears. Also clear it locally for immediate feedback; the next poll re-syncs.
+  // clears and its last_viewed_at updates (waking dormant chats back to hot).
   async function markTabViewed(tabId: string) {
     const tab = tabs.value.find(t => t.id === tabId)
-    if (tab) tab.is_unread = false
+    if (tab) {
+      tab.is_unread = false
+      tab.last_viewed_at = new Date().toISOString()
+    }
     try {
       await fetch(`${API_BASE}/tabs/${tabId}/view`, { method: 'POST' })
     } catch {
       // transient; the unread state re-syncs on the next tab-list poll
     }
+  }
+
+  async function openOrWakeTab(tabId: string): Promise<boolean> {
+    const active = tabs.value.find(tab => tab.id === tabId)
+    if (active) {
+      if (isSubagentTab(active)) {
+        inspectSubagentTab(tabId)
+        return true
+      }
+      setActiveTab(tabId)
+      return true
+    }
+    if (!archivedTabs.value.some(tab => tab.id === tabId)) {
+      await fetchArchivedTabs()
+    }
+    const archived = archivedTabs.value.find(tab => tab.id === tabId)
+    if (archived) {
+      return await unarchiveTab(tabId)
+    }
+    await fetchTabs({ force: true })
+    if (tabs.value.some(tab => tab.id === tabId)) {
+      setActiveTab(tabId)
+      return true
+    }
+    return false
   }
 
   function setActiveTab(tabId: string) {
@@ -794,8 +908,17 @@ export const useTerminalStore = defineStore('terminal', () => {
   function reorderChatWorkspace(
     sourceCwd: string, targetCwd: string, position: 'before' | 'after',
   ) {
-    const chatCwds = new Set(chatTabsByCwd.value.map(group => group.cwd))
-    if (!chatCwds.has(sourceCwd) || !chatCwds.has(targetCwd)) return
+    const useWorkspaceKeys = sourceCwd.startsWith('ws:') || targetCwd.startsWith('ws:')
+    const validGroupKeys = useWorkspaceKeys
+      ? new Set(
+          chatTabs.value.map(tab =>
+            tab.display_workspace_id || tab.workspace_id
+              ? `ws:${tab.display_workspace_id || tab.workspace_id}`
+              : (tab.cwd || 'No directory'),
+          ),
+        )
+      : new Set(chatTabsByCwd.value.map(group => group.cwd))
+    if (!validGroupKeys.has(sourceCwd) || !validGroupKeys.has(targetCwd)) return
     // Move every manual tab in the directory, including raw terminals. This
     // makes the persisted workspace order apply to both Chat and Terminal
     // Status while leaving Workspace-managed agents in their own tail block.
@@ -817,6 +940,13 @@ export const useTerminalStore = defineStore('terminal', () => {
   return {
     tabs,
     manualTabs,
+    hotManualTabs,
+    topBarHotTabs,
+    topBarOverflowHotCount,
+    dormantManualTabs,
+    hotWindowHours,
+    setHotWindowHours,
+    statusesByTabId,
     managedTabs,
     chatTabs,
     chatTabsByCwd,
@@ -861,6 +991,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     deleteTab,
     switchEnv,
     setActiveTab,
+    openOrWakeTab,
     reorderTabs,
     reorderTabById,
     reorderChatWorkspace,
@@ -890,6 +1021,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     toggleSidebar,
     fetchArchivedTabs,
     archiveTab,
+    bulkArchiveTabs,
     unarchiveTab,
     permanentDeleteTab,
   }

@@ -25,6 +25,9 @@ export interface TerminalTab {
   is_active: boolean
   workspace_id?: string | null
   workspace_name?: string | null
+  /** Display-only workspace attribution for manual tabs (does not transfer runtime ownership). */
+  display_workspace_id?: string | null
+  display_workspace_name?: string | null
   workspace_role?: WorkspaceSessionRole | null
   managed_session_id?: string | null
   /** Tab that invoked this one as a Hub subagent (`claude-hub agent run`). */

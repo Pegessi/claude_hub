@@ -153,6 +153,14 @@ class TerminalTab(TerminalTabBase):
     is_active: bool
     workspace_id: Optional[str] = Field(None, description="Workspace that created this tab")
     workspace_name: Optional[str] = Field(None, description="Display name of the owning workspace")
+    display_workspace_id: Optional[str] = Field(
+        None,
+        description="Display-only workspace attribution for manual tabs (does not own runtime)",
+    )
+    display_workspace_name: Optional[str] = Field(
+        None,
+        description="Display name of the attributed workspace for manual tabs",
+    )
     workspace_role: Optional[WorkspaceSessionRole] = Field(
         None,
         description="Managed workspace role for this tab",

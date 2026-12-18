@@ -228,10 +228,19 @@ class _SessionInventoryMixin(_WorkspaceManagerBase):
 
         requested_target = self._effective_agent_target(workspace, payload)
         requested_cwd = payload.cwd or workspace.path
+        ws_member_paths = tuple(getattr(workspace, "member_paths", ()) or ())
         if requested_target == ExecutionTarget.LOCAL:
-            requested_local_cwd = validate_local_agent_cwd_for_workspace(
-                workspace.path, requested_cwd
-            )
+            if ws_member_paths:
+                requested_local_cwd = validate_local_agent_cwd_for_workspace(
+                    workspace.path,
+                    requested_cwd,
+                    member_paths=ws_member_paths,
+                )
+            else:
+                requested_local_cwd = validate_local_agent_cwd_for_workspace(
+                    workspace.path,
+                    requested_cwd,
+                )
         else:
             requested_local_cwd = effective_local_agent_cwd(requested_cwd)
         requested_remote_cwd = self._resolve_remote_cwd(
@@ -275,7 +284,18 @@ class _SessionInventoryMixin(_WorkspaceManagerBase):
                 )
                 if session_remote_cwd != normalize_remote_cwd(requested_remote_cwd):
                     continue
-            elif not local_agent_cwd_allowed_for_workspace(workspace.path, session.workspace_path):
+            elif not (
+                local_agent_cwd_allowed_for_workspace(
+                    workspace.path,
+                    session.workspace_path,
+                    member_paths=ws_member_paths,
+                )
+                if ws_member_paths
+                else local_agent_cwd_allowed_for_workspace(
+                    workspace.path,
+                    session.workspace_path,
+                )
+            ):
                 continue
             elif effective_local_agent_cwd(session.workspace_path) != requested_local_cwd:
                 continue

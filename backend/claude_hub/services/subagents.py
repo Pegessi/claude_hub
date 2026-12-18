@@ -1379,7 +1379,11 @@ def _resolve_subagent_workspace(
             if workspace.target == ExecutionTarget.REMOTE:
                 return workspace.id, workspace.name
             try:
-                validate_local_agent_cwd_for_workspace(workspace.path, cwd)
+                validate_local_agent_cwd_for_workspace(
+                    workspace.path,
+                    cwd,
+                    member_paths=tuple(getattr(workspace, "member_paths", ()) or ()),
+                )
             except InvalidLocalAgentCwdError:
                 pass  # child runs in another repo; try cwd-based lookup below
             else:

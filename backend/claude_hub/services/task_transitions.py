@@ -59,7 +59,16 @@ TRANSITIONS: dict[tuple[WorkspaceTaskStatus, WorkspaceTaskStatus], frozenset[str
     # Completion.
     # An aborted Feedback Reaper summary is closed rather than requeued.
     (REVIEW, DONE): frozenset(
-        {"accept", "internal_report", "feedback_reaper", "abort", "chat_archive", "mr_merged"}
+        {
+            "accept",
+            "internal_report",
+            "feedback_reaper",
+            "abort",
+            "chat_archive",
+            "mr_merged",
+            "readonly_auto_done",
+            "bulk_review_cleanup",
+        }
     ),
     (WORKING, DONE): frozenset(
         {

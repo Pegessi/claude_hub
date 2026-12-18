@@ -29,6 +29,7 @@ export interface Workspace {
   id: string
   name: string
   path: string
+  member_paths?: string[]
   default_branch: string
   session_prefix: string
   dispatcher_session_id?: string | null
@@ -61,6 +62,7 @@ export interface Workspace {
 export interface WorkspaceCreate {
   name: string
   path: string
+  member_paths?: string[]
   default_branch?: string
   session_prefix?: string
   target?: ExecutionTarget
@@ -86,6 +88,7 @@ export interface WorkspaceCreate {
 export interface WorkspaceUpdate {
   name?: string
   path?: string
+  member_paths?: string[]
   default_branch?: string
   remote_cwd?: string | null
   remote_reconnect?: boolean

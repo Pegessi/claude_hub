@@ -231,7 +231,9 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
                     workspace_identity.reject_relative_local_path(next_cwd, field="cwd")
                     try:
                         workspace_identity.validate_local_agent_cwd_for_workspace(
-                            workspace.path, next_cwd
+                            workspace.path,
+                            next_cwd,
+                            member_paths=workspace.member_paths,
                         )
                     except workspace_identity.InvalidLocalAgentCwdError as exc:
                         raise ValueError(str(exc)) from None

@@ -313,6 +313,12 @@ def workspace_status(
 @click.argument("workspace_id", required=False, default=None)
 @click.option("--name", default=None, help="Workspace name.")
 @click.option("--path", default=None, help="Local repository path.")
+@click.option(
+    "--member-path",
+    "member_paths",
+    multiple=True,
+    help="Additional repository path belonging to this workspace (repeatable).",
+)
 @click.option("--default-branch", default=None, help="Default git branch.")
 @click.option("--remote-cwd", default=None, help="Remote working directory.")
 @click.option(
@@ -327,6 +333,7 @@ def workspace_update(
     workspace_id: Optional[str],
     name: Optional[str],
     path: Optional[str],
+    member_paths: tuple[str, ...],
     default_branch: Optional[str],
     remote_cwd: Optional[str],
     remote_reconnect: Optional[bool],
@@ -337,6 +344,9 @@ def workspace_update(
         payload_json,
         name=name,
         path=resolve_cli_local_path(path) if path is not None else None,
+        member_paths=(
+            [resolve_cli_local_path(item) for item in member_paths] if member_paths else None
+        ),
         default_branch=default_branch,
         remote_cwd=remote_cwd,
         remote_reconnect=remote_reconnect,
@@ -348,6 +358,102 @@ def workspace_update(
     except HubError as e:
         raise click.ClickException(str(e)) from e
     emit(data, cli_main.as_json(ctx))
+
+
+@workspace.command("merge")
+@click.option(
+    "--to",
+    "target_workspace",
+    required=True,
+    help="Target workspace ID or exact workspace name.",
+)
+@click.option(
+    "--from",
+    "source_workspaces",
+    multiple=True,
+    required=True,
+    help="Source workspace ID or exact name to merge into target (repeatable).",
+)
+@click.option(
+    "--dry-run/--apply",
+    "dry_run",
+    default=True,
+    show_default=True,
+    help="Preview migration manifest without modifying state (--apply commits).",
+)
+@click.pass_context
+def workspace_merge(
+    ctx: click.Context,
+    target_workspace: str,
+    source_workspaces: tuple[str, ...],
+    dry_run: bool,
+) -> None:
+    """Losslessly merge duplicate/sub-repo workspaces into one target workspace."""
+    try:
+        with cli_main.get_client(ctx) as client:
+            all_ws = client.list_workspaces() or []
+
+            def _resolve_ref(ref: str) -> str:
+                token = ref.strip()
+                by_id = [w for w in all_ws if isinstance(w, dict) and w.get("id") == token]
+                if by_id:
+                    return str(by_id[0]["id"])
+                by_name = [
+                    w
+                    for w in all_ws
+                    if isinstance(w, dict) and str(w.get("name") or "").strip() == token
+                ]
+                if len(by_name) == 1:
+                    return str(by_name[0]["id"])
+                if len(by_name) > 1:
+                    raise click.ClickException(
+                        f"Ambiguous workspace name {token!r}; pass the workspace ID instead."
+                    )
+                return token
+
+            target_id = _resolve_ref(target_workspace)
+            source_ids = [_resolve_ref(src) for src in source_workspaces]
+            plan = client.merge_workspaces(
+                {
+                    "source_workspace_ids": source_ids,
+                    "target_workspace_id": target_id,
+                    "apply": not dry_run,
+                }
+            )
+    except HubError as e:
+        raise click.ClickException(str(e)) from e
+
+    if cli_main.as_json(ctx):
+        emit(plan, True)
+        return
+    mode_label = "DRY RUN" if plan.get("dry_run") else "APPLIED"
+    click.echo(
+        f"[{mode_label}] Merge into {plan.get('target_workspace_name')} "
+        f"({plan.get('target_workspace_id')}) @ {plan.get('target_path')}"
+    )
+    print_rows(
+        plan.get("sources") or [],
+        [
+            "workspace_id",
+            "name",
+            "path",
+            "task_count",
+            "session_count",
+            "report_count",
+            "tab_count",
+            "stream_count",
+        ],
+    )
+    click.echo(
+        f"Totals: tasks={plan.get('total_tasks', 0)}, sessions={plan.get('total_sessions', 0)}, "
+        f"reports={plan.get('total_reports', 0)}, tabs={plan.get('total_tabs', 0)}, "
+        f"streams={plan.get('total_streams', 0)}, lessons={plan.get('total_lessons', 0)}"
+    )
+    members = plan.get("target_member_paths") or []
+    if members:
+        click.echo("Target member_paths: " + ", ".join(str(m) for m in members))
+    for warning in plan.get("warnings") or []:
+        click.echo(f"WARNING: {warning}")
 
 
 @workspace.command("delete")

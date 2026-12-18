@@ -866,3 +866,11 @@ test('focusing, assigning, fetching, or unarchiving a subagent tab opens read-on
   assert.equal(store.panes[0].tabId, 'a')
   assert.equal(store.activeTabId, 'a')
 })
+
+test('hotWindowHours defaults to 48 when localStorage has no stored preference and preserves explicit 0', t => {
+  const { store } = setup(t)
+  assert.equal(store.hotWindowHours, 48)
+  store.setHotWindowHours(0)
+  assert.equal(store.hotWindowHours, 0)
+  assert.equal(globalThis.localStorage.getItem('claude_hub_hot_window_hours'), '0')
+})

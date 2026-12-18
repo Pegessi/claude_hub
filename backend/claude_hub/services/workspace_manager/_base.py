@@ -601,6 +601,9 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
     def _load_scheduled_tasks(self) -> None: ...
 
     @abstractmethod
+    def _save_scheduled_tasks(self) -> None: ...
+
+    @abstractmethod
     async def _tick_scheduled_tasks(self) -> None: ...
 
     @abstractmethod

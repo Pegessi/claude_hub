@@ -50,6 +50,7 @@ export const useAppStore = defineStore('app', () => {
   const feishuBotSettingsVisible = ref(false)
   const subagentSettingsVisible = ref(false)
   const scheduledTasksVisible = ref(false)
+  const quickSearchVisible = ref(false)
   const restartDialogVisible = ref(!!sessionStorage.getItem(RESTART_STORAGE_KEY))
   const scheduledTaskCreateTargetTabId = ref<string | null>(null)
   const scheduledTaskCreateRequest = ref(0)
@@ -71,6 +72,12 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function openAppearance() { appearanceVisible.value = true }
+
+  function openQuickSearch() { quickSearchVisible.value = true }
+
+  function closeQuickSearch() { quickSearchVisible.value = false }
+
+  function toggleQuickSearch() { quickSearchVisible.value = !quickSearchVisible.value }
 
   function openSubagentSettings() { subagentSettingsVisible.value = true }
 
@@ -101,6 +108,7 @@ export const useAppStore = defineStore('app', () => {
     feishuBotSettingsVisible,
     subagentSettingsVisible,
     scheduledTasksVisible,
+    quickSearchVisible,
     restartDialogVisible,
     scheduledTaskCreateTargetTabId,
     scheduledTaskCreateRequest,
@@ -112,6 +120,9 @@ export const useAppStore = defineStore('app', () => {
     themePersistenceError,
     setAppearance,
     openAppearance,
+    openQuickSearch,
+    closeQuickSearch,
+    toggleQuickSearch,
     openSubagentSettings,
     closeSubagentSettings,
     openScheduledTasks,

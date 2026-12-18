@@ -13,8 +13,7 @@ import click
 from claude_hub.cli.client import HubError
 from claude_hub.models import redact_session_json_payload
 from claude_hub.services.workspace_identity import (
-    git_repo_identity,
-    local_agent_cwd_allowed_for_workspace,
+    local_path_match_rank,
     resolve_path,
 )
 
@@ -67,27 +66,31 @@ def resolve_workspace_id(
     target_cwd = resolve_path(cwd or Path.cwd())
     workspaces = client.list_workspaces()
     items = workspaces if isinstance(workspaces, list) else []
-    matches = [
-        ws
-        for ws in items
-        if isinstance(ws, dict)
-        and ws.get("id")
-        and ws.get("path")
-        and local_agent_cwd_allowed_for_workspace(str(ws["path"]), target_cwd)
-    ]
-    if not matches:
+    ranked: list[tuple[tuple[int, int], dict[str, Any]]] = []
+    for ws in items:
+        if not isinstance(ws, dict) or not ws.get("id") or not ws.get("path"):
+            continue
+        is_local = ws.get("target") in (None, "", "local")
+        raw_members = ws.get("member_paths") or []
+        member_paths = [str(p) for p in raw_members if isinstance(p, str)] if is_local else []
+        rank = local_path_match_rank(
+            str(ws["path"]),
+            target_cwd,
+            member_paths=member_paths,
+            include_members=is_local,
+        )
+        if rank is not None:
+            ranked.append((rank, ws))
+    if not ranked:
         raise click.ClickException(
             f"No Hub Workspace matches {target_cwd}. "
             "Pass WORKSPACE_ID explicitly or run `claude-hub workspace ensure` first."
         )
+    # Primary workspace.path matches (rank 0/1) deterministically outrank member_paths/repos/*
+    # matches (rank 2/3), and deeper non-Git paths win via -depth while equal-rank ties fail closed.
+    best_rank = min(rank for rank, _ in ranked)
+    matches = [ws for rank, ws in ranked if rank == best_rank]
     if len(matches) > 1:
-        # Only narrow by deepest directory when all matches are non-Git paths.
-        if all(not git_repo_identity(str(ws["path"])).is_git for ws in matches):
-            depths = [len(resolve_path(str(ws["path"])).parts) for ws in matches]
-            max_depth = max(depths)
-            deepest = [ws for ws, d in zip(matches, depths) if d == max_depth]
-            if len(deepest) == 1:
-                return str(deepest[0]["id"])
         candidates = ", ".join(
             f"{ws['id']} ({ws.get('name') or '?'}, target={ws.get('target') or 'local'})"
             for ws in matches

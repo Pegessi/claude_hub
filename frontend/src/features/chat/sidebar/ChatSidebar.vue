@@ -87,9 +87,9 @@
         >
           <button
             type="button"
-            :class="['chat-sidebar__view-btn', { active: groupByMode === 'cwd' }]"
-            :aria-pressed="groupByMode === 'cwd'"
-            @click="setGroupByMode('cwd')"
+            :class="['chat-sidebar__view-btn', { active: groupByMode === 'workspace' }]"
+            :aria-pressed="groupByMode === 'workspace'"
+            @click="setGroupByMode('workspace')"
           >
             Folders
           </button>
@@ -101,6 +101,24 @@
           >
             Status
           </button>
+        </div>
+        <div
+          v-if="groupByMode === 'workspace'"
+          class="chat-sidebar__hot-bar"
+          aria-label="热窗口时间阈值"
+        >
+          <span class="chat-sidebar__hot-label">热区</span>
+          <div class="chat-sidebar__hot-options">
+            <button
+              v-for="opt in HOT_WINDOW_OPTIONS"
+              :key="opt.hours"
+              type="button"
+              :class="['chat-sidebar__hot-chip', { active: effectiveHotWindowHours === opt.hours }]"
+              @click="setHotWindowHours?.(opt.hours)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
         </div>
         <div class="chat-sidebar__search">
           <ThemeChromeIcon
@@ -126,6 +144,14 @@
             placeholder="Filter chats..."
             aria-label="Filter chats"
           >
+          <button
+            type="button"
+            class="chat-sidebar__cmdk-btn"
+            title="全局秒搜活跃 / 休眠 / 归档会话与任务 (Cmd+K)"
+            @click="appStore.openQuickSearch()"
+          >
+            ⌘K
+          </button>
         </div>
       </div>
 
@@ -149,6 +175,15 @@
           @group-click="onGroupHeaderClick"
           @toggle-expanded="toggleExpanded"
         >
+          <template
+            v-if="!group.collapsed && group.workspaceId && (pendingByWorkspace.get(group.workspaceId)?.length ?? 0) > 0"
+            #before-items
+          >
+            <WorkspacePendingApprovals
+              :workspace-id="group.workspaceId"
+              :cards="pendingByWorkspace.get(group.workspaceId) || []"
+            />
+          </template>
           <ChatSidebarRow
             v-for="tab in group.visibleTabs"
             :key="tab.id"
@@ -169,6 +204,66 @@
             @save-rename="handleRenameTab"
             @cancel-rename="cancelRename"
           />
+          <template
+            v-if="!group.collapsed && group.dormantTabs && group.dormantTabs.length > 0"
+            #after-items
+          >
+            <div
+              class="chat-sidebar__dormant"
+              :data-dormant-group="group.key"
+            >
+              <div class="chat-sidebar__dormant-header">
+                <button
+                  type="button"
+                  class="chat-sidebar__dormant-toggle"
+                  data-testid="dormant-drawer-toggle"
+                  :aria-expanded="Boolean(group.dormantExpanded)"
+                  @click="toggleDormantExpanded(group.key)"
+                >
+                  <span class="chat-sidebar__dormant-chevron">{{ group.dormantExpanded ? '▾' : '▸' }}</span>
+                  <span>休眠窗口 ({{ group.dormantTabs.length }})</span>
+                </button>
+                <button
+                  type="button"
+                  class="chat-sidebar__dormant-bulk-btn"
+                  data-testid="dormant-bulk-archive"
+                  title="归档该工作区全部休眠窗口（保留完整历史，随时可 Cmd+K 搜回）"
+                  @click.stop="archiveDormantTabs(group.dormantTabs)"
+                >
+                  批量归档
+                </button>
+              </div>
+              <div
+                v-if="group.dormantExpanded"
+                class="chat-sidebar__dormant-list"
+              >
+                <div
+                  v-for="tab in group.dormantTabs"
+                  :key="tab.id"
+                  class="chat-sidebar__dormant-row"
+                  :data-dormant-tab-id="tab.id"
+                >
+                  <button
+                    type="button"
+                    class="chat-sidebar__dormant-wake"
+                    :title="`点击原地唤醒「${tab.name || 'Untitled'}」回热区`"
+                    @click="wakeDormantTab(tab.id)"
+                  >
+                    <span class="chat-sidebar__dormant-name">{{ tab.name || 'Untitled' }}</span>
+                    <span class="chat-sidebar__dormant-age">{{ relativeTime(tab.last_viewed_at || tab.created_at) }}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="chat-sidebar__dormant-archive"
+                    title="归档此休眠窗口（保留历史）"
+                    @click.stop="store.archiveTab(tab.id)"
+                  >
+                    归档
+                  </button>
+                </div>
+              </div>
+            </div>
+          </template>
         </ChatSidebarGroup>
 
         <div
@@ -285,20 +380,25 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, ref, computed, watch, onUnmounted, toRef } from 'vue'
+import { nextTick, onMounted, ref, computed, watch, onUnmounted, toRef } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useTerminalStore } from '@/stores/terminalStore'
 import { useAppStore } from '@/stores/appStore'
 import {
   buildChatSidebarGroups,
   buildChatSidebarStatusGroups,
+  buildChatSidebarWorkspaceGroups,
   classifyChatStatusBucket,
+  DEFAULT_HOT_WINDOW_HOURS,
 } from '@/utils/chatGroups'
+import { relativeTime } from '@/utils/time'
 import { useTabStatus } from '@/composables/useTabStatus'
 import { useViewport } from '@/composables/useViewport'
 import { useEdgeSwipeDrawer } from '@/composables/useEdgeSwipeDrawer'
 import ChatSidebarGroup from './ChatSidebarGroup.vue'
 import ChatSidebarRow from './ChatSidebarRow.vue'
+import WorkspacePendingApprovals from './WorkspacePendingApprovals.vue'
+import { usePendingApprovals } from '@/composables/usePendingApprovals'
 import ThemeChromeIcon from '@/features/app-shell/components/ThemeChromeIcon.vue'
 import { useSidebarPointerDrag } from './useSidebarPointerDrag'
 import { useSidebarRename } from './useSidebarRename'
@@ -330,15 +430,26 @@ const {
   archivedManualTabs,
   agentStatuses,
   mobileDrawerOpen,
+  hotWindowHours,
 } = storeToRefs(store)
 const archivedCount = computed(() => (archivedManualTabs?.value ?? archivedTabs.value).length)
+const effectiveHotWindowHours = computed(() => hotWindowHours?.value ?? DEFAULT_HOT_WINDOW_HOURS)
 const {
   toggleSidebar,
   setActiveTab,
+  openOrWakeTab,
+  setHotWindowHours,
   openMobileDrawer,
   closeMobileDrawer,
   selectMobileTab,
 } = store
+
+const HOT_WINDOW_OPTIONS = [
+  { hours: 24, label: '24h' },
+  { hours: 48, label: '48h' },
+  { hours: 168, label: '7d' },
+  { hours: 0, label: '全部' },
+] as const
 
 // Mobile drawer: the same sidebar becomes a fixed overlay panel. These refs
 // are the gesture zones consumed by useEdgeSwipeDrawer.
@@ -380,8 +491,8 @@ const {
 } = useTabStatus(agentStatuses)
 
 const STATUS_NEEDS_YOU_GROUP_KEY = 'status:needs_you'
-const groupByMode = ref<'cwd' | 'status'>('cwd')
-function setGroupByMode(next: 'cwd' | 'status') {
+const groupByMode = ref<'workspace' | 'status'>('workspace')
+function setGroupByMode(next: 'workspace' | 'status') {
   groupByMode.value = next
   // Never keep `Needs you` silently hidden behind a stale collapse when entering Status view.
   if (next === 'status' && collapsedGroups.value.has(STATUS_NEEDS_YOU_GROUP_KEY)) {
@@ -415,6 +526,7 @@ const filterText = ref('')
 const collapsedGroups = ref<Set<string>>(new Set())
 const pinnedCollapsed = ref(false)
 const expandedGroups = ref<Set<string>>(new Set())
+const expandedDormantGroups = ref<Set<string>>(new Set())
 const { sidebarWidth, sidebarStyle, isResizing, startResize, resetSidebarWidth, resizeWithKeyboard } =
   useSidebarResize(sidebarCollapsed)
 const { renamingTabId, renamingTabName, setRenameInputRef, startRename, cancelRename, handleRenameTab } =
@@ -463,10 +575,52 @@ const filteredGroups = computed(() => {
     expanded: expandedGroups.value,
     pinnedCollapsed: pinnedCollapsed.value,
   }
-  return groupByMode.value === 'status'
-    ? buildChatSidebarStatusGroups(chatTabs.value, pinnedChatIds.value, statusesByTabId.value, options)
-    : buildChatSidebarGroups(chatTabs.value, pinnedChatIds.value, options)
+  if (groupByMode.value === 'status') {
+    return buildChatSidebarStatusGroups(chatTabs.value, pinnedChatIds.value, statusesByTabId.value, options)
+  }
+  const hasWorkspaceOrHotTiering =
+    effectiveHotWindowHours.value > 0
+    || chatTabs.value.some(tab => Boolean(tab.display_workspace_id || tab.workspace_id))
+  if (hasWorkspaceOrHotTiering) {
+    return buildChatSidebarWorkspaceGroups(
+      chatTabs.value,
+      pinnedChatIds.value,
+      statusesByTabId.value,
+      {
+        ...options,
+        dormantExpanded: expandedDormantGroups.value,
+        hotWindowHours: effectiveHotWindowHours.value,
+      },
+    )
+  }
+  return buildChatSidebarGroups(chatTabs.value, pinnedChatIds.value, options)
 })
+
+function toggleDormantExpanded(groupKey: string) {
+  const next = new Set(expandedDormantGroups.value)
+  if (next.has(groupKey)) next.delete(groupKey)
+  else next.add(groupKey)
+  expandedDormantGroups.value = next
+}
+
+async function wakeDormantTab(tabId: string) {
+  if (isMobile.value) {
+    selectMobileTab(tabId)
+    return
+  }
+  await openOrWakeTab(tabId)
+}
+
+async function archiveDormantTabs(tabsToArchive: TerminalTab[]) {
+  const count = await store.bulkArchiveTabs(tabsToArchive.map(t => t.id))
+  if (count > 0) {
+    store.pushNotification({
+      type: 'success',
+      message: `已归档 ${count} 个休眠窗口（历史完整保留，Cmd+K 可随时搜回）`,
+      autoDismissMs: 4000,
+    })
+  }
+}
 
 function toggleExpanded(cwd: string) {
   const next = new Set(expandedGroups.value)
@@ -481,6 +635,11 @@ watch(activeTabId, () => {
   // Off-screen drawer rows must not yank page scroll while the drawer is shut.
   if (isMobile.value && !mobileDrawerOpen.value) return
   nextTick(() => document.querySelector('.chat-sidebar__item.active')?.scrollIntoView({ block: 'nearest' }))
+})
+
+const { byWorkspaceId: pendingByWorkspace, fetchPendingApprovals } = usePendingApprovals()
+onMounted(() => {
+  void fetchPendingApprovals()
 })
 
 const { draggedTabId, draggedGroupCwd, dropTarget, groupDropTarget,
@@ -643,6 +802,170 @@ watch(mobileDrawerOpen, isOpen => {
   border: 1px solid var(--ch-color-border-muted);
 }
 
+.chat-sidebar__view-switch--triple {
+  grid-template-columns: 1fr 1fr 1fr;
+}
+
+.chat-sidebar__hot-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 4px;
+}
+
+.chat-sidebar__hot-label {
+  font-size: 11px;
+  color: var(--ch-color-text-subtle);
+}
+
+.chat-sidebar__hot-options {
+  display: flex;
+  gap: 3px;
+}
+
+.chat-sidebar__hot-chip {
+  height: 20px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ch-color-text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chat-sidebar__hot-chip:hover {
+  color: var(--ch-color-text);
+  background: var(--ch-color-surface-control-hover);
+}
+
+.chat-sidebar__hot-chip.active {
+  border-color: var(--ch-color-border-strong);
+  background: var(--ch-color-surface-selected, var(--ch-color-surface));
+  color: var(--ch-color-text-selected, var(--ch-color-text-strong));
+  font-weight: 600;
+}
+
+.chat-sidebar__dormant {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--ch-color-border-muted);
+}
+
+.chat-sidebar__dormant-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 4px;
+}
+
+.chat-sidebar__dormant-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--ch-color-text-subtle);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 3px 4px;
+  border-radius: var(--ch-radius-sm);
+}
+
+.chat-sidebar__dormant-toggle:hover {
+  color: var(--ch-color-text);
+  background: var(--ch-color-row-hover);
+}
+
+.chat-sidebar__dormant-bulk-btn {
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-sm);
+  background: transparent;
+  color: var(--ch-color-text-subtle);
+  font-size: 10px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+.chat-sidebar__dormant-bulk-btn:hover {
+  border-color: var(--ch-color-border-strong);
+  color: var(--ch-color-text);
+  background: var(--ch-color-surface-control-hover);
+}
+
+.chat-sidebar__dormant-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 3px 2px 2px 8px;
+}
+
+.chat-sidebar__dormant-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--ch-radius-sm);
+  padding: 2px 4px;
+}
+
+.chat-sidebar__dormant-row:hover {
+  background: var(--ch-color-row-hover);
+}
+
+.chat-sidebar__dormant-wake {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: none;
+  background: transparent;
+  color: var(--ch-color-text-muted);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  padding: 3px 2px;
+}
+
+.chat-sidebar__dormant-wake:hover {
+  color: var(--ch-color-text);
+}
+
+.chat-sidebar__dormant-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-sidebar__dormant-age {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--ch-color-text-subtle);
+}
+
+.chat-sidebar__dormant-archive {
+  flex: 0 0 auto;
+  border: none;
+  border-radius: var(--ch-radius-sm);
+  background: transparent;
+  color: var(--ch-color-text-subtle);
+  font-size: 10px;
+  padding: 2px 5px;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.chat-sidebar__dormant-archive:hover {
+  opacity: 1;
+  background: var(--ch-color-surface-control-hover);
+  color: var(--ch-color-text);
+}
+
 .chat-sidebar__view-btn {
   height: 22px;
   border: none;
@@ -693,6 +1016,24 @@ watch(mobileDrawerOpen, isOpen => {
 
 .chat-sidebar__search-input::placeholder {
   color: var(--ch-color-text-subtle);
+}
+
+.chat-sidebar__cmdk-btn {
+  flex: 0 0 auto;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-sm);
+  background: var(--ch-color-surface);
+  color: var(--ch-color-text-subtle);
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.chat-sidebar__cmdk-btn:hover {
+  border-color: var(--ch-color-border-strong);
+  color: var(--ch-color-text);
 }
 
 /* Body */

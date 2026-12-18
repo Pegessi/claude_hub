@@ -1,5 +1,11 @@
 """Workspace identity reconciliation and CRUD operations."""
 
+from claude_hub.services.workspace_identity import (
+    AmbiguousWorkspaceError,
+    normalize_workspace_member_paths,
+    select_workspace_candidate,
+    workspace_local_path_match_rank,
+)
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
 
@@ -9,30 +15,41 @@ class _WorkspaceLifecycleMixin(_WorkspaceManagerBase):
         return self.workspaces.get(workspace_id)
 
     def find_workspace_for_local_path(self, path: str | Path) -> Optional[Workspace]:
-        """Return the registered LOCAL workspace whose repo/path contains ``path``.
+        """Return the registered LOCAL workspace whose repo, member repo, or path contains ``path``.
 
-        Read-only attribution lookup for display-only tab grouping (Hub
-        subagents): unlike ``ensure_workspace`` it never creates a workspace,
-        and an ambiguous multi-worktree identity resolves to ``None`` rather
-        than guessing. Missing dirs and non-git paths simply do not match.
+        Read-only attribution lookup for display-only tab grouping and multi-repo
+        resolution: unlike ``ensure_workspace`` it never creates a workspace, never
+        lets broad parent roots (such as ``~`` or ``/``) absorb arbitrary child
+        directories, and prefers primary path matches over ``member_paths``/``repos/*``.
         """
-        from claude_hub.services.workspace_identity import (
-            AmbiguousWorkspaceError,
-            select_workspace_candidate,
-            workspace_identity_for_fields,
-        )
-
-        source_path = Path(path).expanduser().resolve()
+        raw = Path(path).expanduser()
+        try:
+            source_path = raw.resolve()
+        except OSError:
+            return None
         if not source_path.is_dir():
             return None
-        identity = workspace_identity_for_fields(
-            path=str(source_path), target=ExecutionTarget.LOCAL
-        )
-        matches = self._workspaces_for_identity_key(identity.key)
-        if not matches:
+
+        best_rank: tuple[int, int] | None = None
+        candidates: list[Workspace] = []
+        for ws in sorted(self.workspaces.values(), key=lambda item: (item.created_at, item.id)):
+            if ws.target != ExecutionTarget.LOCAL:
+                continue
+            rank = workspace_local_path_match_rank(ws, source_path)
+            if rank is None:
+                continue
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                candidates = [ws]
+            elif rank == best_rank:
+                candidates.append(ws)
+
+        if not candidates:
             return None
+        if len(candidates) == 1:
+            return candidates[0]
         try:
-            return select_workspace_candidate(matches, requested_path=str(source_path))
+            return select_workspace_candidate(candidates, requested_path=str(source_path))
         except AmbiguousWorkspaceError:
             return None
 
@@ -107,6 +124,11 @@ class _WorkspaceLifecycleMixin(_WorkspaceManagerBase):
 
         self._assert_no_duplicate_identity(payload)
         canonical_path = canonical_workspace_path(str(source_path))
+        member_paths = (
+            normalize_workspace_member_paths(canonical_path, payload.member_paths)
+            if payload.member_paths
+            else []
+        )
 
         workspace_id = str(uuid.uuid4())
         now = self._runtime_now()
@@ -121,6 +143,7 @@ class _WorkspaceLifecycleMixin(_WorkspaceManagerBase):
             id=workspace_id,
             name=payload.name,
             path=canonical_path,
+            member_paths=member_paths,
             default_branch=payload.default_branch,
             session_prefix=prefix,
             dispatcher_session_id=None,
@@ -181,6 +204,18 @@ class _WorkspaceLifecycleMixin(_WorkspaceManagerBase):
             self._reconcile_workspace_session_pointers(chosen.id)
             return chosen
 
+        # For LOCAL non-duplicate lookups, also resolve sub-repos covered by an existing
+        # workspace's member_paths or repos/* symlinks so merged sub-repos are never re-created.
+        if payload.target == ExecutionTarget.LOCAL and not getattr(
+            payload, "allow_duplicate", False
+        ):
+            member_match = self.find_workspace_for_local_path(source_path)
+            if member_match is not None:
+                rank = workspace_local_path_match_rank(member_match, source_path)
+                if rank is not None and rank[0] in (0, 2, 3):
+                    self._reconcile_workspace_session_pointers(member_match.id)
+                    return member_match
+
         if not payload.create_if_missing:
             raise KeyError(
                 f"No workspace for identity {identity.key}. Pass create_if_missing=true to create."
@@ -190,6 +225,7 @@ class _WorkspaceLifecycleMixin(_WorkspaceManagerBase):
         create_payload = WorkspaceCreate(
             name=create_name,
             path=str(source_path),
+            member_paths=list(payload.member_paths),
             default_branch=payload.default_branch,
             session_prefix=payload.session_prefix,
             target=payload.target,
@@ -225,6 +261,11 @@ class _WorkspaceLifecycleMixin(_WorkspaceManagerBase):
             if not source_path.exists() or not source_path.is_dir():
                 raise ValueError(f"Local workspace dir does not exist: {source_path}")
             update_kwargs["path"] = canonical_workspace_path(str(source_path))
+        if payload.member_paths is not None:
+            effective_root = str(update_kwargs.get("path", workspace.path))
+            update_kwargs["member_paths"] = normalize_workspace_member_paths(
+                effective_root, payload.member_paths
+            )
         if payload.default_branch is not None:
             branch = payload.default_branch.strip()
             if not branch:

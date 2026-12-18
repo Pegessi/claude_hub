@@ -72,11 +72,19 @@ class _SessionProvisioningMixin(_WorkspaceManagerBase):
         session_target = self._effective_agent_target(workspace, payload)
         if session_target == ExecutionTarget.LOCAL:
 
+            ws_member_paths = tuple(getattr(workspace, "member_paths", ()) or ())
             try:
-                validate_local_agent_cwd_for_workspace(
-                    workspace.path,
-                    payload.cwd or workspace.path,
-                )
+                if ws_member_paths:
+                    validate_local_agent_cwd_for_workspace(
+                        workspace.path,
+                        payload.cwd or workspace.path,
+                        member_paths=ws_member_paths,
+                    )
+                else:
+                    validate_local_agent_cwd_for_workspace(
+                        workspace.path,
+                        payload.cwd or workspace.path,
+                    )
             except InvalidLocalAgentCwdError as exc:
                 raise ValueError(str(exc)) from None
 

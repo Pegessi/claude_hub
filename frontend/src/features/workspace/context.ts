@@ -84,7 +84,9 @@ type WorkspaceRuntimeContext = Pick<ReturnType<typeof useWorkspaceRuntime>,
   | 'setWorkspaceLayoutMode'
   | 'toggleWorkspaceLayoutMode'
   | 'taskCreateFlow'
->
+> & {
+  backgroundSessionsCollapsedByDefault?: boolean
+}
 const runtimeKey: InjectionKey<WorkspaceRuntimeContext> = Symbol('WorkspaceRuntimeContext')
 export function provideWorkspaceRuntimeContext(value: WorkspaceRuntimeContext) { provide(runtimeKey, value) }
 export function useWorkspaceRuntimeContext(): WorkspaceRuntimeContext {

@@ -583,6 +583,17 @@ class _SubagentTaskReviewMixin:
             ]
             diff_stat = "\n".join(diff_stat_parts)
             diff_patch = "\n\n".join(diff_patch_parts)
+            verifier_section = ""
+            from claude_hub.services import task_verifier
+
+            verifier_plan = task_verifier.resolve_profile(workspace.path, cwd)
+            if verifier_plan is not None:
+                verifier_results = await task_verifier.verify_plan(
+                    verifier_plan,
+                    cwd,
+                    local=(workspace.target == ExecutionTarget.LOCAL),
+                )
+                verifier_section = task_verifier.format_verifier_prompt(verifier_results)
             guidance = self._review_guidance_block(workspace, trigger_report)
             from claude_hub.services.dot.context import recall_worker_preferences
 
@@ -621,6 +632,7 @@ class _SubagentTaskReviewMixin:
                 f"Git status:\n{status}\nGit diff summary:\n{diff_stat}\n"
                 f"Git diff excerpt (inspect files in {cwd} directly if truncated):\n{diff_patch[:20000]}\n"
                 f"Changed files: {trigger_report.changed_files}\nValidation: {trigger_report.validation}\n"
+                f"{verifier_section}"
                 f"Previous blocking review: {previous[:8000]}\nWorker response: {trigger_report.message if previous else ''}\n"
                 f'{BLIND_REVIEW_RULES}\nEnd with <task-review>{{"verdict":"review_passed|review_failed|review_needs_input","summary":"...","validation":"...","risks":"...","findings":[{{"severity":"P0|P1|P2","file":"path:line","summary":"...","fix":"..."}}]}}</task-review>'
             )

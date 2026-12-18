@@ -70,6 +70,16 @@
       </button>
       <button
         type="button"
+        class="tool-button workspace-desktop-action"
+        data-testid="workspace-bulk-cleanup-review"
+        :disabled="bulkCleaningReview"
+        title="一键归档已超期 / 已合入 / 纯只读的历史评审单"
+        @click="handleBulkCleanupReview"
+      >
+        {{ bulkCleaningReview ? '清理中…' : '清理历史评审' }}
+      </button>
+      <button
+        type="button"
         class="tool-button workspace-desktop-action workspace-layout-toggle"
         @click="toggleWorkspaceLayoutMode"
       >
@@ -180,6 +190,9 @@ import ThemeChromeIcon from '@/features/app-shell/components/ThemeChromeIcon.vue
 import { writeClipboard } from '@/utils/clipboard'
 import { buildWorkspaceShareText } from '@/utils/deepLink'
 import WorkspacePicker from './WorkspacePicker.vue'
+import { usePendingApprovals } from '@/composables/usePendingApprovals'
+import { useWorkspaceStore } from '@/stores/workspaceStore'
+import { useTerminalStore } from '@/stores/terminalStore'
 import {
   useWorkspaceRuntimeContext,
   useWorkspaceEditorContext,
@@ -219,7 +232,39 @@ const {
 } = useWorkspaceNavigationContext()
 
 const workspaceLinkCopied = ref(false)
+const bulkCleaningReview = ref(false)
+const workspaceStore = useWorkspaceStore()
+const terminalStore = useTerminalStore()
+const { bulkCleanupWorkspace } = usePendingApprovals()
 let copyTimer: ReturnType<typeof setTimeout> | null = null
+
+async function handleBulkCleanupReview() {
+  bulkCleaningReview.value = true
+  try {
+    const res = await bulkCleanupWorkspace(activeWorkspaceId.value || null, {
+      dryRun: false,
+      olderThanHours: 72,
+    })
+    if (res && res.closed_count > 0) {
+      terminalStore.pushNotification({
+        type: 'success',
+        message: `已归档 ${res.closed_count} 单历史 / 已合入 / 只读评审单`,
+        autoDismissMs: 4000,
+      })
+      if (activeWorkspaceId.value) {
+        await workspaceStore.fetchBoard(activeWorkspaceId.value, { reset: true })
+      }
+    } else {
+      terminalStore.pushNotification({
+        type: 'info',
+        message: '当前没有符合条件的可清理历史评审单',
+        autoDismissMs: 3000,
+      })
+    }
+  } finally {
+    bulkCleaningReview.value = false
+  }
+}
 
 onUnmounted(() => {
   if (copyTimer !== null) clearTimeout(copyTimer)

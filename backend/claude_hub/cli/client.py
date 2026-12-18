@@ -309,6 +309,10 @@ class HubClient:
         """PATCH /api/workspaces/{workspace_id}."""
         return self._request("PATCH", f"/api/workspaces/{workspace_id}", json=body)
 
+    def merge_workspaces(self, body: Dict[str, Any]) -> Any:
+        """POST /api/workspaces/merge."""
+        return self._request("POST", "/api/workspaces/merge", json=body)
+
     def delete_workspace(self, workspace_id: str) -> None:
         """DELETE /api/workspaces/{workspace_id}."""
         self._request("DELETE", f"/api/workspaces/{workspace_id}")

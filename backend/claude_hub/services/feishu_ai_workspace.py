@@ -151,7 +151,9 @@ def safe_session_cwd(workspace: Any, requested_cwd: str) -> str | None:
         return None
     from claude_hub.services.workspace_identity import local_agent_cwd_allowed_for_workspace
 
-    if local_agent_cwd_allowed_for_workspace(workspace.path, cwd):
+    if local_agent_cwd_allowed_for_workspace(
+        workspace.path, cwd, member_paths=getattr(workspace, "member_paths", ()) or ()
+    ):
         return cwd
     logger.warning(
         "Feishu /ai cwd %s is outside workspace %s (%s); falling back to workspace path",
@@ -399,7 +401,9 @@ def resolve_workspace(
     for workspace in workspace_manager.list_workspaces():
         if (
             workspace.name == DEFAULT_AI_COMMAND_WORKSPACE_NAME
-            and local_agent_cwd_allowed_for_workspace(workspace.path, cwd)
+            and local_agent_cwd_allowed_for_workspace(
+                workspace.path, cwd, member_paths=getattr(workspace, "member_paths", ()) or ()
+            )
         ):
             return workspace
 

@@ -114,6 +114,11 @@
         kind="emblem"
         :size="12"
       />{{ tabName }}</span>
+      <ChatBackgroundDispatchButton
+        v-if="isChatSession && !isManagedChat && paneTab && !paneTab.archived"
+        :tab-id="pane.tabId"
+        :tab="paneTab"
+      />
       <FeishuBindingPanel
         v-if="isChatSession && !isManagedChat"
         :tab-id="pane.tabId"
@@ -206,6 +211,7 @@ import { computed, ref, onMounted, onUnmounted, provide } from 'vue'
 import { storeToRefs } from 'pinia'
 import { useTerminalStore } from '@/stores/terminalStore'
 import ChatSubagentDockPill from '@/features/chat/components/ChatSubagentDockPill.vue'
+import ChatBackgroundDispatchButton from '@/features/chat/components/ChatBackgroundDispatchButton.vue'
 import { subagentDockKey } from '@/features/chat/controllers/subagentDock'
 import { createNativeSubagentDock, nativeSubagentDockKey } from '@/features/chat/controllers/nativeSubagentDock'
 import { useParentSubagents } from '@/features/chat/controllers/useParentSubagents'

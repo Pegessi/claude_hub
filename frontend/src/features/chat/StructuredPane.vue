@@ -107,6 +107,12 @@
       @recovered="reconnectStreamIfFailed"
     />
 
+    <ChatBackgroundTasksBar
+      v-if="!isManagedChat && currentTab && !currentTab.archived"
+      :tab-id="props.tabId"
+      :active="isPaneActivated"
+    />
+
     <!-- Composer (morphs in-place when voice mode is open) -->
     <ChatComposer />
 
@@ -135,6 +141,7 @@ import type { PendingMessageReceipt } from './presentation/chatMessageInbox'
 import ChatTimeline from './components/ChatTimeline.vue'
 import ChatNativeSubagentOverlay from './components/ChatNativeSubagentOverlay.vue'
 import ChatMessageInbox from './components/ChatMessageInbox.vue'
+import ChatBackgroundTasksBar from './components/ChatBackgroundTasksBar.vue'
 import ChatComposer from './components/ChatComposer.vue'
 import ChatGoalSetup from './components/ChatGoalSetup.vue'
 import { useChatVoiceOwner } from './voice/useChatVoiceOwner'

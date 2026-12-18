@@ -13,11 +13,16 @@ const { outputText } = ts.transpileModule(source, {
 })
 const {
   CHAT_RECENT_REVIEW_WINDOW_MS,
+  DEFAULT_HOT_WINDOW_HOURS,
+  MAX_TOP_BAR_HOT_TABS,
   groupChatsByCwd,
   cwdLabel,
   buildChatSidebarGroups,
   buildChatSidebarStatusGroups,
+  buildChatSidebarWorkspaceGroups,
   classifyChatStatusBucket,
+  isTabHot,
+  selectTopBarHotTabs,
   moveCwdGroup,
   moveTabById,
   canDropChatInGroup,
@@ -288,4 +293,149 @@ test('buildChatSidebarStatusGroups buckets chats into Pinned + Needs you / Worki
   // Status buckets are derived from live runtime, so drag-drop into non-pinned status buckets is disabled
   assert.equal(canDropChatInGroup(tabs[7], groups[3]), false)
   assert.equal(canDropChatInGroup(tabs[7], groups[0]), true)
+})
+
+test('selectTopBarHotTabs converges 50+ manual chats to <=15 hot tabs and folds >48h & >2h Feishu triage tabs into dormant', () => {
+  const nowMs = Date.parse('2026-12-17T14:00:00Z')
+  assert.equal(DEFAULT_HOT_WINDOW_HOURS, 48)
+  assert.equal(MAX_TOP_BAR_HOT_TABS, 15)
+
+  const recentHot = Array.from({ length: 20 }, (_, i) =>
+    makeTab({
+      id: `hot-${i}`,
+      name: `Hot ${i}`,
+      cwd: '/workspace/umbrella',
+      display_workspace_id: 'ws-umbrella',
+      display_workspace_name: 'umbrella_ws',
+      created_at: new Date(nowMs - (i + 1) * 3600_000).toISOString(),
+      last_viewed_at: new Date(nowMs - (i + 1) * 3600_000).toISOString(),
+    }),
+  )
+  const dormantOld = Array.from({ length: 30 }, (_, i) =>
+    makeTab({
+      id: `dormant-${i}`,
+      name: `Dormant ${i}`,
+      cwd: '/workspace/umbrella',
+      display_workspace_id: 'ws-umbrella',
+      display_workspace_name: 'umbrella_ws',
+      created_at: new Date(nowMs - (72 + i) * 3600_000).toISOString(),
+      last_viewed_at: new Date(nowMs - (72 + i) * 3600_000).toISOString(),
+    }),
+  )
+  const feishuStale = makeTab({
+    id: 'feishu-3h',
+    name: 'Feishu /ai · abc',
+    cwd: '/home/dev',
+    created_at: new Date(nowMs - 3 * 3600_000).toISOString(),
+    last_viewed_at: new Date(nowMs - 3 * 3600_000).toISOString(),
+  })
+  const pinnedOld = makeTab({
+    id: 'pinned-old',
+    name: 'Pinned Old',
+    cwd: '/workspace/umbrella',
+    display_workspace_id: 'ws-umbrella',
+    display_workspace_name: 'umbrella_ws',
+    created_at: new Date(nowMs - 240 * 3600_000).toISOString(),
+    last_viewed_at: new Date(nowMs - 240 * 3600_000).toISOString(),
+  })
+
+  const all = [...recentHot, ...dormantOld, feishuStale, pinnedOld]
+  assert.equal(isTabHot(feishuStale, { pinnedIds: new Set(), nowMs }), false)
+  assert.equal(isTabHot(pinnedOld, { pinnedIds: new Set(['pinned-old']), nowMs }), true)
+
+  const selected = selectTopBarHotTabs(all, {
+    pinnedIds: new Set(['pinned-old']),
+    statusesByTabId: {},
+    activeTabId: 'dormant-29',
+    hotWindowHours: 48,
+    nowMs,
+  })
+  assert.equal(selected.visibleTabs.length, 15)
+  assert.ok(selected.visibleTabs.some(t => t.id === 'pinned-old'))
+  assert.ok(selected.visibleTabs.some(t => t.id === 'dormant-29'))
+  assert.ok(selected.dormantTabs.some(t => t.id === 'feishu-3h'))
+  assert.equal(selected.dormantTabs.length, 30) // 29 non-active dormant + feishu-3h
+})
+
+test('buildChatSidebarWorkspaceGroups groups by display_workspace_id and folds dormant tabs below hot rows', () => {
+  const nowMs = Date.parse('2026-12-17T14:00:00Z')
+  const tabs = [
+    makeTab({
+      id: 'umbrella-hot',
+      name: 'release-101 mix',
+      cwd: '/srv/repos/repo-alpha',
+      display_workspace_id: 'ws-umbrella',
+      display_workspace_name: 'umbrella_ws',
+      last_viewed_at: new Date(nowMs - 2 * 3600_000).toISOString(),
+    }),
+    makeTab({
+      id: 'umbrella-old',
+      name: 'Old bench',
+      cwd: '/workspace/umbrella/repo-beta',
+      display_workspace_id: 'ws-umbrella',
+      display_workspace_name: 'umbrella_ws',
+      last_viewed_at: new Date(nowMs - 96 * 3600_000).toISOString(),
+    }),
+  ]
+  const groups = buildChatSidebarWorkspaceGroups(tabs, new Set(), {}, {
+    query: '',
+    activeTabId: null,
+    collapsed: new Set(),
+    expanded: new Set(),
+    dormantExpanded: new Set(),
+    hotWindowHours: 48,
+    nowMs,
+  })
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].label, 'umbrella_ws')
+  assert.equal(groups[0].workspaceId, 'ws-umbrella')
+  assert.deepEqual(ids(groups[0].visibleTabs), ['umbrella-hot'])
+  assert.deepEqual(ids(groups[0].dormantTabs), ['umbrella-old'])
+  assert.equal(groups[0].dormantExpanded, false)
+
+  // Searching unfolds dormant matches directly into visibleTabs.
+  const searched = buildChatSidebarWorkspaceGroups(tabs, new Set(), {}, {
+    query: 'Old bench',
+    activeTabId: null,
+    collapsed: new Set(),
+    expanded: new Set(),
+    dormantExpanded: new Set(),
+    hotWindowHours: 48,
+    nowMs,
+  })
+  assert.deepEqual(ids(searched[0].visibleTabs), ['umbrella-old'])
+})
+
+test('canDropChatInGroup and moveCwdGroup support workspace-attributed groups (ws:<id>)', () => {
+  const repoA = makeTab({
+    id: 'repo-a',
+    cwd: '/srv/repos/repo-alpha',
+    display_workspace_id: 'ws-umbrella',
+    display_workspace_name: 'umbrella_ws',
+  })
+  const repoB = makeTab({
+    id: 'repo-b',
+    cwd: '/srv/repos/repo-beta',
+    display_workspace_id: 'ws-umbrella',
+    display_workspace_name: 'umbrella_ws',
+  })
+  const hubA = makeTab({
+    id: 'hub-a',
+    cwd: '/workspace/claude_hub',
+    display_workspace_id: 'ws-hub',
+    display_workspace_name: 'claude_hub',
+  })
+  const plain = makeTab({ id: 'plain', cwd: '/tmp/scratch' })
+
+  const umbrellaGroup = { pinned: false, cwd: 'ws:ws-umbrella', workspaceId: 'ws-umbrella' }
+  const hubGroup = { pinned: false, cwd: 'ws:ws-hub', workspaceId: 'ws-hub' }
+  assert.equal(canDropChatInGroup(repoA, umbrellaGroup), true)
+  assert.equal(canDropChatInGroup(repoB, umbrellaGroup), true)
+  assert.equal(canDropChatInGroup(hubA, umbrellaGroup), false)
+  assert.equal(canDropChatInGroup(plain, umbrellaGroup), false)
+  assert.equal(canDropChatInGroup(hubA, hubGroup), true)
+
+  // Moving workspace block ws:ws-hub before ws:ws-umbrella keeps both umbrella tabs grouped together.
+  const moved = moveCwdGroup([repoA, repoB, hubA, plain], 'ws:ws-hub', 'ws:ws-umbrella', 'before')
+  assert.deepEqual(ids(moved), ['hub-a', 'repo-a', 'repo-b', 'plain'])
 })

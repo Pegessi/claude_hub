@@ -233,6 +233,7 @@ provideWorkspaceRuntimeContext({
   setWorkspaceLayoutMode: runtime.setWorkspaceLayoutMode,
   toggleWorkspaceLayoutMode: runtime.toggleWorkspaceLayoutMode,
   taskCreateFlow: runtime.taskCreateFlow,
+  backgroundSessionsCollapsedByDefault: true,
 })
 provideWorkspaceEditorContext({
   openWorkspaceModal: editor.openWorkspaceModal,

@@ -15,7 +15,7 @@
         @scroll="handleTabsScroll"
       >
         <div
-          v-for="(tab, index) in manualTabs"
+          v-for="(tab, index) in topBarHotTabs"
           :key="tab.id"
           :data-tab-id="tab.id"
           :class="['tab', { active: tab.id === activeTabId, dragging: draggedTabId === tab.id, 'drag-over-left': dragOverIndex === index && draggedTabId !== tab.id && fromIndex !== null && fromIndex > index, 'drag-over-right': dragOverIndex === index && draggedTabId !== tab.id && fromIndex !== null && fromIndex < index }]"
@@ -81,6 +81,16 @@
         </div>
       </div>
     </div>
+    <button
+      v-if="hiddenDormantCount > 0"
+      type="button"
+      class="tab-dormant-pill"
+      data-testid="tabbar-dormant-summary"
+      :title="`已自动折叠 ${dormantManualTabs.length} 个休眠窗口${topBarOverflowHotCount > 0 ? `，另有 ${topBarOverflowHotCount} 个热窗口在侧边栏` : ''}（Cmd+K 秒搜直达）`"
+      @click="openDormantOverview"
+    >
+      休眠 {{ dormantManualTabs.length }}{{ topBarOverflowHotCount > 0 ? ` · +${topBarOverflowHotCount}` : '' }}
+    </button>
     <button
       class="add-tab"
       :disabled="isLoading"
@@ -193,7 +203,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import AgentAvatar from '@/components/AgentAvatar.vue'
 import CloseTabDialog from './CloseTabDialog.vue'
@@ -214,7 +224,19 @@ const store = useTerminalStore()
 const appStore = useAppStore()
 const { isMobile } = useViewport()
 const { isPending, runPending } = usePendingActions()
-const { tabs, manualTabs, activeTabId, isLoading, agentStatuses, notifications } = storeToRefs(store)
+const {
+  tabs,
+  topBarHotTabs,
+  topBarOverflowHotCount,
+  dormantManualTabs,
+  activeTabId,
+  isLoading,
+  agentStatuses,
+  notifications,
+} = storeToRefs(store)
+const hiddenDormantCount = computed(
+  () => dormantManualTabs.value.length + topBarOverflowHotCount.value,
+)
 const { mode } = storeToRefs(appStore)
 const { dismissNotification } = store
 const { getTabStatus, getTabStatusLabel, isAwaitingAnswer } = useTabStatus(agentStatuses)
@@ -239,6 +261,16 @@ function tabActionKey(action: string, tabId: string | null | undefined) {
 
 function openCreateModal() {
   sessionCreatorRef.value?.openCreateModal()
+}
+
+function openDormantOverview() {
+  if (isMobile.value) {
+    store.openMobileDrawer()
+    return
+  }
+  if (store.sidebarCollapsed) {
+    store.toggleSidebar()
+  }
 }
 
 function handleTabClick(tabId: string) {
@@ -306,8 +338,10 @@ function handleDrop(event: DragEvent, toIndex: number) {
   event.stopPropagation()
 
   const fIndex = fromIndex.value
-  if (fIndex !== null && fIndex !== -1 && fIndex !== toIndex) {
-    store.reorderTabs(fIndex, toIndex)
+  const sourceId = draggedTabId.value
+  const targetTab = topBarHotTabs.value[toIndex]
+  if (sourceId && targetTab && fIndex !== null && fIndex !== -1 && fIndex !== toIndex) {
+    store.reorderTabById(sourceId, targetTab.id, fIndex < toIndex ? 'after' : 'before')
   }
 
   dragOverIndex.value = null

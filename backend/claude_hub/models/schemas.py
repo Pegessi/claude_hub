@@ -217,6 +217,9 @@ from claude_hub.models.schema_domains.workspaces import (
     Workspace,
     WorkspaceCreate,
     WorkspaceEnsure,
+    WorkspaceMergePlan,
+    WorkspaceMergeRequest,
+    WorkspaceMergeSourceSummary,
     WorkspaceUpdate,
 )
 from claude_hub.models.task_mailbox import TaskEvent

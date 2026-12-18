@@ -14,6 +14,7 @@ class WorkspaceCreate(BaseModel):
 
     name: str
     path: str
+    member_paths: List[str] = Field(default_factory=list)
     default_branch: str = "main"
     session_prefix: Optional[str] = None
     target: ExecutionTarget = ExecutionTarget.LOCAL
@@ -42,6 +43,7 @@ class WorkspaceEnsure(BaseModel):
 
     name: Optional[str] = None
     path: str
+    member_paths: List[str] = Field(default_factory=list)
     default_branch: str = "main"
     session_prefix: Optional[str] = None
     target: ExecutionTarget = ExecutionTarget.LOCAL
@@ -58,6 +60,7 @@ class Workspace(BaseModel):
     id: str
     name: str
     path: str
+    member_paths: List[str] = Field(default_factory=list)
     default_branch: str
     session_prefix: str
     dispatcher_session_id: Optional[str] = None
@@ -97,6 +100,7 @@ class WorkspaceUpdate(BaseModel):
 
     name: Optional[str] = None
     path: Optional[str] = None
+    member_paths: Optional[List[str]] = None
     default_branch: Optional[str] = None
     remote_cwd: Optional[str] = None
     remote_reconnect: Optional[bool] = None
@@ -114,3 +118,48 @@ class WorkspaceUpdate(BaseModel):
     resident_agent_remote_profile_id: Optional[str] = None
     resident_agent_cwd: Optional[str] = None
     resident_agent_remote_reconnect: Optional[bool] = None
+
+
+class WorkspaceMergeRequest(BaseModel):
+    """Payload for dry-run or applying a lossless multi-workspace merge."""
+
+    source_workspace_ids: List[str] = Field(min_length=1)
+    target_workspace_id: str = Field(min_length=1)
+    apply: bool = False
+
+
+class WorkspaceMergeSourceSummary(BaseModel):
+    """Migration inventory for one source workspace in a merge plan."""
+
+    workspace_id: str
+    name: str
+    path: str
+    task_count: int = 0
+    session_count: int = 0
+    report_count: int = 0
+    tab_count: int = 0
+    stream_count: int = 0
+    task_event_count: int = 0
+    lesson_count: int = 0
+    added_member_paths: List[str] = Field(default_factory=list)
+    active_working_sessions: List[str] = Field(default_factory=list)
+
+
+class WorkspaceMergePlan(BaseModel):
+    """Structured manifest produced by workspace merge dry-run or apply."""
+
+    dry_run: bool
+    applied: bool = False
+    target_workspace_id: str
+    target_workspace_name: str
+    target_path: str
+    target_member_paths: List[str] = Field(default_factory=list)
+    sources: List[WorkspaceMergeSourceSummary] = Field(default_factory=list)
+    total_tasks: int = 0
+    total_sessions: int = 0
+    total_reports: int = 0
+    total_tabs: int = 0
+    total_streams: int = 0
+    total_task_events: int = 0
+    total_lessons: int = 0
+    warnings: List[str] = Field(default_factory=list)

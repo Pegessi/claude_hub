@@ -78,6 +78,17 @@
         <TabBar v-if="!isMobile && mode === 'terminal'" />
         <div class="app-mode-tools">
           <DotLauncher v-if="!isMobile" />
+          <button
+            type="button"
+            class="appearance-trigger"
+            data-testid="quick-search-trigger"
+            aria-label="全局快速搜索 (Cmd+K)"
+            title="全局搜索会话、任务、分支与 MR (Cmd+K / Ctrl+K)"
+            @click="appStore.openQuickSearch()"
+          >
+            <span aria-hidden="true">⌕</span>
+            <span>⌘K</span>
+          </button>
           <AppExtensionsMenu v-if="!isMobile" />
           <button
             type="button"
@@ -178,6 +189,10 @@
         v-if="appStore.restartDialogVisible"
         @close="appStore.restartDialogVisible = false"
       />
+      <QuickSearchModal
+        :visible="appStore.quickSearchVisible"
+        @close="appStore.closeQuickSearch()"
+      />
       <HubSubagentInspectorDrawer />
     </template>
   </div>
@@ -200,6 +215,7 @@ import AppearanceDialog from '@/components/AppearanceDialog.vue'
 import ThemeChromeIcon from '@/features/app-shell/components/ThemeChromeIcon.vue'
 import { isGamePalette } from '@/features/app-shell/themePreference'
 import ServiceRestartDialog from '@/components/ServiceRestartDialog.vue'
+import QuickSearchModal from '@/components/QuickSearchModal.vue'
 import FeishuBotSettingsDialog from '@/components/FeishuBotSettingsDialog.vue'
 import SubagentSettingsDialog from '@/components/SubagentSettingsDialog.vue'
 import ScheduledTasksPanel from '@/components/ScheduledTasksPanel.vue'
@@ -210,6 +226,7 @@ import { useTerminalStore } from '@/stores/terminalStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useAuthStore } from '@/stores/authStore'
 import { isSubagentTab } from '@/utils/managedChatSurface'
+import { isQuickSearchShortcut } from '@/utils/quickSearch'
 import {
   parseTabDeepLink,
   parseWorkspaceDeepLink,
@@ -621,6 +638,13 @@ function handleHistoryNavigation(event: PopStateEvent) {
   void runDeepLink()
 }
 
+function handleGlobalKeydown(event: KeyboardEvent) {
+  if (isQuickSearchShortcut(event)) {
+    event.preventDefault()
+    appStore.toggleQuickSearch()
+  }
+}
+
 onMounted(async () => {
   // Always check auth first - it will handle the case when auth is not enabled
   await authStore.checkAuth()
@@ -644,6 +668,7 @@ onMounted(async () => {
   setupMobileViewportSync()
   // Only preview-owned history transitions bypass normal deep-link routing.
   window.addEventListener('popstate', handleHistoryNavigation)
+  window.addEventListener('keydown', handleGlobalKeydown)
 })
 
 onUnmounted(() => {
@@ -651,6 +676,7 @@ onUnmounted(() => {
   cancelSubagentSettingsPrewarm = null
   cleanupMobileViewportSync()
   window.removeEventListener('popstate', handleHistoryNavigation)
+  window.removeEventListener('keydown', handleGlobalKeydown)
 })
 </script>
 

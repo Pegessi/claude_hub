@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, Field
 
 from claude_hub.api.routes.workspaces.common import (
     TaskSecretSafeRoute,
@@ -50,6 +51,8 @@ from ..models import (
     WorkspaceBoard,
     WorkspaceCreate,
     WorkspaceEnsure,
+    WorkspaceMergePlan,
+    WorkspaceMergeRequest,
     WorkspaceTask,
     WorkspaceTaskCreate,
     WorkspaceTaskRecipe,
@@ -102,6 +105,36 @@ async def list_workspaces(
     return workspace_manager.list_workspaces()
 
 
+class BulkCleanupReviewRequest(BaseModel):
+    workspace_id: str | None = None
+    older_than_hours: float = Field(default=72.0, ge=0.0, le=8760.0)
+    include_readonly: bool = True
+    include_merged: bool = True
+    task_ids: List[str] | None = None
+    dry_run: bool = False
+
+
+@router.post("/tasks/bulk-cleanup-review")
+async def bulk_cleanup_review(
+    payload: BulkCleanupReviewRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Preview or archive stale, merged, or read-only tasks stuck in review."""
+    from ..services.workspace_manager.readonly_completion import bulk_cleanup_review_tasks
+
+    if payload.workspace_id and payload.workspace_id not in workspace_manager.workspaces:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    return await bulk_cleanup_review_tasks(
+        workspace_manager,
+        workspace_id=payload.workspace_id,
+        older_than_hours=payload.older_than_hours,
+        include_readonly=payload.include_readonly,
+        include_merged=payload.include_merged,
+        task_ids=payload.task_ids,
+        dry_run=payload.dry_run,
+    )
+
+
 @router.get("/board-overview")
 async def get_workspaces_board_overview(
     done_per_workspace: int = Query(default=8, ge=1, le=50),
@@ -152,6 +185,24 @@ async def ensure_workspace(
         raise HTTPException(status_code=404, detail=str(e)) from e
     except (DuplicateWorkspaceError, AmbiguousWorkspaceError) as e:
         raise HTTPException(status_code=409, detail=str(e)) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/merge", response_model=WorkspaceMergePlan)
+async def merge_workspaces(
+    payload: WorkspaceMergeRequest,
+    current_user: User = Depends(get_current_user),
+) -> WorkspaceMergePlan:
+    """Dry-run (default) or apply a lossless multi-workspace merge."""
+    try:
+        return await workspace_manager.merge_workspaces(
+            payload.source_workspace_ids,
+            payload.target_workspace_id,
+            dry_run=not payload.apply,
+        )
+    except KeyError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 

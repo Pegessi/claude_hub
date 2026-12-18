@@ -95,6 +95,7 @@
       :id="`chat-group-${group.key}`"
       class="chat-sidebar__group-items"
     >
+      <slot name="before-items" />
       <slot />
       <button
         v-if="!group.pinned && !group.collapsed && !filterText.trim() && (!group.statusBucket || group.statusBucket === 'done') && group.tabs.length > CHAT_GROUP_PREVIEW_SIZE"
@@ -105,6 +106,7 @@
       >
         {{ group.expanded ? 'Show less' : `Show more (${group.hiddenCount})` }}
       </button>
+      <slot name="after-items" />
     </div>
   </div>
 </template>

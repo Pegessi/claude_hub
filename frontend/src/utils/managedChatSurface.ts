@@ -27,6 +27,28 @@ export function isSubagentTab(tab?: SubagentIdentityTab | null): boolean {
   return Boolean(tab && (tab.subagent_id || tab.parent_tab_id))
 }
 
+/** True when a tab belongs to an internal Agent Workspace role/session rather than a manual user window. */
+export function isInternalWorkspaceTab(
+  tab?: Pick<ManagedChatRouteTab, 'workspace_id' | 'workspace_role' | 'managed_session_id'> | null,
+): boolean {
+  return Boolean(tab && (tab.workspace_role || tab.managed_session_id || tab.workspace_id))
+}
+
+/** True when a tab is a background/system session that must stay out of the main top bar & chat list. */
+export function isBackgroundTab(
+  tab?: (Pick<ManagedChatRouteTab, 'workspace_id' | 'workspace_role' | 'managed_session_id'> & SubagentIdentityTab) | null,
+): boolean {
+  return isInternalWorkspaceTab(tab) || isSubagentTab(tab)
+}
+
+const FEISHU_TRIAGE_PREFIXES = ['feishu /ai', 'feishu realtime triage:', '飞书 /ai']
+
+/** True when a tab is an auto-created Feishu `/ai` or realtime triage session. */
+export function isFeishuTriageTab(tab?: { name?: string | null } | null): boolean {
+  const lower = (tab?.name || '').trim().toLowerCase()
+  return FEISHU_TRIAGE_PREFIXES.some(prefix => lower.startsWith(prefix))
+}
+
 /**
  * Matches backend `_managed_chat_session_for_tab`: a direct Chat carrying
  * `workspace_id` purely for grouping is NOT a managed Chat.

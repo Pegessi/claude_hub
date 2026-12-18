@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -219,13 +220,122 @@ def _git_identity_for_path_or_ancestor(path: str | Path) -> Optional[GitRepoIden
     return None
 
 
+def is_broad_parent_workspace_path(path: str | Path) -> bool:
+    """True when ``path`` is a generic ancestor (``/``, ``~``, ``/tmp``) that must not absorb children."""
+    resolved = resolve_path(path)
+    if resolved == resolved.parent:
+        return True
+    try:
+        home = Path.home().resolve()
+    except OSError:
+        home = None
+    if home is not None and resolved == home:
+        return True
+    try:
+        tmp_root = Path("/tmp").resolve()
+    except OSError:
+        tmp_root = Path("/tmp")
+    return resolved == tmp_root
+
+
+def normalize_workspace_member_paths(
+    workspace_path: str | Path,
+    member_paths: Sequence[str],
+    *,
+    allow_missing: bool = False,
+) -> list[str]:
+    """Validate and deduplicate explicit multi-repo member paths for a workspace."""
+    primary = resolve_path(workspace_path)
+    normalized: list[str] = []
+    seen: set[Path] = {primary}
+    for raw in member_paths:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        reject_relative_local_path(text, field="member_paths")
+        resolved = resolve_path(text)
+        if is_broad_parent_workspace_path(resolved):
+            raise WorkspaceIdentityError(
+                f"Broad parent directory cannot be added to member_paths: {resolved}"
+            )
+        if not allow_missing and (not resolved.exists() or not resolved.is_dir()):
+            raise WorkspaceIdentityError(f"Workspace member path does not exist: {resolved}")
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        normalized.append(str(resolved))
+    return normalized
+
+
+def discover_workspace_member_paths(
+    workspace_path: str | Path,
+    member_paths: Sequence[str] = (),
+) -> list[Path]:
+    """Return resolved member directories from explicit ``member_paths`` and ``<workspace>/repos/*``."""
+    ws_path = resolve_path(workspace_path)
+    discovered: list[Path] = []
+    seen: set[Path] = {ws_path}
+
+    def _add(candidate: Path) -> None:
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if resolved in seen or not resolved.is_dir() or is_broad_parent_workspace_path(resolved):
+            return
+        seen.add(resolved)
+        discovered.append(resolved)
+
+    for raw in member_paths:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        _add(Path(text).expanduser())
+
+    repos_dir = ws_path / "repos"
+    if repos_dir.is_dir() and not is_broad_parent_workspace_path(ws_path):
+        try:
+            entries = sorted(repos_dir.iterdir(), key=lambda entry: entry.name)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if entry.name.startswith("."):
+                continue
+            _add(entry)
+
+    return discovered
+
+
+def _path_matches_root(
+    root_path: Path,
+    effective_path: Path,
+    cwd_identity: Optional[GitRepoIdentity],
+) -> bool:
+    root_identity = git_repo_identity(root_path)
+    if root_identity.is_git:
+        return bool(
+            cwd_identity is not None
+            and cwd_identity.is_git
+            and cwd_identity.common_dir == root_identity.common_dir
+        )
+    if is_broad_parent_workspace_path(root_path):
+        return effective_path == root_path
+    return effective_path == root_path or root_path in effective_path.parents
+
+
 def local_agent_cwd_allowed_for_workspace(
     workspace_path: str | Path,
     cwd: str | Path,
+    *,
+    member_paths: Sequence[str] = (),
 ) -> bool:
-    """True when ``cwd`` is a valid local agent cwd for ``workspace_path``."""
+    """True when ``cwd`` is a valid local agent cwd for ``workspace_path`` or its member repos."""
     try:
-        validate_local_agent_cwd_for_workspace(workspace_path, cwd)
+        validate_local_agent_cwd_for_workspace(
+            workspace_path,
+            cwd,
+            member_paths=member_paths,
+        )
         return True
     except InvalidLocalAgentCwdError:
         return False
@@ -234,35 +344,122 @@ def local_agent_cwd_allowed_for_workspace(
 def validate_local_agent_cwd_for_workspace(
     workspace_path: str | Path,
     cwd: str | Path,
+    *,
+    member_paths: Sequence[str] = (),
 ) -> str:
-    """Validate local agent cwd and return the effective absolute path."""
+    """Validate local agent cwd and return the effective absolute path.
+
+    Preserves each sub-repo's exact cwd/worktree without rewriting ``.git`` ownership.
+    """
     reject_relative_local_path(str(cwd), field="cwd")
     ws_path = resolve_path(workspace_path)
     effective = effective_local_agent_cwd(cwd)
     effective_path = Path(effective)
     ws_identity = git_repo_identity(ws_path)
+    cwd_identity = _git_identity_for_path_or_ancestor(cwd)
+
+    if _path_matches_root(ws_path, effective_path, cwd_identity):
+        return effective
+
+    for member_root in discover_workspace_member_paths(ws_path, member_paths):
+        if _path_matches_root(member_root, effective_path, cwd_identity):
+            return effective
 
     if ws_identity.is_git:
-        cwd_identity = _git_identity_for_path_or_ancestor(cwd)
         if cwd_identity is None or not cwd_identity.is_git:
             raise InvalidLocalAgentCwdError(
                 "Local agent cwd must be inside the workspace Git repository "
-                f"({ws_identity.primary_worktree}). From a feature worktree run "
-                "session create with --cwd ."
+                f"({ws_identity.primary_worktree}) or one of its member repositories. "
+                "From a feature worktree run session create with --cwd ."
             )
-        if cwd_identity.common_dir != ws_identity.common_dir:
-            raise InvalidLocalAgentCwdError(
-                "Local agent cwd belongs to a different Git repository than this "
-                f"workspace ({ws_identity.primary_worktree}). Run workspace ensure "
-                "for that repository first."
-            )
-        return effective
-
-    if effective_path != ws_path and ws_path not in effective_path.parents:
         raise InvalidLocalAgentCwdError(
-            f"Local agent cwd must be the workspace path or a subdirectory ({ws_path})."
+            "Local agent cwd belongs to a different Git repository than this "
+            f"workspace ({ws_identity.primary_worktree}). Add it to member_paths or "
+            "run workspace ensure for that repository first."
         )
-    return effective
+
+    if is_broad_parent_workspace_path(ws_path):
+        raise InvalidLocalAgentCwdError(
+            f"Local agent cwd must match the workspace path ({ws_path}) or one of its member_paths; "
+            "broad parent directories do not match arbitrary subdirectories."
+        )
+    raise InvalidLocalAgentCwdError(
+        f"Local agent cwd must be the workspace path or a subdirectory ({ws_path})."
+    )
+
+
+def local_path_match_rank(
+    workspace_path: str | Path,
+    path: str | Path,
+    *,
+    member_paths: Sequence[str] = (),
+    include_members: bool = True,
+) -> Optional[tuple[int, int]]:
+    """Return a deterministic specificity rank if ``workspace_path`` (or its members) owns ``path``.
+
+    Lower tuple values win:
+    - ``(0, -depth)``: direct primary ``workspace_path`` Git common-dir match
+    - ``(1, -depth)``: direct primary ``workspace_path`` exact or non-git subdirectory match
+      (broad parent roots like ``~`` or ``/`` match only exact equality)
+    - ``(2, -depth)``: ``member_paths`` or ``repos/*`` Git common-dir match
+    - ``(3, -depth)``: ``member_paths`` or ``repos/*`` non-git directory match
+    - ``(4, -depth)``: non-git workspace parent containing an unrelated nested Git repo
+    """
+    effective_path = resolve_path(path)
+    ws_path = resolve_path(workspace_path)
+    cwd_identity = _git_identity_for_path_or_ancestor(effective_path)
+    best: Optional[tuple[int, int]] = None
+
+    def _consider(rank: tuple[int, int]) -> None:
+        nonlocal best
+        if best is None or rank < best:
+            best = rank
+
+    ws_identity = git_repo_identity(ws_path)
+    if ws_identity.is_git:
+        if (
+            cwd_identity is not None
+            and cwd_identity.is_git
+            and cwd_identity.common_dir == ws_identity.common_dir
+        ):
+            _consider((0, -len(ws_path.parts)))
+    else:
+        if effective_path == ws_path:
+            _consider((1, -len(ws_path.parts)))
+        elif not is_broad_parent_workspace_path(ws_path) and ws_path in effective_path.parents:
+            if cwd_identity is None or not cwd_identity.is_git:
+                _consider((1, -len(ws_path.parts)))
+            else:
+                _consider((4, -len(ws_path.parts)))
+
+    if include_members:
+        for member_root in discover_workspace_member_paths(ws_path, member_paths):
+            member_identity = git_repo_identity(member_root)
+            if member_identity.is_git:
+                if (
+                    cwd_identity is not None
+                    and cwd_identity.is_git
+                    and cwd_identity.common_dir == member_identity.common_dir
+                ):
+                    _consider((2, -len(member_root.parts)))
+            elif effective_path == member_root or member_root in effective_path.parents:
+                _consider((3, -len(member_root.parts)))
+
+    return best
+
+
+def workspace_local_path_match_rank(
+    workspace: Workspace,
+    path: str | Path,
+) -> Optional[tuple[int, int]]:
+    """Return a deterministic specificity rank if LOCAL ``workspace`` owns ``path``, else ``None``."""
+    if workspace.target != ExecutionTarget.LOCAL:
+        return None
+    return local_path_match_rank(
+        workspace.path,
+        path,
+        member_paths=tuple(getattr(workspace, "member_paths", ()) or ()),
+    )
 
 
 def git_repo_identity(path: str | Path) -> GitRepoIdentity:

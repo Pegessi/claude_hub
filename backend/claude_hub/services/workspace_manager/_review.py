@@ -1065,6 +1065,12 @@ class _ReviewMixin(_WorkspaceManagerBase):
                 )
                 self._save_state()
 
+        from claude_hub.services.workspace_manager.readonly_completion import (
+            auto_complete_readonly_task_if_eligible,
+        )
+
+        await auto_complete_readonly_task_if_eligible(self, task_id, report)
+
         task = self.tasks.get(task_id)
         reviewer = self.sessions.get(reviewer_id)
         if task is None or reviewer is None:

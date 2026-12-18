@@ -96,6 +96,19 @@ class ChatSidebarPreferencesStore:
             state = self._read()
             return list(self._user_state(state, user_id)["pinned_tab_ids"])
 
+    def get_all_pinned(self) -> set[str]:
+        """Return every tab ID pinned by any user on this Hub."""
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with self.lock_path.open("a", encoding="utf-8") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            state = self._read()
+            pinned: set[str] = set()
+            users = state.get("users")
+            if isinstance(users, dict):
+                for user_id in users:
+                    pinned.update(self._user_state(state, str(user_id))["pinned_tab_ids"])
+            return pinned
+
     def set_pinned(self, user_id: str, tab_id: str, pinned: bool) -> list[str]:
         clean_tab_id = tab_id.strip()
         if not clean_tab_id:

@@ -1,21 +1,36 @@
 import asyncio
+import hashlib
+import json
 import logging
+import os
+import time
 from contextlib import asynccontextmanager, suppress
-from typing import AsyncIterator, List, Optional
+from typing import Any, AsyncIterator, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from ..auth.dependencies import get_current_user
+from ..config import settings
 from ..models import (
+    AgentStreamEventType,
+    AgentType,
+    ExecutionTarget,
     ManagedSession,
+    SessionKind,
+    StartTaskRequest,
     SwitchEnvRequest,
     TerminalAgentStatus,
     TerminalTab,
     TerminalTabCreate,
     TerminalTabUpdate,
     User,
+    WorkspaceEnsure,
+    WorkspaceTaskCreate,
+    WorkspaceTaskMode,
+    WorkspaceTaskStatus,
 )
+from ..models.schemas import TaskExecutionControl, TaskSourceReference
 from ..services import chat_sidebar_preferences, ttyd_manager, workspace_manager
 from ..services.agent_stream.maso_http import MasoServiceUnavailable
 from ..services.agent_stream.providers.spec import all_specs
@@ -167,6 +182,25 @@ class LegacyBrowserPinsMigration(BaseModel):
     pinned_tab_ids: List[str]
 
 
+class BulkArchiveTabsRequest(BaseModel):
+    tab_ids: List[str]
+
+
+class SweepFeishuTriageRequest(BaseModel):
+    idle_hours: float = 2.0
+    dry_run: bool = False
+
+
+class DispatchBackgroundTaskRequest(BaseModel):
+    """Lightweight one-click in-chat dispatch to an isolated workspace background task."""
+
+    title: Optional[str] = Field(default=None, max_length=200)
+    prompt: Optional[str] = Field(default=None, max_length=12000)
+    workspace_id: Optional[str] = Field(default=None, max_length=128)
+    cwd: Optional[str] = Field(default=None, max_length=1024)
+    task_mode: Literal["reviewed", "autonomous", "subagent"] = "reviewed"
+
+
 class ForkTabRequest(BaseModel):
     """Body for forking a tab from a specific turn.
 
@@ -180,19 +214,95 @@ class ForkTabRequest(BaseModel):
     turn_id: Optional[str] = None
 
 
+_DISPLAY_WS_CACHE_TTL_SECONDS = 15.0
+_DISPLAY_WS_CACHE: dict[tuple[Any, str], tuple[float, tuple[str, str] | None]] = {}
+
+
+def _workspaces_cache_fingerprint() -> tuple[tuple[str, str, str, tuple[str, ...], str], ...]:
+    return tuple(
+        sorted(
+            (
+                ws.id,
+                ws.name,
+                ws.path,
+                tuple(ws.member_paths),
+                ws.target.value,
+            )
+            for ws in workspace_manager.workspaces.values()
+        )
+    )
+
+
+def _resolve_display_workspaces_sync(
+    cwds: set[str],
+    fingerprint: tuple[tuple[str, str, str, tuple[str, ...], str], ...],
+) -> dict[str, tuple[str, str] | None]:
+    now = time.monotonic()
+    resolved: dict[str, tuple[str, str] | None] = {}
+    for cwd in cwds:
+        key = (fingerprint, cwd)
+        cached = _DISPLAY_WS_CACHE.get(key)
+        if cached is not None and (now - cached[0]) <= _DISPLAY_WS_CACHE_TTL_SECONDS:
+            resolved[cwd] = cached[1]
+            continue
+        match = workspace_manager.find_workspace_for_local_path(cwd)
+        value = (match.id, match.name) if match is not None else None
+        if len(_DISPLAY_WS_CACHE) > 2048:
+            _DISPLAY_WS_CACHE.clear()
+        _DISPLAY_WS_CACHE[key] = (now, value)
+        resolved[cwd] = value
+    return resolved
+
+
+async def _attach_display_workspaces(tabs: list[TerminalTab]) -> None:
+    """Populate display-only workspace attribution for manual local tabs without taking ownership."""
+    cwds = {
+        cwd
+        for tab in tabs
+        if not getattr(tab, "workspace_id", None)
+        and getattr(tab, "workspace_role", None) is None
+        and not getattr(tab, "managed_session_id", None)
+        and (cwd := (getattr(tab, "cwd", None) or "").strip())
+    }
+    if not cwds:
+        return
+    fingerprint = _workspaces_cache_fingerprint()
+    resolved = await asyncio.to_thread(_resolve_display_workspaces_sync, cwds, fingerprint)
+    for tab in tabs:
+        if (
+            getattr(tab, "workspace_id", None)
+            or getattr(tab, "workspace_role", None) is not None
+            or getattr(tab, "managed_session_id", None)
+        ):
+            continue
+        cwd = (getattr(tab, "cwd", None) or "").strip()
+        if not cwd:
+            continue
+        match = resolved.get(cwd)
+        if match is not None and hasattr(tab, "display_workspace_id"):
+            tab.display_workspace_id, tab.display_workspace_name = match
+
+
 def _is_subagent_tab(tab: TerminalTab) -> bool:
     return bool(tab.subagent_id or tab.parent_tab_id)
+
+
+def _is_internal_workspace_tab(tab: TerminalTab) -> bool:
+    return bool(tab.workspace_role is not None or tab.managed_session_id or tab.workspace_id)
 
 
 @router.get("", response_model=List[TerminalTab])
 async def list_tabs(
     include_subagents: bool = Query(default=True),
+    include_internal: bool = Query(default=True),
     current_user: User = Depends(get_current_user),
 ) -> List[TerminalTab]:
     """List all terminal tabs."""
     tabs = ttyd_manager.list_tabs()
     if not include_subagents:
         tabs = [tab for tab in tabs if not _is_subagent_tab(tab)]
+    if not include_internal:
+        tabs = [tab for tab in tabs if not _is_internal_workspace_tab(tab)]
     # Attach the unread flag (computed from the event stream) so the sidebar
     # can highlight tabs with unread completed turns.
     processes = [
@@ -202,6 +312,7 @@ async def list_tabs(
     for tab in tabs:
         if tab.id in unread_by_id:
             tab.is_unread = unread_by_id[tab.id]
+    await _attach_display_workspaces(tabs)
     return tabs
 
 
@@ -290,7 +401,9 @@ async def create_tab(
             raise HTTPException(
                 status_code=499, detail="Client disconnected; tab creation rolled back"
             )
-        return await create_task
+        created = await create_task
+        await _attach_display_workspaces([created])
+        return created
     except asyncio.CancelledError:
         # Server shutdown/reload can cancel the handler without producing an
         # ASGI disconnect event. The child task must not outlive its request.
@@ -414,6 +527,7 @@ async def duplicate_tab(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
+    await _attach_display_workspaces([tab])
     return tab
 
 
@@ -441,6 +555,7 @@ async def fork_tab(
         raise HTTPException(status_code=400, detail=str(exc))
     if not tab:
         raise HTTPException(status_code=404, detail="Tab not found")
+    await _attach_display_workspaces([tab])
     return tab
 
 
@@ -534,7 +649,66 @@ async def _switch_tab_env_locked(
         if session is not None:
             _get_tab_tailer_manager().set_env(session, dict(tab.env))
 
+    await _attach_display_workspaces([tab])
     return tab
+
+
+@router.post("/bulk-archive")
+async def bulk_archive_tabs(
+    req: BulkArchiveTabsRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, list[str]]:
+    """Archive multiple manual tabs in one call while keeping full conversation history."""
+    archived_ids: list[str] = []
+    skipped_ids: list[str] = []
+    seen: set[str] = set()
+    for raw_id in req.tab_ids:
+        tab_id = str(raw_id or "").strip()
+        if not tab_id or tab_id in seen:
+            continue
+        seen.add(tab_id)
+        tab = ttyd_manager.get_tab(tab_id)
+        if (
+            tab is None
+            or tab.archived
+            or _is_subagent_tab(tab)
+            or _is_internal_workspace_tab(tab)
+            or _is_dot_execution_tab(tab_id)
+        ):
+            skipped_ids.append(tab_id)
+            continue
+        try:
+            archived = await ttyd_manager.archive_tab(tab_id)
+            if archived is not None:
+                archived_ids.append(tab_id)
+            else:
+                skipped_ids.append(tab_id)
+        except Exception:
+            logger.exception("Failed to archive tab %s in bulk_archive_tabs", tab_id)
+            skipped_ids.append(tab_id)
+    return {"archived_ids": archived_ids, "skipped_ids": skipped_ids}
+
+
+@router.post("/sweep-feishu-triage")
+async def sweep_feishu_triage(
+    req: Optional[SweepFeishuTriageRequest] = None,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Auto-archive completed Feishu ``/ai`` & triage tabs idle past ``idle_hours``."""
+    from ..services.feishu_triage_cleanup import (
+        DEFAULT_FEISHU_TRIAGE_IDLE_HOURS,
+        sweep_idle_feishu_triage_tabs,
+    )
+
+    idle_hours = req.idle_hours if req is not None else DEFAULT_FEISHU_TRIAGE_IDLE_HOURS
+    dry_run = req.dry_run if req is not None else False
+    if idle_hours < 0:
+        raise HTTPException(status_code=400, detail="idle_hours must be >= 0")
+    return await sweep_idle_feishu_triage_tabs(
+        idle_hours=idle_hours,
+        dry_run=dry_run,
+        manager=workspace_manager,
+    )
 
 
 @router.get("/archived", response_model=List[TerminalTab])
@@ -549,6 +723,7 @@ async def list_archived_tabs(
     archived = ttyd_manager.list_archived_tabs()
     if not include_subagents:
         archived = [tab for tab in archived if not _is_subagent_tab(tab)]
+    await _attach_display_workspaces(archived)
     return archived
 
 
@@ -608,7 +783,205 @@ async def unarchive_tab(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
+        await _attach_display_workspaces([tab])
         return tab
+
+
+async def _extract_chat_context_summary(tab: TerminalTab, *, max_chars: int = 3000) -> str:
+    """Read a compact tail summary of recent turns from this Chat's stream store."""
+    from ..services.agent_stream.store import AgentStreamStore
+    from ..services.terminal_runtime.manager.status import tab_stream_identity
+
+    ws_ns, sess_ns = tab_stream_identity(tab.id, tab.workspace_id, tab.managed_session_id)
+    store = AgentStreamStore(ws_ns, sess_ns)
+    try:
+        page = await store.read_conversation_tail(limit=48, compact=True)
+    except Exception:
+        return ""
+    lines: list[str] = []
+    for event in page.events:
+        if event.type == AgentStreamEventType.TURN_STARTED:
+            text = str(event.payload.get("summary") or event.payload.get("text") or "").strip()
+            if text:
+                lines.append(f"User: {text[:600]}")
+        elif event.type == AgentStreamEventType.TURN_COMPLETED:
+            text = str(
+                event.payload.get("final_text") or event.payload.get("assistant_text") or ""
+            ).strip()
+            if text:
+                lines.append(f"Assistant: {text[:600]}")
+        elif event.type == AgentStreamEventType.TEXT_DELTA:
+            text = str(event.payload.get("text") or "").strip()
+            if text and (not lines or not lines[-1].startswith("Assistant:")):
+                lines.append(f"Assistant: {text[:600]}")
+    if not lines:
+        return ""
+    summary = "\n".join(lines[-8:])
+    return summary[-max_chars:]
+
+
+@router.get("/{tab_id}/background-tasks")
+async def list_tab_background_tasks(
+    tab_id: str,
+    current_user: User = Depends(get_current_user),
+) -> list[dict[str, Any]]:
+    """List workspace background tasks dispatched from ``tab_id``."""
+    tab = ttyd_manager.get_tab(tab_id)
+    if tab is None:
+        raise HTTPException(status_code=404, detail="Tab not found")
+    linked = [
+        task
+        for task in workspace_manager.tasks.values()
+        if task.source is not None and task.source.tab_id == tab_id
+    ]
+    linked.sort(key=lambda t: t.updated_at, reverse=True)
+    result: list[dict[str, Any]] = []
+    for task in linked[:8]:
+        ws = workspace_manager.workspaces.get(task.workspace_id)
+        reports = [
+            rep
+            for rep in workspace_manager.reports.values()
+            if rep.task_id == task.id and rep.workspace_id == task.workspace_id
+        ]
+        latest = max(reports, key=lambda r: r.created_at) if reports else None
+        summary = (
+            (task.latest_progress.summary if task.latest_progress else None)
+            or (latest.summary_zh or latest.message_zh or latest.message if latest else None)
+            or ""
+        )
+        is_pending_approval = task.status == WorkspaceTaskStatus.REVIEW and (
+            task.review_completed_at is not None or task.human_acceptance_requested_at is not None
+        )
+        result.append(
+            {
+                "id": task.id,
+                "workspace_id": task.workspace_id,
+                "workspace_name": ws.name if ws is not None else None,
+                "title": task.title,
+                "status": task.status.value,
+                "pending_approval": is_pending_approval,
+                "worktree_branch": task.worktree_branch,
+                "cwd": task.worktree_path or task.cwd,
+                "summary": " ".join(summary.split())[:220],
+                "updated_at": task.updated_at.isoformat(),
+            }
+        )
+    return result
+
+
+@router.post("/{tab_id}/dispatch-background", status_code=201)
+async def dispatch_tab_background_task(
+    tab_id: str,
+    req: DispatchBackgroundTaskRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """One-click in-chat dispatch: spawn an isolated workspace background task carrying chat context."""
+    from ..services.workspace_identity import local_agent_cwd_allowed_for_workspace
+
+    tab = ttyd_manager.get_tab(tab_id)
+    if tab is None:
+        raise HTTPException(status_code=404, detail="Tab not found")
+    await _attach_display_workspaces([tab])
+
+    effective_cwd = (req.cwd or tab.cwd or "").strip() or None
+    target_ws_id = (req.workspace_id or tab.workspace_id or tab.display_workspace_id or "").strip()
+    workspace = workspace_manager.workspaces.get(target_ws_id) if target_ws_id else None
+    if workspace is None and effective_cwd:
+        workspace = workspace_manager.find_workspace_for_local_path(effective_cwd)
+    if workspace is None and effective_cwd and os.path.isdir(effective_cwd):
+        try:
+            workspace = workspace_manager.ensure_workspace(
+                WorkspaceEnsure(path=effective_cwd, create_if_missing=True)
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Cannot resolve workspace: {exc}") from exc
+    if workspace is None:
+        raise HTTPException(
+            status_code=400,
+            detail="无法自动匹配工作区，请先指定 workspace_id 或确保当前会话目录有效。",
+        )
+
+    context_summary = await _extract_chat_context_summary(tab)
+    title = (req.title or "").strip() or f"{tab.name or 'Chat'} (后台任务)"
+    instruction = (req.prompt or "").strip()
+    prompt_parts = []
+    if instruction:
+        prompt_parts.append(instruction)
+    else:
+        prompt_parts.append(f"继续推进会话「{tab.name or tab.id}」中的任务并交付可验证结果。")
+    if context_summary:
+        prompt_parts.append(
+            f"\n---\n来自原对话「{tab.name or tab.id}」的近期上下文摘要：\n{context_summary}"
+        )
+    full_prompt = "\n".join(prompt_parts)
+
+    task_cwd: Optional[str] = None
+    if (
+        effective_cwd
+        and workspace.target == ExecutionTarget.LOCAL
+        and local_agent_cwd_allowed_for_workspace(
+            workspace.path, effective_cwd, member_paths=workspace.member_paths
+        )
+    ):
+        task_cwd = effective_cwd
+
+    agent_type = (
+        tab.agent_type
+        if tab.agent_type
+        in {
+            AgentType.CLAUDE,
+            AgentType.CODEX,
+            AgentType.CURSOR,
+            AgentType.MASO,
+            AgentType.ANTIGRAVITY,
+        }
+        else AgentType.CODEX
+    )
+    payload = WorkspaceTaskCreate(
+        title=title[:200],
+        prompt=full_prompt,
+        agent_type=agent_type,
+        session_kind=SessionKind.CHAT,
+        task_mode=WorkspaceTaskMode(req.task_mode),
+        execution_control=TaskExecutionControl.WORKSPACE,
+        source=TaskSourceReference(kind="chat", tab_id=tab.id),
+        cwd=task_cwd,
+    )
+    actor_key = hashlib.sha256(
+        json.dumps(
+            {"user": current_user.open_id, "oauth_app": settings.feishu_app_id or ""},
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    try:
+        task, _ = await workspace_manager.register_task(
+            workspace.id,
+            payload,
+            actor_key,
+            fingerprint_payload=payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    started = False
+    if os.environ.get("CLAUDE_HUB_SAFE_PREVIEW") != "1":
+        try:
+            task = await workspace_manager.start_task(task.id, StartTaskRequest())
+            started = True
+        except Exception:
+            logger.warning(
+                "Background task %s registered from tab %s but auto-start deferred",
+                task.id,
+                tab.id,
+                exc_info=True,
+            )
+
+    return {
+        "task": task.model_dump(mode="json"),
+        "workspace_id": workspace.id,
+        "workspace_name": workspace.name,
+        "started": started,
+    }
 
 
 @router.post("/{tab_id}/view", response_model=TerminalTab)
@@ -638,6 +1011,7 @@ async def get_tab(
     process = ttyd_manager.processes.get(tab_id)
     if process is not None:
         tab.is_unread = await ttyd_manager.compute_tab_unread(process)
+    await _attach_display_workspaces([tab])
     return tab
 
 
@@ -670,6 +1044,7 @@ async def update_tab(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not tab:
             raise HTTPException(status_code=404, detail="Tab not found")
+        await _attach_display_workspaces([tab])
         return tab
 
 
