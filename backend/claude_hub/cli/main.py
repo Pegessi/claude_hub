@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import sys
 from contextvars import ContextVar
-from typing import Any, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import click
 
@@ -17,6 +18,7 @@ from claude_hub.cli.config import (
     Settings,
     resolve_settings,
 )
+from claude_hub.cli.output import reset_full_output, set_full_output
 
 
 def get_client(ctx: click.Context) -> HubClient:
@@ -53,8 +55,52 @@ class _ExplicitClickExit(Exception):
         self.exit_code = exit_code
 
 
-class _MachineReadableGroup(click.Group):
+class FuzzyClickGroup(click.Group):
+    """Click Group that suggests close matching commands on unknown subcommands."""
+
+    _ALIAS_HINTS: Dict[str, Tuple[str, ...]] = {}
+
+    def resolve_command(
+        self, ctx: click.Context, args: List[str]
+    ) -> Tuple[Optional[str], Optional[click.Command], List[str]]:
+        try:
+            return super().resolve_command(ctx, args)
+        except click.UsageError:
+            if not args or args[0].startswith("-"):
+                raise
+            raw = args[0]
+            valid = self.list_commands(ctx)
+            suggestions: List[str] = []
+            for hint in self._ALIAS_HINTS.get(raw.lower(), ()):
+                if hint not in suggestions:
+                    suggestions.append(hint)
+            for match in difflib.get_close_matches(raw.lower(), valid, n=3, cutoff=0.5):
+                if match not in suggestions:
+                    suggestions.append(match)
+            if suggestions:
+                joined = ", ".join(suggestions)
+                raise click.UsageError(
+                    f"No such command '{raw}'. Did you mean: {joined}?",
+                    ctx=ctx,
+                ) from None
+            raise
+
+
+class _MachineReadableGroup(FuzzyClickGroup):
     """Keep JSON-mode failures parseable without changing Click exit semantics."""
+
+    _ALIAS_HINTS: Dict[str, Tuple[str, ...]] = {
+        "wait": ("wait-for",),
+        "waitfor": ("wait-for",),
+        "watch": ("schedule watch",),
+        "status": ("tab status", "task status", "dot status"),
+        "agents": ("agent",),
+        "schedules": ("schedule",),
+        "tasks": ("task",),
+        "sessions": ("session",),
+        "tabs": ("tab",),
+        "workspaces": ("workspace",),
+    }
 
     def _parse_root_json_output(
         self,
@@ -173,6 +219,12 @@ class _MachineReadableGroup(click.Group):
 )
 @click.option("--json/--no-json", "json_output", default=False, help="Force JSON output.")
 @click.option(
+    "--full/--no-full",
+    "full_output",
+    default=False,
+    help="Disable default 8KB head/tail truncation for human text output.",
+)
+@click.option(
     "--config",
     envvar="CLAUDE_HUB_CONFIG",
     default=None,
@@ -186,10 +238,13 @@ def cli(
     token: Optional[str],
     cookie: Optional[str],
     json_output: bool,
+    full_output: bool,
     config: Optional[str],
     verbose: bool,
 ) -> None:
     """Root CLI entry (help text lives on the Click group decorator)."""
+    full_token = set_full_output(full_output)
+    ctx.call_on_close(lambda: reset_full_output(full_token))
     ctx.obj = resolve_settings(
         base_url=base_url,
         token=token,
@@ -211,6 +266,7 @@ def _register() -> None:
     from claude_hub.cli.commands.subagents import agent
     from claude_hub.cli.commands.tasks import task
     from claude_hub.cli.commands.timing import timing
+    from claude_hub.cli.commands.wait_for import wait_for
     from claude_hub.cli.commands.workspaces import workspace
 
     cli.add_command(workspace)
@@ -220,6 +276,7 @@ def _register() -> None:
     cli.add_command(lessons)
     cli.add_command(dot)
     cli.add_command(schedule)
+    cli.add_command(wait_for)
     cli.add_command(tab)
     cli.add_command(feishu)
     cli.add_command(quota)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote
@@ -12,7 +13,9 @@ import click
 from claude_hub.cli import main as cli_main
 from claude_hub.cli.client import HubError
 from claude_hub.cli.commands.common import resolve_workspace_id
-from claude_hub.cli.output import emit, print_rows, truncate
+from claude_hub.cli.output import echo_text, emit, print_rows, truncate
+
+_JOURNAL_ENTRY_HEADER_RE = re.compile(r"(?m)^## \d{2}:\d{2} · \w+[ \t]*$")
 
 CARD_KINDS = ["user", "work", "knowledge", "concept"]
 AGENT_TYPES = ["codex", "claude", "cursor", "traex", "maso", "antigravity"]
@@ -483,16 +486,62 @@ def dot_forget(ctx: click.Context, card_id: str, hard: bool) -> None:
     emit(data, cli_main.as_json(ctx))
 
 
+def _slice_journal_tail_entries(text: str, tail_entries: int) -> Tuple[str, int, int]:
+    """Return ``(sliced_text, returned_count, total_count)`` for the last N entries."""
+    if not text or not text.strip():
+        return "", 0, 0
+    matches = list(_JOURNAL_ENTRY_HEADER_RE.finditer(text))
+    if matches:
+        starts = [m.start() for m in matches]
+        starts.append(len(text))
+        entries = [text[starts[i] : starts[i + 1]].strip() for i in range(len(matches))]
+        selected = entries[-tail_entries:]
+        return "\n\n".join(selected), len(selected), len(entries)
+    blocks = [part.strip() for part in re.split(r"\n{2,}", text.strip()) if part.strip()]
+    selected = blocks[-tail_entries:]
+    return "\n\n".join(selected), len(selected), len(blocks)
+
+
 @dot.command("journal")
 @click.option("--day", default=None, help="YYYY-MM-DD (default: latest).")
+@click.option(
+    "--tail-entries",
+    type=click.IntRange(min=1),
+    default=None,
+    help="Only display the last N journal entries instead of the entire day file.",
+)
 @click.pass_context
-def dot_journal(ctx: click.Context, day: Optional[str]) -> None:
-    """Print one day of the raw talk log."""
+def dot_journal(ctx: click.Context, day: Optional[str], tail_entries: Optional[int]) -> None:
+    """Print one day of the raw talk log (optionally sliced with --tail-entries)."""
     data = _call(ctx, "GET", "/journal", params={"day": day} if day else None)
+    raw_text = (data.get("text") or "") if isinstance(data, dict) else ""
+    if tail_entries is not None:
+        sliced_text, returned_count, total_count = _slice_journal_tail_entries(
+            raw_text, tail_entries
+        )
+        if cli_main.as_json(ctx):
+            payload = dict(data) if isinstance(data, dict) else {"text": raw_text}
+            payload["text"] = sliced_text
+            payload["tail_entries"] = tail_entries
+            payload["returned_entries"] = returned_count
+            payload["total_entries"] = total_count
+            emit(payload, True)
+            return
+        if not sliced_text:
+            click.echo("(empty)")
+            return
+        chosen_day = data.get("day") if isinstance(data, dict) else None
+        day_label = f" for {chosen_day}" if chosen_day else ""
+        if total_count > returned_count:
+            header = f"[showing last {returned_count} of {total_count} entries{day_label}]\n\n"
+            echo_text(header + sliced_text)
+        else:
+            echo_text(sliced_text)
+        return
     if cli_main.as_json(ctx):
         emit(data, True)
         return
-    click.echo(data.get("text") or "(empty)")
+    echo_text(raw_text or "(empty)")
 
 
 # ── focus ───────────────────────────────────────────────────────────────

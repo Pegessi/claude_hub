@@ -58,10 +58,12 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
 
                 async def submit(item: ChatMessageEnvelope, before: Callable[[], None]) -> None:
                     run = self.scheduled_task_runs[item.message_id]
-                    task = self.scheduled_tasks[run.scheduled_task_id]
+                    task = self.scheduled_tasks.get(run.scheduled_task_id)
                     callback = self._scheduled_chat_dispatch
                     if callback is None:
                         raise InboxError(409, "Chat dispatcher is starting")
+                    if task is None:
+                        raise InboxError(404, "Scheduled task was removed")
                     await callback(run, task)
 
                 async def evidence(item: ChatMessageEnvelope) -> InboxEvidence:
@@ -89,11 +91,17 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         return inbox
 
     def _queue_scheduled_chat_run(
-        self, task: ScheduledTask, scheduled_for: datetime, now: datetime
+        self,
+        task: ScheduledTask,
+        scheduled_for: datetime,
+        now: datetime,
+        *,
+        message_override: Optional[str] = None,
     ) -> ScheduledTaskRun:
         """Create one durable Chat run for one schedule occurrence."""
         assert task.tab_id is not None
-        assert task.message is not None
+        effective_message = message_override if message_override is not None else task.message
+        assert effective_message is not None
         run_uuid = uuid.uuid5(
             uuid.NAMESPACE_URL,
             f"claude-hub:scheduled-chat:{task.id}:{scheduled_for.isoformat()}",
@@ -135,7 +143,7 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
             scheduled_task_id=task.id,
             tab_id=task.tab_id,
             client_turn_id=f"scheduled-{run_uuid}",
-            message=task.message,
+            message=effective_message,
             scheduled_for=scheduled_for,
             queued_at=now,
         )
@@ -290,6 +298,15 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         if not self._chat_run_active(run):
             run.completed_at = self._runtime_now()
         self._sync_task_from_run(run)
+        if run.status in {ScheduledTaskRunStatus.RUNNING, ScheduledTaskRunStatus.COMPLETED}:
+            task = self.scheduled_tasks.get(run.scheduled_task_id)
+            if (
+                task is not None
+                and not task.enabled
+                and task.next_run_at is None
+                and (task.auto_delete_after_trigger or task.expires_at is not None)
+            ):
+                self.scheduled_tasks.pop(task.id, None)
         self._save_scheduled_tasks()
 
     async def _prepare_scheduled_intent(self, item: ChatMessageEnvelope) -> str | None:
@@ -298,9 +315,16 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         if run is None or task is None or not self._chat_run_active(run):
             self._delivery_inbox().cancel_scheduled(item.message_id)
             return None
-        # Exhausted one-shot disables future ticks, not its already recorded turn.
+        # Exhausted one-shot (or consumed auto-delete/expired wait-for) disables
+        # future ticks, not its already recorded triggered/timeout turn.
         consumed_one_shot = (
-            task.run_at is not None and task.last_run_at is not None and task.next_run_at is None
+            (
+                task.run_at is not None
+                or task.auto_delete_after_trigger
+                or task.expires_at is not None
+            )
+            and task.last_run_at is not None
+            and task.next_run_at is None
         )
         if not task.enabled and not consumed_one_shot:
             self._cancel_scheduled_task_runs(

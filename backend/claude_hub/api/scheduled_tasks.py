@@ -187,4 +187,5 @@ async def run_scheduled_task(
         last_run_at=task.last_run_at,
         last_status=task.last_status,
         last_error=task.last_error,
+        probe_skip_count=task.probe_skip_count,
     )

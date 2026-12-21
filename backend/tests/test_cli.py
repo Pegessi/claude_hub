@@ -90,6 +90,7 @@ def test_help_lists_groups():
         "lessons",
         "dot",
         "schedule",
+        "wait-for",
         "tab",
         "feishu",
         "quota",

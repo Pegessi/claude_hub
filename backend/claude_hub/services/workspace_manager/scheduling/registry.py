@@ -43,6 +43,14 @@ class _ScheduleRegistryMixin(_SchedulingHost):
         if not name:
             raise ValueError("name must not be empty")
         env_preset = payload.env_preset.strip() if payload.env_preset else None
+        probe_cmd = payload.probe_cmd.strip() if isinstance(payload.probe_cmd, str) else None
+        probe_cmd = probe_cmd or None
+        probe_cwd = payload.probe_cwd.strip() if isinstance(payload.probe_cwd, str) else None
+        probe_cwd = probe_cwd or None
+        no_probe_reason = (
+            payload.no_probe_reason.strip() if isinstance(payload.no_probe_reason, str) else None
+        )
+        no_probe_reason = no_probe_reason or None
         now = self._runtime_now()
         agent_type = payload.agent_type
         if payload.kind == ScheduledTaskKind.CHAT_TURN and payload.tab_id:
@@ -63,7 +71,15 @@ class _ScheduleRegistryMixin(_SchedulingHost):
             message=payload.message,
             task_title=payload.task_title,
             env_preset=env_preset,
+            probe_cmd=probe_cmd,
+            probe_cwd=probe_cwd,
+            probe_timeout_seconds=payload.probe_timeout_seconds,
+            probe_trigger_on=payload.probe_trigger_on,
+            no_probe_reason=no_probe_reason,
+            auto_delete_after_trigger=payload.auto_delete_after_trigger,
+            expires_at=payload.expires_at,
             run_count=0,
+            probe_skip_count=0,
             created_at=now,
             updated_at=now,
         )
@@ -171,10 +187,23 @@ class _ScheduleRegistryMixin(_SchedulingHost):
                 raise ValueError("name must not be empty")
         if "env_preset" in updates and isinstance(updates["env_preset"], str):
             updates["env_preset"] = updates["env_preset"].strip() or None
+        for str_field in ("probe_cmd", "probe_cwd", "no_probe_reason"):
+            if str_field in updates and isinstance(updates[str_field], str):
+                updates[str_field] = updates[str_field].strip() or None
+        if (
+            ("probe_cmd" in updates and updates["probe_cmd"] != task.probe_cmd)
+            or ("probe_cwd" in updates and updates["probe_cwd"] != task.probe_cwd)
+            or (
+                "probe_trigger_on" in updates
+                and updates["probe_trigger_on"] != task.probe_trigger_on
+            )
+        ):
+            updates["last_probe_stdout_hash"] = None
+            updates["consecutive_probe_errors"] = 0
 
         schedule_keys = ("run_at", "cron", "interval_seconds")
-        schedule_changed = any(k in updates for k in schedule_keys)
-        if schedule_changed:
+        schedule_changed = any(k in updates for k in schedule_keys) or "expires_at" in updates
+        if any(k in updates for k in schedule_keys):
             # Normalize to exactly one schedule field: clear the others so a
             # switch from cron to run_at (etc.) does not leave two set.
             for key in schedule_keys:
@@ -297,7 +326,7 @@ class _ScheduleRegistryMixin(_SchedulingHost):
                 )
         elif task.last_status == "error":
             raise RuntimeError(task.last_error or "scheduled task failed to fire")
-        return task
+        return self.scheduled_tasks.get(task_id, task)
 
     async def cancel_scheduled_task_run(self, run_id: str) -> ScheduledTaskRun:
         """Manually cancel a wedged or queued scheduled Chat run.
@@ -397,6 +426,30 @@ class _ScheduleRegistryMixin(_SchedulingHost):
         cron = fields.get("cron")
         if cron is not None:
             self._validate_cron_expression(cron)
+
+        probe_timeout = fields.get("probe_timeout_seconds")
+        if (
+            probe_timeout is None
+            or isinstance(probe_timeout, bool)
+            or not isinstance(probe_timeout, int)
+            or not (1 <= probe_timeout <= 55)
+        ):
+            raise ValueError("probe_timeout_seconds must be an integer between 1 and 55")
+
+        probe_trigger_on = fields.get("probe_trigger_on")
+        if probe_trigger_on not in (
+            "zero",
+            "nonzero",
+            "stdout_nonempty",
+            "stdout_changed",
+        ):
+            raise ValueError(
+                "probe_trigger_on must be one of zero, nonzero, stdout_nonempty, stdout_changed"
+            )
+
+        auto_delete = fields.get("auto_delete_after_trigger")
+        if not isinstance(auto_delete, bool):
+            raise ValueError("auto_delete_after_trigger must be a boolean")
 
         if kind == ScheduledTaskKind.CHAT_TURN:
             if not fields.get("tab_id"):
@@ -577,12 +630,13 @@ class _ScheduleRegistryMixin(_SchedulingHost):
     def _compute_next_run(self, task: ScheduledTask, after: datetime) -> Optional[datetime]:
         """Compute the next fire time for a task strictly after ``after``."""
         after_local = normalize_schedule_local_naive(after) or after
+        nxt: Optional[datetime] = None
         if task.run_at is not None:
             run_at_local = normalize_schedule_local_naive(task.run_at) or task.run_at
             task.run_at = run_at_local
             # One-shot: fire at run_at; if it is already in the past, fire now.
-            return run_at_local if run_at_local > after_local else after_local
-        if task.cron is not None:
+            nxt = run_at_local if run_at_local > after_local else after_local
+        elif task.cron is not None:
             nxt = self._next_cron_run(task.cron, after_local)
             if nxt is None:
                 logger.warning(
@@ -591,7 +645,13 @@ class _ScheduleRegistryMixin(_SchedulingHost):
                     task.id,
                     task.cron,
                 )
-            return nxt
-        if task.interval_seconds is not None:
-            return after_local + timedelta(seconds=task.interval_seconds)
-        return None
+        elif task.interval_seconds is not None:
+            nxt = after_local + timedelta(seconds=task.interval_seconds)
+
+        # Clamp next_run_at to expires_at so the production monitor loop (which
+        # filters on next_run_at <= now) always wakes promptly at expiration.
+        expires_local = normalize_schedule_local_naive(task.expires_at)
+        if expires_local is not None:
+            if nxt is None or expires_local < nxt:
+                nxt = expires_local
+        return nxt

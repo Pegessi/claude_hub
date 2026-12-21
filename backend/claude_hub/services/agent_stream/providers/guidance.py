@@ -96,7 +96,8 @@ def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> 
         "discussing the protocol when the user asks.\n"
         + policy
         + agent_run
-        + "Execution discipline: no long sync `sleep`/`while` polling (>2m) — use async wakeups or "
+        + "Execution discipline: no long sync `sleep`/`while` polling — use "
+        "`claude-hub wait-for --cmd '<check>' --message '<next>'` or "
         '`claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID" --delay 5m`; '
         "batch independent reads/checks in one call; for >15m work prefer durable background "
         "subagents or Hub Tasks over monolithic sync `Task` calls; in MASO `exec` pass multiline or "
@@ -112,12 +113,12 @@ def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> 
         "unfamiliar or repeated problems, not every turn; `lessons sources` + `lessons capture "
         "--help` verify and cite the exact quote. Do not invent corrections.\n"
         "Schedules: create one only when the user requests a scheduled follow-up or recurring "
-        'check, with `claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID"`. '
-        "Never use provider-native CreateCronJob or other model-native cron tools, whose delivery "
-        "target is an ephemeral provider conversation that can be lost on rotation or exit; Hub "
-        "schedules persist independently. `--kind hub_task --help` covers scheduled Workspace work; "
-        "`schedule list` / `schedule delete` inspect and remove. Due turns queue behind active "
-        "turns or Goals; they do not interrupt them.\n"
+        "check: use `claude-hub schedule watch --probe-cmd '<check>' --message '...'` (zero-token "
+        "pre-check), or `schedule create` (`--delay` / `--no-probe-reason`). "
+        "Never use provider-native CreateCronJob or model-native cron tools, whose target is an "
+        "ephemeral provider conversation lost on rotation or exit; Hub schedules persist. "
+        "`--kind hub_task --help` covers Workspace work; `schedule list` / `schedule delete` "
+        "inspect and remove. Due turns queue behind active turns or Goals.\n"
         "Queue: for an immediate queued message to an existing Chat (no schedule) use `claude-hub "
         'tab message "$CLAUDE_HUB_TAB_ID" --call-id "<intent-id>"` and check `tab message-status`; '
         "reuse the same call ID on retry. `--kind tab_message` is for plain Terminal sessions, not "

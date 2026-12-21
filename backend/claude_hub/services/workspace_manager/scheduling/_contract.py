@@ -52,7 +52,12 @@ class _SchedulingHost(_WorkspaceManagerBase):
 
     @abstractmethod
     def _queue_scheduled_chat_run(
-        self, task: ScheduledTask, scheduled_for: datetime, now: datetime
+        self,
+        task: ScheduledTask,
+        scheduled_for: datetime,
+        now: datetime,
+        *,
+        message_override: Optional[str] = None,
     ) -> ScheduledTaskRun: ...
 
     @abstractmethod

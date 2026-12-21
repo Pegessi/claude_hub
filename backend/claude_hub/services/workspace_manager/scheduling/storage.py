@@ -107,7 +107,9 @@ class _ScheduleStorageMixin(_SchedulingHost):
 
     def _prune_scheduled_task_runs(self) -> None:
         """Bound completed history while always retaining active runs."""
-        keep: set[str] = set()
+        keep: set[str] = {
+            run.id for run in self.scheduled_task_runs.values() if self._chat_run_active(run)
+        }
         for task_id in self.scheduled_tasks:
             runs = sorted(
                 (

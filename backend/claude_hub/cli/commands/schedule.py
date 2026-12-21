@@ -37,7 +37,9 @@ SCHEDULE_COLUMNS = [
 ]
 
 SCHEDULE_KINDS = ["chat_turn", "tab_message", "new_session", "hub_task"]
+PROBE_TRIGGER_CHOICES = ["zero", "nonzero", "stdout_nonempty", "stdout_changed"]
 RUN_COLUMNS = ["scheduled_for", "status", "id", "error"]
+_SLUG_RE = re.compile(r"[^a-zA-Z0-9]+")
 
 _DELAY_TOKEN_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(d|days?|h|hrs?|hours?|m|mins?|minutes?|s|secs?|seconds?)",
@@ -101,6 +103,72 @@ def resolve_delay_run_at(delay: str, *, now: Optional[datetime] = None) -> str:
     return target.isoformat()
 
 
+def parse_duration_seconds(raw: str, *, option_name: str = "--interval") -> int:
+    """Parse an integer number of seconds or a duration string (e.g. '30s', '5m', '2h')."""
+    text = (raw or "").strip()
+    if not text:
+        raise click.UsageError(
+            f"Invalid {option_name} value ''; use positive seconds or s/m/h/d values such as 30s, 5m, or 2h."
+        )
+    if text.isdigit():
+        seconds = int(text)
+        if seconds < 1:
+            raise click.UsageError(f"{option_name} must be at least 1 second.")
+        return seconds
+    try:
+        delta = parse_delay_duration(text)
+    except click.ClickException as exc:
+        raise click.UsageError(exc.message.replace("--delay", option_name)) from None
+    seconds = int(round(delta.total_seconds()))
+    if seconds < 1:
+        raise click.UsageError(f"{option_name} must be at least 1 second.")
+    return seconds
+
+
+def _non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _build_recurring_probe_gate_error(body: Dict[str, Any]) -> str:
+    """Build an actionable exit-2 stderr teaching message for recurring chat_turn schedules."""
+    name = body.get("name") or "my-watch"
+    message = body.get("message") or "Handle the alert shown in [Probe Triggered]."
+    if body.get("cron"):
+        timing_flag = f"--cron {body['cron']!r}"
+    else:
+        interval = body.get("interval_seconds") or 300
+        timing_flag = f"--interval {interval}"
+    return (
+        "Recurring `chat_turn` schedules require `--probe-cmd` (zero-token pre-check) "
+        "or an explicit `--no-probe-reason`.\n"
+        "Why: waking an LLM on every tick just to run a check wastes tokens on no-op turns.\n"
+        "Recommended (0 LLM tokens when nothing changed — copy and adjust):\n"
+        f"  claude-hub schedule watch --name {name!r} {timing_flag} \\\n"
+        "    --probe-cmd '<shell check: exit 0 when normal, non-zero to wake LLM>' \\\n"
+        f"    --message {message!r}\n"
+        "If this recurring task genuinely requires an LLM every tick with no deterministic "
+        "pre-check, re-run with:\n"
+        '  --no-probe-reason "<why no deterministic pre-probe can filter no-op runs>"'
+    )
+
+
+def _enforce_recurring_chat_turn_probe_gate(body: Dict[str, Any]) -> None:
+    """Reject recurring ``chat_turn`` schedules lacking both probe_cmd and no_probe_reason."""
+    if body.get("kind") != "chat_turn":
+        return
+    is_recurring = body.get("interval_seconds") is not None or _non_empty_str(body.get("cron"))
+    if not is_recurring:
+        return
+    if _non_empty_str(body.get("probe_cmd")) or _non_empty_str(body.get("no_probe_reason")):
+        return
+    raise click.UsageError(_build_recurring_probe_gate_error(body))
+
+
+def _default_watch_name(probe_cmd: str) -> str:
+    slug = _SLUG_RE.sub("-", probe_cmd.strip()).strip("-").lower() or "probe"
+    return f"watch-{slug[:36]}"
+
+
 def _schedule_body(
     payload_json: Optional[str],
     *,
@@ -118,6 +186,13 @@ def _schedule_body(
     env_preset: Optional[str] = None,
     delay: Optional[str] = None,
     now: Optional[datetime] = None,
+    probe_cmd: Optional[str] = None,
+    probe_cwd: Optional[str] = None,
+    probe_timeout_seconds: Optional[int] = None,
+    probe_trigger_on: Optional[str] = None,
+    no_probe_reason: Optional[str] = None,
+    auto_delete_after_trigger: Optional[bool] = None,
+    expires_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Build a scheduled-task body, validating the schedule spec locally."""
     schedule_fields = [run_at, delay, cron, interval]
@@ -141,12 +216,19 @@ def _schedule_body(
         message=message,
         task_title=task_title,
         env_preset=env_preset,
+        probe_cmd=probe_cmd,
+        probe_cwd=probe_cwd,
+        probe_timeout_seconds=probe_timeout_seconds,
+        probe_trigger_on=probe_trigger_on,
+        no_probe_reason=no_probe_reason,
+        auto_delete_after_trigger=auto_delete_after_trigger,
+        expires_at=expires_at,
     )
 
 
-@click.group()
+@click.group(cls=cli_main.FuzzyClickGroup)
 def schedule() -> None:
-    """Manage scheduled tasks (cron / interval / one-off)."""
+    """Manage scheduled tasks (cron / interval / one-off / zero-token watch)."""
 
 
 @schedule.command("list")
@@ -235,6 +317,40 @@ def schedule_get(ctx: click.Context, schedule_id: str) -> None:
     default=None,
     help="Env preset id/name for the spawned session (new_session / hub_task).",
 )
+@click.option(
+    "--probe-cmd",
+    default=None,
+    help="Zero-token shell command run before waking the LLM.",
+)
+@click.option(
+    "--probe-cwd",
+    default=None,
+    help="Working directory for --probe-cmd (defaults to target tab/workspace cwd).",
+)
+@click.option(
+    "--probe-timeout",
+    "probe_timeout_seconds",
+    type=click.IntRange(1, 55),
+    default=None,
+    help="Timeout in seconds for --probe-cmd (default 30, range 1-55).",
+)
+@click.option(
+    "--probe-trigger-on",
+    type=click.Choice(PROBE_TRIGGER_CHOICES),
+    default=None,
+    help="When --probe-cmd wakes the action (default: nonzero).",
+)
+@click.option(
+    "--no-probe-reason",
+    default=None,
+    help="Explicit justification when a recurring chat_turn schedule has no --probe-cmd.",
+)
+@click.option(
+    "--auto-delete-after-trigger/--no-auto-delete-after-trigger",
+    default=None,
+    help="Auto-delete this schedule once its probe triggers and delivers.",
+)
+@click.option("--expires-at", default=None, help="Expiration time (ISO 8601) for bounded watches.")
 @click.option("--enabled/--disabled", default=True, help="Create enabled (default) or disabled.")
 @click.option("--payload-json", default=None, help="Raw JSON object merged into the body.")
 @click.pass_context
@@ -252,6 +368,13 @@ def schedule_create(
     message: Optional[str],
     task_title: Optional[str],
     env_preset: Optional[str],
+    probe_cmd: Optional[str],
+    probe_cwd: Optional[str],
+    probe_timeout_seconds: Optional[int],
+    probe_trigger_on: Optional[str],
+    no_probe_reason: Optional[str],
+    auto_delete_after_trigger: Optional[bool],
+    expires_at: Optional[str],
     enabled: bool,
     payload_json: Optional[str],
 ) -> None:
@@ -273,6 +396,32 @@ def schedule_create(
         if env_tab:
             effective_tab = env_tab
 
+    # Enforce recurring chat_turn probe gate locally before hitting the server.
+    preview_body = _schedule_body(
+        payload_json,
+        name=effective_name,
+        kind=kind,
+        enabled=enabled,
+        run_at=run_at,
+        delay=delay,
+        cron=cron,
+        interval=interval,
+        tab_id=effective_tab,
+        workspace_id=workspace_id,
+        agent_type=agent_type,
+        message=message,
+        task_title=task_title,
+        env_preset=env_preset,
+        probe_cmd=probe_cmd,
+        probe_cwd=probe_cwd,
+        probe_timeout_seconds=probe_timeout_seconds,
+        probe_trigger_on=probe_trigger_on,
+        no_probe_reason=no_probe_reason,
+        auto_delete_after_trigger=auto_delete_after_trigger,
+        expires_at=expires_at,
+    )
+    _enforce_recurring_chat_turn_probe_gate(preview_body)
+
     try:
         with cli_main.get_client(ctx) as client:
             effective_ws = workspace_id
@@ -282,23 +431,127 @@ def schedule_create(
                 and kind in ("new_session", "hub_task")
             ):
                 effective_ws = resolve_workspace_id(client, None)
-            body = _schedule_body(
-                payload_json,
-                name=effective_name,
-                kind=kind,
-                enabled=enabled,
-                run_at=run_at,
-                delay=delay,
-                cron=cron,
-                interval=interval,
-                tab_id=effective_tab,
-                workspace_id=effective_ws,
-                agent_type=agent_type,
-                message=message,
-                task_title=task_title,
-                env_preset=env_preset,
-            )
-            data = client.create_scheduled_task(body)
+            if effective_ws is not None:
+                preview_body["workspace_id"] = effective_ws
+            data = client._request("POST", "/api/scheduled-tasks", json=preview_body)
+    except HubError as e:
+        raise click.ClickException(str(e)) from e
+    emit(data, cli_main.as_json(ctx))
+
+
+@schedule.command("watch")
+@click.option(
+    "--probe-cmd",
+    required=True,
+    help="Zero-token shell command run every tick before waking the Chat.",
+)
+@click.option(
+    "--message",
+    required=True,
+    help="Prompt sent to the Chat when --probe-cmd triggers (receives [Probe Triggered] header).",
+)
+@click.option(
+    "--name",
+    default=None,
+    help="Human-readable schedule name (auto-derived from --probe-cmd if omitted).",
+)
+@click.option(
+    "--interval",
+    default=None,
+    help="Check interval in seconds or duration string (e.g. 30s, 5m, 15m; default 300s).",
+)
+@click.option(
+    "--cron",
+    default=None,
+    help="5-field cron expression (mutually exclusive with --interval).",
+)
+@click.option(
+    "--probe-trigger-on",
+    type=click.Choice(PROBE_TRIGGER_CHOICES),
+    default="nonzero",
+    show_default=True,
+    help="Condition under which --probe-cmd wakes the Chat.",
+)
+@click.option(
+    "--probe-cwd",
+    default=None,
+    help="Working directory for --probe-cmd (defaults to target tab cwd).",
+)
+@click.option(
+    "--probe-timeout",
+    "probe_timeout_seconds",
+    type=click.IntRange(1, 55),
+    default=30,
+    show_default=True,
+    help="Per-probe command timeout in seconds (1-55).",
+)
+@click.option(
+    "--tab-id",
+    default=None,
+    help="Target Chat tab ID (defaults to $CLAUDE_HUB_TAB_ID).",
+)
+@click.option(
+    "--auto-delete-after-trigger",
+    is_flag=True,
+    default=False,
+    help="Auto-delete this watch after it triggers once.",
+)
+@click.option("--enabled/--disabled", default=True, help="Create enabled (default) or disabled.")
+@click.pass_context
+def schedule_watch(
+    ctx: click.Context,
+    probe_cmd: str,
+    message: str,
+    name: Optional[str],
+    interval: Optional[str],
+    cron: Optional[str],
+    probe_trigger_on: str,
+    probe_cwd: Optional[str],
+    probe_timeout_seconds: int,
+    tab_id: Optional[str],
+    auto_delete_after_trigger: bool,
+    enabled: bool,
+) -> None:
+    """Create a zero-token pre-probe Chat watch schedule (shortest monitoring path)."""
+    clean_probe = probe_cmd.strip()
+    if not clean_probe:
+        raise click.UsageError("--probe-cmd must not be empty.")
+    clean_message = message.strip()
+    if not clean_message:
+        raise click.UsageError("--message must not be empty.")
+    if interval is not None and cron is not None:
+        raise click.UsageError("Pass either --interval or --cron, not both.")
+
+    effective_tab = (tab_id or "").strip() or os.environ.get("CLAUDE_HUB_TAB_ID", "").strip()
+    if not effective_tab:
+        raise click.UsageError(
+            "Missing --tab-id (and $CLAUDE_HUB_TAB_ID is not set in the environment)."
+        )
+
+    body: Dict[str, Any] = {
+        "name": (name or "").strip() or _default_watch_name(clean_probe),
+        "kind": "chat_turn",
+        "enabled": enabled,
+        "tab_id": effective_tab,
+        "message": clean_message,
+        "probe_cmd": clean_probe,
+        "probe_timeout_seconds": probe_timeout_seconds,
+        "probe_trigger_on": probe_trigger_on,
+        "auto_delete_after_trigger": auto_delete_after_trigger,
+    }
+    if probe_cwd is not None and probe_cwd.strip():
+        body["probe_cwd"] = probe_cwd.strip()
+    if cron is not None:
+        body["cron"] = cron
+    else:
+        body["interval_seconds"] = parse_duration_seconds(
+            interval if interval is not None else "300s",
+            option_name="--interval",
+        )
+
+    try:
+        with cli_main.get_client(ctx) as client:
+            data = client._request("POST", "/api/scheduled-tasks", json=body)
     except HubError as e:
         raise click.ClickException(str(e)) from e
     emit(data, cli_main.as_json(ctx))
@@ -326,6 +579,32 @@ def schedule_create(
     default=None,
     help="Env preset id/name for the spawned session (new_session / hub_task).",
 )
+@click.option("--probe-cmd", default=None, help="Zero-token pre-probe command (empty clears).")
+@click.option("--probe-cwd", default=None, help="Working directory for --probe-cmd.")
+@click.option(
+    "--probe-timeout",
+    "probe_timeout_seconds",
+    type=click.IntRange(1, 55),
+    default=None,
+    help="Timeout in seconds for --probe-cmd (1-55).",
+)
+@click.option(
+    "--probe-trigger-on",
+    type=click.Choice(PROBE_TRIGGER_CHOICES),
+    default=None,
+    help="Trigger condition for --probe-cmd.",
+)
+@click.option(
+    "--no-probe-reason",
+    default=None,
+    help="Explicit reason when a recurring chat_turn schedule has no --probe-cmd.",
+)
+@click.option(
+    "--auto-delete-after-trigger/--no-auto-delete-after-trigger",
+    default=None,
+    help="Auto-delete this schedule after it triggers once.",
+)
+@click.option("--expires-at", default=None, help="Expiration time (ISO 8601).")
 @click.option("--payload-json", default=None, help="Raw JSON object merged into the body.")
 @click.pass_context
 def schedule_update(
@@ -343,6 +622,13 @@ def schedule_update(
     message: Optional[str],
     task_title: Optional[str],
     env_preset: Optional[str],
+    probe_cmd: Optional[str],
+    probe_cwd: Optional[str],
+    probe_timeout_seconds: Optional[int],
+    probe_trigger_on: Optional[str],
+    no_probe_reason: Optional[str],
+    auto_delete_after_trigger: Optional[bool],
+    expires_at: Optional[str],
     payload_json: Optional[str],
 ) -> None:
     """Update fields (including --enabled/--disabled) of a scheduled task."""
@@ -361,10 +647,31 @@ def schedule_update(
         message=message,
         task_title=task_title,
         env_preset=env_preset,
+        probe_cmd=probe_cmd,
+        probe_cwd=probe_cwd,
+        probe_timeout_seconds=probe_timeout_seconds,
+        probe_trigger_on=probe_trigger_on,
+        no_probe_reason=no_probe_reason,
+        auto_delete_after_trigger=auto_delete_after_trigger,
+        expires_at=expires_at,
+    )
+    touches_recurrence_or_probe = any(
+        key in body for key in ("cron", "interval_seconds", "probe_cmd", "no_probe_reason")
     )
     try:
         with cli_main.get_client(ctx) as client:
-            data = client.update_scheduled_task(schedule_id, body)
+            if touches_recurrence_or_probe and not (
+                _non_empty_str(body.get("probe_cmd")) or _non_empty_str(body.get("no_probe_reason"))
+            ):
+                existing = client._request("GET", f"/api/scheduled-tasks/{schedule_id}")
+                if isinstance(existing, dict):
+                    merged = dict(existing)
+                    if any(k in body for k in ("run_at", "cron", "interval_seconds")):
+                        for k in ("run_at", "cron", "interval_seconds"):
+                            merged[k] = None
+                    merged.update(body)
+                    _enforce_recurring_chat_turn_probe_gate(merged)
+            data = client._request("PATCH", f"/api/scheduled-tasks/{schedule_id}", json=body)
     except HubError as e:
         raise click.ClickException(str(e)) from e
     emit(data, cli_main.as_json(ctx))

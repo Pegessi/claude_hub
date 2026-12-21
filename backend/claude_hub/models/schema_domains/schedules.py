@@ -2,11 +2,13 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Optional, TypeVar
+from typing import Literal, Optional, TypeVar
 
 from pydantic import BaseModel, Field, field_validator
 
 from claude_hub.models.schema_domains.runtime import AgentType
+
+ProbeTriggerOn = Literal["zero", "nonzero", "stdout_nonempty", "stdout_changed"]
 
 _T = TypeVar("_T")
 
@@ -46,6 +48,7 @@ class ScheduledTaskRunStatus(str, Enum):
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
+    PROBE_SKIPPED = "probe_skipped"
     UNCERTAIN = "uncertain"
     CANCELLED = "cancelled"
 
@@ -127,6 +130,16 @@ class ScheduledTask(BaseModel):
     # new_session / hub_task kinds.
     env_preset: Optional[str] = None
 
+    # Zero-token pre-probe configuration (optional).
+    # Capped at 55s to stay strictly below WORKSPACE_MONITOR_STEP_TIMEOUT_SECONDS (60s).
+    probe_cmd: Optional[str] = None
+    probe_cwd: Optional[str] = None
+    probe_timeout_seconds: int = Field(default=30, ge=1, le=55)
+    probe_trigger_on: ProbeTriggerOn = "nonzero"
+    no_probe_reason: Optional[str] = None
+    auto_delete_after_trigger: bool = False
+    expires_at: Optional[datetime] = None
+
     # Runtime state.
     last_run_at: Optional[datetime] = None
     next_run_at: Optional[datetime] = None
@@ -134,13 +147,20 @@ class ScheduledTask(BaseModel):
     last_error: Optional[str] = None
     last_run_id: Optional[str] = None
     run_count: int = 0
+    probe_skip_count: int = 0
+    last_probe_at: Optional[datetime] = None
+    last_probe_exit_code: Optional[int] = None
+    last_probe_stdout_hash: Optional[str] = None
+    consecutive_probe_errors: int = 0
     created_at: datetime
     updated_at: datetime
 
     @field_validator(
         "run_at",
+        "expires_at",
         "last_run_at",
         "next_run_at",
+        "last_probe_at",
         "created_at",
         "updated_at",
         mode="after",
@@ -170,7 +190,15 @@ class ScheduledTaskCreate(BaseModel):
     task_title: Optional[str] = None
     env_preset: Optional[str] = None
 
-    @field_validator("run_at", mode="after")
+    probe_cmd: Optional[str] = None
+    probe_cwd: Optional[str] = None
+    probe_timeout_seconds: int = Field(default=30, ge=1, le=55)
+    probe_trigger_on: ProbeTriggerOn = "nonzero"
+    no_probe_reason: Optional[str] = None
+    auto_delete_after_trigger: bool = False
+    expires_at: Optional[datetime] = None
+
+    @field_validator("run_at", "expires_at", mode="after")
     @classmethod
     def _normalize_create_run_at(cls, value: Optional[datetime]) -> Optional[datetime]:
         return normalize_schedule_local_naive(value)
@@ -199,7 +227,15 @@ class ScheduledTaskUpdate(BaseModel):
     task_title: Optional[str] = None
     env_preset: Optional[str] = None
 
-    @field_validator("run_at", mode="after")
+    probe_cmd: Optional[str] = None
+    probe_cwd: Optional[str] = None
+    probe_timeout_seconds: Optional[int] = Field(default=None, ge=1, le=55)
+    probe_trigger_on: Optional[ProbeTriggerOn] = None
+    no_probe_reason: Optional[str] = None
+    auto_delete_after_trigger: Optional[bool] = None
+    expires_at: Optional[datetime] = None
+
+    @field_validator("run_at", "expires_at", mode="after")
     @classmethod
     def _normalize_update_run_at(cls, value: Optional[datetime]) -> Optional[datetime]:
         return normalize_schedule_local_naive(value)
@@ -213,6 +249,7 @@ class ScheduledTaskRunResult(BaseModel):
     last_run_at: Optional[datetime] = None
     last_status: Optional[str] = None
     last_error: Optional[str] = None
+    probe_skip_count: int = 0
 
 
 class ScheduledTaskView(ScheduledTask):

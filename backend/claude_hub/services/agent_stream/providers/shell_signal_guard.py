@@ -69,13 +69,15 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import signal
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, Mapping, NoReturn, Optional, Sequence, Set
+from typing import Dict, Iterable, List, Mapping, NoReturn, Optional, Sequence, Set, Tuple
 
 # Hub sets the enable flag and the absolute paths; the hook refuses to run
 # without them, so a stray ``BASH_ENV`` can never hijack a shell.
@@ -88,6 +90,461 @@ OUTER_BASH_ENV = "CLAUDE_HUB_SHELL_GUARD_OUTER_BASH_ENV"
 DEFAULT_OUTER_ENV = "CLAUDE_HUB_SHELL_GUARD_DEFAULT_BASH_ENV"
 HUB_PID_ENV = "CLAUDE_HUB_SHELL_GUARD_HUB_PID"
 LOG_ENV = "CLAUDE_HUB_SHELL_GUARD_LOG"
+
+# Tiered synchronous `sleep` guard thresholds (cross-provider BASH_ENV + Claude PreToolUse).
+DISABLE_SLEEP_GUARD_ENV = "CLAUDE_HUB_DISABLE_SLEEP_GUARD"
+SLEEP_PASS_MAX_SECONDS = 15.0
+SLEEP_HINT_MIN_SECONDS = 60.0
+SLEEP_HARD_CAP_SECONDS = 300.0
+SLEEP_FUNC_ENV = "BASH_FUNC_sleep%%"
+SLEEP_GUARD_PPID_ENV = "CLAUDE_HUB_SLEEP_GUARD_PPID"
+
+_SLEEP_DURATION_RE = re.compile(r"^((?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)([smhdSMHD]?)$")
+_SLEEP_UNIT_MULT: Dict[str, float] = {"": 1.0, "s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+_SHELL_PREFIX_WORDS: frozenset[str] = frozenset(
+    {"do", "then", "else", "elif", "!", "time", "command", "builtin", "exec", "nohup", "env"}
+)
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_HEREDOC_DELIM_RE = re.compile(r"^<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z0-9_.-]+))")
+
+# Exported bash function injected into guarded tool shells (only when the sleep
+# guard is enabled). Scoped to the directly guarded tool shell via
+# CLAUDE_HUB_SLEEP_GUARD_PPID + BASHPID == $$ so background subshells and
+# spawned child daemons/scripts (e.g. `nohup ./daemon.sh &`, `nohup bash -c ... &`)
+# are unaffected. Turns off -x/-a for its own internals to preserve bash -x / -a
+# fidelity, accumulates milliseconds so `300.5` and `30.5 29.5` are exact,
+# prints a one-line [Efficiency Hint] to stderr for 60..300s, and rejects >300s.
+_SLEEP_WRAPPER_BODY = """\
+() {
+  { local _s_xt= _s_ae=;
+    case "$-" in *x*) _s_xt=1 ;; esac
+    case "$-" in *a*) _s_ae=1 ;; esac
+    set +x; set +a; export -n _s_xt _s_ae 2>/dev/null || :; } 2>/dev/null
+  local _s_dis="${CLAUDE_HUB_DISABLE_SLEEP_GUARD:-}"
+  _s_dis="${_s_dis//[[:space:]]/}"
+  local _s_ppid="${CLAUDE_HUB_SLEEP_GUARD_PPID:-}"
+  if [ "$_s_dis" = "1" ] || [ "${BASHPID:-$$}" != "$$" ] \\
+    || { [ -n "$_s_ppid" ] && [ "${PPID:-}" != "$_s_ppid" ]; }; then
+    if [ -n "$_s_ae" ]; then set -a; fi
+    { if [ -n "$_s_xt" ]; then set -x; fi; } 2>/dev/null
+    command sleep "$@"
+    return $?
+  fi
+  local _s_total_ms=0 _s_arg _s_num _s_mult _s_int _s_frac _s_ok=1 _s_lc
+  for _s_arg in "$@"; do
+    _s_lc="${_s_arg,,}"
+    case "$_s_lc" in
+      --) continue ;;
+      -*) _s_ok=0; break ;;
+      inf|infinity) _s_total_ms=999999000; continue ;;
+      *s) _s_num="${_s_lc%s}"; _s_mult=1 ;;
+      *m) _s_num="${_s_lc%m}"; _s_mult=60 ;;
+      *h) _s_num="${_s_lc%h}"; _s_mult=3600 ;;
+      *d) _s_num="${_s_lc%d}"; _s_mult=86400 ;;
+      *) _s_num="$_s_lc"; _s_mult=1 ;;
+    esac
+    case "$_s_num" in
+      ""|"."|*[!0-9.]*|*.*.*) _s_ok=0; break ;;
+    esac
+    case "$_s_num" in
+      *.*)
+        _s_int="${_s_num%%.*}"
+        _s_frac="${_s_num#*.}"
+        _s_frac="${_s_frac:0:3}"
+        while [ "${#_s_frac}" -lt 3 ]; do _s_frac="${_s_frac}0"; done
+        if [ -z "$_s_int" ]; then _s_int=0; fi
+        _s_total_ms=$(( _s_total_ms + (10#$_s_int * 1000 + 10#$_s_frac) * _s_mult ))
+        ;;
+      *)
+        _s_total_ms=$(( _s_total_ms + 10#$_s_num * 1000 * _s_mult ))
+        ;;
+    esac
+  done
+  if [ "$_s_ok" = "1" ] && [ "$_s_total_ms" -gt 300000 ]; then
+    local _s_sec=$(( _s_total_ms / 1000 ))
+    printf "%s\\n" "[Efficiency Hint] 避免在对话轮次内长 sleep（${_s_sec}s > 300s）阻塞计费，已拦截；建议改用: claude-hub wait-for --cmd '<检查命令>' --every 30s --timeout 2h --message '<满足后继续做的事>'" >&2
+    if [ -n "$_s_ae" ]; then set -a; fi
+    { if [ -n "$_s_xt" ]; then set -x; fi; } 2>/dev/null
+    return 2
+  fi
+  if [ "$_s_ok" = "1" ] && [ "$_s_total_ms" -ge 60000 ]; then
+    printf "%s\\n" "[Efficiency Hint] 避免在对话轮次内长 sleep 阻塞计费，建议改用: claude-hub wait-for --cmd '...' --every 30s" >&2
+  fi
+  if [ -n "$_s_ae" ]; then set -a; fi
+  { if [ -n "$_s_xt" ]; then set -x; fi; } 2>/dev/null
+  command sleep "$@"
+}"""
+
+
+@dataclass(frozen=True)
+class SyncSleepMatch:
+    """Detected synchronous long ``sleep`` inside a shell command string."""
+
+    seconds: float
+    raw_args: Tuple[str, ...]
+    suggested_check_cmd: Optional[str] = None
+
+
+def sleep_guard_disabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Whether the explicit escape hatch disabled the tiered sleep guard."""
+    source = os.environ if environ is None else environ
+    return source.get(DISABLE_SLEEP_GUARD_ENV, "").strip() == "1"
+
+
+def sleep_wrapper_body() -> str:
+    """Return the bash exported-function payload for ``BASH_FUNC_sleep%%``."""
+    return _SLEEP_WRAPPER_BODY
+
+
+def parse_sleep_duration_seconds(args: Sequence[str]) -> Optional[float]:
+    """Parse GNU/POSIX ``sleep`` arguments into total seconds, or ``None`` if non-numeric."""
+    total = 0.0
+    found = False
+    for raw in args:
+        if raw == "--":
+            continue
+        if raw.startswith("-"):
+            return None
+        lowered = raw.lower()
+        if lowered in ("inf", "infinity"):
+            return float("inf")
+        match = _SLEEP_DURATION_RE.match(raw)
+        if not match:
+            return None
+        amount = float(match.group(1))
+        unit = match.group(2).lower()
+        total += amount * _SLEEP_UNIT_MULT[unit]
+        found = True
+    return total if found else None
+
+
+def _find_unquoted_heredoc_delimiter(line: str) -> Optional[str]:
+    """Return the heredoc delimiter on ``line`` if an unquoted ``<<`` operator exists."""
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if escaped:
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#":
+            break
+        if ch == "<" and i + 1 < n and line[i + 1] == "<":
+            # Skip here-strings (`<<<`).
+            if i + 2 < n and line[i + 2] == "<":
+                i += 3
+                continue
+            match = _HEREDOC_DELIM_RE.match(line[i:])
+            if match:
+                return match.group(1) or match.group(2) or match.group(3)
+        i += 1
+    return None
+
+
+def _strip_heredocs(command: str) -> str:
+    """Remove heredoc bodies so embedded script text is not mistaken for live commands."""
+    lines = command.splitlines()
+    out: List[str] = []
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        out.append(line)
+        delimiter = _find_unquoted_heredoc_delimiter(line)
+        if delimiter is not None:
+            idx += 1
+            while idx < len(lines) and lines[idx].strip() != delimiter:
+                idx += 1
+            idx += 1
+            continue
+        idx += 1
+    return "\n".join(out)
+
+
+def _scan_group_trailing_bg(cleaned: str, pos: int) -> Tuple[bool, int]:
+    """Scan past trailing redirections after ``)`` or ``}`` to detect a trailing ``&``.
+
+    Returns ``(is_background, next_index)``. When ``is_background`` is ``True``,
+    ``next_index`` points right after the terminating ``&``.
+    """
+    n = len(cleaned)
+    j = pos
+    in_single = False
+    in_double = False
+    escaped = False
+    while j < n:
+        ch = cleaned[j]
+        if escaped:
+            escaped = False
+            j += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            j += 1
+            continue
+        if in_double:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            j += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            j += 1
+            continue
+        if ch == "'":
+            in_single = True
+            j += 1
+            continue
+        if ch == '"':
+            in_double = True
+            j += 1
+            continue
+        if ch in (";", "\n", "|", ")", "}", "#"):
+            return False, pos
+        if ch == "&":
+            prev = cleaned[j - 1] if j > 0 else ""
+            nxt = cleaned[j + 1] if j + 1 < n else ""
+            if prev == ">" or nxt == ">":
+                # Redirection (`2>&1`, `&>/dev/null`), keep scanning.
+                j += 1
+                continue
+            if nxt == "&":
+                return False, pos
+            return True, j + 1
+        j += 1
+    return False, pos
+
+
+def _split_shell_segments(command: str) -> List[Tuple[List[str], bool]]:
+    """Split a shell command into ``(tokens, is_background)`` segments.
+
+    Handles single/double quotes, backslash escapes, ``#`` comments, compound
+    separators (``;``, ``&&``, ``||``, ``|``, ``&``, newlines), and background
+    subshells/brace groups with redirections (``( ... ) >/dev/null 2>&1 &``,
+    ``{ ...; } &``).
+    """
+    cleaned = _strip_heredocs(command)
+    segments: List[Tuple[List[str], bool]] = []
+    tokens: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    group_start_idx: List[int] = []
+    i = 0
+    n = len(cleaned)
+
+    def flush_token() -> None:
+        if buf:
+            tokens.append("".join(buf))
+            buf.clear()
+
+    def flush_segment(is_bg: bool) -> None:
+        flush_token()
+        if tokens:
+            segments.append((list(tokens), is_bg))
+            tokens.clear()
+
+    while i < n:
+        ch = cleaned[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n and cleaned[i + 1] in ('"', "\\", "$", "`"):
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            else:
+                buf.append(ch)
+            i += 1
+            continue
+
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            i += 1
+            continue
+        if ch == "#" and not buf:
+            while i < n and cleaned[i] != "\n":
+                i += 1
+            continue
+        if ch in (" ", "\t", "\r"):
+            flush_token()
+            i += 1
+            continue
+        if ch == "\n" or ch == ";":
+            flush_segment(False)
+            i += 1
+            continue
+        if ch == "(" or (ch == "{" and not buf and not tokens):
+            flush_segment(False)
+            group_start_idx.append(len(segments))
+            i += 1
+            continue
+        if ch == ")" or (ch == "}" and not buf and group_start_idx):
+            flush_segment(False)
+            start_idx = group_start_idx.pop() if group_start_idx else len(segments)
+            is_bg, next_i = _scan_group_trailing_bg(cleaned, i + 1)
+            if is_bg:
+                for k in range(start_idx, len(segments)):
+                    seg_tokens, _ = segments[k]
+                    segments[k] = (seg_tokens, True)
+                i = next_i
+                continue
+            i += 1
+            continue
+        if ch == "&":
+            # Redirects like `2>&1`, `>&2`, `&>` are not background operators.
+            prev = cleaned[i - 1] if i > 0 else ""
+            nxt = cleaned[i + 1] if i + 1 < n else ""
+            if prev == ">" or nxt == ">":
+                buf.append(ch)
+                i += 1
+                continue
+            if nxt == "&":
+                flush_segment(False)
+                i += 2
+                continue
+            flush_segment(True)
+            i += 1
+            continue
+        if ch == "|":
+            nxt = cleaned[i + 1] if i + 1 < n else ""
+            flush_segment(False)
+            i += 2 if nxt == "|" else 1
+            continue
+        buf.append(ch)
+        i += 1
+
+    flush_segment(False)
+    return segments
+
+
+def _extract_command_and_args(tokens: Sequence[str]) -> Tuple[str, List[str], bool]:
+    """Skip leading keywords/env assignments and return ``(cmd, args, has_nohup)``."""
+    idx = 0
+    has_nohup = False
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "nohup":
+            has_nohup = True
+            idx += 1
+            continue
+        if tok in _SHELL_PREFIX_WORDS or _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return "", [], has_nohup
+    cmd = tokens[idx]
+    args: List[str] = []
+    for arg in tokens[idx + 1 :]:
+        if arg.startswith((">", "<", "1>", "2>", "&>")):
+            break
+        args.append(arg)
+    return cmd, args, has_nohup
+
+
+def detect_sync_long_sleep(
+    command: str,
+    *,
+    min_seconds: float = SLEEP_HINT_MIN_SECONDS,
+) -> Optional[SyncSleepMatch]:
+    """Detect the longest synchronous ``sleep >= min_seconds`` in ``command``.
+
+    Returns ``None`` for short delays (``< min_seconds``, including ``<= 15s``),
+    backgrounded daemons (``nohup ... &``, ``sleep 60 &``, ``(sleep 60) &``),
+    quoted strings, comments, and heredoc bodies.
+    """
+    if not command or "sleep" not in command:
+        return None
+    segments = _split_shell_segments(command)
+    best: Optional[SyncSleepMatch] = None
+    non_sleep_candidate: Optional[str] = None
+    for tokens, is_bg in segments:
+        cmd, args, _has_nohup = _extract_command_and_args(tokens)
+        if not cmd:
+            continue
+        base = os.path.basename(cmd)
+        if base == "sleep":
+            if is_bg:
+                continue
+            seconds = parse_sleep_duration_seconds(args)
+            if seconds is not None and seconds >= min_seconds:
+                if best is None or seconds > best.seconds:
+                    best = SyncSleepMatch(seconds=seconds, raw_args=tuple(args))
+        elif non_sleep_candidate is None:
+            cand_tokens = list(tokens)
+            while cand_tokens and cand_tokens[0] in (
+                "while",
+                "until",
+                "if",
+                "elif",
+                "do",
+                "then",
+                "else",
+                "!",
+            ):
+                cand_tokens.pop(0)
+            if cand_tokens and cand_tokens[0] not in ("for", "done", "fi", "true", "false", ":"):
+                snippet = " ".join(cand_tokens).strip()
+                if snippet:
+                    non_sleep_candidate = snippet[:120]
+    if best is None:
+        return None
+    return SyncSleepMatch(
+        seconds=best.seconds,
+        raw_args=best.raw_args,
+        suggested_check_cmd=non_sleep_candidate,
+    )
+
 
 # Every variable the overlay owns. ``apply`` scrubs them when it declines, so an
 # ambient guarded environment cannot leave a hook active for a provider that
@@ -499,6 +956,9 @@ def _scrub(env: Dict[str, str]) -> None:
     for name in GUARD_ENV_NAMES:
         env.pop(name, None)
     env.pop(ACTIVE_ENV, None)
+    if env.get(SLEEP_FUNC_ENV) == _SLEEP_WRAPPER_BODY:
+        env.pop(SLEEP_FUNC_ENV, None)
+    env.pop(SLEEP_GUARD_PPID_ENV, None)
     if hooked:
         # The hook was wrapping the provider's own startup file. Restore that
         # file instead of dropping it: declining the overlay must not change how
@@ -637,10 +1097,14 @@ def _spawn(
     if name_slot is not None:
         argv.append(name_slot)
     argv.extend(extra)
+    child_env = dict(os.environ)
+    if not sleep_guard_disabled(child_env) and os.path.basename(shell) == "bash":
+        child_env[SLEEP_FUNC_ENV] = _SLEEP_WRAPPER_BODY
+        child_env[SLEEP_GUARD_PPID_ENV] = str(os.getpid())
     return os.posix_spawn(
         shell,
         argv,
-        dict(os.environ),
+        child_env,
         setsigdef=list(_RESET_SIGNALS),
         setsigmask=list(restore_mask),
         setpgroup=0,
