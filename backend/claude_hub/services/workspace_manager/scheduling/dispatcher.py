@@ -20,6 +20,15 @@ def _dot_schedule_target_recovering(tab_id: str) -> bool:
     )
 
 
+def _is_dot_tidy_schedule(schedule_id: str) -> bool:
+    try:
+        from ...dot import get_dot_service
+
+        return bool(get_dot_service().is_tidy_schedule(schedule_id))
+    except Exception:
+        return False
+
+
 class _ScheduleDispatcherMixin(_SchedulingHost):
     _FIRE_COOLDOWN = timedelta(seconds=1)
 
@@ -128,13 +137,48 @@ class _ScheduleDispatcherMixin(_SchedulingHost):
                 task.next_run_at = None
             else:
                 task.next_run_at = self._compute_next_run(task, now)
+            is_dot_tidy = task.kind == ScheduledTaskKind.CHAT_TURN and _is_dot_tidy_schedule(
+                task.id
+            )
             chat_run: Optional[ScheduledTaskRun] = None
-            if task.kind == ScheduledTaskKind.CHAT_TURN:
+            if task.kind == ScheduledTaskKind.CHAT_TURN and not is_dot_tidy:
                 chat_run = self._queue_scheduled_chat_run(task, scheduled_for, now)
             self._save_scheduled_tasks()
 
             try:
-                if task.kind == ScheduledTaskKind.CHAT_TURN:
+                if is_dot_tidy:
+                    from ...dot import get_dot_service
+
+                    task_id = task.id
+
+                    def _record_tidy_result(
+                        result: Optional[dict[str, Any]],
+                        exc: Optional[Exception],
+                    ) -> None:
+                        live_task = self.scheduled_tasks.get(task_id)
+                        if live_task is None:
+                            return
+                        if exc is not None:
+                            live_task.last_status = "error"
+                            live_task.last_error = str(exc) or type(exc).__name__
+                        elif result and result.get("ok"):
+                            live_task.last_status = "ok"
+                            live_task.last_error = None
+                        else:
+                            live_task.last_status = "error"
+                            live_task.last_error = str(
+                                (result or {}).get("error") or "Dot isolated tidy failed"
+                            )
+                        live_task.updated_at = self._runtime_now()
+                        self._save_scheduled_tasks()
+
+                    get_dot_service().start_isolated_tidy_background(
+                        message=task.message,
+                        on_complete=_record_tidy_result,
+                    )
+                    task.last_status = "running"
+                    task.last_error = None
+                elif task.kind == ScheduledTaskKind.CHAT_TURN:
                     assert chat_run is not None
                     await self._drain_scheduled_chat_runs(task.tab_id)
                 elif task.kind == ScheduledTaskKind.TAB_MESSAGE:

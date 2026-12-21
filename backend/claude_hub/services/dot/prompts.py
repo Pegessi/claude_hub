@@ -252,8 +252,8 @@ RETIRED_WAKE_MESSAGES = (
 )
 
 TIDY_MESSAGE = f"""\
-[Dot tidy] Consider a brief memory tidy since the last pass:
-- Save durable journal facts or decisions as cards; skip small talk.
+[Dot tidy] Isolated background memory tidy (do not converse in the resident main chat):
+- Save durable journal facts or decisions as cards via `claude-hub dot remember`; skip small talk.
 - Merge duplicates and archive stale cards (`--supersedes <old-card-id>` when replacing). Related cards may share a concept.
 - Refresh Focus and user preferences as needed (Focus holds at most 7 items).
 - Brief lessons can be merged or clarified with `claude-hub dot lessons`.
@@ -262,6 +262,14 @@ If nothing needs reporting, replying exactly {QUIET_REPLY} keeps this turn hidde
 
 # Exact old defaults only; customized schedule messages remain unchanged.
 RETIRED_TIDY_MESSAGES = (
+    """\
+[Dot tidy] Consider a brief memory tidy since the last pass:
+- Save durable journal facts or decisions as cards; skip small talk.
+- Merge duplicates and archive stale cards (`--supersedes <old-card-id>` when replacing). Related cards may share a concept.
+- Refresh Focus and user preferences as needed (Focus holds at most 7 items).
+- Brief lessons can be merged or clarified with `claude-hub dot lessons`.
+If nothing needs reporting, replying exactly [quiet] keeps this turn hidden.
+""",
     """\
 [Dot tidy] Consider a brief memory tidy since the last pass:
 - Save durable journal facts or decisions as cards; skip small talk.
@@ -289,10 +297,18 @@ unless you found something that needs me; then say it in a line or two.
 
 MORNING_PATROL_CRON = "30 10 * * *"
 MORNING_PATROL_MESSAGE = (
-    f"[Dot patrol] Morning obligation check. Review pending items needing user action "
-    f"(tasks awaiting acceptance, blocked/needs_input, unacknowledged failures, or Focus items "
-    f"waiting on user). If obligations exist, send a concise summary; if none exist, reply "
-    f"with exactly {QUIET_REPLY}."
+    f"[Dot patrol] Morning unified attention check. Review active 48h chats, pending user "
+    f"decisions (acceptance, needs_input, failures, Focus actions), active topics, and Friday "
+    f"parked items for keep/drop. Send a concise summary if anything matters; else reply "
+    f"exactly {QUIET_REPLY}."
+)
+RETIRED_PATROL_MESSAGES = (
+    (
+        f"[Dot patrol] Morning obligation check. Review pending items needing user action "
+        f"(tasks awaiting acceptance, blocked/needs_input, unacknowledged failures, or Focus items "
+        f"waiting on user). If obligations exist, send a concise summary; if none exist, reply "
+        f"with exactly {QUIET_REPLY}."
+    ),
 )
 
 DOT_CONTEXT_HEADER = "Dot context (fresh, built by Claude Hub for this turn)"

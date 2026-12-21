@@ -111,6 +111,7 @@ class DotRepository(ABC):
                 ("focus.json", []),
                 ("work.json", []),
                 ("lessons.json", []),
+                ("attention_reminders.json", {}),
                 ("state.json", {}),
             ):
                 if not (self.home / name).exists():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any, Literal, Optional
 
 from claude_hub.services.dot.events_gateway import triggers_wake
@@ -38,11 +39,18 @@ from claude_hub.services.dot.runtime.common import (
 )
 from claude_hub.services.dot.runtime.obligations import (
     apply_morning_patrol_scan,
+    build_unified_attention_snapshot,
     collect_pending_obligations,
+    local_patrol_stamp,
     project_committed_task_transition,
     watch_own_created_task,
 )
 from claude_hub.services.dot.runtime.session import DotSessionService
+from claude_hub.services.dot.tidy import (
+    TidyModelCaller,
+    build_isolated_tidy_prompt,
+    default_tidy_model_caller,
+)
 
 
 async def _resolve_default_delegate_target(
@@ -402,15 +410,118 @@ class DotWorkService(DotSessionService, ABC):
         ...
 
     async def patrol_obligations(self, *, advance_reminders: bool = False) -> dict[str, Any]:
-        """Run a zero-shadow-table obligation scan and optionally increment Focus remind_count."""
+        """Run a unified attention + obligation scan off the event loop and optionally advance reminders."""
         from ... import workspace_manager
 
-        return apply_morning_patrol_scan(
+        now = self._utc_now()
+        return await asyncio.to_thread(
+            apply_morning_patrol_scan,
             self.store,
             workspace_manager,
-            stamp=self._utc_now().strftime("%Y-%m-%d"),
+            stamp=local_patrol_stamp(now),
             advance_reminders=advance_reminders,
+            now=now,
         )
+
+    def start_isolated_tidy_background(
+        self,
+        *,
+        message: Optional[str] = None,
+        caller: Optional[TidyModelCaller] = None,
+        on_complete: Optional[
+            Callable[[Optional[dict[str, Any]], Optional[Exception]], None]
+        ] = None,
+    ) -> asyncio.Task[dict[str, Any]]:
+        """Launch Dot's isolated tidy in a tracked background task so callers never block or hit monitor timeouts."""
+        existing: Optional[asyncio.Task[dict[str, Any]]] = getattr(self, "_tidy_task", None)
+        if existing is not None and not existing.done():
+            return existing
+
+        async def _runner() -> dict[str, Any]:
+            try:
+                result = await self.run_isolated_tidy(message=message, caller=caller)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("dot isolated background tidy failed")
+                if on_complete is not None:
+                    try:
+                        on_complete(None, exc)
+                    except Exception:
+                        logger.exception("dot isolated tidy completion callback failed")
+                return {
+                    "ok": False,
+                    "isolated": True,
+                    "error": str(exc) or type(exc).__name__,
+                    "tab_untouched": True,
+                }
+            if on_complete is not None:
+                try:
+                    on_complete(result, None)
+                except Exception:
+                    logger.exception("dot isolated tidy completion callback failed")
+            return result
+
+        task: asyncio.Task[dict[str, Any]] = asyncio.create_task(
+            _runner(), name="dot-isolated-tidy"
+        )
+        setattr(self, "_tidy_task", task)
+        return task
+
+    async def run_isolated_tidy(
+        self,
+        *,
+        message: Optional[str] = None,
+        caller: Optional[TidyModelCaller] = None,
+    ) -> dict[str, Any]:
+        """Execute Dot's periodic memory tidy in an isolated ephemeral background worker.
+
+        Never appends tidy conversation turns into the resident main Dot Chat tab
+        and never mutates its conversation ID, turn counter, or KV-Cache snapshot.
+        """
+        lock: Optional[asyncio.Lock] = getattr(self, "_tidy_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            setattr(self, "_tidy_lock", lock)
+        if lock.locked():
+            return {
+                "ok": True,
+                "isolated": True,
+                "skipped": True,
+                "reason": "already_running",
+                "tab_untouched": True,
+            }
+        async with lock:
+            self.store.ensure()
+            try:
+                await self.sync_journal()
+            except Exception:
+                logger.warning("dot isolated tidy: pre-sync journal failed", exc_info=True)
+            prompt = await asyncio.to_thread(
+                build_isolated_tidy_prompt,
+                self.store,
+                base_message=message,
+            )
+            resolved_caller: TidyModelCaller = (
+                caller or getattr(self, "_tidy_model_caller", None) or default_tidy_model_caller
+            )
+            reply = await resolved_caller(prompt)
+            try:
+                await asyncio.to_thread(self.index.sync)
+            except Exception:
+                logger.warning("dot isolated tidy: post-sync index failed", exc_info=True)
+            completed_at = self._utc_now().isoformat(timespec="seconds")
+            with self.store.lock:
+                self.store.update_state(last_tidy_at=completed_at)
+            await asyncio.to_thread(self.store.commit, "dot: isolated background tidy")
+            return {
+                "ok": True,
+                "isolated": True,
+                "skipped": False,
+                "last_tidy_at": completed_at,
+                "reply": reply,
+                "tab_untouched": True,
+            }
 
     async def delegate(
         self,
@@ -1208,13 +1319,16 @@ class DotWorkService(DotSessionService, ABC):
 
     async def stop(self) -> None:
         task, self._watch_task = self._watch_task, None
-        if task is None:
-            return
-        task.cancel()
-        try:
-            await task
-        except (asyncio.CancelledError, Exception):
-            pass
+        tidy_task: Optional[asyncio.Task[Any]] = getattr(self, "_tidy_task", None)
+        setattr(self, "_tidy_task", None)
+        for bg in (task, tidy_task):
+            if bg is None:
+                continue
+            bg.cancel()
+            try:
+                await bg
+            except (asyncio.CancelledError, Exception):
+                pass
 
     async def _watch_loop(self) -> None:
         while True:

@@ -138,6 +138,12 @@ class _DispatchDeliveryMixin(_WorkspaceManagerBase):
             workspace,
             f"{task.title}\n{task.prompt}",
         )
+        topic_snapshot = await asyncio.to_thread(
+            self._evo_topic_snapshot_block,
+            workspace,
+            task,
+            session,
+        )
         dispatch_call_id = f"dispatch:{task.id}:{task.dispatch_attempt}"
         await self._send_dispatch_message(
             session.id,
@@ -147,6 +153,7 @@ class _DispatchDeliveryMixin(_WorkspaceManagerBase):
                 task,
                 session,
                 lesson_context=lesson_context,
+                topic_snapshot=topic_snapshot,
             ),
         )
 

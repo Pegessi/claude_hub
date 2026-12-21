@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
+from ..agent_stream.redaction import mask_secrets
 from .events_gateway import EXTERNAL_EVENT, render_external_event, triggers_wake
 from .index import DotIndex, is_episodic_card, recallable
 from .lessons import session_rules
@@ -47,6 +48,7 @@ _RECALL_CHARS = 1200
 _FOCUS_CHARS = 1600
 _WORK_CHARS = 1400
 _OBLIGATIONS_CHARS = 800
+_ATTENTION_CHARS = 1200
 _LINE_CHARS = 240
 _WORKER_ALWAYS_CHARS = 1200
 _WORKER_CONTEXTUAL_CHARS = 600
@@ -351,20 +353,30 @@ def _obligation_items(
                 tid = str(entry.get("task_id") or entry.get("id") or "").strip()
                 if not tid:
                     continue
-                title = _clip(entry.get("title", tid), 120)
-                reason = str(entry.get("reason") or entry.get("status") or label).strip()
-                where = str(entry.get("workspace_id") or "?").strip()
+                title = _clip(mask_secrets(str(entry.get("title", tid))), 120)
+                reason = _clip(
+                    mask_secrets(str(entry.get("reason") or entry.get("status") or label).strip()),
+                    80,
+                )
+                where = _clip(mask_secrets(str(entry.get("workspace_id") or "?").strip()), 64)
                 detail = label if bucket == "awaiting_acceptance" else f"{label} ({reason})"
                 _add(tid, f"[{_clip(tid, 120)}] {title} — {detail} (workspace {where})")
         for entry in obligations.get("focus_waiting_on_user") or []:
             if not isinstance(entry, dict):
                 continue
-            fid = str(entry.get("id") or "").strip()
+            action_label = str(entry.get("action_label") or "").strip()
+            fid = str(
+                (entry.get("action_key") if action_label else None) or entry.get("id") or ""
+            ).strip()
             if not fid:
                 continue
             prio = entry.get("priority", 3)
-            title = _clip(entry.get("title", fid), 120)
-            _add(fid, f"[{_clip(fid, 120)}] P{prio} {title} — waiting on user")
+            title = _clip(mask_secrets(str(entry.get("title", fid))), 120)
+            if action_label:
+                step_text = _clip(mask_secrets(action_label), 100)
+                _add(fid, f"[{_clip(fid, 120)}] P{prio} {title}: {step_text} — waiting on user")
+            else:
+                _add(fid, f"[{_clip(fid, 120)}] P{prio} {title} — waiting on user")
         return items
 
     if isinstance(obligations, (list, tuple)):
@@ -411,7 +423,73 @@ _RECENT_TITLE = "## Recent talk (before this fresh session)"
 _FOCUS_TITLE = "## Focus (what matters now)"
 _WORK_TITLE = "## Tracked work"
 _OBLIGATIONS_TITLE = "## Pending obligations"
+_ATTENTION_TITLE = "## Unified attention (48h active chats, topics & weekly cleanup)"
 _MEMORY_TITLE = "## Memory that may help (use `claude-hub dot show <id>` for detail)"
+
+
+def _attention_items(attention: Optional[dict[str, Any]]) -> list[dict[str, str]]:
+    """Build masked, fingerprinted TurnPack items from a unified attention snapshot."""
+    if not isinstance(attention, dict):
+        return []
+    items: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+
+    def _add(aid: str, body: str) -> None:
+        clean_id = _clip(mask_secrets(aid), 120)
+        clean_body = mask_secrets(body)
+        if not clean_id or clean_id in seen_ids:
+            return
+        seen_ids.add(clean_id)
+        items.append(_make_item(clean_id, _clip(clean_body, _LINE_CHARS)))
+
+    for group in attention.get("active_chats_by_project") or []:
+        if not isinstance(group, dict):
+            continue
+        project = _clip(mask_secrets(str(group.get("project") or "General")), 48)
+        chats = group.get("chats") or []
+        if not isinstance(chats, list) or not chats:
+            continue
+        snippets: list[str] = []
+        for chat in chats[:4]:
+            if not isinstance(chat, dict):
+                continue
+            title = _clip(mask_secrets(str(chat.get("title") or "Untitled")), 56)
+            summary = _clip(mask_secrets(str(chat.get("summary") or "")), 72)
+            snippets.append(f"{title} ({summary})" if summary else title)
+        if snippets:
+            group_key = f"chat-group:{project}"
+            _add(group_key, f"[{project}] active chats: " + "; ".join(snippets))
+
+    for topic in attention.get("active_topics") or []:
+        if not isinstance(topic, dict):
+            continue
+        tid = str(topic.get("id") or "topic").strip()
+        title = _clip(mask_secrets(str(topic.get("title") or tid)), 80)
+        dirty_list = [
+            _clip(mask_secrets(str(item)), 40)
+            for item in (topic.get("dirty_branches") or [])
+            if str(item).strip()
+        ]
+        dirty = f" [dirty: {', '.join(dirty_list[:3])}]" if dirty_list else ""
+        summary = _clip(mask_secrets(str(topic.get("summary") or "")), 90)
+        detail = f" — {summary}" if summary else ""
+        _add(f"topic:{tid}", f"[topic:{_clip(tid, 40)}] {title}{dirty}{detail}")
+
+    for parked in attention.get("friday_parked_review") or []:
+        if not isinstance(parked, dict):
+            continue
+        akey = str(
+            parked.get("action_key") or parked.get("id") or parked.get("task_id") or ""
+        ).strip()
+        if not akey:
+            continue
+        label = _clip(mask_secrets(str(parked.get("label") or parked.get("title") or akey)), 120)
+        count = int(parked.get("remind_count") or 2)
+        _add(
+            f"friday:{akey}",
+            f"[Friday cleanup · parked x{count}] {label} — ask user keep or drop",
+        )
+    return items
 
 
 def _event_lines(events: list[dict[str, Any]]) -> list[str]:
@@ -678,6 +756,7 @@ def build_turn_pack(
     exclude_event_ids: Optional[set[str]] = None,
     previous_snapshot: Any = _SNAPSHOT_OMITTED,
     obligations: Optional[Any] = None,
+    attention: Optional[dict[str, Any]] = None,
     force_baseline: bool = False,
 ) -> TurnPack:
     """Assemble the per-turn context; a section that does not fit is cut or skipped.
@@ -734,10 +813,12 @@ def build_turn_pack(
     # The newest work is last; a cut drops the oldest.
     curr_work = _take_items(_work_items(store), _WORK_CHARS, newest_last=True)
     curr_obligations = _take_items(_obligation_items(store, obligations), _OBLIGATIONS_CHARS)
+    curr_attention = _take_items(_attention_items(attention), _ATTENTION_CHARS)
 
     prev_focus = _extract_prev_section_items(resolved_prev, "focus")
     prev_work = _extract_prev_section_items(resolved_prev, "work")
     prev_obligations = _extract_prev_section_items(resolved_prev, "obligations")
+    prev_attention = _extract_prev_section_items(resolved_prev, "attention")
     prev_memory = _extract_prev_section_items(resolved_prev, "memory")
 
     focus_entries = _build_diff_entries(
@@ -770,6 +851,17 @@ def build_turn_pack(
         )
         if obligation_entries:
             section_specs.append(("obligations", _OBLIGATIONS_TITLE, obligation_entries))
+
+    if curr_attention or (is_incremental and prev_attention):
+        attention_entries = _build_diff_entries(
+            curr_attention,
+            prev_attention,
+            is_baseline=is_baseline,
+            empty_placeholder=None,
+            empty_unchanged="- (unchanged: none)",
+        )
+        if attention_entries:
+            section_specs.append(("attention", _ATTENTION_TITLE, attention_entries))
 
     events_title = _EVENTS_TITLE if wake else _WAITING_EVENTS_TITLE
     if events:
@@ -861,6 +953,16 @@ def build_turn_pack(
     else:
         injected_obligations = [] if is_baseline else prev_obligations
 
+    if "attention" in kept_by_section:
+        injected_attention = _resolve_injected_items(
+            curr_attention,
+            prev_attention,
+            kept_by_section["attention"],
+            is_baseline=is_baseline,
+        )
+    else:
+        injected_attention = [] if is_baseline else prev_attention
+
     if "memory" in kept_by_section:
         injected_memory = _resolve_injected_items(
             curr_memory,
@@ -881,6 +983,29 @@ def build_turn_pack(
         if is_baseline or not isinstance(resolved_prev, dict)
         else int(resolved_prev.get("baseline_turn") or session_turn)
     )
+    snapshot_sections: dict[str, Any] = {
+        "focus": {
+            "fingerprint": _fingerprint_items(injected_focus),
+            "items": injected_focus,
+        },
+        "work": {
+            "fingerprint": _fingerprint_items(injected_work),
+            "items": injected_work,
+        },
+        "memory": {
+            "fingerprint": _fingerprint_items(injected_memory),
+            "items": injected_memory,
+        },
+        "obligations": {
+            "fingerprint": _fingerprint_items(injected_obligations),
+            "items": injected_obligations,
+        },
+    }
+    if attention is not None or prev_attention or injected_attention:
+        snapshot_sections["attention"] = {
+            "fingerprint": _fingerprint_items(injected_attention),
+            "items": injected_attention,
+        }
     snapshot: dict[str, Any] = {
         "version": 1,
         "session_turn": session_turn,
@@ -888,24 +1013,7 @@ def build_turn_pack(
         "baseline_at": baseline_at,
         "baseline_turn": baseline_turn,
         "is_incremental": is_incremental,
-        "sections": {
-            "focus": {
-                "fingerprint": _fingerprint_items(injected_focus),
-                "items": injected_focus,
-            },
-            "work": {
-                "fingerprint": _fingerprint_items(injected_work),
-                "items": injected_work,
-            },
-            "memory": {
-                "fingerprint": _fingerprint_items(injected_memory),
-                "items": injected_memory,
-            },
-            "obligations": {
-                "fingerprint": _fingerprint_items(injected_obligations),
-                "items": injected_obligations,
-            },
-        },
+        "sections": snapshot_sections,
     }
     setattr(store, "_turn_pack_snapshot", snapshot)
 
