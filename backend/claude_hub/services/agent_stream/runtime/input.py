@@ -192,15 +192,22 @@ class InputMixin(SessionState):
             return False
         return True
 
-    async def nudge_active_turn(self, text: str, expected_turn_id: str) -> bool:
+    async def nudge_active_turn(
+        self,
+        text: str,
+        expected_turn_id: str,
+        *,
+        reset_efficiency: bool = False,
+    ) -> bool:
         """Inject one server-side notice into the running turn, never cancelling it.
 
-        This is the safe primitive for a time-budget wind-down: the provider
-        either accepts the guidance inside the same turn (Codex ``turn/steer``,
-        Claude persistent stdin, MASO next-turn) or the notice is simply not
-        delivered. Unlike a ``delivery="steer"`` send, it does not publish a
-        superseded turn, does not rename the turn id, and never falls back to
-        cancelling the provider turn. Returns whether it was accepted.
+        This is the safe primitive for wind-down, Tier-1 self-rescue, and soft
+        efficiency nudges: the provider either accepts the guidance inside the
+        same turn (Codex ``turn/steer``, Claude persistent stdin, MASO next-turn)
+        or the notice is simply not delivered. Unlike a ``delivery="steer"`` send,
+        it does not publish a superseded turn, does not rename the turn id, and
+        never falls back to cancelling the provider turn. Returns whether it was
+        accepted.
         """
         transport = self._native_transport
         if transport is None or not transport.turn_in_flight:
@@ -216,7 +223,19 @@ class InputMixin(SessionState):
             if not transport.turn_in_flight or self._active_turn_id != expected_turn_id:
                 return False
             try:
-                accepted = bool(await transport.steer_active_turn(text, []))
+                # Pass reset_efficiency & skip_prefixes when supported (SessionCore),
+                # falling back gracefully for minimal test transport doubles.
+                try:
+                    accepted = bool(
+                        await transport.steer_active_turn(
+                            text,
+                            [],
+                            reset_efficiency=reset_efficiency,
+                            skip_prefixes=True,
+                        )
+                    )
+                except TypeError:
+                    accepted = bool(await transport.steer_active_turn(text, []))
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -252,6 +271,8 @@ class InputMixin(SessionState):
             for call_id, stamp in self._active_tool_started_at.items()
             if call_id in self._active_tool_call_ids
         ]
+        eff_probe = getattr(transport, "efficiency_snapshot", None)
+        eff = eff_probe() if callable(eff_probe) else None
         return TurnProgressSnapshot(
             last_activity_at=self._last_event_at,
             active_tool_calls=len(self._active_tool_call_ids),
@@ -261,6 +282,16 @@ class InputMixin(SessionState):
             waiting_for_capacity=bool(
                 self._waiting_for_model_capacity or self._provider_retry_until
             ),
+            efficiency_state=getattr(eff, "efficiency_state", "healthy"),
+            advisory_reason=getattr(eff, "advisory_reason", None),
+            novel_progress_count=int(getattr(eff, "novel_progress_count", 0)),
+            tool_calls_total=int(getattr(eff, "tool_calls_total", 0)),
+            unique_call_ratio=float(getattr(eff, "unique_call_ratio", 1.0)),
+            err_streak=int(getattr(eff, "err_streak", 0)),
+            poll_blocked_seconds=float(getattr(eff, "poll_blocked_seconds", 0.0)),
+            last_call_input_tokens=getattr(eff, "last_call_input_tokens", None),
+            recent_steps_brief=tuple(getattr(eff, "recent_steps_brief", ()) or ()),
+            can_steer_in_place=self.can_steer_active_turn_in_place(expected_turn_id),
         )
 
     def accepts_question_followup(

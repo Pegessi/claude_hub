@@ -531,6 +531,201 @@ async def duplicate_tab(
     return tab
 
 
+class HandoffNewTabRequest(BaseModel):
+    """Options for creating a clean continuation Chat tab with a pre-filled handoff draft."""
+
+    use_lightweight_summary: bool = Field(
+        default=True,
+        description="Refine the deterministic skeleton with a 3s-capped lightweight summary.",
+    )
+    extra_instruction: Optional[str] = Field(
+        default=None,
+        max_length=2000,
+        description="Optional extra next-step instruction appended to the draft.",
+    )
+    name: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description="Optional override title for the new continuation Chat tab.",
+    )
+
+
+class HandoffNewTabResponse(BaseModel):
+    """Result of one-click clean-tab continuation."""
+
+    tab: TerminalTab
+    source_tab_id: str
+    predecessor_tab_id: str
+    draft_text: str
+    summary_mode: Literal["lightweight_refined", "deterministic", "deterministic_fallback"]
+    elapsed_ms: int
+    draft_bytes: int
+
+
+class TabEfficiencyResponse(BaseModel):
+    """Lightweight read-only efficiency status and main-window banner state for a Chat tab."""
+
+    tab_id: str
+    snapshot: dict[str, Any]
+    banner: dict[str, Any]
+    predecessor_tab_id: Optional[str] = None
+    successor_tab_ids: List[str] = Field(default_factory=list)
+
+
+@router.get("/{tab_id}/efficiency", response_model=TabEfficiencyResponse)
+async def get_tab_efficiency(
+    tab_id: str,
+    current_user: User = Depends(get_current_user),
+) -> TabEfficiencyResponse:
+    """Return live O(1) efficiency metrics and banner trigger state for a Chat tab."""
+    from ..services.agent_stream.store import AgentStreamStore
+    from ..services.context_handoff import get_handoff_links
+    from ..services.efficiency_tracker import (
+        EfficiencySnapshot,
+        evaluate_main_chat_banner,
+        hydrate_snapshot_from_events,
+    )
+
+    tab = ttyd_manager.get_tab(tab_id)
+    if not tab:
+        raise HTTPException(status_code=404, detail="Tab not found")
+
+    from ..services.terminal_runtime.manager.status import tab_stream_identity
+
+    ws_ns, sess_ns = tab_stream_identity(tab.id, tab.workspace_id, tab.managed_session_id)
+    snap: Optional[EfficiencySnapshot] = None
+    try:
+        manager = _get_tab_tailer_manager()
+        tailer = manager.get_tailer(sess_ns) or manager.get_tailer(f"terminal-tab-{tab_id}")
+        transport = getattr(tailer, "native_transport", None) if tailer is not None else None
+        probe = getattr(transport, "efficiency_snapshot", None)
+        if callable(probe):
+            snap = probe()
+    except Exception:
+        snap = None
+
+    if snap is None or (
+        snap.last_call_input_tokens is None
+        and snap.compaction_count == 0
+        and not snap.turn_in_flight
+    ):
+        try:
+            store = AgentStreamStore(ws_ns, sess_ns)
+            page = await store.read_conversation_tail(before_sequence=None, limit=250, compact=True)
+            hydrated = hydrate_snapshot_from_events(page.events)
+            if snap is None:
+                snap = hydrated
+            elif hydrated.last_call_input_tokens is not None or hydrated.compaction_count > 0:
+                snap = hydrated
+        except Exception:
+            if snap is None:
+                snap = EfficiencySnapshot()
+
+    banner = evaluate_main_chat_banner(snap)
+    links = get_handoff_links(tab_id)
+    return TabEfficiencyResponse(
+        tab_id=tab_id,
+        snapshot=snap.to_dict(),
+        banner=banner.to_dict(),
+        predecessor_tab_id=links.get("predecessor_tab_id"),
+        successor_tab_ids=list(links.get("successor_tab_ids") or []),
+    )
+
+
+@router.post("/{tab_id}/handoff-new-tab", response_model=HandoffNewTabResponse, status_code=201)
+async def handoff_new_tab(
+    tab_id: str,
+    req: Optional[HandoffNewTabRequest] = None,
+    current_user: User = Depends(get_current_user),
+) -> HandoffNewTabResponse:
+    """Create a clean continuation Chat tab with a pre-filled editable handoff summary."""
+    from ..models.subagent import SUBAGENT_ID_ENV
+    from ..services.context_handoff import (
+        build_handoff_package,
+        handoff_tab_name,
+        record_handoff_link,
+    )
+
+    body = req or HandoffNewTabRequest()
+    _reject_managed_chat_tab_mutation(tab_id)
+    source = ttyd_manager.get_tab(tab_id)
+    if not source:
+        raise HTTPException(status_code=404, detail="Tab not found")
+    if source.session_kind != SessionKind.CHAT:
+        raise HTTPException(
+            status_code=409,
+            detail="Handoff to a clean tab is only supported for structured Chat tabs",
+        )
+
+    from ..services.terminal_runtime.manager.status import tab_stream_identity
+
+    src_ws_ns, src_sess_ns = tab_stream_identity(
+        source.id, source.workspace_id, source.managed_session_id
+    )
+    pkg = await build_handoff_package(
+        source_tab_id=source.id,
+        source_tab_name=source.name,
+        cwd=source.cwd if source.target == ExecutionTarget.LOCAL else None,
+        stream_namespace=(src_ws_ns, src_sess_ns),
+        extra_instruction=body.extra_instruction,
+        use_lightweight_summary=body.use_lightweight_summary,
+    )
+
+    copied_env = {k: v for k, v in source.env.items() if k != SUBAGENT_ID_ENV}
+    new_name = (body.name or "").strip() or handoff_tab_name(source.name)
+    try:
+        new_tab = await ttyd_manager.create_tab(
+            name=new_name,
+            shell=source.shell,
+            cwd=source.cwd,
+            solo_mode=source.solo_mode,
+            agent_type=source.agent_type,
+            target=source.target,
+            remote_profile_id=source.remote_profile_id,
+            remote_cwd=source.remote_cwd,
+            remote_reconnect=source.remote_reconnect,
+            remote_forward_port=getattr(source, "remote_forward_port", None),
+            workspace_id=source.workspace_id,
+            workspace_name=source.workspace_name,
+            env=copied_env,
+            agent_session_id=None,
+            cursor_transport=source.cursor_transport,
+            cursor_data_dir=source.cursor_data_dir,
+            cursor_cli_version=source.cursor_cli_version,
+            session_kind=SessionKind.CHAT,
+            chat_mode=source.chat_mode,
+        )
+    except TabLimitExceededError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from None
+    except TabStartupTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from None
+    except MasoServiceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    record_handoff_link(source.id, new_tab.id)
+    await _attach_display_workspaces([new_tab])
+    logger.info(
+        "Created handoff tab %s from %s (mode=%s, bytes=%d, elapsed=%dms, user=%s)",
+        new_tab.id,
+        source.id,
+        pkg.summary_mode,
+        pkg.draft_bytes,
+        pkg.elapsed_ms,
+        current_user.email,
+    )
+    return HandoffNewTabResponse(
+        tab=new_tab,
+        source_tab_id=source.id,
+        predecessor_tab_id=source.id,
+        draft_text=pkg.draft_text,
+        summary_mode=pkg.summary_mode,
+        elapsed_ms=pkg.elapsed_ms,
+        draft_bytes=pkg.draft_bytes,
+    )
+
+
 @router.post("/{tab_id}/fork", response_model=TerminalTab, status_code=201)
 async def fork_tab(
     tab_id: str,

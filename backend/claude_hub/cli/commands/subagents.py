@@ -668,3 +668,112 @@ def agent_close(ctx: click.Context, subagent_id: str) -> None:
     except HubError as exc:
         raise click.ClickException(str(exc)) from exc
     emit(data, cli_main.as_json(ctx))
+
+
+@agent.command("steer")
+@click.argument("subagent_id")
+@click.option(
+    "--message",
+    "-m",
+    required=True,
+    help="Corrective guidance to inject into the running subagent turn.",
+)
+@click.option(
+    "--restart-with-salvage",
+    is_flag=True,
+    default=False,
+    help=(
+        "If the provider does not support in-flight steering, cancel gracefully, "
+        "collect salvage, and start a warm follow-up turn carrying the message."
+    ),
+)
+@click.option(
+    "--json",
+    "json_flag",
+    is_flag=True,
+    default=False,
+    help="Print the structured result.",
+)
+@click.pass_context
+def agent_steer(
+    ctx: click.Context,
+    subagent_id: str,
+    message: str,
+    restart_with_salvage: bool,
+    json_flag: bool,
+) -> None:
+    """Steer a running subagent in place without stopping its turn."""
+    if not message.strip():
+        raise click.UsageError("--message must not be blank.")
+    payload: Dict[str, Any] = {
+        "message": message,
+        "restart_with_salvage": bool(restart_with_salvage),
+    }
+    json_output = json_flag or cli_main.as_json(ctx)
+    try:
+        with cli_main.get_client(ctx) as client:
+            data = client._request(
+                "POST",
+                f"/api/subagents/{subagent_id}/steer",
+                json=payload,
+            )
+    except HubError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if json_output:
+        emit(data, True)
+    else:
+        delivery = data.get("delivery") if isinstance(data, dict) else "unknown"
+        detail = data.get("detail") if isinstance(data, dict) else ""
+        click.echo(f"{subagent_id} steered ({delivery}): {detail}")
+
+
+@agent.command("extend")
+@click.argument("subagent_id")
+@click.option(
+    "--minutes",
+    type=click.FloatRange(1.0, 60.0),
+    required=True,
+    help="Extra budget in minutes (1..60) to grant the running subagent turn.",
+)
+@click.option(
+    "--reason",
+    default=None,
+    help="Optional reason explaining why the subagent is authorized for more time.",
+)
+@click.option(
+    "--json",
+    "json_flag",
+    is_flag=True,
+    default=False,
+    help="Print the structured result.",
+)
+@click.pass_context
+def agent_extend(
+    ctx: click.Context,
+    subagent_id: str,
+    minutes: float,
+    reason: Optional[str],
+    json_flag: bool,
+) -> None:
+    """Extend a running subagent's time budget and re-enable automatic renewal."""
+    payload: Dict[str, Any] = {"minutes": float(minutes)}
+    if reason is not None:
+        if not reason.strip():
+            raise click.UsageError("--reason must not be blank.")
+        payload["reason"] = reason.strip()
+    json_output = json_flag or cli_main.as_json(ctx)
+    try:
+        with cli_main.get_client(ctx) as client:
+            data = client._request(
+                "POST",
+                f"/api/subagents/{subagent_id}/extend",
+                json=payload,
+            )
+    except HubError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if json_output:
+        emit(data, True)
+    else:
+        effective = data.get("effective_timeout_seconds") if isinstance(data, dict) else None
+        effective_str = f" (effective budget: {int(float(effective))}s)" if effective else ""
+        click.echo(f"{subagent_id} extended by {minutes:g}m{effective_str}")

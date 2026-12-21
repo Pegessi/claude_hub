@@ -243,8 +243,66 @@ class SubagentTurn(BaseModel):
     initial_timeout_seconds: Optional[float] = None
     renewal_count: int = 0
     wind_down_issued: bool = False
+    # Live efficiency & tiered parent-escalation telemetry.
+    efficiency_state: str = "healthy"
+    pause_auto_renew: bool = False
+    advisory_escalated_at: Optional[datetime] = None
+    advisory_acknowledged: bool = False
+    advisory_acknowledged_by: Optional[str] = None
+    advisory_message_id: Optional[str] = None
     salvage: Optional[SubagentSalvageDigest] = None
     request_digest: str = ""
+
+
+class SubagentSteerRequest(BaseModel):
+    """In-flight corrective steering instruction sent to a running subagent."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message: str
+    restart_with_salvage: bool = Field(
+        default=False,
+        description=(
+            "If the provider cannot steer in place, cancel gracefully, collect salvage, "
+            "and start a warm follow-up turn carrying the steering instruction."
+        ),
+    )
+
+    _message = field_validator("message")(_bounded_prompt)
+
+
+class SubagentSteerResponse(BaseModel):
+    """Outcome of an in-flight ``agent steer`` intervention."""
+
+    subagent_id: str
+    turn_id: Optional[str] = None
+    delivery: Literal["in_flight", "queued_boundary", "restarted_with_salvage"]
+    acknowledged: bool = True
+    efficiency_reset: bool = True
+    detail: str
+
+
+class SubagentExtendRequest(BaseModel):
+    """Explicit parent authorization to extend a running subagent's turn budget."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    minutes: float = Field(..., ge=1.0, le=60.0)
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+    _reason = field_validator("reason")(_nonblank)
+
+
+class SubagentExtendResponse(BaseModel):
+    """Outcome of an explicit ``agent extend`` budget authorization."""
+
+    subagent_id: str
+    turn_id: str
+    added_minutes: float
+    effective_timeout_seconds: float
+    pause_auto_renew: bool = False
+    acknowledged: bool = True
+    reason: Optional[str] = None
 
 
 class Subagent(BaseModel):

@@ -5,8 +5,8 @@ export interface PendingMessageReceipt {
   state: PendingReceiptState
   label: string | null
   waiting_reason: string | null
-  /** A background child result is shown as a titled pill, not a queue row. */
-  kind: 'message' | 'question_answer' | 'subagent_result'
+  /** A background child result/advisory is shown as a titled pill, not a queue row. */
+  kind: 'message' | 'question_answer' | 'subagent_result' | 'subagent_advisory'
   subagent_id: string | null
   subagent_name: string | null
   /** An ambiguous card that no longer owns the tab's queue; still actionable. */
@@ -65,15 +65,18 @@ export function pendingMessageReceipts(value: unknown): PendingMessageReceipt[] 
       (state !== 'queued' && state !== 'waiting' && state !== 'dispatching' && state !== 'uncertain')) return []
     const kind = receipt.kind === 'subagent_result'
       ? 'subagent_result' as const
-      : receipt.kind === 'question_answer' ? 'question_answer' as const : 'message' as const
+      : receipt.kind === 'subagent_advisory'
+        ? 'subagent_advisory' as const
+        : receipt.kind === 'question_answer' ? 'question_answer' as const : 'message' as const
+    const isSubagent = kind === 'subagent_result' || kind === 'subagent_advisory'
     return [{
       message_id: receipt.message_id,
       state,
       label: text(receipt.label),
       waiting_reason: typeof receipt.waiting_reason === 'string' ? receipt.waiting_reason : null,
       kind,
-      subagent_id: kind === 'subagent_result' ? text(receipt.subagent_id) : null,
-      subagent_name: kind === 'subagent_result' ? text(receipt.subagent_name) : null,
+      subagent_id: isSubagent ? text(receipt.subagent_id) : null,
+      subagent_name: isSubagent ? text(receipt.subagent_name) : null,
       queue_released: receipt.queue_released === true,
     }]
   }).slice(0, 100)
@@ -88,7 +91,7 @@ export function pendingMessageReceipts(value: unknown): PendingMessageReceipt[] 
  * wording promises — no queue jargon.
  */
 export function deliveryPresentation(receipt: PendingMessageReceipt): DeliveryPresentation {
-  const isSubagent = receipt.kind === 'subagent_result'
+  const isSubagent = receipt.kind === 'subagent_result' || receipt.kind === 'subagent_advisory'
   const title = (isSubagent && (receipt.subagent_name || receipt.label)) ||
     receipt.label || `Hub message ${receipt.message_id.slice(0, 8)}`
   const reason = (receipt.waiting_reason ?? '').trim()

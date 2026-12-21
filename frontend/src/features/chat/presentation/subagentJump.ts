@@ -234,7 +234,7 @@ export function hubSubagentIdFromTool(argsText: string, resultText: string): str
 }
 
 export interface SubagentInboxReceiptSummary {
-  kind: 'message' | 'question_answer' | 'subagent_result'
+  kind: 'message' | 'question_answer' | 'subagent_result' | 'subagent_advisory'
   state: 'queued' | 'waiting' | 'dispatching' | 'uncertain'
   waiting_reason: string | null
 }

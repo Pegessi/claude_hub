@@ -47,7 +47,7 @@
           { 'message-inbox__pill--open': expanded[receipt.message_id] },
         ]"
         :data-receipt-kind="receipt.kind"
-        :data-testid="receipt.kind === 'subagent_result' ? 'inbox-subagent-pill' : 'inbox-message-pill'"
+        :data-testid="receipt.kind === 'subagent_result' || receipt.kind === 'subagent_advisory' ? 'inbox-subagent-pill' : 'inbox-message-pill'"
       >
         <button
           type="button"
@@ -157,7 +157,9 @@ let generation = 0
 let consecutiveFailures = 0
 
 function dockChip(receipt: PendingMessageReceipt) {
-  return receipt.kind === 'subagent_result' ? findDockChip(dock, receipt.subagent_id) : null
+  return (receipt.kind === 'subagent_result' || receipt.kind === 'subagent_advisory')
+    ? findDockChip(dock, receipt.subagent_id)
+    : null
 }
 
 function toggle(receipt: PendingMessageReceipt) {

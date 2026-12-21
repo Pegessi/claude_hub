@@ -73,7 +73,7 @@ def _require_actor(item: ChatMessageEnvelope) -> None:
 
     # Preserve local-network shared trust. This is not per-agent identity.
     if (
-        item.kind == "subagent_result"
+        item.kind in {"subagent_result", "subagent_advisory"}
         or item.scheduled_run_id
         or item.principal == "local"
         or not settings.auth_enabled
@@ -379,9 +379,13 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
     from ....services.subagent_parent_notify import strip_subagent_prompt_bodies
     from ... import agent_stream as stream
 
-    injectable = item.kind == "subagent_result"
+    injectable = item.kind in {"subagent_result", "subagent_advisory"}
     async with get_goal_admission_lock(item.tab_id):
         _require_actor(item)
+        if item.kind == "subagent_advisory":
+            stale_reason = await _withdraw_stale_advisory_if_needed(item)
+            if stale_reason is not None:
+                return
         if injectable:
             blocked = await _blocked_subagent_delivery(item)
             if blocked is not None:
@@ -414,7 +418,8 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             hub_goal_join = _goal_turn_allows_injection(goal, session)
             goal_join = hub_goal_join or _native_goal_turn_allows_injection(goal, session)
             resume_goal_for_subagent = (
-                not goal_join
+                item.kind == "subagent_result"
+                and not goal_join
                 and not live_turn
                 and goal_waits_for_subagents(goal)
                 and callable(getattr(get_goal_manager(), "resume_for_subagent", None))
@@ -502,7 +507,8 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             return
         metadata = (
             item.turn_metadata
-            if item.scheduled_run_id or (item.kind == "subagent_result" and item.turn_metadata)
+            if item.scheduled_run_id
+            or (item.kind in {"subagent_result", "subagent_advisory"} and item.turn_metadata)
             else {
                 "origin": "hub_message",
                 "hub_message": {
@@ -514,7 +520,21 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
         )
 
         message_text = item.message
-        if item.kind == "subagent_result":
+        if item.kind == "subagent_advisory":
+            metadata = {
+                **metadata,
+                "hub_message": {
+                    **(
+                        metadata.get("hub_message", {})
+                        if isinstance(metadata.get("hub_message"), dict)
+                        else {}
+                    ),
+                    "message_id": item.message_id,
+                },
+            }
+            if goal_join:
+                metadata = {**metadata, "goal_join": True}
+        elif item.kind == "subagent_result":
             from ....services.subagent_parent_notify import refresh_subagent_wakeup_message_bounded
 
             metadata = {
@@ -641,6 +661,186 @@ def _observe_terminal(item: ChatMessageEnvelope) -> None:
         service = subagent_service_module._service
         if service is not None:
             service.observe_parent_notification_terminal(item.message_id, item.state, item.error)
+
+
+async def _withdraw_stale_advisory_if_needed(
+    item: ChatMessageEnvelope,
+    *,
+    inbox: ChatMessageInbox | None = None,
+) -> str | None:
+    """Withdraw a queued ``subagent_advisory`` if the subagent recovered or finished.
+
+    Ensures the parent Agent never receives a stale alarm for a child that has
+    already resumed healthy progress, been steered/extended, or completed.
+    """
+    target_inbox = inbox or _inbox
+    hub_meta = (item.turn_metadata or {}).get("hub_message")
+    if not isinstance(hub_meta, dict):
+        return None
+    subagent_id = hub_meta.get("subagent_id")
+    subagent_turn_id = hub_meta.get("subagent_turn_id")
+    advisory_kind = hub_meta.get("advisory_kind")
+    if not isinstance(subagent_id, str) or not subagent_id:
+        return None
+
+    withdraw_reason: str | None = None
+    if target_inbox is not None:
+        live = target_inbox.messages.get(item.message_id)
+        if live is not None:
+            if live.state == "cancelled":
+                return live.waiting_reason or "superseded/withdrawn"
+            if (live.turn_metadata or {}).get("advisory_status") == "superseded/withdrawn":
+                withdraw_reason = str(
+                    (live.turn_metadata or {}).get("withdrawn_reason") or "superseded"
+                )
+
+    if withdraw_reason is None:
+        from ....models.subagent import SubagentTurnStatus
+        from ....services import subagents as subagent_service_module
+
+        service = subagent_service_module._service
+        if service is not None:
+            record = service._subagents.get(subagent_id)
+            if record is not None:
+                turn = next(
+                    (t for t in record.turns if t.turn_id == subagent_turn_id),
+                    record.turns[-1] if record.turns else None,
+                )
+                if record.closed or (
+                    turn is not None and turn.status != SubagentTurnStatus.RUNNING
+                ):
+                    withdraw_reason = "subagent_turn_ended"
+                elif turn is not None and turn.advisory_acknowledged:
+                    withdraw_reason = f"acknowledged_by_{turn.advisory_acknowledged_by or 'parent'}"
+                elif (
+                    advisory_kind == "inefficiency_alert"
+                    and turn is not None
+                    and turn.efficiency_state == "healthy"
+                ):
+                    withdraw_reason = "subagent_recovered"
+
+    if withdraw_reason is not None and target_inbox is not None:
+        async with target_inbox._lock:
+            live = target_inbox.messages.get(item.message_id)
+            if live is not None and live.state not in {"completed", "failed", "cancelled"}:
+                meta = dict(live.turn_metadata or {})
+                meta["advisory_status"] = "superseded/withdrawn"
+                meta["withdrawn_reason"] = withdraw_reason
+                live.turn_metadata = meta
+                target_inbox._change(
+                    live.message_id,
+                    "cancelled",
+                    f"superseded/withdrawn: {withdraw_reason}",
+                )
+                target_inbox.wake()
+    return withdraw_reason
+
+
+async def enqueue_subagent_advisory(
+    tab_id: str,
+    *,
+    subagent_id: str,
+    subagent_name: str,
+    turn_id: str,
+    source_tab_id: str | None,
+    call_id: str,
+    message: str,
+    label: str,
+    advisory_kind: str = "inefficiency_alert",
+    reason: str = "",
+    inbox: ChatMessageInbox | None = None,
+) -> ChatMessageReceipt:
+    """Enqueue a non-terminal ``subagent_advisory`` to the parent Chat inbox.
+
+    Strictly isolated from ``subagent_result`` lifecycle: never marks the child
+    as completed or closes its tab. Supports both in-place injection when the
+    parent is busy and immediate wakeup when the parent is idle.
+    """
+    target_inbox = inbox or get_inbox()
+    actor = f"Sub-agent advisory: {subagent_name}"
+    payload = ChatMessageCreate(message=message, call_id=call_id, source_tab_id=source_tab_id)
+    turn_metadata: dict[str, Any] = {
+        "origin": "hub_message",
+        "advisory_status": "pending",
+        "hub_message": {
+            "actor": actor,
+            "source_tab_id": source_tab_id,
+            "subagent_id": subagent_id,
+            "subagent_name": subagent_name,
+            "subagent_turn_id": turn_id,
+            "advisory_kind": advisory_kind,
+            "advisory_reason": reason,
+        },
+    }
+    return await target_inbox._enqueue(
+        tab_id,
+        "subagent",
+        actor,
+        payload,
+        kind="subagent_advisory",
+        label=label,
+        turn_metadata=turn_metadata,
+    )
+
+
+async def retire_subagent_advisory(
+    tab_id: str,
+    *,
+    subagent_id: str,
+    turn_id: str | None = None,
+    message_id: str | None = None,
+    reason: str = "recovered",
+    inbox: ChatMessageInbox | None = None,
+) -> int:
+    """Mark any undelivered ``subagent_advisory`` for ``subagent_id`` as superseded/withdrawn.
+
+    Called automatically when a subagent self-recovers to healthy progress, is
+    steered/extended/cancelled, or finishes before the parent consumed the alert.
+    """
+    target_inbox = inbox or _inbox
+    if target_inbox is None:
+        return 0
+    retired = 0
+    async with target_inbox._lock:
+        if target_inbox._closing:
+            return 0
+        candidates = (
+            [target_inbox.messages[message_id]]
+            if message_id and message_id in target_inbox.messages
+            else [
+                m
+                for m in target_inbox.messages.values()
+                if m.tab_id == tab_id and m.kind == "subagent_advisory"
+            ]
+        )
+        for item in candidates:
+            if (
+                item.tab_id != tab_id
+                or item.kind != "subagent_advisory"
+                or item.state not in {"queued", "waiting"}
+                or item.submission_started
+            ):
+                continue
+            hub_meta = (item.turn_metadata or {}).get("hub_message")
+            if not isinstance(hub_meta, dict):
+                continue
+            if hub_meta.get("subagent_id") != subagent_id:
+                continue
+            if turn_id is not None and hub_meta.get("subagent_turn_id") != turn_id:
+                continue
+            meta = dict(item.turn_metadata or {})
+            meta["advisory_status"] = "superseded/withdrawn"
+            meta["withdrawn_reason"] = reason
+            item.turn_metadata = meta
+            target_inbox._change(
+                item.message_id,
+                "cancelled",
+                f"superseded/withdrawn: {reason}",
+            )
+            retired += 1
+        if retired:
+            target_inbox.wake()
+    return retired
 
 
 def get_inbox() -> ChatMessageInbox:

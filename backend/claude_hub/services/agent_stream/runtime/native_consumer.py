@@ -10,6 +10,7 @@ from typing import Any, Dict, Optional
 
 from ....models import AgentStreamEvent, AgentStreamEventType, AgentType
 from ..base import NormalizeContext, is_substantive_answer
+from ..interrupted_turn import is_background_turn_metadata
 from ..native import ProviderSession
 from ..redaction import redact_event
 from .session_state import SessionState
@@ -19,6 +20,61 @@ logger = logging.getLogger("claude_hub.services.agent_stream.tailer")
 
 class NativeConsumerMixin(SessionState):
     """Native consumer behavior on the sole session owner."""
+
+    _efficiency_nudge_task: Optional[asyncio.Task[None]] = None
+
+    def _cancel_pending_efficiency_nudge(self) -> None:
+        task = getattr(self, "_efficiency_nudge_task", None)
+        if task is not None and not task.done():
+            task.cancel()
+        self._efficiency_nudge_task = None
+
+    def _schedule_tailer_efficiency_nudge(self, text: str, expected_turn_id: str) -> None:
+        """Deliver one soft efficiency hint through the tailer's send lock."""
+        existing = getattr(self, "_efficiency_nudge_task", None)
+        if existing is not None and not existing.done():
+            return
+        if self._active_turn_id != expected_turn_id or self._turn_completed_seen:
+            return
+        if self._turn_teardown_pending or self._goal_protocol_turn:
+            return
+        if is_background_turn_metadata(expected_turn_id, self._active_turn_metadata):
+            return
+        can_inject = getattr(self, "can_inject_active_turn_in_place", None)
+        if callable(can_inject) and not can_inject():
+            return
+        nudge_fn = getattr(self, "nudge_active_turn", None)
+        if not callable(nudge_fn):
+            return
+
+        async def _deliver() -> None:
+            if (
+                self._active_turn_id != expected_turn_id
+                or self._turn_completed_seen
+                or self._turn_teardown_pending
+                or self._goal_protocol_turn
+            ):
+                return
+            if callable(can_inject) and not can_inject():
+                return
+            try:
+                await nudge_fn(text, expected_turn_id, reset_efficiency=False)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug(
+                    "tailer efficiency nudge failed for session %s",
+                    self.session_id,
+                    exc_info=True,
+                )
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._efficiency_nudge_task = loop.create_task(
+            _deliver(), name=f"tailer-eff-nudge-{self.session_id[:8]}"
+        )
 
     def _note_final_text(self, text: str) -> None:
         """Buffer assistant text emitted after the most recent tool call.
@@ -573,6 +629,7 @@ class NativeConsumerMixin(SessionState):
                             exit_error or "provider exited without a completion record"
                         )
                     async with self._send_lock:
+                        self._cancel_pending_efficiency_nudge()
                         # A concurrent cancel may have terminalized and released
                         # the turn while we waited for the lock; publish only when
                         # the turn is still owned and non-terminal.
@@ -655,6 +712,9 @@ class NativeConsumerMixin(SessionState):
                 # legacy turn that re-locks the composer.
                 continue
             transport.maybe_capture_conversation_id(record)
+            raw_efficiency_obs = getattr(transport, "observe_raw_provider_record", None)
+            if callable(raw_efficiency_obs):
+                raw_efficiency_obs(record)
             ctx = NormalizeContext(
                 session_id=self.session_id,
                 tab_id=session.tab_id,
@@ -727,7 +787,28 @@ class NativeConsumerMixin(SessionState):
                 if self._is_duplicate_queue_snapshot(event):
                     continue
                 self._record_approval_card(event)
+                # Capture pre-activity capacity/retry state BEFORE watchdog clears it
+                # on the first post-queue generation event so queue waits never inflate
+                # step LLM latency.
+                was_waiting_for_capacity = bool(
+                    self._waiting_for_model_capacity or self._provider_retry_until
+                )
                 self._record_watchdog_activity(event)
+                eff_event_obs = getattr(transport, "observe_efficiency_event", None)
+                if callable(eff_event_obs):
+                    nudge = eff_event_obs(
+                        event,
+                        waiting_for_capacity=was_waiting_for_capacity,
+                    )
+                    if (
+                        nudge is not None
+                        and not is_turn_completed
+                        and self._active_turn_id is not None
+                        and isinstance(getattr(nudge, "message", None), str)
+                    ):
+                        self._schedule_tailer_efficiency_nudge(nudge.message, self._active_turn_id)
+                if is_turn_completed:
+                    self._cancel_pending_efficiency_nudge()
                 if (
                     event.type == AgentStreamEventType.TEXT_DELTA
                     and not event.payload.get("plan")
@@ -795,6 +876,14 @@ class NativeConsumerMixin(SessionState):
                         usage_dict = event.payload.get("usage")
                         if isinstance(usage_dict, dict):
                             usage_dict.setdefault("model", clean_model)
+                    eff_snap_fn = getattr(transport, "efficiency_snapshot", None)
+                    if callable(eff_snap_fn):
+                        eff_snap = eff_snap_fn()
+                        last_call_tokens = getattr(eff_snap, "last_call_input_tokens", None)
+                        if isinstance(last_call_tokens, int) and last_call_tokens > 0:
+                            usage_dict = event.payload.get("usage")
+                            if isinstance(usage_dict, dict):
+                                usage_dict.setdefault("last_call_input_tokens", last_call_tokens)
                     final = self._final_assistant_text.strip()
                     whole = event.payload.get("assistant_text")
                     # Only expose final_text when the post-tool answer is

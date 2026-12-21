@@ -344,7 +344,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
         payload: ChatMessageCreate,
         *,
         email: str | None = None,
-        kind: Literal["message", "subagent_result"] = "message",
+        kind: Literal["message", "subagent_result", "subagent_advisory"] = "message",
         label: str | None = None,
         turn_metadata: dict[str, Any] | None = None,
     ) -> ChatMessageReceipt:
@@ -353,7 +353,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                 raise InboxError(503, "Chat inbox unavailable or shutting down")
             target = self._target(tab_id)
             fingerprint_payload = payload.model_dump_json()
-            if kind == "subagent_result":
+            if kind in {"subagent_result", "subagent_advisory"}:
                 fingerprint_payload += json.dumps(
                     [kind, actor, label, turn_metadata], sort_keys=True
                 )
@@ -381,7 +381,9 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                 raise InboxError(429, "Chat inbox backlog limit reached")
             message_id, now = str(uuid.uuid4()), utc_now()
             metadata = dict(turn_metadata or {})
-            if kind == "subagent_result":
+            if kind in {"subagent_result", "subagent_advisory"} and isinstance(
+                metadata.get("hub_message"), dict
+            ):
                 metadata["hub_message"] = {
                     **metadata["hub_message"],
                     "message_id": message_id,
@@ -431,7 +433,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
             m.receipt()
             for m in sorted(snapshot, key=lambda m: m.sequence)
             if m.tab_id == tab_id
-            and (m.principal == principal or m.kind == "subagent_result")
+            and (m.principal == principal or m.kind in {"subagent_result", "subagent_advisory"})
             and not m.expired
         ]
 
@@ -507,7 +509,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                         or (steered and item.submission_started)
                         or (item.scheduled_run_id and status in {"success", "ok"})
                         or (
-                            item.kind == "subagent_result"
+                            item.kind in {"subagent_result", "subagent_advisory"}
                             and item.submission_started
                             and status not in {"cancelled", "canceled"}
                         )
@@ -648,7 +650,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                         reconciled_state: ChatMessageState = (
                             "completed"
                             if (
-                                item.kind == "subagent_result"
+                                item.kind in {"subagent_result", "subagent_advisory"}
                                 and item.submission_started
                                 and proof.state not in {"cancelled", "canceled"}
                             )
@@ -777,7 +779,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                             for m in self.messages.values()
                             if m.tab_id == tab_id
                             and m.blocks_queue
-                            and m.kind in {"message", "subagent_result"}
+                            and m.kind in {"message", "subagent_result", "subagent_advisory"}
                         ),
                         key=lambda m: m.sequence,
                     )
@@ -798,7 +800,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                     has_accepted = any(m.state == "accepted" for m in active)
                     idx = 0
                     head = pending[0]
-                    if head.kind != "subagent_result":
+                    if head.kind not in {"subagent_result", "subagent_advisory"}:
                         goal_held = (
                             head.state == "waiting"
                             and head.waiting_reason == GOAL_OWNERSHIP_WAITING_REASON
@@ -808,7 +810,7 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                                 (
                                     i
                                     for i in range(1, len(pending))
-                                    if pending[i].kind == "subagent_result"
+                                    if pending[i].kind in {"subagent_result", "subagent_advisory"}
                                 ),
                                 None,
                             )
@@ -905,12 +907,12 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                     logger.debug("Chat inbox submit deferred", exc_info=True)
                     if self.messages[item.message_id].state == "waiting":
                         if (
-                            item.kind != "subagent_result"
+                            item.kind not in {"subagent_result", "subagent_advisory"}
                             and self.messages[item.message_id].waiting_reason
                             == GOAL_OWNERSHIP_WAITING_REASON
                             and any(
                                 m.tab_id == tab_id
-                                and m.kind == "subagent_result"
+                                and m.kind in {"subagent_result", "subagent_advisory"}
                                 and m.state in {"queued", "waiting"}
                                 and m.blocks_queue
                                 for m in self.messages.values()

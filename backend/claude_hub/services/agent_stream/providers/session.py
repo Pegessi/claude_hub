@@ -21,6 +21,7 @@ from typing import (
 )
 
 from ....models import (
+    AgentStreamEvent,
     AgentType,
     ChatMode,
     ExecutionTarget,
@@ -28,6 +29,11 @@ from ....models import (
     StreamCapabilities,
     StreamModelOption,
     StreamModeOption,
+)
+from ...efficiency_tracker import (
+    EfficiencyNudge,
+    EfficiencySnapshot,
+    LiveEfficiencyTracker,
 )
 from ..provider_network import ProviderNetworkError
 from .contracts import (
@@ -232,6 +238,15 @@ class SessionCore(ABC):
         # Claude prepares a settings file and matching process environment as
         # one unit before calling the shared one-shot launcher.
         self._prepared_provider_env: Optional[Dict[str, str]] = None
+        # Pure in-memory O(1) efficiency monitor (zero extra LLM calls, zero IO).
+        self._efficiency_tracker = LiveEfficiencyTracker(
+            session_id=session.id,
+            tab_id=getattr(session, "tab_id", None),
+            agent_type=session.agent_type.value,
+        )
+        self._efficiency_nudges_enabled: bool = os.environ.get(
+            "CLAUDE_HUB_EFFICIENCY_NUDGES", "1"
+        ).strip().lower() not in {"0", "false", "off", "no"}
 
     @abstractmethod
     def _build_command(self) -> List[str]:
@@ -249,6 +264,7 @@ class SessionCore(ABC):
                 "sending another message"
             )
         self._turn_in_flight = True
+        self._efficiency_tracker.on_turn_started()
         loop = asyncio.get_running_loop()
         self._turn_completion = loop.create_future()
 
@@ -261,6 +277,7 @@ class SessionCore(ABC):
         if fut is not None and not fut.done():
             fut.set_result(None)
         if was_in_flight:
+            self._efficiency_tracker.on_turn_completed()
             self._notify_turn_guard_released()
 
     def _notify_turn_guard_released(self) -> None:
@@ -528,7 +545,14 @@ class SessionCore(ABC):
                     self._end_turn()
                 raise
 
-    async def steer_active_turn(self, text: str, images: List[bytes]) -> bool:
+    async def steer_active_turn(
+        self,
+        text: str,
+        images: List[bytes],
+        *,
+        reset_efficiency: bool = True,
+        skip_prefixes: bool = False,
+    ) -> bool:
         """Attempt native in-turn steering without cancelling the active turn.
 
         Called while the caller (or this method) holds ``_send_lock`` and a turn
@@ -539,6 +563,11 @@ class SessionCore(ABC):
         When the steering request already crossed the transport write boundary
         and its ACK is uncertain, re-raises with ``_submission_delivery_uncertain``
         so the caller retains the active turn without re-sending the prompt.
+
+        ``reset_efficiency=False`` preserves pathological loop windows during
+        internal server-side nudges (Tier-1 self-rescue, wind-down, soft hints).
+        ``skip_prefixes=True`` delivers internal server notices without running
+        first-turn / Dot context prefix composition mid-turn.
         """
         if not self.supports_active_steering or not self._turn_in_flight:
             return False
@@ -549,13 +578,16 @@ class SessionCore(ABC):
         dot_pack_before = self._dot_hidden_system_pack_delivered
         if images:
             self._stage_images(images)
-        try:
-            prompt, seed_included = await self._with_first_turn_prefixes(text)
-        except BaseException:
-            self._hub_runtime_guidance_injected = guidance_before
-            self._dot_hidden_system_pack_delivered = dot_pack_before
-            self._clear_staged_images()
-            raise
+        if skip_prefixes:
+            prompt, seed_included = text, False
+        else:
+            try:
+                prompt, seed_included = await self._with_first_turn_prefixes(text)
+            except BaseException:
+                self._hub_runtime_guidance_injected = guidance_before
+                self._dot_hidden_system_pack_delivered = dot_pack_before
+                self._clear_staged_images()
+                raise
         try:
             steered = await self._steer_text(prompt)
             if not steered:
@@ -565,7 +597,10 @@ class SessionCore(ABC):
                 return False
             if not guidance_before and self._hub_runtime_guidance_injected:
                 self._guidance_injected_in_active_turn = True
-            await self._on_turn_sent()
+            if reset_efficiency:
+                self._efficiency_tracker.mark_resumed()
+            if not skip_prefixes:
+                await self._on_turn_sent()
             if seed_included:
                 await self._mark_seed_delivered()
             return True
@@ -1111,6 +1146,67 @@ class SessionCore(ABC):
         The base implementation is a no-op. Claude/Cursor override to capture
         the id from ``message_start``; Codex captures it during thread/start.
         """
+
+    @property
+    def efficiency_tracker(self) -> LiveEfficiencyTracker:
+        """Return the live in-memory O(1) efficiency state machine for this session."""
+        return self._efficiency_tracker
+
+    def efficiency_snapshot(
+        self,
+        *,
+        now_mono: Optional[float] = None,
+        now_wall: Optional[float] = None,
+    ) -> EfficiencySnapshot:
+        """Read-only O(1) efficiency snapshot for main-chat banner and subagent monitoring."""
+        return self._efficiency_tracker.snapshot(now_mono=now_mono, now_wall=now_wall)
+
+    def mark_efficiency_resumed(self, *, now_mono: Optional[float] = None) -> None:
+        """Reset pathological sliding windows after user/parent steering or extension."""
+        self._efficiency_tracker.mark_resumed(now_mono=now_mono)
+
+    def observe_raw_provider_record(self, record: Dict[str, Any]) -> None:
+        """Feed one raw provider record to capture single-call prompt tokens and compactions."""
+        try:
+            self._efficiency_tracker.observe_raw_record(
+                record,
+                agent_type=self.session.agent_type.value,
+                main_thread_id=self.active_thread_id,
+            )
+        except Exception:
+            logger.debug(
+                "efficiency tracker raw record observation failed for %s",
+                self.session.id,
+                exc_info=True,
+            )
+
+    def observe_efficiency_event(
+        self,
+        event: AgentStreamEvent,
+        *,
+        waiting_for_capacity: bool = False,
+    ) -> Optional[EfficiencyNudge]:
+        """Feed one normalized stream event in O(1) time and return any eligible nudge.
+
+        Nudge delivery is owned by the tailer under ``tailer._send_lock`` so
+        injection guards (approvals, questions, Goal protocol, turn identity)
+        are enforced atomically.
+        """
+        try:
+            nudge = self._efficiency_tracker.observe_event(
+                event,
+                waiting_for_capacity=waiting_for_capacity,
+            )
+        except Exception:
+            logger.debug(
+                "efficiency tracker event observation failed for %s",
+                self.session.id,
+                exc_info=True,
+            )
+            return None
+        if nudge is not None and not self._efficiency_nudges_enabled:
+            return None
+        return nudge
 
     @property
     def active_thread_id(self) -> Optional[str]:

@@ -113,6 +113,14 @@
       :active="isPaneActivated"
     />
 
+    <ChatEfficiencyBanner
+      v-if="!isManagedChat && currentTab && !currentTab.archived && !currentTab.subagent_id"
+      :tab-id="props.tabId"
+      :active="isPaneActivated"
+      :turn-count="timeline.authoritativeTurns.value.length"
+      :turn-in-flight="delivery.turnInFlight.value"
+    />
+
     <!-- Composer (morphs in-place when voice mode is open) -->
     <ChatComposer />
 
@@ -142,6 +150,7 @@ import ChatTimeline from './components/ChatTimeline.vue'
 import ChatNativeSubagentOverlay from './components/ChatNativeSubagentOverlay.vue'
 import ChatMessageInbox from './components/ChatMessageInbox.vue'
 import ChatBackgroundTasksBar from './components/ChatBackgroundTasksBar.vue'
+import ChatEfficiencyBanner from './components/ChatEfficiencyBanner.vue'
 import ChatComposer from './components/ChatComposer.vue'
 import ChatGoalSetup from './components/ChatGoalSetup.vue'
 import { useChatVoiceOwner } from './voice/useChatVoiceOwner'
@@ -431,9 +440,26 @@ const review = useChatReview({
   tabKey: props.tabId || props.managedSessionId || '',
   get draftQueue() { return queue.draftQueue },
 })
+function applyPendingHandoffDraft() {
+  if (!props.tabId || isManagedChat.value) return
+  const draft = typeof terminalStore.consumePendingTabDraft === 'function'
+    ? terminalStore.consumePendingTabDraft(props.tabId)
+    : null
+  if (!draft) return
+  if (!delivery.draftMessage.value.trim()) {
+    delivery.draftMessage.value = draft
+    void nextTick(() => composer.syncComposerTextareaHeight())
+  }
+}
+
+watch(() => props.tabId, () => {
+  applyPendingHandoffDraft()
+})
+
 // The pane owns KeepAlive ordering; leaf components only borrow owner refs.
 onMounted(() => {
   composer.handleViewportResize()
+  applyPendingHandoffDraft()
   window.addEventListener('resize', composer.handleViewportResize)
   document.addEventListener('keydown', composer.handleDocumentKeydown)
   document.addEventListener('pointerdown', settings.handleModeOutsidePointer)
@@ -447,6 +473,7 @@ onActivated(() => {
   nativeSubagentDock?.publish(nativeDockRows.value)
   timeline.activateViewport()
   startStream()
+  applyPendingHandoffDraft()
   if (!isManagedChat.value) void goalController.hydrateGoal()
   void nextTick(() => {
     if (timeline.timelineDisposed) return

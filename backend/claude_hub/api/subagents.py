@@ -17,6 +17,10 @@ from ..models.subagent import (
     SUBAGENT_MAX_WAIT_SECONDS,
     Subagent,
     SubagentCreate,
+    SubagentExtendRequest,
+    SubagentExtendResponse,
+    SubagentSteerRequest,
+    SubagentSteerResponse,
     SubagentSummary,
     SubagentTurnCreate,
     SubagentTurnResult,
@@ -157,6 +161,40 @@ async def close_subagent(
     except SubagentError as exc:
         raise _http(exc) from None
     return project_summary(SubagentSummary.of(record))
+
+
+@router.post("/{subagent_id}/steer", response_model=SubagentSteerResponse)
+async def steer_subagent(
+    subagent_id: str,
+    body: SubagentSteerRequest,
+    current_user: User = Depends(get_current_user),
+) -> SubagentSteerResponse:
+    """Deliver an in-flight corrective steering instruction to a running subagent."""
+    try:
+        return await get_subagent_service().steer(
+            subagent_id,
+            body.message,
+            restart_with_salvage=body.restart_with_salvage,
+        )
+    except SubagentError as exc:
+        raise _http(exc) from None
+
+
+@router.post("/{subagent_id}/extend", response_model=SubagentExtendResponse)
+async def extend_subagent(
+    subagent_id: str,
+    body: SubagentExtendRequest,
+    current_user: User = Depends(get_current_user),
+) -> SubagentExtendResponse:
+    """Explicitly extend a running subagent's turn budget and unlock auto-renewal."""
+    try:
+        return await get_subagent_service().extend(
+            subagent_id,
+            body.minutes,
+            reason=body.reason,
+        )
+    except SubagentError as exc:
+        raise _http(exc) from None
 
 
 @router.post("/{subagent_id}/notify-parent", response_model=SubagentTurnResult)

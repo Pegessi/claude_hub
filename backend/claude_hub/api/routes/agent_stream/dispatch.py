@@ -752,6 +752,52 @@ async def dispatch_tab_chat_and_wait(
                         f"Chat turn {live_turn_id} reached its time budget of "
                         f"{decision.effective_deadline - deadline_controller.started_at:g} seconds"
                     )
+                if (
+                    decision.withdraw_advisory
+                    and deadline_controller.on_withdraw_advisory is not None
+                ):
+                    try:
+                        await deadline_controller.on_withdraw_advisory("subagent_recovered")
+                    except Exception:
+                        logger.debug(
+                            "Subagent advisory withdrawal callback failed for %s",
+                            live_turn_id,
+                            exc_info=True,
+                        )
+                if decision.self_nudge_prompt:
+                    nudge_probe = getattr(manager, "nudge_active_turn", None)
+                    accepted = False
+                    if callable(nudge_probe):
+                        try:
+                            accepted = bool(
+                                await nudge_probe(session, decision.self_nudge_prompt, live_turn_id)
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            logger.debug(
+                                "Tier-1 self-rescue nudge failed for %s",
+                                live_turn_id,
+                                exc_info=True,
+                            )
+                    deadline_controller.note_tier1_nudge_result(accepted)
+                if (
+                    decision.parent_advisory_kind is not None
+                    and progress is not None
+                    and deadline_controller.on_parent_advisory is not None
+                ):
+                    try:
+                        await deadline_controller.on_parent_advisory(
+                            decision.parent_advisory_kind,
+                            decision.parent_advisory_reason or progress.efficiency_state,
+                            progress,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Tier-2 parent advisory callback failed for %s",
+                            live_turn_id,
+                            exc_info=True,
+                        )
                 if decision.wind_down and not wind_down_attempted:
                     wind_down_attempted = True
                     await _wind_down_nudge(manager, session, live_turn_id)

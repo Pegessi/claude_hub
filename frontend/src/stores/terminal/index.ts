@@ -553,6 +553,79 @@ export const useTerminalStore = defineStore('terminal', () => {
     }
   }
 
+  const pendingTabDrafts = ref<Record<string, string>>({})
+
+  function setPendingTabDraft(tabId: string, draft: string) {
+    if (!tabId || !draft) return
+    pendingTabDrafts.value = { ...pendingTabDrafts.value, [tabId]: draft }
+  }
+
+  function consumePendingTabDraft(tabId: string): string | null {
+    const draft = pendingTabDrafts.value[tabId]
+    if (typeof draft !== 'string' || !draft) return null
+    const next = { ...pendingTabDrafts.value }
+    delete next[tabId]
+    pendingTabDrafts.value = next
+    return draft
+  }
+
+  const HANDOFF_TIMEOUT_MS = 15000
+
+  async function handoffTabToNewTab(
+    tabId: string,
+    options: { useLightweightSummary?: boolean; extraInstruction?: string; name?: string } = {},
+  ) {
+    const sourceTabId = tabId
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => controller.abort(), HANDOFF_TIMEOUT_MS)
+    try {
+      const response = await fetch(`${API_BASE}/tabs/${encodeURIComponent(tabId)}/handoff-new-tab`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          use_lightweight_summary: options.useLightweightSummary ?? true,
+          ...(options.extraInstruction ? { extra_instruction: options.extraInstruction } : {}),
+          ...(options.name ? { name: options.name } : {}),
+        }),
+        signal: controller.signal,
+      })
+      if (!response.ok) throw await tabRequestError(response, 'Failed to create handoff tab')
+      const result = await response.json() as {
+        tab: TerminalTab
+        draft_text?: string
+        summary_mode?: string
+      }
+      const newTab = result.tab
+      invalidateTabSnapshots()
+      tabs.value.unshift(newTab)
+      if (typeof result.draft_text === 'string' && result.draft_text.trim()) {
+        setPendingTabDraft(newTab.id, result.draft_text)
+      }
+      const activePane = panes.value.find(p => p.id === activePaneId.value)
+      const stillOnSource = activePane?.tabId === sourceTabId
+      if (stillOnSource) {
+        activeTabId.value = newTab.id
+        if (activePaneId.value) {
+          assignTabToPane(newTab.id, activePaneId.value)
+        }
+      } else {
+        pushNotification({
+          type: 'success',
+          message: `已创建交接新窗：${newTab.name ?? '新会话'}`,
+          autoDismissMs: 5000,
+        })
+      }
+      return result
+    } catch (e) {
+      if (e instanceof Error && e.name === 'AbortError') {
+        throw new Error('生成交接摘要超时，请重试', { cause: e })
+      }
+      throw e
+    } finally {
+      window.clearTimeout(timer)
+    }
+  }
+
   async function updateTab(tabId: string, data: TerminalTabUpdate) {
     isLoading.value = true
     try {
@@ -987,6 +1060,10 @@ export const useTerminalStore = defineStore('terminal', () => {
     createTab,
     duplicateTab,
     forkTab,
+    pendingTabDrafts,
+    setPendingTabDraft,
+    consumePendingTabDraft,
+    handoffTabToNewTab,
     updateTab,
     deleteTab,
     switchEnv,
