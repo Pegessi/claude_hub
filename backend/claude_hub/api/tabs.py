@@ -534,10 +534,6 @@ async def duplicate_tab(
 class HandoffNewTabRequest(BaseModel):
     """Options for creating a clean continuation Chat tab with a pre-filled handoff draft."""
 
-    use_lightweight_summary: bool = Field(
-        default=True,
-        description="Refine the deterministic skeleton with a 3s-capped lightweight summary.",
-    )
     extra_instruction: Optional[str] = Field(
         default=None,
         max_length=2000,
@@ -548,6 +544,11 @@ class HandoffNewTabRequest(BaseModel):
         max_length=200,
         description="Optional override title for the new continuation Chat tab.",
     )
+    share_text: Optional[str] = Field(
+        default=None,
+        max_length=4000,
+        description="Optional Copy Link header built by the frontend deepLink utility.",
+    )
 
 
 class HandoffNewTabResponse(BaseModel):
@@ -557,9 +558,38 @@ class HandoffNewTabResponse(BaseModel):
     source_tab_id: str
     predecessor_tab_id: str
     draft_text: str
-    summary_mode: Literal["lightweight_refined", "deterministic", "deterministic_fallback"]
+    summary_mode: Literal["deterministic"] = "deterministic"
     elapsed_ms: int
     draft_bytes: int
+
+
+class TabTurnDigestItem(BaseModel):
+    """One turn entry in a compact multi-turn conversation digest."""
+
+    turn_number: int
+    turn_id: str
+    user_text: str
+    assistant_text: str
+    tool_summaries: List[str] = Field(default_factory=list)
+
+
+class TabHistoryDigestResponse(BaseModel):
+    """Compact, secret-redacted multi-turn history digest for a Chat tab."""
+
+    tab_id: str
+    tab_name: str
+    workspace_id: str
+    stream_session_id: str
+    mode: Literal["overview", "turn", "search"]
+    total_turns: int
+    matched_turns: int
+    turn_filter: Optional[int] = None
+    search_query: Optional[str] = None
+    compaction_summary: Optional[str] = None
+    turns: List[TabTurnDigestItem] = Field(default_factory=list)
+    edited_files: List[str] = Field(default_factory=list)
+    markdown: str
+    digest_bytes: int
 
 
 class TabEfficiencyResponse(BaseModel):
@@ -570,6 +600,57 @@ class TabEfficiencyResponse(BaseModel):
     banner: dict[str, Any]
     predecessor_tab_id: Optional[str] = None
     successor_tab_ids: List[str] = Field(default_factory=list)
+
+
+async def resolve_and_build_tab_history_digest(
+    tab_id: str,
+    *,
+    turn: Optional[int] = None,
+    search: Optional[str] = None,
+) -> TabHistoryDigestResponse:
+    """Resolve direct or workspace-managed Chat stream identity and return a compact digest."""
+    from ..services.context_handoff import build_tab_history_digest
+    from ..services.terminal_runtime.manager.status import tab_stream_identity
+
+    tab = ttyd_manager.get_tab(tab_id)
+    if tab is not None:
+        ws_id = tab.workspace_id
+        if not ws_id and tab.managed_session_id:
+            ms = workspace_manager.sessions.get(tab.managed_session_id)
+            if ms is not None:
+                ws_id = ms.workspace_id
+        ws_ns, sess_ns = tab_stream_identity(tab.id, ws_id, tab.managed_session_id)
+        tab_name = tab.name
+        resolved_tab_id = tab.id
+    else:
+        ms = workspace_manager.sessions.get(tab_id)
+        if ms is None:
+            raise HTTPException(status_code=404, detail="Tab not found")
+        ws_ns, sess_ns = tab_stream_identity(ms.tab_id or ms.id, ms.workspace_id, ms.id)
+        tab_name = ms.title or ms.id
+        resolved_tab_id = ms.tab_id or ms.id
+
+    digest = await build_tab_history_digest(
+        tab_id=resolved_tab_id,
+        tab_name=tab_name,
+        stream_namespace=(ws_ns, sess_ns),
+        turn=turn,
+        search=search,
+    )
+    return TabHistoryDigestResponse(**digest.to_dict())
+
+
+@router.get("/{tab_id}/history", response_model=TabHistoryDigestResponse)
+async def get_tab_history_digest(
+    tab_id: str,
+    turn: Optional[int] = Query(default=None, ge=1, description="1-based turn number to inspect."),
+    search: Optional[str] = Query(
+        default=None, max_length=500, description="Case-insensitive keyword filter across turns."
+    ),
+    current_user: User = Depends(get_current_user),
+) -> TabHistoryDigestResponse:
+    """Return a compact, secret-redacted (<= 12 KiB) multi-turn history digest for a Chat tab."""
+    return await resolve_and_build_tab_history_digest(tab_id, turn=turn, search=search)
 
 
 @router.get("/{tab_id}/efficiency", response_model=TabEfficiencyResponse)
@@ -592,11 +673,20 @@ async def get_tab_efficiency(
 
     from ..services.terminal_runtime.manager.status import tab_stream_identity
 
-    ws_ns, sess_ns = tab_stream_identity(tab.id, tab.workspace_id, tab.managed_session_id)
+    ws_id = tab.workspace_id
+    if not ws_id and tab.managed_session_id:
+        ms = workspace_manager.sessions.get(tab.managed_session_id)
+        if ms is not None:
+            ws_id = ms.workspace_id
+    ws_ns, sess_ns = tab_stream_identity(tab.id, ws_id, tab.managed_session_id)
     snap: Optional[EfficiencySnapshot] = None
     try:
-        manager = _get_tab_tailer_manager()
-        tailer = manager.get_tailer(sess_ns) or manager.get_tailer(f"terminal-tab-{tab_id}")
+        tailer = None
+        if tab.managed_session_id and ws_id:
+            tailer = _get_tailer_manager().get_tailer(sess_ns)
+        if tailer is None:
+            tab_mgr = _get_tab_tailer_manager()
+            tailer = tab_mgr.get_tailer(sess_ns) or tab_mgr.get_tailer(f"terminal-tab-{tab_id}")
         transport = getattr(tailer, "native_transport", None) if tailer is not None else None
         probe = getattr(transport, "efficiency_snapshot", None)
         if callable(probe):
@@ -635,6 +725,7 @@ async def get_tab_efficiency(
 @router.post("/{tab_id}/handoff-new-tab", response_model=HandoffNewTabResponse, status_code=201)
 async def handoff_new_tab(
     tab_id: str,
+    request: Request,
     req: Optional[HandoffNewTabRequest] = None,
     current_user: User = Depends(get_current_user),
 ) -> HandoffNewTabResponse:
@@ -662,13 +753,19 @@ async def handoff_new_tab(
     src_ws_ns, src_sess_ns = tab_stream_identity(
         source.id, source.workspace_id, source.managed_session_id
     )
+    origin = (
+        f"{request.url.scheme}://{request.url.netloc}"
+        if request.url and request.url.netloc
+        else "http://localhost:8173"
+    )
     pkg = await build_handoff_package(
         source_tab_id=source.id,
         source_tab_name=source.name,
         cwd=source.cwd if source.target == ExecutionTarget.LOCAL else None,
         stream_namespace=(src_ws_ns, src_sess_ns),
         extra_instruction=body.extra_instruction,
-        use_lightweight_summary=body.use_lightweight_summary,
+        share_text=body.share_text,
+        origin=origin,
     )
 
     copied_env = {k: v for k, v in source.env.items() if k != SUBAGENT_ID_ENV}

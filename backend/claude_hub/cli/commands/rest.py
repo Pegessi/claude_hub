@@ -17,7 +17,7 @@ from claude_hub.cli.commands.common import (
     parse_kv_pairs,
     parse_query_pairs,
 )
-from claude_hub.cli.output import emit, print_rows
+from claude_hub.cli.output import echo_text, emit, print_rows
 
 
 @click.group()
@@ -446,6 +446,48 @@ def tab_logs(ctx: click.Context, tab_id: str, lines: int) -> None:
         )
     else:
         click.echo(tail)
+
+
+@tab.command("history")
+@click.argument("tab_id")
+@click.option(
+    "--turn",
+    type=int,
+    default=None,
+    help="1-based turn number to inspect in full detail (prompt, tool summaries, reply).",
+)
+@click.option(
+    "--search",
+    default=None,
+    help="Case-insensitive keyword filter across all conversation turns.",
+)
+@click.pass_context
+def tab_history(
+    ctx: click.Context,
+    tab_id: str,
+    turn: Optional[int],
+    search: Optional[str],
+) -> None:
+    """Show a compact, secret-redacted multi-turn conversation digest for a Chat tab."""
+    if turn is not None and turn < 1:
+        raise click.ClickException("--turn must be >= 1.")
+    params: Dict[str, Any] = {}
+    if turn is not None:
+        params["turn"] = turn
+    if search is not None and search.strip():
+        params["search"] = search.strip()
+    try:
+        with cli_main.get_client(ctx) as client:
+            data = client._request("GET", f"/api/tabs/{tab_id}/history", params=params or None)
+    except HubError as e:
+        raise click.ClickException(str(e)) from e
+
+    if cli_main.as_json(ctx):
+        emit(data, True)
+    elif isinstance(data, dict) and isinstance(data.get("markdown"), str):
+        echo_text(data["markdown"])
+    else:
+        emit(data, False)
 
 
 @tab.command("message")

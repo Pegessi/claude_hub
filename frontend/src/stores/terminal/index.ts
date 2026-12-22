@@ -569,13 +569,17 @@ export const useTerminalStore = defineStore('terminal', () => {
     return draft
   }
 
-  const HANDOFF_TIMEOUT_MS = 15000
+  const HANDOFF_TIMEOUT_MS = 10000
 
   async function handoffTabToNewTab(
     tabId: string,
-    options: { useLightweightSummary?: boolean; extraInstruction?: string; name?: string } = {},
+    options: { extraInstruction?: string; name?: string } = {},
   ) {
     const sourceTabId = tabId
+    const { buildTabShareText } = await import('@/utils/deepLink')
+    const shareText = typeof window !== 'undefined' && window.location
+      ? buildTabShareText(tabId)
+      : undefined
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), HANDOFF_TIMEOUT_MS)
     try {
@@ -583,7 +587,7 @@ export const useTerminalStore = defineStore('terminal', () => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          use_lightweight_summary: options.useLightweightSummary ?? true,
+          ...(shareText ? { share_text: shareText } : {}),
           ...(options.extraInstruction ? { extra_instruction: options.extraInstruction } : {}),
           ...(options.name ? { name: options.name } : {}),
         }),

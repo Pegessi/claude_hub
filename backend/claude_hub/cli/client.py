@@ -544,6 +544,21 @@ class HubClient:
         """GET /api/workspaces/tabs/{tab_id}/stream/events."""
         return self._request("GET", f"/api/workspaces/tabs/{tab_id}/stream/events", params=params)
 
+    def get_tab_history(
+        self,
+        tab_id: str,
+        *,
+        turn: Optional[int] = None,
+        search: Optional[str] = None,
+    ) -> Any:
+        """GET /api/tabs/{tab_id}/history with optional turn or keyword filter."""
+        params: Dict[str, Any] = {}
+        if turn is not None:
+            params["turn"] = turn
+        if search is not None and search.strip():
+            params["search"] = search.strip()
+        return self._request("GET", f"/api/tabs/{tab_id}/history", params=params or None)
+
     def update_tab(self, tab_id: str, body: Dict[str, Any]) -> Any:
         """PUT /api/tabs/{tab_id}."""
         return self._request("PUT", f"/api/tabs/{tab_id}", json=body)

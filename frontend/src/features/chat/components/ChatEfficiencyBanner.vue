@@ -39,7 +39,7 @@
         data-testid="chat-efficiency-handoff-btn"
         @click="handleHandoff"
       >
-        {{ isHandingOff ? '生成交接中…' : (banner?.cta_label || '一键带摘要开新窗') }}
+        {{ isHandingOff ? '正在开新窗…' : (banner?.cta_label || '开新窗接力') }}
       </button>
       <button
         type="button"

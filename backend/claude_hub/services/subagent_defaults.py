@@ -185,3 +185,202 @@ async def resolve_subagent_target_defaults(
     if is_candidate_quota_exhausted(candidate, quota_map):
         raise error_cls(503, "The requested subagent provider/model is quota-exhausted")
     return agent_type, model, effort, env
+
+
+async def purge_subagents_by_name_prefix(
+    service: Any, prefix: str = "Patrol triage: "
+) -> list[str]:
+    """Remove legacy subagent records (and their owned tabs) matching ``prefix``."""
+    import logging
+
+    logger = logging.getLogger(__name__)
+    if not prefix:
+        return []
+    if not service._started and not service._subagents:
+        await asyncio.to_thread(service._load)
+    matched = [
+        record for record in list(service._subagents.values()) if record.name.startswith(prefix)
+    ]
+    purged_ids: list[str] = []
+    retained_ids: set[str] = set()
+    for record in matched:
+        await service._cancel_running(record)
+        tab_retired = True
+        if record.tab_id:
+            tab = service.runtime.get_tab(record.tab_id)
+            if tab is not None and tab.subagent_id == record.id:
+                tab_retired = False
+                if service.runtime.delete_tab is not None:
+                    try:
+                        tab_retired = bool(await service.runtime.delete_tab(record.tab_id))
+                    except Exception:
+                        logger.exception("Failed to delete subagent tab %s", record.tab_id)
+                else:
+                    tab_retired = await service._archive_tab(record.tab_id)
+                if not tab_retired and service.runtime.get_tab(record.tab_id) is None:
+                    tab_retired = True
+        if not tab_retired:
+            retained_ids.add(record.id)
+            continue
+        service._subagents.pop(record.id, None)
+        purged_ids.append(record.id)
+    for tab in list(service.runtime.list_tabs()):
+        if (
+            tab.subagent_id
+            and tab.name.startswith(prefix)
+            and not tab.workspace_id
+            and tab.subagent_id not in retained_ids
+            and tab.subagent_id not in service._subagents
+        ):
+            if service.runtime.delete_tab is not None:
+                try:
+                    await service.runtime.delete_tab(tab.id)
+                    continue
+                except Exception:
+                    logger.exception("Failed to delete orphan subagent tab %s", tab.id)
+            await service._archive_tab(tab.id)
+    if purged_ids:
+        try:
+            await service._save()
+        except Exception:
+            logger.exception("Failed to persist subagent state after purging %s*", prefix)
+    return purged_ids
+
+
+def resolve_subagent_workspace_attribution(parent: Any, cwd: str) -> Optional[Tuple[str, str]]:
+    """Production ResolveWorkspace: parent workspace first, cwd lookup fallback."""
+    from ..models import ExecutionTarget
+    from .workspace_identity import (
+        InvalidLocalAgentCwdError,
+        validate_local_agent_cwd_for_workspace,
+    )
+    from .workspace_manager import workspace_manager
+
+    if parent is not None and parent.workspace_id:
+        workspace = workspace_manager.get_workspace(parent.workspace_id)
+        if workspace is not None:
+            if workspace.target == ExecutionTarget.REMOTE:
+                return workspace.id, workspace.name
+            try:
+                validate_local_agent_cwd_for_workspace(
+                    workspace.path,
+                    cwd,
+                    member_paths=tuple(getattr(workspace, "member_paths", ()) or ()),
+                )
+            except InvalidLocalAgentCwdError:
+                pass
+            else:
+                return workspace.id, workspace.name
+    workspace = workspace_manager.find_workspace_for_local_path(cwd)
+    return (workspace.id, workspace.name) if workspace is not None else None
+
+
+def build_default_subagent_runtime(
+    *,
+    runtime_cls: Any,
+    interaction_error_cls: type[Exception],
+    resolve_workspace: Any,
+    is_tab_busy: Any,
+    notify_parent_tab: Any,
+) -> Any:
+    """Construct the default production SubagentRuntime."""
+    from . import ttyd_manager
+    from .env_preset_resolver import merge_env_with_preset
+
+    async def run_turn(
+        tab_id: str,
+        text: str,
+        turn_id: str,
+        visible_text: str,
+        timeout_seconds: float,
+        *,
+        deadline_controller: Any = None,
+    ) -> str:
+        from ..api.agent_stream import (
+            ExternalInteractionRequired,
+            dispatch_tab_chat_and_wait,
+        )
+
+        try:
+            return await dispatch_tab_chat_and_wait(
+                tab_id,
+                text,
+                turn_id,
+                visible_text=visible_text,
+                timeout_seconds=timeout_seconds,
+                prefer_final_text=True,
+                deadline_controller=deadline_controller,
+            )
+        except ExternalInteractionRequired as exc:
+            raise interaction_error_cls(str(exc)) from exc
+
+    async def collect_salvage(record: Any, turn: Any, stream_turn_ids: "tuple[str, ...]") -> Any:
+        from ..api import agent_stream
+        from .subagent_salvage import collect_salvage as read_salvage
+
+        store = None
+        session = (
+            agent_stream._terminal_tab_stream_session(record.tab_id) if record.tab_id else None
+        )
+        manager = agent_stream._tab_tailer_manager
+        if session is not None and manager is not None:
+            store = manager.get_store(session.workspace_id, session.id)
+        return await read_salvage(
+            store=store,
+            turn_ids=list(stream_turn_ids),
+            cwd=record.cwd,
+        )
+
+    def list_tabs() -> Any:
+        return [process.to_schema() for process in list(ttyd_manager.processes.values())]
+
+    async def nudge_tab(tab_id: str, message: str, turn_id: str) -> bool:
+        from ..api import agent_stream
+
+        session = agent_stream._terminal_tab_stream_session(tab_id)
+        manager = agent_stream._tab_tailer_manager
+        if session is None or manager is None:
+            return False
+        return bool(await manager.nudge_active_turn(session, message, turn_id))
+
+    def reset_efficiency(tab_id: str) -> None:
+        from ..api import agent_stream
+
+        manager = agent_stream._tab_tailer_manager
+        if manager is None:
+            return
+        tailer = manager.get_tailer(f"terminal-tab-{tab_id}")
+        transport = getattr(tailer, "native_transport", None) if tailer is not None else None
+        reset_fn = getattr(transport, "mark_efficiency_resumed", None)
+        if callable(reset_fn):
+            reset_fn()
+
+    async def enqueue_parent_advisory(tab_id: str, **kwargs: Any) -> str:
+        from ..api.routes.agent_stream import messages as chat_messages
+
+        receipt = await chat_messages.enqueue_subagent_advisory(tab_id, **kwargs)
+        return receipt.message_id
+
+    async def retire_parent_advisory(tab_id: str, **kwargs: Any) -> int:
+        from ..api.routes.agent_stream import messages as chat_messages
+
+        return await chat_messages.retire_subagent_advisory(tab_id, **kwargs)
+
+    return runtime_cls(
+        create_tab=ttyd_manager.create_tab,
+        run_turn=run_turn,
+        archive_tab=ttyd_manager.archive_tab,
+        get_tab=ttyd_manager.get_tab,
+        list_tabs=list_tabs,
+        resolve_env=lambda preset, env: merge_env_with_preset(preset=preset, explicit_env=env),
+        resolve_workspace=resolve_workspace,
+        detach_tab=ttyd_manager.detach_subagent_tab,
+        delete_tab=ttyd_manager.delete_tab,
+        is_tab_busy=is_tab_busy,
+        notify_parent_tab=notify_parent_tab,
+        collect_salvage=collect_salvage,
+        nudge_tab=nudge_tab,
+        reset_efficiency=reset_efficiency,
+        enqueue_parent_advisory=enqueue_parent_advisory,
+        retire_parent_advisory=retire_parent_advisory,
+    )

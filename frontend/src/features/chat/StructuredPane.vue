@@ -448,7 +448,15 @@ function applyPendingHandoffDraft() {
   if (!draft) return
   if (!delivery.draftMessage.value.trim()) {
     delivery.draftMessage.value = draft
-    void nextTick(() => composer.syncComposerTextareaHeight())
+    void nextTick(() => {
+      composer.syncComposerTextareaHeight()
+      const el = composer.composerTextareaEl.value
+      if (el) {
+        el.focus()
+        const end = el.value.length
+        el.setSelectionRange?.(end, end)
+      }
+    })
   }
 }
 

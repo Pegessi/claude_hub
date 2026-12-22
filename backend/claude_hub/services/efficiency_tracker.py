@@ -1256,21 +1256,21 @@ def evaluate_main_chat_banner(snap: EfficiencySnapshot) -> MainChatBannerState:
     if primary == "idle_cache_cold":
         idle_mins = max(20, int(snap.idle_seconds // 60))
         headline = f"会话已空闲 {idle_mins} 分钟，继续发送将全价重算约 {tokens_k}K 上下文"
-        detail = "缓存大概率已过期，建议带着摘要开一个干净的新窗口继续"
-        cta = "一键带摘要开新窗"
+        detail = "缓存大概率已过期，建议带着会话深链与现场在新窗口接力"
+        cta = "开新窗接力"
     elif primary == "compaction_drift":
         headline = f"本会话已自动压缩 {snap.compaction_count} 次，早期细节可能衰减"
         detail = (
-            f"当前单次上下文约 {tokens_k}K，建议带核心结论开新窗口以保持精准度"
+            f"当前单次上下文约 {tokens_k}K，建议带会话深链开新窗口以保持精准度"
             if tokens > 0
-            else "建议带核心结论开新窗口以保持精准度"
+            else "建议带会话深链开新窗口以保持精准度"
         )
-        cta = "一键带摘要开新窗"
+        cta = "开新窗接力"
     else:
         avg_sec = max(1, round((snap.avg_recent_step_llm_ms or 0.0) / 1000.0))
         headline = f"单次上下文已达 {tokens_k}K，近期单步平均等待 {avg_sec}s"
-        detail = "上下文偏重导致响应变慢，可一键提取摘要在新窗口无缝接力"
-        cta = "一键带摘要开新窗"
+        detail = "上下文偏重导致响应变慢，可一键带会话深链在新窗口无缝接力"
+        cta = "开新窗接力"
 
     return MainChatBannerState(
         should_show=True,

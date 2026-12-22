@@ -65,13 +65,21 @@ from .subagent_parent_notify import (
     format_parent_wakeup_message,
     retire_collected_turn_notification,
 )
-from .subagent_salvage import collect_turn_salvage, format_timeout_error, render_salvage
+from .subagent_salvage import collect_turn_salvage, format_timeout_error
 from .subagent_timeout import (
     TurnDeadlineController,
     TurnProgressSnapshot,
-    build_deadline_controller,
+    acknowledge_turn_escalation,
+    build_budget_recorder,
+    build_service_turn_controller,
     close_after_retention,
+    deliver_parent_advisory,
+    drain_queued_boundary_steer,
+    extend_subagent_turn,
+    format_parent_advisory_message,
+    retire_parent_advisory,
     schedule_retention_reaper,
+    steer_subagent_turn,
 )
 
 logger = logging.getLogger(__name__)
@@ -1012,19 +1020,7 @@ class SubagentService:
         *,
         unlock_renewal: bool = True,
     ) -> None:
-        controller = self._controllers.get(turn.turn_id)
-        if controller is not None and action in {"steer", "extend", "cancel"}:
-            controller.acknowledge_parent_action(
-                action,  # type: ignore[arg-type]
-                unlock_renewal=unlock_renewal,
-            )
-        turn.advisory_acknowledged = True
-        turn.advisory_acknowledged_by = action
-        if action in {"steer", "extend"} and unlock_renewal:
-            turn.pause_auto_renew = False
-            turn.efficiency_state = "healthy"
-            if record.tab_id:
-                self._reset_tab_efficiency(record.tab_id)
+        acknowledge_turn_escalation(self, record, turn, action, unlock_renewal=unlock_renewal)
 
     def _reset_tab_efficiency(self, tab_id: str) -> None:
         if self.runtime.reset_efficiency is not None:
@@ -1040,129 +1036,15 @@ class SubagentService:
         *,
         restart_with_salvage: bool = False,
     ) -> SubagentSteerResponse:
-        """Steer a running subagent in place without rejecting with 409 Still running.
-
-        Uses ``nudge_active_turn`` when supported; otherwise safely queues at the
-        next boundary or (with ``restart_with_salvage=True``) performs a warm
-        salvage restart carrying the parent's corrective instruction.
-        """
-        self._require_running_service()
-        cleaned = message.strip()
-        if not cleaned:
-            raise SubagentError(400, "Steer message must not be blank")
-        async with self._keyed(f"turns:{subagent_id}"):
-            record = self.get(subagent_id)
-            if record.closed or record.id in self._closing:
-                raise SubagentError(409, f"Subagent {subagent_id} is closed")
-            turn = self._running_turn(record)
-            if turn is None:
-                raise SubagentError(
-                    409,
-                    f"Subagent {subagent_id} is not currently running a turn; "
-                    "use `agent send` for a follow-up turn",
-                )
-            assert record.tab_id is not None
-
-            steer_prompt = (
-                f"[Parent steering instruction]\n{cleaned}\n\n"
-                "Apply this direction immediately while preserving useful work already completed."
-            )
-            accepted = False
-            if self.runtime.nudge_tab is not None:
-                try:
-                    accepted = bool(
-                        await self.runtime.nudge_tab(record.tab_id, steer_prompt, turn.turn_id)
-                    )
-                except Exception:
-                    logger.warning(
-                        "In-flight steer failed for subagent %s", subagent_id, exc_info=True
-                    )
-                    accepted = False
-
-            if accepted:
-                self._acknowledge_turn_escalation(record, turn, "steer", unlock_renewal=True)
-                await self._retire_parent_advisory(record, turn, reason="steered_by_parent")
-                try:
-                    await self._save()
-                except Exception:
-                    logger.debug("Failed to persist steer acknowledgement", exc_info=True)
-                return SubagentSteerResponse(
-                    subagent_id=record.id,
-                    turn_id=turn.turn_id,
-                    delivery="in_flight",
-                    acknowledged=True,
-                    efficiency_reset=True,
-                    detail="Delivered in-flight steering instruction to the running turn.",
-                )
-
-            # Re-verify liveness after awaiting nudge_tab so a turn that finished
-            # concurrently never strands an orphaned queued_boundary steer.
-            if (
-                record.closed
-                or record.id in self._closing
-                or turn.status != SubagentTurnStatus.RUNNING
-            ):
-                raise SubagentError(
-                    409,
-                    f"Subagent {subagent_id} turn ended before steer could be delivered; "
-                    "use `agent send` for a follow-up turn",
-                )
-
-            if restart_with_salvage:
-                self._acknowledge_turn_escalation(record, turn, "steer", unlock_renewal=True)
-                await self._retire_parent_advisory(record, turn, reason="steered_restart")
-                self._restarting_for_steer.add(record.id)
-                try:
-                    await self._cancel_running(record, turn_id=turn.turn_id)
-                    salvage = await collect_turn_salvage(self.runtime.collect_salvage, record, turn)
-                    salvage_block = render_salvage(salvage) if salvage is not None else ""
-                    followup_prompt = (
-                        f"{salvage_block}\n\n{steer_prompt}" if salvage_block else steer_prompt
-                    )
-                    budget = turn.initial_timeout_seconds or turn.timeout_seconds
-                    new_turn = self._new_turn(
-                        f"agent-steer-restart-{uuid.uuid4().hex[:12]}",
-                        budget,
-                        _digest({"steer_restart": cleaned, "from_turn": turn.turn_id}),
-                    )
-                    new_turn.notify_parent = turn.notify_parent
-                    record.turns.append(new_turn)
-                    await self._save()
-                    self._spawn(record, new_turn, followup_prompt, cleaned)
-                finally:
-                    self._restarting_for_steer.discard(record.id)
-                return SubagentSteerResponse(
-                    subagent_id=record.id,
-                    turn_id=new_turn.turn_id,
-                    delivery="restarted_with_salvage",
-                    acknowledged=True,
-                    efficiency_reset=True,
-                    detail=(
-                        "Provider does not support in-flight steering; cancelled cleanly, "
-                        "collected salvage, and started a warm follow-up turn."
-                    ),
-                )
-
-            # Provider cannot accept in-flight steer: queue for next boundary while
-            # keeping the still-stuck running turn's renewal & loop counters intact.
-            self._acknowledge_turn_escalation(record, turn, "steer", unlock_renewal=False)
-            await self._retire_parent_advisory(record, turn, reason="steered_queued_boundary")
-            self._pending_boundary_steers.setdefault(record.id, []).append(steer_prompt)
-            try:
-                await self._save()
-            except Exception:
-                logger.debug("Failed to persist queued boundary steer", exc_info=True)
-            return SubagentSteerResponse(
-                subagent_id=record.id,
-                turn_id=turn.turn_id,
-                delivery="queued_boundary",
-                acknowledged=True,
-                efficiency_reset=False,
-                detail=(
-                    "Provider does not support native in-flight steering; queued the instruction "
-                    "for the next safe boundary (or re-run with --restart-with-salvage)."
-                ),
-            )
+        """Steer a running subagent in place without rejecting with 409 Still running."""
+        return await steer_subagent_turn(
+            self,
+            subagent_id,
+            message,
+            restart_with_salvage=restart_with_salvage,
+            error_cls=SubagentError,
+            digest_fn=_digest,
+        )
 
     async def extend(
         self,
@@ -1172,46 +1054,13 @@ class SubagentService:
         reason: Optional[str] = None,
     ) -> SubagentExtendResponse:
         """Explicitly extend a running subagent's budget and unlock auto-renewal."""
-        self._require_running_service()
-        if minutes < 1.0 or minutes > 60.0:
-            raise SubagentError(400, "minutes must be between 1 and 60")
-        async with self._keyed(f"turns:{subagent_id}"):
-            record = self.get(subagent_id)
-            if record.closed or record.id in self._closing:
-                raise SubagentError(409, f"Subagent {subagent_id} is closed")
-            turn = self._running_turn(record)
-            if turn is None:
-                raise SubagentError(
-                    409,
-                    f"Subagent {subagent_id} has no running turn to extend",
-                )
-            controller = self._controllers.get(turn.turn_id)
-            if controller is not None:
-                effective = controller.extend_budget(minutes)
-            else:
-                turn.timeout_seconds = float(turn.timeout_seconds) + float(minutes) * 60.0
-                effective = turn.timeout_seconds
-            turn.timeout_seconds = effective
-            turn.pause_auto_renew = False
-            turn.advisory_acknowledged = True
-            turn.advisory_acknowledged_by = "extend"
-            turn.efficiency_state = "healthy"
-            if record.tab_id:
-                self._reset_tab_efficiency(record.tab_id)
-            await self._retire_parent_advisory(record, turn, reason="extended_by_parent")
-            try:
-                await self._save()
-            except Exception:
-                logger.debug("Failed to persist subagent budget extension", exc_info=True)
-            return SubagentExtendResponse(
-                subagent_id=record.id,
-                turn_id=turn.turn_id,
-                added_minutes=float(minutes),
-                effective_timeout_seconds=effective,
-                pause_auto_renew=False,
-                acknowledged=True,
-                reason=reason,
-            )
+        return await extend_subagent_turn(
+            self,
+            subagent_id,
+            minutes,
+            reason=reason,
+            error_cls=SubagentError,
+        )
 
     async def close(self, subagent_id: str, reason: str = "closed by caller") -> Subagent:
         record = self.get(subagent_id)
@@ -1224,59 +1073,9 @@ class SubagentService:
 
     async def purge_by_name_prefix(self, prefix: str = "Patrol triage: ") -> List[str]:
         """Remove legacy subagent records (and their owned tabs) matching ``prefix``."""
-        if not prefix:
-            return []
-        if not self._started and not self._subagents:
-            await asyncio.to_thread(self._load)
-        matched = [
-            record for record in list(self._subagents.values()) if record.name.startswith(prefix)
-        ]
-        purged_ids: List[str] = []
-        retained_ids: set[str] = set()
-        for record in matched:
-            await self._cancel_running(record)
-            tab_retired = True
-            if record.tab_id:
-                tab = self.runtime.get_tab(record.tab_id)
-                if tab is not None and tab.subagent_id == record.id:
-                    tab_retired = False
-                    if self.runtime.delete_tab is not None:
-                        try:
-                            tab_retired = bool(await self.runtime.delete_tab(record.tab_id))
-                        except Exception:
-                            logger.exception("Failed to delete subagent tab %s", record.tab_id)
-                    else:
-                        tab_retired = await self._archive_tab(record.tab_id)
-                    if not tab_retired and self.runtime.get_tab(record.tab_id) is None:
-                        tab_retired = True
-            if not tab_retired:
-                # Retain the record in durable state so the next startup or
-                # purge retries deleting its tab instead of orphaning it.
-                retained_ids.add(record.id)
-                continue
-            self._subagents.pop(record.id, None)
-            purged_ids.append(record.id)
-        for tab in list(self.runtime.list_tabs()):
-            if (
-                tab.subagent_id
-                and tab.name.startswith(prefix)
-                and not tab.workspace_id
-                and tab.subagent_id not in retained_ids
-                and tab.subagent_id not in self._subagents
-            ):
-                if self.runtime.delete_tab is not None:
-                    try:
-                        await self.runtime.delete_tab(tab.id)
-                        continue
-                    except Exception:
-                        logger.exception("Failed to delete orphan subagent tab %s", tab.id)
-                await self._archive_tab(tab.id)
-        if purged_ids:
-            try:
-                await self._save()
-            except Exception:
-                logger.exception("Failed to persist subagent state after purging %s*", prefix)
-        return purged_ids
+        from .subagent_defaults import purge_subagents_by_name_prefix
+
+        return await purge_subagents_by_name_prefix(self, prefix)
 
     # ── internals ────────────────────────────────────────────────────────
 
@@ -1299,34 +1098,12 @@ class SubagentService:
         task.add_done_callback(self._background.discard)
         return task
 
-    @staticmethod
-    def _budget_recorder(turn: SubagentTurn) -> Callable[[float, int, bool], None]:
-        """Mirror renewals onto the live turn so readers see the real budget."""
-
-        def publish(effective: float, renewals: int, wind_down: bool) -> None:
-            turn.timeout_seconds = effective
-            turn.renewal_count = renewals
-            turn.wind_down_issued = wind_down
-
-        return publish
+    _budget_recorder = staticmethod(build_budget_recorder)
 
     def _build_turn_controller(
         self, record: Subagent, turn: SubagentTurn
     ) -> TurnDeadlineController:
-        async def _on_advisory(kind: Any, reason: str, progress: TurnProgressSnapshot) -> None:
-            await self._deliver_parent_advisory(record, turn, str(kind), reason, progress)
-
-        async def _on_withdraw(reason: str) -> None:
-            await self._retire_parent_advisory(record, turn, reason=reason)
-
-        return build_deadline_controller(
-            turn,
-            on_change=self._budget_recorder(turn),
-            has_parent=bool(record.parent_tab_id),
-            on_parent_advisory=_on_advisory,
-            on_withdraw_advisory=_on_withdraw,
-            on_escalation_state_change=self._escalation_recorder(turn),
-        )
+        return build_service_turn_controller(self, record, turn)
 
     def _spawn(self, record: Subagent, turn: SubagentTurn, text: str, visible: str) -> None:
         self._done[turn.turn_id] = asyncio.Event()
@@ -1338,25 +1115,6 @@ class SubagentService:
         )
 
     @staticmethod
-    def _escalation_recorder(
-        turn: SubagentTurn,
-    ) -> Callable[[str, bool, Optional[datetime], bool, Optional[str]], None]:
-        def publish(
-            eff_state: str,
-            pause_auto_renew: bool,
-            escalated_at: Optional[datetime],
-            acknowledged: bool,
-            acknowledged_by: Optional[str],
-        ) -> None:
-            turn.efficiency_state = eff_state
-            turn.pause_auto_renew = pause_auto_renew
-            turn.advisory_escalated_at = escalated_at
-            turn.advisory_acknowledged = acknowledged
-            turn.advisory_acknowledged_by = acknowledged_by
-
-        return publish
-
-    @staticmethod
     def _format_parent_advisory_message(
         record: Subagent,
         turn: SubagentTurn,
@@ -1364,42 +1122,7 @@ class SubagentService:
         reason: str,
         progress: TurnProgressSnapshot,
     ) -> str:
-        elapsed_s = max(0, int((utc_now() - turn.started_at).total_seconds()))
-        elapsed_m, rem_s = divmod(elapsed_s, 60)
-        tokens_part = (
-            f" | last_call_input_tokens={progress.last_call_input_tokens:,}"
-            if progress.last_call_input_tokens
-            else ""
-        )
-        steps_lines = (
-            "\n".join(f"  - {step}" for step in progress.recent_steps_brief[-3:])
-            if progress.recent_steps_brief
-            else "  - (no recent tool steps recorded)"
-        )
-        header = (
-            f"[Sub-agent efficiency advisory] `{record.id}` ({record.name}) is STILL RUNNING"
-            if advisory_kind == "inefficiency_alert"
-            else f"[Sub-agent milestone update] `{record.id}` ({record.name}) is STILL RUNNING"
-        )
-        action_note = (
-            "If you do not intervene within 5 minutes, automatic budget renewal will pause and "
-            "the subagent will wind down gracefully with salvage (no forced kill)."
-            if advisory_kind == "inefficiency_alert"
-            else "This heavy task is progressing healthily and continues renewing automatically."
-        )
-        return (
-            f"{header}\n"
-            f"- State: `{progress.efficiency_state}` | Reason: {reason}\n"
-            f"- Elapsed: {elapsed_m}m{rem_s:02d}s | Renewals: {turn.renewal_count} | "
-            f"Tools: {progress.tool_calls_total} (unique_ratio={progress.unique_call_ratio:.2f}, "
-            f"err_streak={progress.err_streak}){tokens_part}\n"
-            f"- Recent steps:\n{steps_lines}\n"
-            f"- Guidance: {action_note}\n"
-            f"- Available actions:\n"
-            f'  - Steer in place: `claude-hub agent steer {record.id} --message "<guidance>"`\n'
-            f'  - Grant more budget: `claude-hub agent extend {record.id} --minutes 20 --reason "<why>"`\n'
-            f"  - Stop & salvage: `claude-hub agent cancel {record.id}`"
-        )
+        return format_parent_advisory_message(record, turn, advisory_kind, reason, progress)
 
     async def _deliver_parent_advisory(
         self,
@@ -1409,43 +1132,7 @@ class SubagentService:
         reason: str,
         progress: TurnProgressSnapshot,
     ) -> Optional[str]:
-        if not record.parent_tab_id or self._shutting_down:
-            return None
-        enqueue = self.runtime.enqueue_parent_advisory
-        if enqueue is None:
-            return None
-        msg = self._format_parent_advisory_message(record, turn, advisory_kind, reason, progress)
-        call_id = (
-            f"subagent-advisory:{record.id}:{turn.turn_id}:{advisory_kind}:{uuid.uuid4().hex[:8]}"
-        )
-        label = (
-            f"Advisory: {record.name} ({progress.efficiency_state})"
-            if advisory_kind == "inefficiency_alert"
-            else f"Milestone: {record.name} (renewed {turn.renewal_count}x)"
-        )
-        try:
-            message_id = await enqueue(
-                record.parent_tab_id,
-                subagent_id=record.id,
-                subagent_name=record.name,
-                turn_id=turn.turn_id,
-                source_tab_id=record.tab_id,
-                call_id=call_id,
-                message=msg,
-                label=label,
-                advisory_kind=advisory_kind,
-                reason=reason,
-            )
-            turn.advisory_message_id = message_id
-            return message_id
-        except Exception:
-            logger.warning(
-                "Failed to deliver subagent_advisory for %s to parent %s",
-                record.id,
-                record.parent_tab_id,
-                exc_info=True,
-            )
-            return None
+        return await deliver_parent_advisory(self, record, turn, advisory_kind, reason, progress)
 
     async def _retire_parent_advisory(
         self,
@@ -1454,24 +1141,7 @@ class SubagentService:
         *,
         reason: str = "recovered",
     ) -> int:
-        if not record.parent_tab_id:
-            return 0
-        retire = self.runtime.retire_parent_advisory
-        if retire is None:
-            return 0
-        try:
-            return int(
-                await retire(
-                    record.parent_tab_id,
-                    subagent_id=record.id,
-                    turn_id=turn.turn_id,
-                    message_id=None,
-                    reason=reason,
-                )
-            )
-        except Exception:
-            logger.debug("Failed to retire subagent_advisory for %s", record.id, exc_info=True)
-            return 0
+        return await retire_parent_advisory(self, record, turn, reason=reason)
 
     async def _execute(
         self,
@@ -1542,38 +1212,8 @@ class SubagentService:
             and not self._shutting_down
             and self._pending_boundary_steers.get(record.id)
         ):
-            async with self._keyed(f"turns:{record.id}"):
-                queued_steers = self._pending_boundary_steers.pop(record.id, [])
-                if (
-                    queued_steers
-                    and not record.closed
-                    and record.id not in self._closing
-                    and record.id not in self._restarting_for_steer
-                    and not self._shutting_down
-                    and not any(t.status == SubagentTurnStatus.RUNNING for t in record.turns)
-                ):
-                    # Deliver queued boundary steer as a follow-up turn before notifying parent.
-                    combined = "\n\n".join(queued_steers)
-                    self._tasks.pop(turn.turn_id, None)
-                    next_turn = self._new_turn(
-                        f"agent-steer-boundary-{uuid.uuid4().hex[:12]}",
-                        turn.initial_timeout_seconds or turn.timeout_seconds,
-                        _digest({"boundary_steer": combined, "after_turn": turn.turn_id}),
-                    )
-                    next_turn.notify_parent = turn.notify_parent
-                    record.turns.append(next_turn)
-                    try:
-                        await self._save()
-                    except Exception:
-                        logger.exception(
-                            "Failed to persist boundary steer turn %s", next_turn.turn_id
-                        )
-                    finally:
-                        event = self._done.pop(turn.turn_id, None)
-                        if event is not None:
-                            event.set()
-                    self._spawn(record, next_turn, combined, combined)
-                    return
+            if await drain_queued_boundary_steer(self, record, turn, digest_fn=_digest):
+                return
         else:
             self._pending_boundary_steers.pop(record.id, None)
         should_notify = (
@@ -1807,142 +1447,26 @@ def subagent_state_path() -> Path:
 def _resolve_subagent_workspace(
     parent: Optional[TerminalTab], cwd: str
 ) -> Optional[WorkspaceAttribution]:
-    """Production ResolveWorkspace: parent workspace first, cwd lookup fallback.
+    """Production ResolveWorkspace: parent workspace first, cwd lookup fallback."""
+    from .subagent_defaults import resolve_subagent_workspace_attribution
 
-    A parent's workspace wins when it still exists and the child cwd is inside
-    it (same git repo, including linked worktrees); a REMOTE workspace always
-    inherits. Otherwise the child cwd is matched against registered LOCAL
-    workspaces, read-only. Any miss leaves the tab unattributed.
-    """
-    from ..models import ExecutionTarget
-    from .workspace_identity import (
-        InvalidLocalAgentCwdError,
-        validate_local_agent_cwd_for_workspace,
-    )
-    from .workspace_manager import workspace_manager
-
-    if parent is not None and parent.workspace_id:
-        workspace = workspace_manager.get_workspace(parent.workspace_id)
-        if workspace is not None:
-            if workspace.target == ExecutionTarget.REMOTE:
-                return workspace.id, workspace.name
-            try:
-                validate_local_agent_cwd_for_workspace(
-                    workspace.path,
-                    cwd,
-                    member_paths=tuple(getattr(workspace, "member_paths", ()) or ()),
-                )
-            except InvalidLocalAgentCwdError:
-                pass  # child runs in another repo; try cwd-based lookup below
-            else:
-                return workspace.id, workspace.name
-    workspace = workspace_manager.find_workspace_for_local_path(cwd)
-    return (workspace.id, workspace.name) if workspace is not None else None
+    return resolve_subagent_workspace_attribution(parent, cwd)
 
 
 def _default_runtime() -> SubagentRuntime:
-    from . import ttyd_manager
-    from .env_preset_resolver import merge_env_with_preset
+    from typing import cast
 
-    async def run_turn(
-        tab_id: str,
-        text: str,
-        turn_id: str,
-        visible_text: str,
-        timeout_seconds: float,
-        *,
-        deadline_controller: Optional[TurnDeadlineController] = None,
-    ) -> str:
-        # Imported lazily: the API facade owns the bound tailer manager.
-        from ..api.agent_stream import (
-            ExternalInteractionRequired,
-            dispatch_tab_chat_and_wait,
-        )
+    from .subagent_defaults import build_default_subagent_runtime
 
-        try:
-            return await dispatch_tab_chat_and_wait(
-                tab_id,
-                text,
-                turn_id,
-                visible_text=visible_text,
-                timeout_seconds=timeout_seconds,
-                prefer_final_text=True,
-                deadline_controller=deadline_controller,
-            )
-        except ExternalInteractionRequired as exc:
-            raise SubagentInteractionRequired(str(exc)) from exc
-
-    async def collect_salvage(
-        record: Subagent, turn: SubagentTurn, stream_turn_ids: "tuple[str, ...]"
-    ) -> SubagentSalvageDigest:
-        from ..api import agent_stream
-        from .subagent_salvage import collect_salvage as read_salvage
-
-        store = None
-        session = (
-            agent_stream._terminal_tab_stream_session(record.tab_id) if record.tab_id else None
-        )
-        manager = agent_stream._tab_tailer_manager
-        if session is not None and manager is not None:
-            store = manager.get_store(session.workspace_id, session.id)
-        return await read_salvage(
-            store=store,
-            turn_ids=list(stream_turn_ids),
-            cwd=record.cwd,
-        )
-
-    def list_tabs() -> Iterable[TerminalTab]:
-        return [process.to_schema() for process in list(ttyd_manager.processes.values())]
-
-    async def nudge_tab(tab_id: str, message: str, turn_id: str) -> bool:
-        from ..api import agent_stream
-
-        session = agent_stream._terminal_tab_stream_session(tab_id)
-        manager = agent_stream._tab_tailer_manager
-        if session is None or manager is None:
-            return False
-        return bool(await manager.nudge_active_turn(session, message, turn_id))
-
-    def reset_efficiency(tab_id: str) -> None:
-        from ..api import agent_stream
-
-        manager = agent_stream._tab_tailer_manager
-        if manager is None:
-            return
-        tailer = manager.get_tailer(f"terminal-tab-{tab_id}")
-        transport = getattr(tailer, "native_transport", None) if tailer is not None else None
-        reset_fn = getattr(transport, "mark_efficiency_resumed", None)
-        if callable(reset_fn):
-            reset_fn()
-
-    async def enqueue_parent_advisory(tab_id: str, **kwargs: Any) -> str:
-        from ..api.routes.agent_stream import messages as chat_messages
-
-        receipt = await chat_messages.enqueue_subagent_advisory(tab_id, **kwargs)
-        return receipt.message_id
-
-    async def retire_parent_advisory(tab_id: str, **kwargs: Any) -> int:
-        from ..api.routes.agent_stream import messages as chat_messages
-
-        return await chat_messages.retire_subagent_advisory(tab_id, **kwargs)
-
-    return SubagentRuntime(
-        create_tab=ttyd_manager.create_tab,
-        run_turn=run_turn,
-        archive_tab=ttyd_manager.archive_tab,
-        get_tab=ttyd_manager.get_tab,
-        list_tabs=list_tabs,
-        resolve_env=lambda preset, env: merge_env_with_preset(preset=preset, explicit_env=env),
-        resolve_workspace=_resolve_subagent_workspace,
-        detach_tab=ttyd_manager.detach_subagent_tab,
-        delete_tab=ttyd_manager.delete_tab,
-        is_tab_busy=default_is_tab_busy,
-        notify_parent_tab=default_notify_parent_tab,
-        collect_salvage=collect_salvage,
-        nudge_tab=nudge_tab,
-        reset_efficiency=reset_efficiency,
-        enqueue_parent_advisory=enqueue_parent_advisory,
-        retire_parent_advisory=retire_parent_advisory,
+    return cast(
+        SubagentRuntime,
+        build_default_subagent_runtime(
+            runtime_cls=SubagentRuntime,
+            interaction_error_cls=SubagentInteractionRequired,
+            resolve_workspace=_resolve_subagent_workspace,
+            is_tab_busy=default_is_tab_busy,
+            notify_parent_tab=default_notify_parent_tab,
+        ),
     )
 
 

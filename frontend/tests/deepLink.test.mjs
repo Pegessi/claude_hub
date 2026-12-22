@@ -59,15 +59,21 @@ test('buildTabShareText puts the clean deep link on the first line', () => {
   assert.equal(text.split('\n')[0], 'http://localhost:8173/?tab=abc-123')
 })
 
-test('buildTabShareText hints at the paged stream events endpoint', () => {
+test('buildTabShareText recommends compact tab history CLI and digest API before paged stream events fallback', () => {
   globalThis.window = {
     location: { origin: 'http://localhost:8173', pathname: '/' },
   }
   const text = buildTabShareText('abc-123')
-  assert.match(
-    text,
-    /http:\/\/localhost:8173\/api\/workspaces\/tabs\/abc-123\/stream\/events\?since_sequence=-1&limit=5000/,
+  const historyIdx = text.indexOf('claude-hub tab history abc-123')
+  const digestIdx = text.indexOf('http://localhost:8173/api/workspaces/tabs/abc-123/stream/digest')
+  const eventsIdx = text.indexOf(
+    'http://localhost:8173/api/workspaces/tabs/abc-123/stream/events?since_sequence=-1&limit=5000',
   )
+  assert.ok(historyIdx > 0, 'should recommend claude-hub tab history CLI first')
+  assert.ok(digestIdx > historyIdx, 'should include compact /stream/digest API URL')
+  assert.ok(eventsIdx > digestIdx, 'should retain /stream/events as fallback after compact digest')
+  assert.match(text, /--turn <N>/)
+  assert.match(text, /--search "<keyword>"/)
   assert.match(text, /paged JSON/)
 })
 

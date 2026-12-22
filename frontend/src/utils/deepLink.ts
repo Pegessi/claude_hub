@@ -37,20 +37,23 @@ export function stripTabDeepLink(locationLike: {
 /**
  * Build the share text for a tab: the clean deep link on the first line (so it
  * stays clickable and paste-able into a browser), followed by a short hint that
- * teaches an AI agent how to resolve the link to the conversation.
- *
- * The hint points at the existing GET /api/workspaces/tabs/{id}/stream/events endpoint,
- * which returns the conversation as paged JSON.
+ * teaches an AI agent how to read the conversation via the compact multi-turn
+ * digest (`claude-hub tab history` / `/stream/digest`) first, with the raw
+ * paged `/stream/events` endpoint retained as a low-level fallback.
  */
 export function buildTabShareText(tabId: string): string {
   const link = buildTabLink(tabId)
-  const eventsUrl = `${window.location.origin}/api/workspaces/tabs/${encodeURIComponent(tabId)}/stream/events?since_sequence=-1&limit=5000`
+  const encodedId = encodeURIComponent(tabId)
+  const digestUrl = `${window.location.origin}/api/workspaces/tabs/${encodedId}/stream/digest`
+  const eventsUrl = `${window.location.origin}/api/workspaces/tabs/${encodedId}/stream/events?since_sequence=-1&limit=5000`
   return [
     link,
     '',
-    'Claude Hub deep link. To read this conversation, fetch:',
+    'Claude Hub deep link. To read this conversation (compact multi-turn digest first):',
+    `  CLI: claude-hub tab history ${tabId}  (deep dive: --turn <N> or --search "<keyword>")`,
+    `  API: ${digestUrl}  (or /api/tabs/${encodedId}/history; supports ?turn=<N>&search=<keyword>)`,
+    'Low-level raw stream fallback (authenticated GET; returns paged JSON — follow next_sequence until has_more=false):',
     `  ${eventsUrl}`,
-    '(authenticated GET; returns paged JSON — follow next_sequence until has_more=false)',
   ].join('\n')
 }
 

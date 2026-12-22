@@ -117,25 +117,28 @@ test('ChatEfficiencyBanner stays hidden by default and uses compact 32px layout'
   assert.match(bannerSource, /data-testid="chat-efficiency-banner"/)
   assert.match(bannerSource, /data-testid="chat-efficiency-handoff-btn"/)
   assert.match(bannerSource, /data-testid="chat-efficiency-dismiss-btn"/)
-  assert.match(bannerSource, /一键带摘要开新窗/)
+  assert.match(bannerSource, /开新窗接力/)
   assert.match(bannerSource, /\/api\/tabs\/\$\{encodeURIComponent\(props\.tabId\)\}\/efficiency/)
 })
 
-test('StructuredPane mounts ChatEfficiencyBanner directly above ChatComposer and pre-fills draft without auto-sending', () => {
+test('StructuredPane mounts ChatEfficiencyBanner directly above ChatComposer and pre-fills draft with cursor at end without auto-sending', () => {
   const bannerIdx = paneSource.indexOf('<ChatEfficiencyBanner')
   const composerIdx = paneSource.indexOf('<ChatComposer')
   assert.ok(bannerIdx > 0, 'StructuredPane should mount ChatEfficiencyBanner')
   assert.ok(composerIdx > bannerIdx, 'ChatEfficiencyBanner must appear directly above ChatComposer')
   assert.match(paneSource, /consumePendingTabDraft\(props\.tabId\)/)
   assert.match(paneSource, /delivery\.draftMessage\.value = draft/)
+  assert.match(paneSource, /el\.setSelectionRange\?\.\(end,\s*end\)/)
   const fnMatch = paneSource.match(/function applyPendingHandoffDraft\(\)[\s\S]*?\n\}/)
   assert.ok(fnMatch, 'applyPendingHandoffDraft should exist')
   assert.doesNotMatch(fnMatch[0], /delivery\.submit/)
 })
 
-test('terminalStore creates handoff tab and stages draft text into pendingTabDrafts', () => {
+test('terminalStore creates handoff tab with Copy Link share_text and stages draft text into pendingTabDrafts', () => {
   assert.match(storeSource, /async function handoffTabToNewTab\(/)
+  assert.match(storeSource, /buildTabShareText\(tabId\)/)
   assert.match(storeSource, /\/tabs\/\$\{encodeURIComponent\(tabId\)\}\/handoff-new-tab/)
   assert.match(storeSource, /setPendingTabDraft\(newTab\.id,\s*result\.draft_text\)/)
   assert.match(storeSource, /function consumePendingTabDraft\(tabId: string\)/)
+  assert.doesNotMatch(storeSource, /use_lightweight_summary/)
 })

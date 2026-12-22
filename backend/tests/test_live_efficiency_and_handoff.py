@@ -19,6 +19,7 @@ from claude_hub.api.routes.agent_stream import messages as chat_messages
 from claude_hub.api.subagents import router as subagents_router
 from claude_hub.api.tabs import router as tabs_router
 from claude_hub.auth.dependencies import get_current_user
+from claude_hub.cli.commands.rest import tab as tab_cli
 from claude_hub.cli.commands.subagents import agent as agent_cli
 from claude_hub.models import (
     AgentStreamEvent,
@@ -38,10 +39,14 @@ from claude_hub.models.subagent import (
 )
 from claude_hub.services.chat_message_inbox import ChatMessageInbox, InboxEvidence, InboxTarget
 from claude_hub.services.context_handoff import (
+    DIGEST_MAX_BYTES,
     HANDOFF_MAX_BYTES,
     ActiveSubagentBrief,
     build_handoff_package,
+    build_tab_history_digest,
+    build_tab_share_text,
     get_handoff_links,
+    handoff_closing_instruction,
     handoff_tab_name,
     record_handoff_link,
 )
@@ -174,6 +179,7 @@ def test_high_output_24m_heavy_task_has_zero_false_positives() -> None:
             now_mono=t,
             now_wall=1000.0 + t,
         )
+        args: Dict[str, Any]
         if step % 12 == 11:
             tool_name = "edit_file"
             args = {"path": f"/repo/src/mod_{step % 16}.py", "old": f"v{step}", "new": f"v{step+1}"}
@@ -1050,7 +1056,7 @@ def test_main_chat_banner_trigger_thresholds() -> None:
 
 
 @pytest.mark.asyncio
-async def test_context_handoff_skeleton_3s_timeout_degradation_mask_secrets_and_12kb_cap(
+async def test_context_handoff_zero_llm_deep_link_header_mask_secrets_and_12kb_cap(
     tmp_path: Path,
 ) -> None:
     # Prepare a real tiny git repo with a dirty tracked file so git status & diff --stat run.
@@ -1092,69 +1098,219 @@ async def test_context_handoff_skeleton_3s_timeout_degradation_mask_secrets_and_
         )
     ]
 
-    # 1. Slow lightweight summarizer exceeding timeout -> immediate deterministic fallback!
-    # Also verify secrets are redacted BEFORE being sent to the external summarizer!
-    captured_prompts: List[str] = []
-
-    async def slow_summarizer(prompt: str) -> Optional[str]:
-        captured_prompts.append(prompt)
-        await asyncio.sleep(5.0)
-        return "too late"
-
     t0 = time.monotonic()
-    pkg_fallback = await build_handoff_package(
+    pkg = await build_handoff_package(
         source_tab_id="tab-src",
         source_tab_name="Main Dev",
         cwd=str(repo),
         head_events=head_events,
         tail_events=tail_events,
         running_subagents=running_subs,
-        use_lightweight_summary=True,
-        lightweight_summarizer=slow_summarizer,
-        lightweight_timeout_seconds=0.15,
+        extra_instruction="优先验证 FP8 算子吞吐" + ("，附加背景说明" * 1200),
+        origin="http://localhost:8173",
     )
     elapsed = time.monotonic() - t0
-    assert elapsed < 1.5
-    assert len(captured_prompts) == 1
-    assert "sk-secret1234567890abcdef" not in captured_prompts[0]
-    assert "Bearer abcdef1234567890xyz" not in captured_prompts[0]
-    assert pkg_fallback.summary_mode == "deterministic_fallback"
-    assert pkg_fallback.lightweight_error and "timed out" in pkg_fallback.lightweight_error
-    assert pkg_fallback.draft_bytes <= HANDOFF_MAX_BYTES
-    assert "sk-secret1234567890abcdef" not in pkg_fallback.draft_text
-    assert "Bearer abcdef1234567890xyz" not in pkg_fallback.draft_text
-    assert "[REDACTED]" in pkg_fallback.draft_text
-    assert "app.py" in pkg_fallback.draft_text
-    assert "sa-live-1" in pkg_fallback.draft_text
-
-    # 2. Fast lightweight summarizer succeeds -> lightweight_refined + 12KB byte cap enforced.
-    async def fast_giant_summarizer(_prompt: str) -> Optional[str]:
-        return "- 已完成结论：核心优化已验证\n" + ("超长细节内容" * 4000)
-
-    pkg_refined = await build_handoff_package(
-        source_tab_id="tab-src",
-        source_tab_name="Main Dev",
-        cwd=str(repo),
-        head_events=head_events,
-        tail_events=tail_events,
-        running_subagents=running_subs,
-        use_lightweight_summary=True,
-        lightweight_summarizer=fast_giant_summarizer,
-        lightweight_timeout_seconds=3.0,
+    assert elapsed < 0.25
+    assert pkg.summary_mode == "deterministic"
+    assert pkg.draft_bytes <= HANDOFF_MAX_BYTES
+    # Starts with the upgraded Copy Link deep link header
+    assert pkg.draft_text.splitlines()[0] == "http://localhost:8173/?tab=tab-src"
+    assert "claude-hub tab history tab-src" in pkg.draft_text
+    assert "/api/workspaces/tabs/tab-src/stream/digest" in pkg.draft_text
+    assert (
+        "/api/workspaces/tabs/tab-src/stream/events?since_sequence=-1&limit=5000" in pkg.draft_text
     )
-    assert pkg_refined.summary_mode == "lightweight_refined"
-    assert "核心提炼" in pkg_refined.draft_text
-    assert len(pkg_refined.draft_text.encode("utf-8")) <= HANDOFF_MAX_BYTES
+    # Secrets redacted
+    assert "sk-secret1234567890abcdef" not in pkg.draft_text
+    assert "Bearer abcdef1234567890xyz" not in pkg.draft_text
+    assert "[REDACTED]" in pkg.draft_text
+    assert "app.py" in pkg.draft_text
+    assert "sa-live-1" in pkg.draft_text
+    # Ends with the actionable closing instruction so cursor sits at the end
+    expected_closing = handoff_closing_instruction("tab-src")
+    assert pkg.draft_text.endswith(expected_closing)
+
+    share_header = build_tab_share_text("tab-src", origin="http://localhost:8173")
+    assert share_header.splitlines()[0] == "http://localhost:8173/?tab=tab-src"
+    assert "claude-hub tab history tab-src" in share_header
 
     assert handoff_tab_name("Main Dev") == "Main Dev (续)"
     assert handoff_tab_name("Main Dev (续)") == "Main Dev (续 2)"
     assert handoff_tab_name("Main Dev (续 2)") == "Main Dev (续 3)"
 
 
-def test_tabs_efficiency_and_handoff_new_tab_api_end_to_end(
+@pytest.mark.asyncio
+async def test_tab_history_digest_sqlite_managed_namespace_turn_and_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies compact SQLite digest across overview, --turn, --search, and managed workspaces."""
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path))
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    # Persist a multi-turn stream under a workspace-managed namespace (ws-prod, ms-chat-1)
+    store = AgentStreamStore("ws-prod", "ms-chat-1")
+    giant_noise = "RAW_TOOL_LOG_LINE " * 3000  # ~54 KB tool output noise that must be stripped
+    stream_events = [
+        _ev(
+            AgentStreamEventType.STATUS,
+            {
+                "provider_status": "context_condensed",
+                "summary": "Early turns initialized database schema with key sk-oldsecret9999999999.",
+            },
+            turn_id="t0",
+            seq=1,
+        ),
+        _ev(
+            AgentStreamEventType.TURN_STARTED,
+            {"summary": "Turn 1: audit query latency on user table"},
+            turn_id="t1",
+            seq=2,
+        ),
+        _ev(
+            AgentStreamEventType.TOOL_CALL_STARTED,
+            {"name": "run_command", "args": {"command": "explain analyze select * from users"}},
+            turn_id="t1",
+            call_id="call-1",
+            seq=3,
+        ),
+        _ev(
+            AgentStreamEventType.TOOL_CALL_COMPLETED,
+            {"name": "run_command", "status": "completed", "result": giant_noise},
+            turn_id="t1",
+            call_id="call-1",
+            seq=4,
+        ),
+        _ev(
+            AgentStreamEventType.TURN_COMPLETED,
+            {
+                "assistant_text": "Turn 1 conclusion: missing composite index on (tenant_id, created_at)."
+            },
+            turn_id="t1",
+            seq=5,
+        ),
+        _ev(
+            AgentStreamEventType.TURN_STARTED,
+            {"summary": "Turn 2: add migration and run benchmark"},
+            turn_id="t2",
+            seq=6,
+        ),
+        _ev(
+            AgentStreamEventType.TOOL_CALL_STARTED,
+            {"name": "edit_file", "args": {"path": "/repo/migrations/002_idx.sql"}},
+            turn_id="t2",
+            call_id="call-2",
+            seq=7,
+        ),
+        _ev(
+            AgentStreamEventType.TOOL_CALL_COMPLETED,
+            {
+                "name": "edit_file",
+                "status": "completed",
+                "result": "Updated migration with Bearer secret_migration_token_123456",
+            },
+            turn_id="t2",
+            call_id="call-2",
+            seq=8,
+        ),
+        _ev(
+            AgentStreamEventType.TURN_COMPLETED,
+            {"assistant_text": "Turn 2 conclusion: p99 latency dropped from 420ms to 11ms."},
+            turn_id="t2",
+            seq=9,
+        ),
+    ]
+    await store.replace_all(stream_events)
+
+    # 1. Overview mode: includes compaction summary, all turns' Q&A, edited files, strips 54KB tool noise.
+    overview = await build_tab_history_digest(
+        tab_id="tab-managed-1",
+        tab_name="DB Latency",
+        stream_namespace=("ws-prod", "ms-chat-1"),
+    )
+    assert overview.mode == "overview"
+    assert overview.total_turns == 2
+    assert overview.matched_turns == 2
+    assert overview.compaction_summary is not None
+    assert "Early turns initialized database schema" in overview.compaction_summary
+    assert "sk-oldsecret9999999999" not in overview.compaction_summary
+    assert "RAW_TOOL_LOG_LINE" not in overview.markdown
+    assert "/repo/migrations/002_idx.sql" in overview.edited_files
+    assert overview.digest_bytes <= DIGEST_MAX_BYTES
+
+    # 2. Turn deep-dive (--turn 2): includes tool_summaries for turn 2 with secrets redacted.
+    turn2 = await build_tab_history_digest(
+        tab_id="tab-managed-1",
+        tab_name="DB Latency",
+        stream_namespace=("ws-prod", "ms-chat-1"),
+        turn=2,
+    )
+    assert turn2.mode == "turn"
+    assert turn2.matched_turns == 1
+    assert turn2.turns[0].turn_number == 2
+    assert len(turn2.turns[0].tool_summaries) == 1
+    assert "edit_file" in turn2.turns[0].tool_summaries[0]
+    assert "/repo/migrations/002_idx.sql" in turn2.turns[0].tool_summaries[0]
+    assert "secret_migration_token_123456" not in turn2.turns[0].tool_summaries[0]
+    assert "p99 latency dropped" in turn2.markdown
+
+    # 3. Keyword search (--search "420ms"): matches only Turn 2 and preserves turn_number=2.
+    searched = await build_tab_history_digest(
+        tab_id="tab-managed-1",
+        tab_name="DB Latency",
+        stream_namespace=("ws-prod", "ms-chat-1"),
+        search="420ms",
+    )
+    assert searched.mode == "search"
+    assert searched.matched_turns == 1
+    assert searched.turns[0].turn_number == 2
+    assert "420ms" in searched.turns[0].assistant_text
+
+
+def test_tabs_efficiency_history_and_handoff_new_tab_api_and_cli_end_to_end(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path))
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    # Seed SQLite stream for both a regular Chat tab (tab-old) and a workspace-managed Chat tab (tab-ws).
+    store_old = AgentStreamStore("terminal-tabs", "terminal-tab-tab-old")
+    asyncio.run(
+        store_old.replace_all(
+            [
+                _ev(
+                    AgentStreamEventType.TURN_STARTED,
+                    {"summary": "Investigate H20 memory spike"},
+                    turn_id="t1",
+                    seq=1,
+                ),
+                _ev(
+                    AgentStreamEventType.TURN_COMPLETED,
+                    {"assistant_text": "Found cublas workspace allocation at M=63."},
+                    turn_id="t1",
+                    seq=2,
+                ),
+            ]
+        )
+    )
+    store_ws = AgentStreamStore("ws-123", "ms-456")
+    asyncio.run(
+        store_ws.replace_all(
+            [
+                _ev(
+                    AgentStreamEventType.TURN_STARTED,
+                    {"summary": "Managed workspace goal"},
+                    turn_id="tw1",
+                    seq=1,
+                ),
+                _ev(
+                    AgentStreamEventType.TURN_COMPLETED,
+                    {"assistant_text": "Managed workspace conclusion verified."},
+                    turn_id="tw1",
+                    seq=2,
+                ),
+            ]
+        )
+    )
 
     source_tab = TerminalTab(
         id="tab-old",
@@ -1172,6 +1328,22 @@ def test_tabs_efficiency_and_handoff_new_tab_api_end_to_end(
         agent_session_id="old-provider-conv-123",
         agent_session_id_verified=True,
     )
+    managed_tab = TerminalTab(
+        id="tab-ws",
+        name="Managed Chat",
+        port=0,
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=40),
+        is_active=True,
+        cwd=str(tmp_path),
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        chat_mode=ChatMode.DEFAULT,
+        target=ExecutionTarget.LOCAL,
+        solo_mode=True,
+        workspace_id="ws-123",
+        managed_session_id="ms-456",
+    )
+    tabs_map = {"tab-old": source_tab, "tab-ws": managed_tab}
     created_calls: List[Dict[str, Any]] = []
 
     async def fake_create_tab(**kwargs: Any) -> TerminalTab:
@@ -1203,8 +1375,11 @@ def test_tabs_efficiency_and_handoff_new_tab_api_end_to_end(
     fake_tailer_mgr = MagicMock()
     fake_tailer_mgr.get_tailer = MagicMock(return_value=fake_tailer)
 
+    from claude_hub.api.agent_stream import router as agent_stream_router
+
     app = FastAPI()
     app.include_router(tabs_router)
+    app.include_router(agent_stream_router)
     app.dependency_overrides[get_current_user] = lambda: User(
         open_id="local", name="Tester", email="tester@example.com"
     )
@@ -1212,7 +1387,7 @@ def test_tabs_efficiency_and_handoff_new_tab_api_end_to_end(
     with (
         patch(
             "claude_hub.api.tabs.ttyd_manager.get_tab",
-            side_effect=lambda tid: source_tab if tid == "tab-old" else None,
+            side_effect=lambda tid: tabs_map.get(tid),
         ),
         patch("claude_hub.api.tabs.ttyd_manager.create_tab", side_effect=fake_create_tab),
         patch("claude_hub.api.tabs._get_tab_tailer_manager", return_value=fake_tailer_mgr),
@@ -1224,11 +1399,44 @@ def test_tabs_efficiency_and_handoff_new_tab_api_end_to_end(
             eff_body = r_eff.json()
             assert eff_body["banner"]["should_show"] is True
             assert eff_body["banner"]["reason"] == "idle_cache_cold"
+            assert eff_body["banner"]["cta_label"] == "开新窗接力"
             assert eff_body["snapshot"]["last_call_input_tokens"] == 150_000
 
+            # GET /api/tabs/{id}/history and /api/workspaces/tabs/{id}/stream/digest
+            r_hist = client.get("/api/tabs/tab-old/history")
+            assert r_hist.status_code == 200, r_hist.text
+            hist_body = r_hist.json()
+            assert hist_body["total_turns"] == 1
+            assert "cublas workspace" in hist_body["markdown"]
+
+            r_stream_digest = client.get("/api/workspaces/tabs/tab-old/stream/digest")
+            assert r_stream_digest.status_code == 200, r_stream_digest.text
+            assert r_stream_digest.json()["markdown"] == hist_body["markdown"]
+
+            r_hist_turn = client.get("/api/tabs/tab-old/history?turn=1")
+            assert r_hist_turn.status_code == 200
+            assert r_hist_turn.json()["mode"] == "turn"
+
+            r_hist_search = client.get("/api/tabs/tab-old/history?search=cublas")
+            assert r_hist_search.status_code == 200
+            assert r_hist_search.json()["matched_turns"] == 1
+
+            # GET /api/tabs/{id}/history & /stream/digest for workspace-managed Chat tab (tab_stream_identity)
+            r_hist_ws = client.get("/api/tabs/tab-ws/history")
+            assert r_hist_ws.status_code == 200, r_hist_ws.text
+            ws_body = r_hist_ws.json()
+            assert ws_body["workspace_id"] == "ws-123"
+            assert ws_body["stream_session_id"] == "ms-456"
+            assert "Managed workspace conclusion verified." in ws_body["markdown"]
+
+            r_ws_digest = client.get("/api/workspaces/tabs/tab-ws/stream/digest?search=verified")
+            assert r_ws_digest.status_code == 200, r_ws_digest.text
+            assert r_ws_digest.json()["matched_turns"] == 1
+
+            # POST /api/tabs/{id}/handoff-new-tab (<0.2s deterministic with Copy Link header)
             r_handoff = client.post(
                 "/api/tabs/tab-old/handoff-new-tab",
-                json={"use_lightweight_summary": False},
+                json={},
             )
             assert r_handoff.status_code == 201, r_handoff.text
             h_body = r_handoff.json()
@@ -1236,13 +1444,49 @@ def test_tabs_efficiency_and_handoff_new_tab_api_end_to_end(
             assert h_body["tab"]["name"] == "Perf Tuning (续)"
             assert h_body["tab"]["agent_session_id"] is None  # Brand-new clean conversation!
             assert h_body["predecessor_tab_id"] == "tab-old"
+            assert h_body["summary_mode"] == "deterministic"
             assert h_body["draft_bytes"] <= HANDOFF_MAX_BYTES
+            assert "claude-hub tab history tab-old" in h_body["draft_text"]
+            assert h_body["draft_text"].endswith(handoff_closing_instruction("tab-old"))
             assert created_calls[0]["agent_session_id"] is None
             assert created_calls[0]["env"] == {"MASO_MODEL": "claude-opus-4"}
 
             # Bidirectional handoff links persisted cleanly.
             assert get_handoff_links("tab-new")["predecessor_tab_id"] == "tab-old"
             assert "tab-new" in get_handoff_links("tab-old")["successor_tab_ids"]
+
+            # Verify CLI `claude-hub tab history` command (overview, --turn, --search)
+            mock_cli_client = MagicMock()
+            mock_cli_client.__enter__.return_value = mock_cli_client
+            mock_cli_client.__exit__.return_value = False
+            mock_cli_client._request.side_effect = [
+                hist_body,
+                r_hist_turn.json(),
+                r_hist_search.json(),
+            ]
+            runner = CliRunner()
+            with (
+                patch("claude_hub.cli.main.get_client", return_value=mock_cli_client),
+                patch("claude_hub.cli.main.as_json", return_value=False),
+            ):
+                res1 = runner.invoke(tab_cli, ["history", "tab-old"])
+                assert res1.exit_code == 0, res1.output
+                assert "cublas workspace" in res1.output
+
+                res2 = runner.invoke(tab_cli, ["history", "tab-old", "--turn", "1"])
+                assert res2.exit_code == 0, res2.output
+
+                res3 = runner.invoke(tab_cli, ["history", "tab-old", "--search", "cublas"])
+                assert res3.exit_code == 0, res3.output
+
+                res_bad = runner.invoke(tab_cli, ["history", "tab-old", "--turn", "0"])
+                assert res_bad.exit_code != 0
+
+            cli_calls = mock_cli_client._request.call_args_list
+            assert cli_calls[0].args == ("GET", "/api/tabs/tab-old/history")
+            assert cli_calls[0].kwargs["params"] is None
+            assert cli_calls[1].kwargs["params"] == {"turn": 1}
+            assert cli_calls[2].kwargs["params"] == {"search": "cublas"}
 
 
 def test_hydrate_snapshot_from_events_handles_cold_idle_tab_without_inflating_tokens() -> None:
@@ -1320,6 +1564,8 @@ async def test_tier1_nudge_does_not_reset_efficiency_tracker_so_tier2_still_fire
         async def _terminate_process(self, *, reason: str = "unspecified") -> None:
             pass
 
+        steered_messages: List[str]
+
         async def _send_text(self, text: str) -> None:
             pass
 
@@ -1343,7 +1589,7 @@ async def test_tier1_nudge_does_not_reset_efficiency_tracker_so_tier2_still_fire
         updated_at=now_utc,
     )
     transport = _FakeSteerableSession(ms)
-    transport.steered_messages: List[str] = []  # type: ignore[attr-defined]
+    transport.steered_messages = []
     transport._begin_turn()
 
     # Drive 3 identical calls -> exact_repeat.

@@ -650,6 +650,19 @@ def register_observation_routes(
             before_sequence=before_sequence,
         )
 
+    @router.get("/tabs/{tab_id}/stream/digest")
+    async def get_tab_stream_digest(
+        tab_id: str,
+        turn: Optional[int] = Query(default=None, ge=1, description="1-based turn number."),
+        search: Optional[str] = Query(
+            default=None, max_length=500, description="Case-insensitive keyword filter."
+        ),
+        current_user: User = Depends(get_current_user),
+    ) -> Any:
+        from ...tabs import resolve_and_build_tab_history_digest
+
+        return await resolve_and_build_tab_history_digest(tab_id, turn=turn, search=search)
+
     @router.post(
         "/sessions/{managed_session_id}/stream/wait",
         response_model=AgentStreamEventPage,

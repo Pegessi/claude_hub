@@ -48,7 +48,7 @@ export interface HandoffNewTabPayload {
   source_tab_id: string
   predecessor_tab_id: string
   draft_text: string
-  summary_mode: 'lightweight_refined' | 'deterministic' | 'deterministic_fallback'
+  summary_mode: 'deterministic'
   elapsed_ms: number
   draft_bytes: number
 }
