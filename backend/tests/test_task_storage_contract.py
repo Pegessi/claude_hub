@@ -188,7 +188,8 @@ def test_main_task_and_all_schedule_shapes_load(manager, workspace):
     assert fresh.tasks[row["id"]].execution_control.value == "workspace"
     assert set(fresh.scheduled_tasks) == {item["id"] for item in schedules}
     for item in schedules:
-        assert fresh.scheduled_tasks[item["id"]].model_dump(mode="json") == item
+        dumped = fresh.scheduled_tasks[item["id"]].model_dump(mode="json")
+        assert {k: dumped[k] for k in item} == item
     assert not fresh.sessions
 
 

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from ...models import (
     WorkspaceTask,
@@ -23,6 +23,7 @@ from ..subagent_parent_notify import (
 from ._state import (
     _lookup_subagent_service,
     _mark_convergence_delivered,
+    _release_convergence_claim,
     get_workspace_manager,
     logger,
 )
@@ -52,6 +53,7 @@ async def _deliver_subagent_task_wakeup(
     review_outcome: str,
     review_summary: Optional[str] = None,
     call_id: str,
+    claim_token: Optional[float] = None,
     raise_on_error: bool = False,
     error_cls: Optional[type[Exception]] = None,
 ) -> Optional[str]:
@@ -134,7 +136,12 @@ async def _deliver_subagent_task_wakeup(
             raw_status = getattr(exc, "status", getattr(exc, "status_code", None))
             http_status = raw_status if isinstance(raw_status, int) else 503
             detail = getattr(exc, "detail", None) or str(exc) or type(exc).__name__
-            turn.parent_notify_status = "skipped" if http_status in {404, 409} else "failed"
+            next_status: Literal["skipped", "failed"] = (
+                "skipped" if http_status in {404, 409} else "failed"
+            )
+            if next_status == "failed" and not raise_on_error:
+                _release_convergence_claim(task.id, task.review_cycle, claim_token)
+            turn.parent_notify_status = next_status
             turn.parent_notify_error = str(detail)
             if error_cls is not None:
                 failure_exc = error_cls(http_status, str(detail))

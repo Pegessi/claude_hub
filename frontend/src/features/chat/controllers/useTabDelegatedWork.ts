@@ -173,6 +173,14 @@ export function describeTaskPipeline(
   }
 }
 
+export function extractBackgroundTasksPayload(data: unknown): LinkedBackgroundTaskRaw[] {
+  if (Array.isArray(data)) return data as LinkedBackgroundTaskRaw[]
+  if (data && typeof data === 'object' && Array.isArray((data as { tasks?: unknown }).tasks)) {
+    return (data as { tasks: LinkedBackgroundTaskRaw[] }).tasks
+  }
+  return []
+}
+
 export function resolveTaskPendingApproval(
   task: WorkspaceTask & { lifecycle?: { attention?: boolean; phase?: string } },
   latestReport: AgentReport | null,
@@ -340,9 +348,9 @@ export function useTabDelegatedWork(tabId: Ref<string>, active?: Ref<boolean>) {
         signal: controller.signal,
       })
       if (!res.ok || seq !== fetchSeq || tabId.value !== id) return
-      const data = (await res.json()) as { tasks?: LinkedBackgroundTaskRaw[] }
+      const data: unknown = await res.json()
       if (seq !== fetchSeq || tabId.value !== id) return
-      const rawList = Array.isArray(data.tasks) ? data.tasks : []
+      const rawList = extractBackgroundTasksPayload(data)
 
       const hydratedList = await Promise.all(
         rawList.map(item =>

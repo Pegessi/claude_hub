@@ -923,7 +923,11 @@ async function handleApprove() {
   try {
     const { approveTask, fetchPendingApprovals } = usePendingApprovals()
     let ok = false
-    if (!workerManagedSessionId.value && workerSubagentId.value) {
+    if (
+      !workerManagedSessionId.value &&
+      workerSubagentId.value &&
+      !workerSubagentMeta.value?.closed
+    ) {
       const res = await fetch(
         `${API_BASE}/subagents/${encodeURIComponent(workerSubagentId.value)}/accept-task`,
         {
@@ -938,6 +942,12 @@ async function handleApprove() {
         void fetchPendingApprovals()
       } else if (res.status === 404 || res.status === 405) {
         ok = await approveTask(cur.taskId)
+      } else if (res.status === 409) {
+        const errBody = await res.json().catch(() => ({}))
+        const detail = extractApiError(errBody, '')
+        if (/closed/i.test(detail)) {
+          ok = await approveTask(cur.taskId)
+        }
       }
     } else {
       ok = await approveTask(cur.taskId)

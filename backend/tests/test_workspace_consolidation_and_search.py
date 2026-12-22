@@ -672,6 +672,8 @@ async def test_bulk_cleanup_review_and_in_chat_background_dispatch(
     assert bg_list.status_code == 200
     assert len(bg_list.json()) == 1
     assert bg_list.json()[0]["id"] == body["task"]["id"]
+    assert bg_list.json()[0]["execution_control"] == "workspace"
+    assert bg_list.json()[0]["pending_approval"] is False
 
 
 @pytest.mark.asyncio

@@ -65,7 +65,10 @@ def active_subagent_blocking_reason(
         return None
     if (
         _has_active_running_turn(service, record)
-        or record.id in getattr(service, "_finalizing_turns", {})
+        or (
+            record.id in getattr(service, "_finalizing_turns", {})
+            and task.status in _ACTIVE_DELIVERY_TASK_STATUSES
+        )
         or any(t.status == SubagentTurnStatus.RUNNING for t in record.turns)
         or (task.status in _ACTIVE_DELIVERY_TASK_STATUSES and task.session_id is None)
     ):
@@ -197,7 +200,7 @@ def subagent_owner_state_for_task(task: WorkspaceTask) -> Optional[TaskOwnerStat
     if record is None or record.closed:
         return TaskOwnerState.GONE
     finalizing = getattr(service, "_finalizing_turns", {})
-    if record.id in finalizing:
+    if record.id in finalizing and task.status in _ACTIVE_DELIVERY_TASK_STATUSES:
         return TaskOwnerState.ACTIVE
     running_tasks = getattr(service, "_tasks", {})
     for turn in reversed(record.turns):

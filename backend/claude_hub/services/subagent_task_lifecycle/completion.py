@@ -132,9 +132,12 @@ async def on_subagent_turn_finished(
             allowed_statuses=_ACTIVE_DELIVERY_TASK_STATUSES,
             allow_closed=False,
         )
-        if updated_task is not None and _claim_convergence_cycle(
-            updated_task.id, updated_task.review_cycle
-        ):
+        claim_token = (
+            _claim_convergence_cycle(updated_task.id, updated_task.review_cycle)
+            if updated_task is not None
+            else None
+        )
+        if updated_task is not None and claim_token is not None:
             outcome = await _deliver_subagent_task_wakeup(
                 service,
                 record,
@@ -143,11 +146,12 @@ async def on_subagent_turn_finished(
                 review_outcome="blocked",
                 review_summary=reason[:800],
                 call_id=f"subagent-task-converged:{updated_task.id}:{updated_task.review_cycle}",
+                claim_token=claim_token,
             )
             if outcome in {"queued", "delivered", "skipped"}:
                 _mark_convergence_delivered(updated_task.id, updated_task.review_cycle)
             else:
-                _release_convergence_claim(updated_task.id, updated_task.review_cycle)
+                _release_convergence_claim(updated_task.id, updated_task.review_cycle, claim_token)
         return True
 
     if turn.status != SubagentTurnStatus.COMPLETED:
@@ -344,7 +348,12 @@ async def on_subagent_turn_finished(
         await service._save()
         return True
 
-    if live_task is not None and _claim_convergence_cycle(live_task.id, live_task.review_cycle):
+    claim_token = (
+        _claim_convergence_cycle(live_task.id, live_task.review_cycle)
+        if live_task is not None
+        else None
+    )
+    if live_task is not None and claim_token is not None:
         outcome = await _deliver_subagent_task_wakeup(
             service,
             record,
@@ -353,11 +362,12 @@ async def on_subagent_turn_finished(
             review_outcome=convergence_outcome,
             review_summary=(live_task.failure_reason if convergence_outcome == "blocked" else None),
             call_id=f"subagent-task-converged:{live_task.id}:{live_task.review_cycle}",
+            claim_token=claim_token,
         )
         if outcome in {"queued", "delivered", "skipped"}:
             _mark_convergence_delivered(live_task.id, live_task.review_cycle)
         else:
-            _release_convergence_claim(live_task.id, live_task.review_cycle)
+            _release_convergence_claim(live_task.id, live_task.review_cycle, claim_token)
     return True
 
 
@@ -521,9 +531,12 @@ async def reconcile_task_after_coordination_failure(
                         cur.id,
                     )
                 blocked_task = cast(WorkspaceTask, wm.tasks[cur.id])
-        if blocked_task is not None and _claim_convergence_cycle(
-            blocked_task.id, blocked_task.review_cycle
-        ):
+        claim_token = (
+            _claim_convergence_cycle(blocked_task.id, blocked_task.review_cycle)
+            if blocked_task is not None
+            else None
+        )
+        if blocked_task is not None and claim_token is not None:
             try:
                 outcome = await _deliver_subagent_task_wakeup(
                     service,
@@ -533,9 +546,10 @@ async def reconcile_task_after_coordination_failure(
                     review_outcome="blocked",
                     review_summary=(blocked_task.failure_reason or error)[:800],
                     call_id=f"subagent-task-converged:{blocked_task.id}:{blocked_task.review_cycle}",
+                    claim_token=claim_token,
                 )
             except Exception:
-                _release_convergence_claim(blocked_task.id, blocked_task.review_cycle)
+                _release_convergence_claim(blocked_task.id, blocked_task.review_cycle, claim_token)
                 logger.exception(
                     "Failed to deliver blocked review wakeup task_id=%s", blocked_task.id
                 )
@@ -543,7 +557,9 @@ async def reconcile_task_after_coordination_failure(
                 if outcome in {"queued", "delivered", "skipped"}:
                     _mark_convergence_delivered(blocked_task.id, blocked_task.review_cycle)
                 else:
-                    _release_convergence_claim(blocked_task.id, blocked_task.review_cycle)
+                    _release_convergence_claim(
+                        blocked_task.id, blocked_task.review_cycle, claim_token
+                    )
         return
     # If the task already left active delivery states (e.g. blind review is actively running
     # before a late service._save() failure), do not clobber the live task or notify state.
@@ -582,9 +598,12 @@ async def reconcile_task_after_coordination_failure(
             break
 
     if updated_task is not None:
-        if turn.status != SubagentTurnStatus.CANCELLED and _claim_convergence_cycle(
-            updated_task.id, updated_task.review_cycle
-        ):
+        claim_token = (
+            _claim_convergence_cycle(updated_task.id, updated_task.review_cycle)
+            if turn.status != SubagentTurnStatus.CANCELLED
+            else None
+        )
+        if claim_token is not None:
             try:
                 outcome = await _deliver_subagent_task_wakeup(
                     service,
@@ -594,9 +613,10 @@ async def reconcile_task_after_coordination_failure(
                     review_outcome="blocked",
                     review_summary=reason[:800],
                     call_id=f"subagent-task-converged:{updated_task.id}:{updated_task.review_cycle}",
+                    claim_token=claim_token,
                 )
             except Exception:
-                _release_convergence_claim(updated_task.id, updated_task.review_cycle)
+                _release_convergence_claim(updated_task.id, updated_task.review_cycle, claim_token)
                 logger.exception(
                     "Failed to deliver blocked wakeup after coordination failure task_id=%s",
                     updated_task.id,
@@ -605,7 +625,9 @@ async def reconcile_task_after_coordination_failure(
                 if outcome in {"queued", "delivered", "skipped"}:
                     _mark_convergence_delivered(updated_task.id, updated_task.review_cycle)
                 else:
-                    _release_convergence_claim(updated_task.id, updated_task.review_cycle)
+                    _release_convergence_claim(
+                        updated_task.id, updated_task.review_cycle, claim_token
+                    )
         return
 
     latest = wm.tasks.get(record.task_id)
@@ -1092,7 +1114,8 @@ async def on_task_review_converged(
                     live_task.review_cycle,
                 )
                 return None
-        if not _claim_convergence_cycle(live_task.id, live_task.review_cycle):
+        claim_token = _claim_convergence_cycle(live_task.id, live_task.review_cycle)
+        if claim_token is None:
             return None
         try:
             outcome = await _deliver_subagent_task_wakeup(
@@ -1103,14 +1126,15 @@ async def on_task_review_converged(
                 review_outcome=verdict,
                 review_summary=summary,
                 call_id=f"subagent-task-converged:{live_task.id}:{live_task.review_cycle}",
+                claim_token=claim_token,
             )
             if outcome in {"queued", "delivered", "skipped"}:
                 _mark_convergence_delivered(live_task.id, live_task.review_cycle)
             else:
-                _release_convergence_claim(live_task.id, live_task.review_cycle)
+                _release_convergence_claim(live_task.id, live_task.review_cycle, claim_token)
             return outcome
         except Exception:
-            _release_convergence_claim(live_task.id, live_task.review_cycle)
+            _release_convergence_claim(live_task.id, live_task.review_cycle, claim_token)
             logger.exception(
                 "Failed to deliver task convergence wakeup task_id=%s cycle=%s verdict=%s",
                 live_task.id,

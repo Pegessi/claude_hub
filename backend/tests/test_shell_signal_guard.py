@@ -1406,6 +1406,7 @@ def test_exec_fallback_keeps_the_callers_blocked_signals(
         observed["mask"] = signal.pthread_sigmask(signal.SIG_BLOCK, set())
         raise SystemExit(0)
 
+    saved_handlers = {sig: signal.getsignal(sig) for sig in guard._RESET_SIGNALS}
     monkeypatch.setattr(guard, "_spawn", refuse_to_spawn)
     monkeypatch.setattr(guard.os, "execv", stop_at_exec)
     previous = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
@@ -1414,6 +1415,11 @@ def test_exec_fallback_keeps_the_callers_blocked_signals(
             guard.run("/bin/bash", "echo HELLO")
     finally:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        for sig, handler in saved_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
     assert signal.SIGUSR1 in observed["mask"]
 
 
@@ -1430,11 +1436,19 @@ def test_exec_fallback_uses_a_posix_only_argv_for_bin_sh(
             raise OSError("no such shell")
         raise SystemExit(0)
 
+    saved_handlers = {sig: signal.getsignal(sig) for sig in guard._RESET_SIGNALS}
     monkeypatch.setattr(guard.os, "execv", execv)
-    with pytest.raises(SystemExit):
-        guard._exec_unwrapped(
-            "/nonexistent/bash", "echo HELLO", flags=["-o", "pipefail"], arg0="bash"
-        )
+    try:
+        with pytest.raises(SystemExit):
+            guard._exec_unwrapped(
+                "/nonexistent/bash", "echo HELLO", flags=["-o", "pipefail"], arg0="bash"
+            )
+    finally:
+        for sig, handler in saved_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (OSError, ValueError):
+                pass
     assert calls[0][0] == "/nonexistent/bash"
     fallback_path, fallback_argv = calls[1]
     assert fallback_path == "/bin/sh"

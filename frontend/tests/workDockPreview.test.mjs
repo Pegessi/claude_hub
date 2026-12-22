@@ -162,7 +162,16 @@ test('Runtime: resolveTaskPendingApproval & resolveTaskNeedsAttention respect ba
       'export const formatTaskShortCode = id => "#" + id;',
     ).toString('base64')}`,
   })
-  const { resolveTaskPendingApproval, resolveTaskNeedsAttention } = await import(utdwMod)
+  const {
+    extractBackgroundTasksPayload,
+    resolveTaskPendingApproval,
+    resolveTaskNeedsAttention,
+  } = await import(utdwMod)
+
+  // /api/tabs/{id}/background-tasks returns a top-level JSON array [...]
+  assert.equal(extractBackgroundTasksPayload([{ id: 'bg-1' }, { id: 'bg-2' }]).length, 2)
+  assert.equal(extractBackgroundTasksPayload({ tasks: [{ id: 'bg-1' }] }).length, 1)
+  assert.deepEqual(extractBackgroundTasksPayload(null), [])
 
   // Backend sets lifecycle.attention = true on awaiting_acceptance!
   const awaitingTask = {

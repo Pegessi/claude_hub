@@ -34,19 +34,19 @@ def _mock_hub(
         def _respond(self) -> None:
             requests.append((self.command, self.path))
             status, body = responder(self)
-            self.send_response(status)
-            if body is not None:
-                encoded = json.dumps(body).encode()
-                self.send_header("content-type", "application/json")
-                self.send_header("content-length", str(len(encoded)))
-            else:
-                encoded = b""
-            self.end_headers()
-            if encoded:
-                try:
+            try:
+                self.send_response(status)
+                if body is not None:
+                    encoded = json.dumps(body).encode()
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", str(len(encoded)))
+                else:
+                    encoded = b""
+                self.end_headers()
+                if encoded:
                     self.wfile.write(encoded)
-                except BrokenPipeError:
-                    pass
+            except (BrokenPipeError, ConnectionResetError):
+                pass
 
         do_DELETE = _respond
         do_GET = _respond

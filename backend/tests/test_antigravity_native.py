@@ -2288,6 +2288,7 @@ async def test_persistent_tailer_recovers_mid_turn_transient_404_with_conversati
             "output": 1761,
             "reasoning": 1168,
             "total": 47736,
+            "last_call_input_tokens": 100000,
             "source": "antigravity",
         }
         assert not tailer.hard_failed

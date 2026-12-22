@@ -567,6 +567,19 @@ async def continue_subagent_task(
     if service is None or getattr(service, "_shutting_down", False):
         raise RuntimeError("Subagent service is unavailable for rework")
     record = getattr(service, "_subagents", {}).get(subagent_id)
+    if record is not None and not record.closed:
+        finalizing_tid = getattr(service, "_finalizing_turns", {}).get(record.id)
+        done_ev = (
+            getattr(service, "_done", {}).get(finalizing_tid)
+            if finalizing_tid is not None and finalizing_tid not in getattr(service, "_tasks", {})
+            else None
+        )
+        if done_ev is not None:
+            try:
+                await asyncio.wait_for(done_ev.wait(), timeout=5.0)
+            except asyncio.TimeoutError:
+                pass
+        record = getattr(service, "_subagents", {}).get(subagent_id)
     if record is None or record.closed:
         return await _continue_with_replacement_subagent(
             wm,

@@ -98,7 +98,7 @@ class _ScheduleDispatcherMixin(_SchedulingHost):
         self, task: ScheduledTask, now: datetime, *, manual: bool = False
     ) -> Optional[ScheduledTaskRun]:
         lock = self._sched_fire_locks.setdefault(task.id, asyncio.Lock())
-        if not manual and lock.locked():
+        if not manual and getattr(task, "probe_command", None) and lock.locked():
             # A previous tick/probe for this task is still running; skip to avoid pileup.
             return None
         async with lock:

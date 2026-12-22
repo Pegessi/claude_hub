@@ -1181,10 +1181,14 @@ async def list_tab_background_tasks(
     tab = ttyd_manager.get_tab(tab_id)
     if tab is None:
         raise HTTPException(status_code=404, detail="Tab not found")
+    from ..services.subagent_task_lifecycle.predicates import is_task_pending_approval
+
     linked = [
         task
         for task in workspace_manager.tasks.values()
-        if task.source is not None and task.source.tab_id == tab_id
+        if task.source is not None
+        and task.source.tab_id == tab_id
+        and task.execution_control != TaskExecutionControl.INITIATOR
     ]
     linked.sort(key=lambda t: t.updated_at, reverse=True)
     result: list[dict[str, Any]] = []
@@ -1201,9 +1205,6 @@ async def list_tab_background_tasks(
             or (latest.summary_zh or latest.message_zh or latest.message if latest else None)
             or ""
         )
-        is_pending_approval = task.status == WorkspaceTaskStatus.REVIEW and (
-            task.review_completed_at is not None or task.human_acceptance_requested_at is not None
-        )
         result.append(
             {
                 "id": task.id,
@@ -1211,7 +1212,9 @@ async def list_tab_background_tasks(
                 "workspace_name": ws.name if ws is not None else None,
                 "title": task.title,
                 "status": task.status.value,
-                "pending_approval": is_pending_approval,
+                "execution_control": task.execution_control.value,
+                "subagent_id": task.subagent_id,
+                "pending_approval": is_task_pending_approval(task),
                 "worktree_branch": task.worktree_branch,
                 "cwd": task.worktree_path or task.cwd,
                 "summary": " ".join(summary.split())[:220],

@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import sys
-import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -206,6 +206,8 @@ def _has_other_active_review(wm: Any, task: WorkspaceTask) -> bool:
     """Return True if another coroutine (not the current automatic-rework caller) is reviewing."""
     if task.status != WorkspaceTaskStatus.REVIEW:
         return False
+    if task.human_acceptance_requested_at is not None or task.review_skipped_at is not None:
+        return False
     review_tasks = getattr(wm, "_subagent_review_tasks", None)
     if isinstance(review_tasks, dict):
         cur_review = review_tasks.get(task.id)
@@ -224,27 +226,40 @@ def is_task_reserved_by_subagent(task_id: str) -> bool:
     return task_id in _pending_task_reservations
 
 
-def _claim_convergence_cycle(task_id: str, review_cycle: int) -> bool:
+_convergence_claim_seq = itertools.count(1)
+
+
+def _claim_convergence_cycle(task_id: str, review_cycle: int) -> Optional[float]:
     """Atomically claim one parent wakeup for ``(task_id, review_cycle)``."""
     key = (task_id, int(review_cycle))
     if key in _convergence_claims:
-        return False
+        return None
     if len(_convergence_claims) >= _CONVERGENCE_DEDUPE_MAX:
         oldest = sorted(_convergence_claims.items(), key=lambda kv: kv[1][1])[:512]
         for old_key, _ in oldest:
             _convergence_claims.pop(old_key, None)
-    _convergence_claims[key] = ("in_flight", time.monotonic())
-    return True
+    token = float(next(_convergence_claim_seq))
+    _convergence_claims[key] = ("in_flight", token)
+    return token
 
 
 def _mark_convergence_delivered(task_id: str, review_cycle: int) -> None:
-    _convergence_claims[(task_id, int(review_cycle))] = ("delivered", time.monotonic())
+    _convergence_claims[(task_id, int(review_cycle))] = (
+        "delivered",
+        float(next(_convergence_claim_seq)),
+    )
 
 
-def _release_convergence_claim(task_id: str, review_cycle: int) -> None:
+def _release_convergence_claim(
+    task_id: str, review_cycle: int, claim_token: Optional[float] = None
+) -> None:
     key = (task_id, int(review_cycle))
     current = _convergence_claims.get(key)
-    if current is not None and current[0] == "in_flight":
+    if (
+        current is not None
+        and current[0] == "in_flight"
+        and (claim_token is None or current[1] == claim_token)
+    ):
         _convergence_claims.pop(key, None)
 
 

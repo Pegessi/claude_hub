@@ -203,6 +203,18 @@ class _SubagentTurnOpsMixin:
         _task_review_cycle: Optional[int] = None,
     ) -> Tuple[Subagent, SubagentTurn]:
         self._require_running_service()
+        if _from_task_continue:
+            finalizing_tid = self._finalizing_turns.get(subagent_id)
+            done_ev = (
+                self._done.get(finalizing_tid)
+                if finalizing_tid is not None and finalizing_tid not in self._tasks
+                else None
+            )
+            if done_ev is not None:
+                try:
+                    await asyncio.wait_for(done_ev.wait(), timeout=5.0)
+                except asyncio.TimeoutError:
+                    pass
         async with self._keyed(f"turns:{subagent_id}"):
             record = self.get(subagent_id)
             digest = _turn_digest(req)

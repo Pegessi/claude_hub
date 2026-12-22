@@ -320,8 +320,8 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         consumed_one_shot = (
             (
                 task.run_at is not None
-                or task.auto_delete_after_trigger
-                or task.expires_at is not None
+                or getattr(task, "auto_delete_after_trigger", False)
+                or getattr(task, "expires_at", None) is not None
             )
             and task.last_run_at is not None
             and task.next_run_at is None
