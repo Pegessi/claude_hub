@@ -363,6 +363,18 @@
                   >
                     Release session
                   </LoadingButton>
+
+                  <LoadingButton
+                    v-if="canAbortTask(activeItem.task)"
+                    type="button"
+                    class="tp-ghost-btn tp-danger-text"
+                    data-testid="triage-primary-abort-btn"
+                    :loading="isPending(taskActionKey('abort', activeItem.id))"
+                    loading-label="Aborting…"
+                    @click="abortTask(activeItem.task)"
+                  >
+                    ✕ Abort Task
+                  </LoadingButton>
                 </template>
 
                 <!-- Initiator-controlled actions: Inline Reply + One-click Mark Done -->

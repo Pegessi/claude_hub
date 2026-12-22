@@ -1,0 +1,473 @@
+<template>
+  <div
+    v-if="counts.total > 0"
+    ref="rootRef"
+    class="subagent-dock unified-work-dock"
+    :class="{ 'is-rail': railMode }"
+    data-testid="subagent-dock"
+  >
+    <button
+      ref="triggerRef"
+      type="button"
+      class="work-dock-pill"
+      :class="{
+        'is-running': runningCount > 0,
+        'is-attention': attentionTotal > 0 && runningCount === 0,
+        'is-open': railFits ? railMode : open,
+      }"
+      data-testid="subagent-dock-pill"
+      :aria-haspopup="railFits ? undefined : 'dialog'"
+      :aria-expanded="railFits ? railMode : open"
+      :aria-controls="railMode ? railId : (open ? revealId : undefined)"
+      :title="pillTitle"
+      @click="toggle"
+      @keydown.esc="onEscape"
+    >
+      <span
+        class="work-dock-dot"
+        :class="{
+          'is-running': runningCount > 0,
+          'is-attention': attentionTotal > 0 && runningCount === 0,
+        }"
+        aria-hidden="true"
+      />
+      <span class="work-dock-label">{{ pillLabel }}</span>
+      <span
+        class="work-dock-caret"
+        aria-hidden="true"
+      >{{ (railFits ? railMode : open) ? '▴' : '▾' }}</span>
+    </button>
+
+    <!-- Desktop / Tablet Popover -->
+    <div
+      v-if="open && !railFits && !isMobile"
+      :id="popoverId"
+      class="work-dock-popover"
+      role="region"
+      aria-label="Subagents"
+      data-testid="subagent-popover"
+    >
+      <ChatSubagentList
+        :chips="unifiedChips"
+        :now-ms="now"
+        @jump="onSubagentJump"
+        @open="onNativeOpen"
+      />
+    </div>
+
+    <!-- Wide-screen Right Gutter Rail -->
+    <aside
+      v-if="railMode"
+      :id="railId"
+      class="subagent-rail work-dock-rail"
+      :style="railStyle"
+      aria-label="Subagents"
+      data-testid="subagent-rail"
+    >
+      <div class="work-dock-rail-head">
+        <span>Subagents</span>
+        <span class="work-dock-rail-count">{{ unifiedChips.length }}</span>
+      </div>
+      <ChatSubagentList
+        :chips="unifiedChips"
+        :now-ms="now"
+        @jump="onSubagentJump"
+        @open="onNativeOpen"
+      />
+    </aside>
+
+    <!-- Mobile Bottom Sheet -->
+    <ChatSubagentSheet
+      v-if="open && isMobile"
+      :id="sheetId"
+      :chips="unifiedChips"
+      :now-ms="now"
+      @close="closeAndFocusPill"
+      @jump="onSubagentJump"
+      @open="onNativeOpen"
+    />
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { useViewport } from '@/composables/useViewport'
+import { useAppStore } from '@/stores/appStore'
+import type { TerminalTab } from '@/types'
+import { useNativeSubagentDock } from '../controllers/nativeSubagentDock'
+import { useTabDelegatedWork } from '../controllers/useTabDelegatedWork'
+import { useWorkInspector } from '../controllers/workInspector'
+import {
+  mergeTaskCardsIntoSubagentChips,
+  subagentWorkDockBreakdown,
+  type SubagentDockRow,
+  type SubagentJumpChip,
+} from '../presentation/subagentJump'
+import ChatSubagentList from './ChatSubagentList.vue'
+import ChatSubagentSheet from './ChatSubagentSheet.vue'
+
+const CHAT_COLUMN_PX = 820
+const RAIL_MIN_PX = 250
+const RAIL_MAX_PX = 316
+
+const props = defineProps<{
+  tabId: string
+  tab?: TerminalTab | null
+  managedChat?: boolean
+  chips?: readonly SubagentDockRow[]
+}>()
+
+const emit = defineEmits<{
+  (event: 'jump', chip: SubagentJumpChip): void
+}>()
+
+const appStore = useAppStore()
+const nativeDock = useNativeSubagentDock()
+const { isMobile } = useViewport()
+const { inspectedTask } = useWorkInspector()
+
+const tabIdRef = computed(() => props.tabId)
+const isActiveRef = computed(() => Boolean(props.tabId) && !props.managedChat && !props.tab?.archived)
+const { cards: taskCards } = useTabDelegatedWork(tabIdRef, isActiveRef)
+
+const rootRef = ref<HTMLElement | null>(null)
+const triggerRef = ref<HTMLButtonElement | null>(null)
+const open = ref(false)
+const userCollapsed = ref(false)
+const paneWidth = ref(0)
+const now = ref(Date.now())
+
+const uid = useId()
+const popoverId = `work-dock-popover-${uid}`
+const sheetId = `work-dock-sheet-${uid}`
+const railId = `work-dock-rail-${uid}`
+const revealId = computed(() => (isMobile.value ? sheetId : popoverId))
+
+const baseSubagentChips = computed<readonly SubagentDockRow[]>(
+  () => props.chips ?? nativeDock?.rows.value ?? [],
+)
+
+const unifiedChips = computed(() =>
+  mergeTaskCardsIntoSubagentChips(baseSubagentChips.value, taskCards.value),
+)
+
+const counts = computed(() => subagentWorkDockBreakdown(unifiedChips.value))
+
+const runningCount = computed(() => counts.value.running)
+const pendingCount = computed(() => counts.value.pendingApproval)
+const failCount = computed(() => counts.value.needsAttention)
+const attentionTotal = computed(() => pendingCount.value + failCount.value)
+
+const pillLabel = computed(() => {
+  const parts: string[] = []
+  if (runningCount.value > 0) parts.push(`${runningCount.value} 运行中`)
+  if (pendingCount.value > 0) parts.push(`${pendingCount.value} 待验收`)
+  if (failCount.value > 0) parts.push(`${failCount.value} 需介入`)
+  if (parts.length > 0) return parts.join(' · ')
+  return `Subagents (${counts.value.total})`
+})
+
+const pillTitle = computed(() => {
+  return `Subagents：共 ${counts.value.total} 个（${runningCount.value} 运行中，${pendingCount.value} 待验收，${failCount.value} 需介入）`
+})
+
+const gutter = computed(() => (paneWidth.value - CHAT_COLUMN_PX) / 2 - 20)
+const railFits = computed(() => !isMobile.value && gutter.value >= RAIL_MIN_PX)
+const railMode = computed(() => railFits.value && !userCollapsed.value)
+const railStyle = computed(() => ({
+  width: `${Math.min(RAIL_MAX_PX, Math.floor(gutter.value))}px`,
+}))
+
+let resizeObserver: ResizeObserver | null = null
+let clockTimer: ReturnType<typeof setInterval> | null = null
+
+function startClock() {
+  if (clockTimer !== null) return
+  clockTimer = setInterval(() => {
+    if (typeof document === 'undefined' || !document.hidden) {
+      now.value = Date.now()
+    }
+  }, 30_000)
+}
+
+function stopClock() {
+  if (clockTimer !== null) {
+    clearInterval(clockTimer)
+    clockTimer = null
+  }
+}
+
+onMounted(() => {
+  const pane = rootRef.value?.closest('.terminal-pane')
+  if (pane && typeof ResizeObserver !== 'undefined') {
+    paneWidth.value = pane.clientWidth
+    resizeObserver = new ResizeObserver(entries => {
+      paneWidth.value = entries[0]?.contentRect.width ?? pane.clientWidth
+    })
+    resizeObserver.observe(pane)
+  }
+  if (counts.value.total > 0) startClock()
+})
+
+watch(
+  () => counts.value.total > 0,
+  present => {
+    if (!present) {
+      open.value = false
+      stopClock()
+      return
+    }
+    startClock()
+    if (resizeObserver || typeof ResizeObserver === 'undefined') return
+    void nextTick(() => {
+      const pane = rootRef.value?.closest('.terminal-pane')
+      if (!pane) return
+      paneWidth.value = pane.clientWidth
+      resizeObserver = new ResizeObserver(entries => {
+        paneWidth.value = entries[0]?.contentRect.width ?? pane.clientWidth
+      })
+      resizeObserver.observe(pane)
+    })
+  },
+)
+
+watch(railFits, fits => {
+  if (fits) open.value = false
+})
+
+watch(inspectedTask, target => {
+  if (target) open.value = false
+})
+
+function toggle() {
+  if (railFits.value) {
+    userCollapsed.value = !userCollapsed.value
+    return
+  }
+  now.value = Date.now()
+  open.value = !open.value
+}
+
+function close() {
+  open.value = false
+}
+
+function closeAndFocusPill() {
+  open.value = false
+  triggerRef.value?.focus()
+}
+
+function onEscape(event: KeyboardEvent) {
+  if (!open.value) return
+  event.stopPropagation()
+  closeAndFocusPill()
+}
+
+function onSubagentJump(chip: SubagentJumpChip) {
+  close()
+  emit('jump', chip)
+}
+
+function onNativeOpen(chip: SubagentDockRow, source: HTMLElement | null) {
+  open.value = false
+  nativeDock?.open(chip, source, triggerRef.value)
+}
+
+function onOutsidePointer(event: PointerEvent) {
+  if (!open.value || isMobile.value) return
+  const root = rootRef.value
+  const target = event.target as Node | null
+  if (root && target && !root.contains(target)) {
+    open.value = false
+  }
+}
+
+function onDismissKey(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !open.value || event.isComposing) return
+  if (appStore?.quickSearchVisible) return
+  if (typeof document !== 'undefined' && document.querySelector('dialog[open]') !== null) return
+  event.stopPropagation()
+  closeAndFocusPill()
+}
+
+watch(open, isOpen => {
+  if (typeof document === 'undefined') return
+  if (isOpen) {
+    document.addEventListener('keydown', onDismissKey, true)
+    document.addEventListener('pointerdown', onOutsidePointer, true)
+  } else {
+    document.removeEventListener('keydown', onDismissKey, true)
+    document.removeEventListener('pointerdown', onOutsidePointer, true)
+  }
+})
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect()
+  stopClock()
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('keydown', onDismissKey, true)
+    document.removeEventListener('pointerdown', onOutsidePointer, true)
+  }
+})
+</script>
+
+<style scoped>
+.subagent-dock {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+
+.subagent-dock.is-rail {
+  position: static;
+}
+
+.work-dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  height: var(--pane-chrome-control-size, 24px);
+  margin: 0;
+  padding: 0 9px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: 999px;
+  background-color: var(--ch-color-surface-raised);
+  color: var(--ch-color-text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  outline: none;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.work-dock-pill:hover {
+  background-color: var(--ch-color-surface-hover);
+  color: var(--ch-color-text-strong);
+}
+
+.work-dock-pill.is-open {
+  border-color: color-mix(in srgb, var(--ch-color-accent) 55%, var(--ch-color-border-muted));
+  background-color: var(--ch-color-surface-hover);
+  color: var(--ch-color-text-strong);
+}
+
+.work-dock-pill:focus-visible {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ch-color-accent) 45%, transparent);
+}
+
+.work-dock-pill.is-running {
+  color: var(--ch-color-text-strong);
+  border-color: color-mix(in srgb, var(--ch-color-accent) 38%, var(--ch-color-border-muted));
+}
+
+.work-dock-pill.is-attention {
+  color: var(--ch-color-warning);
+  border-color: color-mix(in srgb, var(--ch-color-warning) 50%, var(--ch-color-border-muted));
+}
+
+.work-dock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--ch-color-text-subtle);
+  flex-shrink: 0;
+}
+
+.work-dock-dot.is-running {
+  background-color: var(--ch-color-accent);
+  animation: dock-pulse 1.5s ease-in-out infinite;
+}
+
+.work-dock-dot.is-attention {
+  background-color: var(--ch-color-warning);
+}
+
+.work-dock-caret {
+  font-size: 9px;
+  opacity: 0.72;
+}
+
+.work-dock-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 45;
+  width: min(392px, calc(100vw - 24px));
+  max-height: min(460px, 68vh);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--ch-color-border);
+  border-radius: var(--ch-radius-lg);
+  background-color: var(--ch-color-surface-raised);
+  box-shadow: var(--ch-shadow-popover);
+}
+
+.work-dock-rail {
+  position: absolute;
+  top: 40px;
+  right: 12px;
+  bottom: 84px;
+  z-index: 2;
+  overflow-y: auto;
+  padding: 4px;
+  border-left: 1px solid var(--ch-color-border-muted);
+}
+
+.subagent-rail :deep(.subagent-action:not(.is-task-action)) {
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.subagent-rail :deep(.subagent-row:hover .subagent-action),
+.subagent-rail :deep(.subagent-row:focus-visible .subagent-action) {
+  opacity: 1;
+}
+
+.work-dock-rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--ch-color-text-subtle);
+}
+
+.work-dock-rail-count {
+  font-size: 10px;
+  font-weight: 600;
+}
+
+@keyframes dock-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .work-dock-pill,
+  .subagent-rail :deep(.subagent-action) {
+    transition: none;
+  }
+
+  .work-dock-dot.is-running {
+    animation: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .work-dock-pill {
+    min-height: 36px;
+    padding: 0 11px;
+  }
+}
+</style>

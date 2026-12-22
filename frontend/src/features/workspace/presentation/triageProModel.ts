@@ -6,7 +6,13 @@ import type {
   WorkspaceTaskEvent,
 } from '@/types'
 import { formatElapsedDuration, parseTimestampMs } from '@/utils/duration'
-import { evidenceLine, evidenceLinks, evidenceReport, taskEvidence } from './evidence'
+import {
+  evidenceLine,
+  evidenceLinks,
+  evidenceReport,
+  filterActiveAttemptReports,
+  taskEvidence,
+} from './evidence'
 import {
   buildKeyMilestones,
   buildMacroStageBar,
@@ -548,13 +554,20 @@ export function buildTriageTaskViewModel(input: {
       ? `${ev.changedFiles.length} changed file${ev.changedFiles.length > 1 ? 's' : ''} · ${checksLabel}`
       : checksLabel
 
-  const newestReport = evidenceReport(reports)
+  const activeReports = filterActiveAttemptReports(task, reports)
+  const newestReport = evidenceReport(activeReports)
   const newestReportSummary = newestReport
     ? evidenceLine(newestReport.summary_zh)
     : ''
 
+  const manualAbortSummary = task.manual_aborted_at
+    ? (evidenceLine(task.manual_abort_reason) ||
+       evidenceLine(newestReport?.message_zh || newestReport?.message))
+    : ''
+
   const outcomeSummary =
     (task.status === 'failed' && task.failure_reason ? evidenceLine(task.failure_reason) : '') ||
+    manualAbortSummary ||
     newestReportSummary ||
     ev.outcome ||
     evidenceLine(task.goal_packet?.objective) ||
@@ -578,11 +591,12 @@ export function buildTriageTaskViewModel(input: {
 
   const liveStep =
     bucket === 'working'
-      ? (evidenceLine(task.latest_progress?.summary) ||
+      ? ((task.manual_aborted_at ? evidenceLine(task.manual_abort_reason) : null) ||
+         evidenceLine(task.latest_progress?.summary) ||
          evidenceLine(
-           reports[reports.length - 1]?.summary_zh ||
-             reports[reports.length - 1]?.message_zh ||
-             reports[reports.length - 1]?.message,
+           activeReports[activeReports.length - 1]?.summary_zh ||
+             activeReports[activeReports.length - 1]?.message_zh ||
+             activeReports[activeReports.length - 1]?.message,
          ) ||
          (task.status === 'todo' ? 'Ready to start when dispatched' : 'Agent working…'))
       : ''
@@ -596,11 +610,11 @@ export function buildTriageTaskViewModel(input: {
       : '') ||
     (task.latest_progress?.summary || '')
   const digest = parseStructuredDigest(rawDigestSource, task, lifecycle)
-  const deliverables = extractDeliverables(task, reports, markdownDocs)
+  const deliverables = extractDeliverables(task, activeReports, markdownDocs)
   const validation = parseStructuredValidation(ev.validation, ev.risks, ev.acceptance)
   const milestones = buildKeyMilestones({
     task,
-    reports,
+    reports: activeReports,
     events,
     sessionsById,
     currentHeadline: digest.headline,

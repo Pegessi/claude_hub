@@ -160,13 +160,27 @@ async function deliverHubResult() {
 
 const hubEvents = shallowRef<AgentStreamEvent[]>([])
 let hubFetchToken = 0
-let hubPollTimer: ReturnType<typeof setInterval> | null = null
+let hubPollTimer: ReturnType<typeof setTimeout> | null = null
 
 function stopHubPolling() {
   if (hubPollTimer !== null) {
-    clearInterval(hubPollTimer)
+    clearTimeout(hubPollTimer)
     hubPollTimer = null
   }
+}
+
+function scheduleHubPoll(tabId: string, token: number) {
+  stopHubPolling()
+  if (token !== hubFetchToken || liveHubChip.value?.state !== 'running') return
+  if (typeof document !== 'undefined' && document.hidden) return
+  hubPollTimer = setTimeout(() => {
+    hubPollTimer = null
+    void fetchHubEvents(tabId, token).finally(() => {
+      if (token === hubFetchToken && liveHubChip.value?.state === 'running') {
+        scheduleHubPoll(tabId, token)
+      }
+    })
+  }, 2500)
 }
 
 async function fetchHubEvents(tabId: string, token: number) {
@@ -198,10 +212,9 @@ watch(
     if (current.tabId) {
       const token = hubFetchToken
       const tabId = current.tabId
-      void fetchHubEvents(tabId, token)
-      if (current.state === 'running') {
-        hubPollTimer = setInterval(() => void fetchHubEvents(tabId, token), 2500)
-      }
+      void fetchHubEvents(tabId, token).finally(() => {
+        if (current.state === 'running') scheduleHubPoll(tabId, token)
+      })
     }
   },
   { immediate: true },
@@ -212,7 +225,11 @@ watch(
   (state, previous) => {
     const current = liveHubChip.value
     if (!current?.tabId) return
-    if (state !== 'running') stopHubPolling()
+    if (state !== 'running') {
+      stopHubPolling()
+    } else if (hubPollTimer === null) {
+      scheduleHubPoll(current.tabId, hubFetchToken)
+    }
     if (previous && state !== previous) {
       void fetchHubEvents(current.tabId, hubFetchToken)
     }
@@ -330,8 +347,22 @@ function syncBodyLock(open: boolean) {
 
 watch(() => Boolean(row.value), syncBodyLock, { immediate: true })
 
+function onVisibilityChange() {
+  if (typeof document !== 'undefined' && document.hidden) return
+  const current = liveHubChip.value
+  const tabId = current?.tabId
+  if (!tabId || current.state !== 'running') return
+  const token = hubFetchToken
+  void fetchHubEvents(tabId, token).finally(() => {
+    if (token === hubFetchToken && liveHubChip.value?.state === 'running') {
+      scheduleHubPoll(tabId, token)
+    }
+  })
+}
+
 if (typeof document?.addEventListener === 'function') {
   document.addEventListener('keydown', onDocumentKey, true)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 }
 
 onBeforeUnmount(() => {
@@ -339,6 +370,7 @@ onBeforeUnmount(() => {
   if (dock?.openRow.value) dock.openRow.value = null
   if (typeof document?.removeEventListener === 'function') {
     document.removeEventListener('keydown', onDocumentKey, true)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
   }
   if (document?.body) document.body.style.overflow = previousBodyOverflow
 })

@@ -14,6 +14,14 @@
         :aria-label="`Sub-agent ${displayName}`"
       >
         <header class="inspector-head">
+          <button
+            v-if="parentTaskBreadcrumb"
+            type="button"
+            class="inspector-btn"
+            @click="returnToParentTaskInspector"
+          >
+            ← 返回后台任务
+          </button>
           <span class="inspector-badge">Hub sub-agent</span>
           <strong
             class="inspector-name"
@@ -221,6 +229,9 @@ import {
   type SubagentJumpChip,
   type SubagentSummary,
 } from '../presentation/subagentJump'
+import { clearParentTaskBreadcrumb, returnToParentTaskInspector, useWorkInspector } from '../controllers/workInspector'
+
+const { parentTaskBreadcrumb } = useWorkInspector()
 
 interface SubagentTurnPayload {
   turn_id: string
@@ -513,6 +524,7 @@ async function deliverToParent() {
 }
 
 function close() {
+  clearParentTaskBreadcrumb()
   terminalStore.closeSubagentInspection()
   const target = openerEl
   openerEl = null

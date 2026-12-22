@@ -1,4 +1,5 @@
 import type { TerminalAgentStatus, TerminalTab } from '@/types'
+import type { DelegatedWorkspaceTaskCard } from '../controllers/useTabDelegatedWork'
 import type { NativeSubagentRow } from './nativeSubagentRows'
 
 /** `GET /api/subagents` row (fields this card consumes). */
@@ -23,6 +24,14 @@ export interface SubagentSummary {
   parent_notify_message_id?: string | null
   parent_notify_error?: string | null
   parent_notified_at?: string | null
+  model?: string | null
+  cwd?: string | null
+  task_id?: string | null
+  workspace_id?: string | null
+  workspace_name?: string | null
+  worktree_branch?: string | null
+  task_status?: string | null
+  pending_approval?: boolean
 }
 
 export interface SubagentJumpChip {
@@ -52,6 +61,9 @@ export interface SubagentJumpChip {
   canDeliverToParent: boolean
   /** Both Hub and native children open in the unified detail window. */
   canOpen: boolean
+  /** Optional attached Task lifecycle metadata when this Subagent tracks a deliverable. */
+  taskId?: string | null
+  linkedTask?: DelegatedWorkspaceTaskCard
 }
 
 /** One dock row: a Hub child Chat that jumps, or a native child that opens a
@@ -141,7 +153,7 @@ export function toSubagentJumpChip(
         : FALLBACK_SUMMARY[state]),
     archived,
     canJump: tabId !== null,
-    canOpen: tabId !== null,
+    canOpen: tabId !== null || Boolean(summary.task_id && summary.workspace_id),
     group: state === 'running' ? 'active' : 'earlier',
     createdAt: summary.created_at,
     lastTurnId: summary.last_turn_id,
@@ -151,7 +163,178 @@ export function toSubagentJumpChip(
     parentNotifyError: summary.parent_notify_error ?? null,
     lastStatus: summary.last_status,
     canDeliverToParent: state !== 'running' && ['completed', 'failed', 'timeout'].includes(summary.last_status ?? '') && !['pending', 'queued'].includes(summary.parent_notify_status ?? ''),
+    taskId: summary.task_id ?? null,
+    linkedTask: buildFallbackTaskFromSummary(summary) ?? undefined,
   }
+}
+
+function buildFallbackTaskFromSummary(summary: SubagentSummary): DelegatedWorkspaceTaskCard | null {
+  if (!summary.task_id || !summary.workspace_id) return null
+  const taskStatus = summary.task_status || (summary.last_status === 'running' ? 'working' : 'done')
+  const pendingApproval = Boolean(summary.pending_approval) && taskStatus === 'review'
+  const needsAttention = taskStatus === 'failed'
+  const inReviewStage = taskStatus === 'review' && !pendingApproval
+  const tone: DelegatedWorkspaceTaskCard['tone'] = pendingApproval
+    ? 'review'
+    : needsAttention
+      ? 'attention'
+      : taskStatus === 'working' || taskStatus === 'queued' || inReviewStage
+        ? 'working'
+        : 'done'
+  const statusLabel = pendingApproval
+    ? '等你验收'
+    : needsAttention
+      ? '需你介入'
+      : inReviewStage
+        ? '自动盲审中'
+        : taskStatus === 'working'
+          ? 'Worker 执行中'
+          : taskStatus === 'done'
+            ? '已验收完成'
+            : taskStatus
+  const stageLabel = pendingApproval
+    ? '3/3 等你验收'
+    : needsAttention
+      ? '需你介入'
+      : inReviewStage
+        ? '2/3 自动盲审 R1'
+        : taskStatus === 'working'
+          ? '1/3 Worker 执行中'
+          : taskStatus === 'done'
+            ? '已验收完成'
+            : taskStatus
+  const cleanCode = summary.task_id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase()
+  return {
+    taskId: summary.task_id,
+    workspaceId: summary.workspace_id,
+    workspaceName: summary.workspace_name ?? null,
+    title: summary.name || summary.task_id,
+    code: '#' + (cleanCode || 'TASK'),
+    status: taskStatus,
+    statusLabel,
+    stageLabel,
+    actorLabel: summary.model || summary.agent_type || 'Agent',
+    tone,
+    pendingApproval,
+    needsAttention,
+    worktreeBranch: summary.worktree_branch ?? null,
+    cwd: summary.cwd ?? null,
+    summary: summary.last_summary || '',
+    sessionId: null,
+    reviewSessionId: null,
+    subagentId: summary.id,
+    subagentTabId: summary.tab_id,
+    originTabId: summary.parent_tab_id,
+    agentType: summary.agent_type,
+    model: summary.model ?? null,
+    updatedAt: summary.created_at || '',
+    executionControl: 'workspace',
+  }
+}
+
+function deriveTaskChipPlacement(task: DelegatedWorkspaceTaskCard): {
+  group: 'active' | 'earlier'
+  state: SubagentJumpChip['state']
+} {
+  if (task.status === 'done') return { group: 'earlier', state: 'completed' }
+  if (task.status === 'todo') return { group: 'earlier', state: 'cancelled' }
+  if (task.status === 'failed' || task.needsAttention) return { group: 'active', state: 'failed' }
+  if (task.pendingApproval) return { group: 'active', state: 'completed' }
+  return { group: 'active', state: 'running' }
+}
+
+function formatLinkedTaskSummary(task: DelegatedWorkspaceTaskCard, fallback = ''): string {
+  const parts: string[] = []
+  if (task.worktreeBranch) parts.push(task.worktreeBranch)
+  const body = cleanSubagentSummary(task.summary || fallback || task.actorLabel)
+  if (body) parts.push(body)
+  return parts.join(' · ')
+}
+
+export function mergeTaskCardsIntoSubagentChips(
+  chips: readonly SubagentDockRow[],
+  taskCards: readonly DelegatedWorkspaceTaskCard[],
+): SubagentDockRow[] {
+  const taskById = new Map<string, DelegatedWorkspaceTaskCard>()
+  for (const t of taskCards) taskById.set(t.taskId, t)
+
+  // Bind at most ONE primary Hub Subagent chip per taskId (prefer non-archived / running).
+  const primaryChipKeyByTaskId = new Map<string, string>()
+  for (const chip of chips) {
+    if (chip.kind !== 'hub' || !chip.taskId) continue
+    const prevKey = primaryChipKeyByTaskId.get(chip.taskId)
+    if (!prevKey) {
+      primaryChipKeyByTaskId.set(chip.taskId, chip.key)
+      continue
+    }
+    const prev = chips.find(c => c.key === prevKey)
+    if (prev && prev.kind === 'hub') {
+      const preferCurrent =
+        (prev.archived && !chip.archived) ||
+        (prev.state !== 'running' && chip.state === 'running')
+      if (preferCurrent) primaryChipKeyByTaskId.set(chip.taskId, chip.key)
+    }
+  }
+
+  const matchedTaskIds = new Set<string>()
+  const merged: SubagentDockRow[] = chips.map(chip => {
+    if (chip.kind !== 'hub' || !chip.taskId) return chip
+    if (primaryChipKeyByTaskId.get(chip.taskId) !== chip.key) {
+      return { ...chip, linkedTask: undefined, group: 'earlier' }
+    }
+    const baseTask = taskById.get(chip.taskId) ?? chip.linkedTask
+    if (!baseTask) return chip
+    matchedTaskIds.add(baseTask.taskId)
+    const enrichedTask: DelegatedWorkspaceTaskCard = {
+      ...baseTask,
+      subagentId: baseTask.sessionId ? baseTask.subagentId : (baseTask.subagentId || chip.subagentId),
+      subagentTabId: baseTask.sessionId ? baseTask.subagentTabId : (baseTask.subagentTabId || chip.tabId),
+    }
+    const { group, state } = deriveTaskChipPlacement(enrichedTask)
+    return {
+      ...chip,
+      linkedTask: enrichedTask,
+      group,
+      state,
+      stateLabel: enrichedTask.statusLabel,
+      summary: formatLinkedTaskSummary(enrichedTask, chip.summary),
+      canOpen: true,
+    }
+  })
+
+  const syntheticChips: SubagentJumpChip[] = []
+  for (const task of taskCards) {
+    if (matchedTaskIds.has(task.taskId)) continue
+    const { group, state } = deriveTaskChipPlacement(task)
+    syntheticChips.push({
+      kind: 'hub',
+      key: 'task-' + task.taskId,
+      subagentId: task.subagentId || 'task-' + task.taskId,
+      tabId: task.subagentTabId ?? null,
+      name: task.title,
+      shortId: task.code,
+      agentType: task.agentType || 'agent',
+      state,
+      stateLabel: task.statusLabel,
+      summary: formatLinkedTaskSummary(task),
+      archived: group === 'earlier',
+      canJump: false,
+      canOpen: true,
+      group,
+      createdAt: task.updatedAt,
+      lastTurnId: null,
+      lastCallerCollected: group === 'earlier',
+      notifyParent: 'auto',
+      parentNotifyStatus: null,
+      parentNotifyError: null,
+      lastStatus: state === 'running' ? 'running' : 'completed',
+      canDeliverToParent: false,
+      taskId: task.taskId,
+      linkedTask: task,
+    })
+  }
+
+  return [...syntheticChips, ...merged]
 }
 
 export function buildSubagentJumpChips(
@@ -209,10 +392,40 @@ export interface SubagentDockCounts {
   total: number
 }
 
+export interface SubagentWorkDockBreakdown extends SubagentDockCounts {
+  pendingApproval: number
+  needsAttention: number
+}
+
 export function subagentDockCounts(chips: readonly SubagentDockRow[]): SubagentDockCounts {
-  // Only the grouping matters here, so both row kinds count the same way.
   const running = chips.filter(chip => chip.group === 'active').length
   return { running, history: chips.length - running, total: chips.length }
+}
+
+export function subagentWorkDockBreakdown(
+  chips: readonly SubagentDockRow[],
+): SubagentWorkDockBreakdown {
+  let running = 0
+  let pendingApproval = 0
+  let needsAttention = 0
+  for (const chip of chips) {
+    const linked = chip.kind === 'hub' ? chip.linkedTask : undefined
+    if (linked) {
+      if (linked.pendingApproval && !linked.needsAttention) pendingApproval += 1
+      else if (linked.needsAttention || linked.status === 'failed') needsAttention += 1
+      else if (chip.state === 'running') running += 1
+    } else if (chip.group === 'active' && chip.state === 'running') {
+      running += 1
+    }
+  }
+  const activeTotal = running + pendingApproval + needsAttention
+  return {
+    running,
+    pendingApproval,
+    needsAttention,
+    history: Math.max(0, chips.length - activeTotal),
+    total: chips.length,
+  }
 }
 
 const HUB_SUBAGENT_ID_RE = /\bsa-[0-9a-f]{12}\b/
