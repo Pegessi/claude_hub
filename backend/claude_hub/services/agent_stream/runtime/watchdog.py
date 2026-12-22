@@ -260,6 +260,7 @@ class WatchdogMixin(SessionState):
         if isinstance(fallback_usage, dict):
             payload["usage"] = fallback_usage
         event = ctx.event(AgentStreamEventType.TURN_COMPLETED, payload)
+        self._stamp_turn_efficiency_usage(event, transport, observe_event=True)
         observer_event = event.model_copy(
             deep=True,
             update={
@@ -369,6 +370,7 @@ class WatchdogMixin(SessionState):
         if isinstance(fallback_usage, dict):
             payload["usage"] = fallback_usage
         event = ctx.event(AgentStreamEventType.TURN_COMPLETED, payload)
+        self._stamp_turn_efficiency_usage(event, transport, observe_event=True)
         await self._publish(redact_event(event))
         # No provider ``result`` will arrive to clear the adapter's per-turn
         # accumulators (incl. the message lifecycle); release them now so they

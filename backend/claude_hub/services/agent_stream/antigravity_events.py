@@ -42,6 +42,7 @@ _USAGE_FIELDS = (
     "output_tokens",
     "thinking_tokens",
     "cache_read_tokens",
+    "cache_creation_tokens",
     "total_tokens",
 )
 
@@ -1194,16 +1195,19 @@ def _usage_counters(raw: Any) -> Optional[Dict[str, int]]:
 def _normalize_usage(usage: Dict[str, int]) -> Optional[Dict[str, Any]]:
     # agy input_tokens excludes cache hits; Hub's shared normalizer expects
     # input to include them and subtracts cached tokens when computing total.
-    return normalize_provider_usage(
-        {
-            "input_tokens": usage["input_tokens"] + usage["cache_read_tokens"],
-            "cache_read_input_tokens": usage["cache_read_tokens"],
-            "output_tokens": usage["output_tokens"],
-            "reasoning_tokens": usage["thinking_tokens"],
-            "total_tokens": usage["total_tokens"],
-        },
-        "antigravity",
-    )
+    # Use "cached_tokens" (not Anthropic's "cache_read_input_tokens") so the
+    # pre-summed input_tokens is never re-added by provider-specific rules.
+    cache_creation = usage.get("cache_creation_tokens", 0)
+    raw: Dict[str, Any] = {
+        "input_tokens": usage["input_tokens"] + usage["cache_read_tokens"] + cache_creation,
+        "cached_tokens": usage["cache_read_tokens"],
+        "output_tokens": usage["output_tokens"],
+        "reasoning_tokens": usage["thinking_tokens"],
+        "total_tokens": usage["total_tokens"],
+    }
+    if cache_creation > 0:
+        raw["cache_write_tokens"] = cache_creation
+    return normalize_provider_usage(raw, "antigravity")
 
 
 def _actionable_headless_error(message: str) -> str:

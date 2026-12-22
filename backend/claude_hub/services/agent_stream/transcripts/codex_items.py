@@ -59,6 +59,25 @@ class CodexItems(CodexOwnership):
                     message_id=self._plan_message_id(item["id"], ctx),
                 )
             ]
+        if kind in {"contextCompaction", "context_compaction"}:
+            if method != "item/completed":
+                return []
+            sub_thread = self._resolve_sub_thread(
+                {"threadId": params_thread_id} if isinstance(params_thread_id, str) else {},
+                ctx,
+                item["id"],
+                item,
+            )
+            return [
+                ctx.event(
+                    AgentStreamEventType.STATUS,
+                    {
+                        "text": "Context compacted",
+                        "provider_status": "context_compacted",
+                    },
+                    sub_thread_id=sub_thread,
+                )
+            ]
         if kind == "reasoning":
             # The current app-server emits ``item/started`` + ``item/completed``
             # for reasoning items but NO ``item/reasoning/textDelta`` — the
@@ -374,6 +393,8 @@ class CodexItems(CodexOwnership):
                 "subAgentActivity",
                 "CollabAgentToolCall",
                 "collabAgentToolCall",
+                "contextCompaction",
+                "context_compaction",
             }:
                 method = "item/started" if payload_type == "item_started" else "item/completed"
                 events.extend(
@@ -381,6 +402,21 @@ class CodexItems(CodexOwnership):
                         item, method, ctx, payload.get("thread_id") or payload.get("threadId")
                     )
                 )
+        elif payload_type in {"context_compacted", "thread_compacted"}:
+            sub_thread = self._resolve_sub_thread(
+                {"threadId": payload.get("thread_id") or payload.get("threadId")},
+                ctx,
+            )
+            events.append(
+                ctx.event(
+                    AgentStreamEventType.STATUS,
+                    {
+                        "text": "Context compacted",
+                        "provider_status": "context_compacted",
+                    },
+                    sub_thread_id=sub_thread,
+                )
+            )
         elif payload_type == "token_count":
             sub_thread = self._resolve_sub_thread(
                 {"threadId": payload.get("thread_id") or payload.get("threadId")},

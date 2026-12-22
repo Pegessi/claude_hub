@@ -1,6 +1,7 @@
 export type EfficiencyBannerReason =
   | 'idle_cache_cold'
   | 'compaction_drift'
+  | 'price_cliff_crossed'
   | 'context_heavy_slow'
 
 export interface TabEfficiencySnapshot {
@@ -23,6 +24,11 @@ export interface TabEfficiencySnapshot {
   idle_seconds: number
   turn_in_flight: boolean
   recent_steps_brief: string[]
+  last_activity_wall_at?: number | null
+  cache_ttl_seconds?: number | null
+  metering_unavailable?: boolean
+  model?: string | null
+  context_window?: number | null
 }
 
 export interface MainChatBannerState {
@@ -53,18 +59,88 @@ export interface HandoffNewTabPayload {
   draft_bytes: number
 }
 
+export interface EfficiencyDismissScope {
+  turnKey: string
+  dismissedKeys: Set<string>
+}
+
+export const DEFAULT_CACHE_TTL_SECONDS = 1200
+export const IDLE_REFRESH_MIN_TOKENS = 80_000
+
+export function resolveCacheTtlSeconds(
+  snapshot: TabEfficiencySnapshot | null | undefined,
+): number {
+  const raw = snapshot?.cache_ttl_seconds
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+    return raw
+  }
+  return DEFAULT_CACHE_TTL_SECONDS
+}
+
+export function bannerDismissMemberKey(
+  banner: Pick<MainChatBannerState, 'reason' | 'severity'> | null | undefined,
+): string | null {
+  if (!banner || !banner.reason) {
+    return null
+  }
+  return `${banner.reason}:${banner.severity}`
+}
+
 export function shouldDisplayEfficiencyBanner(
   banner: MainChatBannerState | null | undefined,
-  dismissedTurnKey: string | null,
+  dismissed: string | Set<string> | EfficiencyDismissScope | null,
   currentTurnKey: string,
 ): boolean {
   if (!banner || !banner.should_show || !banner.headline) {
     return false
   }
-  if (dismissedTurnKey !== null && dismissedTurnKey === currentTurnKey) {
-    return false
+  if (dismissed === null) {
+    return true
   }
-  return true
+  if (typeof dismissed === 'string') {
+    return dismissed !== currentTurnKey
+  }
+  const memberKey = bannerDismissMemberKey(banner)
+  if (dismissed instanceof Set) {
+    return memberKey === null ? true : !dismissed.has(memberKey)
+  }
+  if (dismissed.turnKey !== currentTurnKey) {
+    return true
+  }
+  return memberKey === null ? true : !dismissed.dismissedKeys.has(memberKey)
+}
+
+export function computeIdleCacheRefreshDelayMs(
+  snapshot: TabEfficiencySnapshot | null | undefined,
+  opts: { active: boolean; turnInFlight: boolean; nowMs?: number },
+): number | null {
+  if (!opts.active || opts.turnInFlight || !snapshot || snapshot.turn_in_flight) {
+    return null
+  }
+  const tokens = snapshot.last_call_input_tokens ?? 0
+  if (tokens < IDLE_REFRESH_MIN_TOKENS) {
+    return null
+  }
+  const ttlSeconds = resolveCacheTtlSeconds(snapshot)
+  const nowMs = opts.nowMs ?? Date.now()
+  let remainingMs: number
+  if (
+    typeof snapshot.last_activity_wall_at === 'number' &&
+    Number.isFinite(snapshot.last_activity_wall_at) &&
+    snapshot.last_activity_wall_at > 0
+  ) {
+    remainingMs = (snapshot.last_activity_wall_at + ttlSeconds) * 1000 - nowMs
+  } else {
+    const idleSeconds =
+      typeof snapshot.idle_seconds === 'number' && Number.isFinite(snapshot.idle_seconds)
+        ? Math.max(0, snapshot.idle_seconds)
+        : 0
+    remainingMs = (ttlSeconds - idleSeconds) * 1000
+  }
+  if (remainingMs <= 0) {
+    return null
+  }
+  return Math.ceil(remainingMs) + 1000
 }
 
 export function formatEfficiencyMetricsBadge(
@@ -76,15 +152,26 @@ export function formatEfficiencyMetricsBadge(
     const k = Math.max(1, Math.round(snapshot.last_call_input_tokens / 1000))
     parts.push(`${k}K`)
   }
-  if (snapshot.idle_seconds >= 20 * 60 && !snapshot.turn_in_flight) {
-    const mins = Math.max(20, Math.floor(snapshot.idle_seconds / 60))
+  const ttlSeconds = resolveCacheTtlSeconds(snapshot)
+  const isIdleCold = snapshot.idle_seconds >= ttlSeconds && !snapshot.turn_in_flight
+  if (
+    !isIdleCold &&
+    typeof snapshot.last_call_cache_hit_ratio === 'number' &&
+    Number.isFinite(snapshot.last_call_cache_hit_ratio) &&
+    snapshot.last_call_cache_hit_ratio >= 0
+  ) {
+    const pct = Math.min(100, Math.max(0, Math.round(snapshot.last_call_cache_hit_ratio * 100)))
+    parts.push(`${pct}% 缓存`)
+  }
+  if (isIdleCold) {
+    const mins = Math.max(1, Math.floor(snapshot.idle_seconds / 60))
     parts.push(`空闲 ${mins}m`)
   } else if (
     typeof snapshot.avg_recent_step_llm_ms === 'number' &&
     snapshot.avg_recent_step_llm_ms >= 1000
   ) {
     const sec = Math.max(1, Math.round(snapshot.avg_recent_step_llm_ms / 1000))
-    parts.push(`${sec}s/步`)
+    parts.push(`${sec}s 首响`)
   }
   if (snapshot.compaction_count >= 2) {
     parts.push(`压缩 ${snapshot.compaction_count} 次`)

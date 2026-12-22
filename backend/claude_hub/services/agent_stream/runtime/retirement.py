@@ -244,6 +244,8 @@ class RetirementMixin(SessionState):
             AgentStreamEventType.TURN_COMPLETED,
             completed_payload,
         )
+        if completed_payload.get("steered") is not True:
+            self._stamp_turn_efficiency_usage(completed, self._native_transport, observe_event=True)
         # Runtime loss is not a user-requested cancellation. Persist a visible
         # terminal error before the completion so the reconstructed timeline
         # explains why output stopped. ``error`` is itself terminal on the
@@ -699,6 +701,7 @@ class RetirementMixin(SessionState):
             AgentStreamEventType.TURN_COMPLETED,
             failed_payload,
         )
+        self._stamp_turn_efficiency_usage(completed, transport, observe_event=True)
         completed = redact_event(completed)
         try:
             await self._publish(completed)

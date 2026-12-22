@@ -699,12 +699,19 @@ async def get_tab_efficiency(
     current_user: User = Depends(get_current_user),
 ) -> TabEfficiencyResponse:
     """Return live O(1) efficiency metrics and banner trigger state for a Chat tab."""
+    from dataclasses import replace as dataclass_replace
+
     from ..services.agent_stream.store import AgentStreamStore
     from ..services.context_handoff import get_handoff_links
     from ..services.efficiency_tracker import (
         EfficiencySnapshot,
         evaluate_main_chat_banner,
         hydrate_snapshot_from_events,
+    )
+    from ..services.model_context_profiles import (
+        DEFAULT_CACHE_TTL_SECONDS,
+        infer_model_from_tab_env,
+        resolve_model_context_profile,
     )
 
     tab = ttyd_manager.get_tab(tab_id)
@@ -720,6 +727,7 @@ async def get_tab_efficiency(
             ws_id = ms.workspace_id
     ws_ns, sess_ns = tab_stream_identity(tab.id, ws_id, tab.managed_session_id)
     snap: Optional[EfficiencySnapshot] = None
+    transport: Any = None
     try:
         tailer = None
         if tab.managed_session_id and ws_id:
@@ -741,17 +749,49 @@ async def get_tab_efficiency(
     ):
         try:
             store = AgentStreamStore(ws_ns, sess_ns)
-            page = await store.read_conversation_tail(before_sequence=None, limit=250, compact=True)
-            hydrated = hydrate_snapshot_from_events(page.events)
+            projection = await store.read_efficiency_projection()
+            hydrated = hydrate_snapshot_from_events(
+                projection.events,
+                tool_starts_by_turn=projection.tool_starts_by_turn,
+                agent_type=tab.agent_type.value,
+            )
             if snap is None:
                 snap = hydrated
-            elif hydrated.last_call_input_tokens is not None or hydrated.compaction_count > 0:
+            elif (
+                hydrated.last_call_input_tokens is not None
+                or hydrated.compaction_count > 0
+                or hydrated.metering_unavailable
+            ):
                 snap = hydrated
         except Exception:
             if snap is None:
                 snap = EfficiencySnapshot()
 
-    banner = evaluate_main_chat_banner(snap)
+    live_model_fn = getattr(transport, "current_model", None) if transport is not None else None
+    live_model = live_model_fn() if callable(live_model_fn) else None
+    effective_model = (
+        live_model.strip()
+        if isinstance(live_model, str) and live_model.strip()
+        else (snap.model or infer_model_from_tab_env(tab.env, tab.agent_type.value))
+    )
+    detected_ttl = (
+        snap.cache_ttl_seconds
+        if snap.cache_ttl_seconds > 0 and snap.cache_ttl_seconds != DEFAULT_CACHE_TTL_SECONDS
+        else None
+    )
+    profile = resolve_model_context_profile(
+        tab.agent_type.value,
+        effective_model,
+        detected_context_window=snap.context_window,
+        detected_cache_ttl_seconds=detected_ttl,
+    )
+    snap = dataclass_replace(
+        snap,
+        cache_ttl_seconds=profile.cache_ttl_seconds,
+        context_window=profile.context_window,
+        model=effective_model or snap.model,
+    )
+    banner = evaluate_main_chat_banner(snap, profile=profile)
     links = get_handoff_links(tab_id)
     return TabEfficiencyResponse(
         tab_id=tab_id,

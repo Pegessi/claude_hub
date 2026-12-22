@@ -23,6 +23,119 @@ class NativeConsumerMixin(SessionState):
 
     _efficiency_nudge_task: Optional[asyncio.Task[None]] = None
 
+    def _stamp_turn_efficiency_usage(
+        self,
+        event: AgentStreamEvent,
+        transport: Optional[ProviderSession],
+        *,
+        observe_event: bool = False,
+    ) -> None:
+        """Persist single-call watermark, cache ratio, effective compactions, and step TTFT.
+
+        Creates ``event.payload["usage"]`` when absent so synthetic and
+        usage-less completion paths still persist reliable efficiency state for
+        hydration. Keeps ``observe_efficiency_event(TURN_COMPLETED)`` ordered
+        before reading the snapshot so 0-tool turns never stamp Turn N-1's
+        stale watermark.
+        """
+        if transport is None:
+            return
+        if observe_event:
+            eff_obs = getattr(transport, "observe_efficiency_event", None)
+            if callable(eff_obs):
+                was_waiting = bool(self._waiting_for_model_capacity or self._provider_retry_until)
+                eff_obs(event, waiting_for_capacity=was_waiting)
+        current_model_fn = getattr(transport, "current_model", None)
+        effective_model = current_model_fn() if callable(current_model_fn) else None
+        clean_model = (
+            effective_model.strip()
+            if isinstance(effective_model, str) and effective_model.strip()
+            else None
+        )
+        if clean_model:
+            event.payload.setdefault("model", clean_model)
+            existing_usage = event.payload.get("usage")
+            if isinstance(existing_usage, dict):
+                existing_usage.setdefault("model", clean_model)
+
+        eff_snap_fn = getattr(transport, "efficiency_snapshot", None)
+        if not callable(eff_snap_fn):
+            return
+        eff_snap = eff_snap_fn()
+        tracker = getattr(transport, "efficiency_tracker", None)
+        saw_this_turn = (
+            bool(getattr(tracker, "saw_single_call_this_turn", True))
+            if tracker is not None
+            else True
+        )
+        fields: Dict[str, Any] = {}
+        last_call_tokens = getattr(eff_snap, "last_call_input_tokens", None)
+        if (
+            saw_this_turn
+            and isinstance(last_call_tokens, int)
+            and not isinstance(last_call_tokens, bool)
+            and last_call_tokens > 0
+        ):
+            fields["last_call_input_tokens"] = last_call_tokens
+            cache_ratio = getattr(eff_snap, "last_call_cache_hit_ratio", None)
+            if (
+                isinstance(cache_ratio, (int, float))
+                and not isinstance(cache_ratio, bool)
+                and 0.0 <= float(cache_ratio) <= 1.0
+            ):
+                fields["last_call_cache_hit_ratio"] = round(float(cache_ratio), 4)
+
+        recent_ttft = getattr(eff_snap, "avg_recent_step_llm_ms", None)
+        if (
+            isinstance(recent_ttft, (int, float))
+            and not isinstance(recent_ttft, bool)
+            and recent_ttft > 0
+        ):
+            fields["recent_step_ttft_ms"] = round(float(recent_ttft), 1)
+        baseline_ttft = getattr(eff_snap, "baseline_step_llm_ms", None)
+        if (
+            isinstance(baseline_ttft, (int, float))
+            and not isinstance(baseline_ttft, bool)
+            and baseline_ttft > 0
+        ):
+            fields["baseline_step_ttft_ms"] = round(float(baseline_ttft), 1)
+
+        compaction_count = getattr(eff_snap, "compaction_count", None)
+        if (
+            isinstance(compaction_count, int)
+            and not isinstance(compaction_count, bool)
+            and compaction_count >= 0
+        ):
+            has_any_signal = (
+                bool(fields) or compaction_count > 0 or isinstance(event.payload.get("usage"), dict)
+            )
+            if has_any_signal:
+                fields["effective_compaction_count"] = compaction_count
+
+        cache_ttl = getattr(eff_snap, "cache_ttl_seconds", None)
+        if (
+            isinstance(cache_ttl, (int, float))
+            and not isinstance(cache_ttl, bool)
+            and cache_ttl > 0
+            and float(cache_ttl) != 1200.0
+        ):
+            fields["detected_cache_ttl_seconds"] = int(round(float(cache_ttl)))
+
+        ctx_window = getattr(eff_snap, "context_window", None)
+        if isinstance(ctx_window, int) and not isinstance(ctx_window, bool) and ctx_window > 0:
+            fields["context_window"] = ctx_window
+
+        if not fields:
+            return
+        usage_dict = event.payload.get("usage")
+        if not isinstance(usage_dict, dict):
+            usage_dict = {}
+            event.payload["usage"] = usage_dict
+        if clean_model:
+            usage_dict.setdefault("model", clean_model)
+        for key, value in fields.items():
+            usage_dict.setdefault(key, value)
+
     def _cancel_pending_efficiency_nudge(self) -> None:
         task = getattr(self, "_efficiency_nudge_task", None)
         if task is not None and not task.done():
@@ -868,22 +981,7 @@ class NativeConsumerMixin(SessionState):
                         )
                     event.payload.setdefault("assistant_text", self._visible_assistant_text)
                 if is_turn_completed:
-                    current_model_fn = getattr(transport, "current_model", None)
-                    effective_model = current_model_fn() if callable(current_model_fn) else None
-                    if isinstance(effective_model, str) and effective_model.strip():
-                        clean_model = effective_model.strip()
-                        event.payload.setdefault("model", clean_model)
-                        usage_dict = event.payload.get("usage")
-                        if isinstance(usage_dict, dict):
-                            usage_dict.setdefault("model", clean_model)
-                    eff_snap_fn = getattr(transport, "efficiency_snapshot", None)
-                    if callable(eff_snap_fn):
-                        eff_snap = eff_snap_fn()
-                        last_call_tokens = getattr(eff_snap, "last_call_input_tokens", None)
-                        if isinstance(last_call_tokens, int) and last_call_tokens > 0:
-                            usage_dict = event.payload.get("usage")
-                            if isinstance(usage_dict, dict):
-                                usage_dict.setdefault("last_call_input_tokens", last_call_tokens)
+                    self._stamp_turn_efficiency_usage(event, transport, observe_event=False)
                     final = self._final_assistant_text.strip()
                     whole = event.payload.get("assistant_text")
                     # Only expose final_text when the post-tool answer is

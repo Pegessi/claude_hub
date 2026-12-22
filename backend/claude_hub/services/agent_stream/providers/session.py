@@ -252,7 +252,7 @@ class SessionCore(ABC):
     def _build_command(self) -> List[str]:
         """Return the argv used to launch the provider in streaming mode."""
 
-    def _begin_turn(self) -> None:
+    def _begin_turn(self, *, defer_llm_wait: bool = False) -> None:
         """Mark a turn as in flight.
 
         Raises ``RuntimeError`` if a turn is already active. The caller must
@@ -264,7 +264,7 @@ class SessionCore(ABC):
                 "sending another message"
             )
         self._turn_in_flight = True
-        self._efficiency_tracker.on_turn_started()
+        self._efficiency_tracker.on_turn_started(start_llm_wait=not defer_llm_wait)
         loop = asyncio.get_running_loop()
         self._turn_completion = loop.create_future()
 
@@ -509,7 +509,8 @@ class SessionCore(ABC):
             await self._prepare_for_send()
             self.check_delivery_admission()
             self._delivery_uncertain = False
-            self._begin_turn()
+            # Defer first-step TTFT start until prefix IO and subprocess launch finish.
+            self._begin_turn(defer_llm_wait=True)
             guidance_before = self._hub_runtime_guidance_injected
             dot_pack_before = self._dot_hidden_system_pack_delivered
             try:
@@ -528,6 +529,7 @@ class SessionCore(ABC):
                     not guidance_before and self._hub_runtime_guidance_injected
                 )
                 await self._send_text(prompt)
+                self._efficiency_tracker.mark_prompt_sent()
                 await self._on_turn_sent()
                 # The provider accepted the turn; commit the one-shot fork
                 # seed ONLY when this turn actually carried it. An image-only

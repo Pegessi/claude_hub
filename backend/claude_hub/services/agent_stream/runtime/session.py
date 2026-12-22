@@ -223,6 +223,7 @@ class SessionTailer(
                 return
             if self._native_transport is not None and not self._native_transport.turn_in_flight:
                 await self._recover_orphaned_turn_locked()
+            await self._prewarm_efficiency_tracker_locked()
             self._require_startable_incarnation()
             self._stopped = False
             # (Re)starting the consumer is explicit liveness evidence from
@@ -234,6 +235,45 @@ class SessionTailer(
             self._last_subscriber_at = time.monotonic()
             self._task = asyncio.create_task(
                 self._run(), name=f"agent-stream-tail-{self.session_id[:8]}"
+            )
+
+    async def _prewarm_efficiency_tracker_locked(self) -> None:
+        """Restore cross-turn efficiency metrics on tailer rebuild (fixes Bug 8)."""
+        if self._efficiency_tracker_prewarmed:
+            return
+        transport = self._native_transport
+        if transport is None:
+            return
+        self._efficiency_tracker_prewarmed = True
+        tracker = getattr(transport, "efficiency_tracker", None)
+        if tracker is None:
+            return
+        seed_fn = getattr(tracker, "seed_from_snapshot", None)
+        if not callable(seed_fn):
+            return
+        if (
+            getattr(tracker, "last_call_input_tokens", None) is not None
+            or getattr(tracker, "compaction_count", 0) > 0
+            or getattr(tracker, "turn_in_flight", False)
+        ):
+            return
+        try:
+            from ...efficiency_hydration import hydrate_snapshot_from_events
+
+            projection = await self._store.read_efficiency_projection()
+            if not projection.events:
+                return
+            hydrated = hydrate_snapshot_from_events(
+                projection.events,
+                tool_starts_by_turn=projection.tool_starts_by_turn,
+                agent_type=getattr(tracker, "agent_type", None),
+            )
+            seed_fn(hydrated)
+        except Exception:
+            logger.debug(
+                "efficiency tracker prewarm failed for session %s",
+                self.session_id,
+                exc_info=True,
             )
 
     async def stop(self, *, raise_errors: bool = False) -> None:

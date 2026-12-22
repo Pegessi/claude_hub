@@ -166,7 +166,7 @@ def test_high_output_24m_heavy_task_has_zero_false_positives() -> None:
         cumulative_input += single_call_tokens
         tracker.observe_raw_record(
             {
-                "type": "message_updated",
+                "type": "post_llm_response",
                 "root_agent_id": "root",
                 "data": {
                     "agent_id": "root",
@@ -505,7 +505,8 @@ def test_single_call_usage_extraction_rejects_cumulative_only_codex_and_tracks_c
         now_mono=30.0,
     )
     assert tr.compaction_count == 1
-    # Explicit MASO context_condensed status event also increments compaction_count.
+    # Explicit MASO context_condensed status event latches pending compaction and
+    # only increments compaction_count once the next single-call drops >=15% AND >=15K.
     tr.observe_event(
         _ev(
             AgentStreamEventType.STATUS,
@@ -513,6 +514,8 @@ def test_single_call_usage_extraction_rejects_cumulative_only_codex_and_tracks_c
         ),
         now_mono=60.0,
     )
+    assert tr.compaction_count == 1
+    tr.record_single_call_usage(40_000, now_mono=70.0)
     assert tr.compaction_count == 2
 
 
@@ -1493,7 +1496,25 @@ def test_hydrate_snapshot_from_events_handles_cold_idle_tab_without_inflating_to
     t_old = datetime.now(timezone.utc) - timedelta(minutes=30)
     events = [
         _ev(
-            AgentStreamEventType.TURN_STARTED, {"summary": "hello"}, turn_id="t1", created_at=t_old
+            AgentStreamEventType.TURN_STARTED,
+            {"summary": "turn 0"},
+            turn_id="t0",
+            created_at=t_old - timedelta(minutes=2),
+            seq=1,
+        ),
+        _ev(
+            AgentStreamEventType.TURN_COMPLETED,
+            {"usage": {"input": 170_000, "last_call_input_tokens": 170_000, "cached": 140_000}},
+            turn_id="t0",
+            created_at=t_old - timedelta(minutes=1),
+            seq=2,
+        ),
+        _ev(
+            AgentStreamEventType.TURN_STARTED,
+            {"summary": "hello"},
+            turn_id="t1",
+            created_at=t_old,
+            seq=3,
         ),
         _ev(
             AgentStreamEventType.TOOL_CALL_STARTED,
@@ -1501,6 +1522,7 @@ def test_hydrate_snapshot_from_events_handles_cold_idle_tab_without_inflating_to
             turn_id="t1",
             call_id="c1",
             created_at=t_old + timedelta(seconds=2),
+            seq=4,
         ),
         _ev(
             AgentStreamEventType.TOOL_CALL_COMPLETED,
@@ -1508,24 +1530,29 @@ def test_hydrate_snapshot_from_events_handles_cold_idle_tab_without_inflating_to
             turn_id="t1",
             call_id="c1",
             created_at=t_old + timedelta(seconds=3),
+            seq=5,
         ),
         _ev(
             AgentStreamEventType.STATUS,
             {"provider_status": "context_condensed"},
             turn_id="t1",
             created_at=t_old + timedelta(seconds=5),
+            seq=6,
         ),
         _ev(
             AgentStreamEventType.TURN_COMPLETED,
             {"usage": {"input": 300_000, "last_call_input_tokens": 115_000, "cached": 250_000}},
             turn_id="t1",
             created_at=t_old + timedelta(seconds=10),
+            seq=7,
         ),
     ]
     snap = hydrate_snapshot_from_events(events)
     assert snap.last_call_input_tokens == 115_000
     assert snap.compaction_count == 1
     assert snap.idle_seconds >= 25 * 60.0
+    assert snap.last_activity_wall_at is not None
+    assert snap.cache_ttl_seconds == 1200.0
     banner = evaluate_main_chat_banner(snap)
     assert banner.should_show is True
     assert banner.reason == "idle_cache_cold"
@@ -1730,7 +1757,8 @@ def test_review_fixes_antigravity_compaction_latch_failed_condense_and_apply_pat
         now_mono=15.0,
     )
     assert tr_cmp.compaction_count == 0
-    # Real condensation + drop arriving 35s later -> count stays 1!
+    # Real condensation stays pending until the post-compaction drop confirms >=15% AND >=15K,
+    # then increments ONCE (never double-counted even when drop arrives >20s later).
     tr_cmp.observe_event(
         _ev(
             AgentStreamEventType.STATUS,
@@ -1738,7 +1766,7 @@ def test_review_fixes_antigravity_compaction_latch_failed_condense_and_apply_pat
         ),
         now_mono=20.0,
     )
-    assert tr_cmp.compaction_count == 1
+    assert tr_cmp.compaction_count == 0
     tr_cmp.record_single_call_usage(70_000, now_mono=55.0)
     assert tr_cmp.compaction_count == 1
 
@@ -1828,3 +1856,871 @@ def test_review_fixes_antigravity_compaction_latch_failed_condense_and_apply_pat
         ),
     )
     assert d2.self_nudge_prompt is None  # Did not spam a second Tier-1 nudge on same tick!
+
+
+# ── 7. P0 + P1: Indexed projection, anti-2x normalization, median TTFT, 4-state banner ──
+
+
+@pytest.mark.asyncio
+async def test_p0_1_indexed_efficiency_projection_avoids_conversation_tail_inflation_and_freeze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-1: store.read_efficiency_projection uses stream_kind + index count(*), never read_conversation_tail."""
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path))
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    store = AgentStreamStore("terminal-tabs", "terminal-tab-proj-1")
+    t0 = datetime.now(timezone.utc) - timedelta(minutes=30)
+    events: List[AgentStreamEvent] = []
+    seq = 0
+    # Turn 1: 40 ordinary read_file calls (stripped by read_conversation_tail) and 10M cumulative input,
+    # spanning 268 seconds total (which previously froze as 268s/step on hydration).
+    events.append(
+        _ev(
+            AgentStreamEventType.TURN_STARTED,
+            {"summary": "audit 40 files"},
+            turn_id="t1",
+            created_at=t0,
+            seq=(seq := seq + 1),
+        )
+    )
+    big_blob = "X" * 16_000
+    for i in range(40):
+        events.append(
+            _ev(
+                AgentStreamEventType.TOOL_CALL_STARTED,
+                {"name": "read_file", "args": {"path": f"/repo/f{i}.py"}},
+                turn_id="t1",
+                call_id=f"c-{i}",
+                created_at=t0 + timedelta(seconds=2 + i * 6),
+                seq=(seq := seq + 1),
+            )
+        )
+        events.append(
+            _ev(
+                AgentStreamEventType.TOOL_CALL_COMPLETED,
+                {"name": "read_file", "status": "completed", "result": big_blob},
+                turn_id="t1",
+                call_id=f"c-{i}",
+                created_at=t0 + timedelta(seconds=4 + i * 6),
+                seq=(seq := seq + 1),
+            )
+        )
+    events.append(
+        _ev(
+            AgentStreamEventType.TURN_COMPLETED,
+            {
+                "status": "completed",
+                "usage": {"input": 10_250_000, "cached": 9_500_000},
+            },
+            turn_id="t1",
+            created_at=t0 + timedelta(seconds=268),
+            seq=(seq := seq + 1),
+        )
+    )
+    await store.replace_all(events)
+
+    # Confirm read_conversation_tail strips ordinary tool calls, whereas read_efficiency_projection
+    # preserves exact pure-index tool_starts_by_turn and strips giant tool results.
+    conv_tail = await store.read_conversation_tail(before_sequence=None, limit=250, compact=True)
+    assert not any(ev.type == AgentStreamEventType.TOOL_CALL_STARTED for ev in conv_tail.events)
+
+    proj = await store.read_efficiency_projection()
+    assert proj.tool_starts_by_turn["t1"] == 40
+    for ev in proj.events:
+        if ev.type == AgentStreamEventType.TOOL_CALL_COMPLETED:
+            assert "result" not in ev.payload
+
+    hydrated = hydrate_snapshot_from_events(
+        proj.events,
+        tool_starts_by_turn=proj.tool_starts_by_turn,
+        agent_type="maso",
+    )
+    # 10,250,000 // (40 + 1) = 250,000 (never inflated to 10.25M!)
+    assert hydrated.last_call_input_tokens == 250_000
+    # Step latency reflects ~4s gaps between tool completions and next starts, NOT 268s!
+    assert hydrated.avg_recent_step_llm_ms is not None
+    assert hydrated.avg_recent_step_llm_ms < 10_000.0
+
+    # Turn 2 with persisted effective_compaction_count + recent_step_ttft_ms skips tail tool scan.
+    t2 = t0 + timedelta(minutes=10)
+    await store.append(
+        _ev(
+            AgentStreamEventType.TURN_STARTED,
+            {"summary": "follow up"},
+            turn_id="t2",
+            created_at=t2,
+            seq=0,
+        )
+    )
+    await store.append(
+        _ev(
+            AgentStreamEventType.TOOL_CALL_STARTED,
+            {"name": "run_command", "args": {"command": "pytest"}},
+            turn_id="t2",
+            call_id="c-t2",
+            created_at=t2 + timedelta(seconds=3),
+            seq=0,
+        )
+    )
+    await store.append(
+        _ev(
+            AgentStreamEventType.TOOL_CALL_COMPLETED,
+            {"name": "run_command", "status": "completed", "result": big_blob},
+            turn_id="t2",
+            call_id="c-t2",
+            created_at=t2 + timedelta(seconds=10),
+            seq=0,
+        )
+    )
+    await store.append(
+        _ev(
+            AgentStreamEventType.TURN_COMPLETED,
+            {
+                "status": "completed",
+                "model": "gemini-4-neon-xhigh",
+                "usage": {
+                    "input": 620_000,
+                    "last_call_input_tokens": 310_851,
+                    "last_call_cache_hit_ratio": 0.972,
+                    "effective_compaction_count": 0,
+                    "recent_step_ttft_ms": 3840.8,
+                    "baseline_step_ttft_ms": 2851.6,
+                },
+            },
+            turn_id="t2",
+            created_at=t2 + timedelta(seconds=14),
+            seq=0,
+        )
+    )
+    proj2 = await store.read_efficiency_projection()
+    assert not any(ev.type == AgentStreamEventType.TOOL_CALL_COMPLETED for ev in proj2.events)
+    hyd2 = hydrate_snapshot_from_events(
+        proj2.events,
+        tool_starts_by_turn=proj2.tool_starts_by_turn,
+        agent_type="antigravity",
+    )
+    assert hyd2.last_call_input_tokens == 310_851
+    assert hyd2.last_call_cache_hit_ratio == pytest.approx(0.972)
+    assert hyd2.avg_recent_step_llm_ms == pytest.approx(3840.8)
+    assert hyd2.baseline_step_llm_ms == pytest.approx(2851.6)
+    assert hyd2.model == "gemini-4-neon-xhigh"
+
+
+@pytest.mark.asyncio
+async def test_p0_2_stamp_turn_efficiency_and_tailer_prewarm_preserve_compactions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-2: 0-tool Turn N doesn't stamp stale Turn N-1; synthetic/usage-less turns create usage dict; tailer prewarm restores compactions."""
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path))
+    from claude_hub.models import ManagedSession, ManagedSessionStatus, WorkspaceSessionRole
+    from claude_hub.services.agent_stream.base import AgentStreamAdapter
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+    from claude_hub.services.agent_stream.tailer import SessionTailer
+
+    tracker = LiveEfficiencyTracker(session_id="s-p02", tab_id="tab-p02", agent_type="claude")
+    transport = MagicMock()
+    transport.efficiency_tracker = tracker
+    transport.efficiency_snapshot = tracker.snapshot
+    transport.observe_efficiency_event = tracker.observe_event
+    transport.current_model = MagicMock(return_value="claude-opus-4-6")
+    transport.turn_in_flight = False
+
+    now_utc = datetime.now(timezone.utc)
+    ms = ManagedSession(
+        id="s-p02",
+        workspace_id="terminal-tabs",
+        tab_id="tab-p02",
+        title="p02",
+        role=next(iter(WorkspaceSessionRole)),
+        status=next(iter(ManagedSessionStatus)),
+        workspace_path=str(tmp_path),
+        tmux_session="tmux-p02",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        created_at=now_utc,
+        updated_at=now_utc,
+    )
+    adapter = MagicMock(spec=AgentStreamAdapter)
+    store = AgentStreamStore("terminal-tabs", "s-p02")
+    tailer = SessionTailer(
+        workspace_id="terminal-tabs",
+        session_id="s-p02",
+        adapter=adapter,
+        session_getter=lambda: ms,
+        store=store,
+        native_transport=transport,
+    )
+
+    # Turn 1: single-call usage observed via raw record + 2 compactions.
+    tracker.on_turn_started(now_mono=10.0, now_wall=1000.0)
+    tracker.record_single_call_usage(120_000, cache_hit_ratio=0.90, now_mono=11.0, now_wall=1001.0)
+    tracker.observe_event(
+        _ev(AgentStreamEventType.TEXT_DELTA, {"text": "hi"}),
+        now_mono=13.5,
+        now_wall=1003.5,
+    )
+    tracker.record_compaction(now_mono=20.0, explicit=True)
+    tracker.record_compaction(now_mono=50.0, explicit=True)
+
+    # Synthetic completion with NO usage dict -> helper constructs dict with all metrics.
+    ev_synth = _ev(AgentStreamEventType.TURN_COMPLETED, {"status": "completed"}, turn_id="t1")
+    tailer._stamp_turn_efficiency_usage(ev_synth, transport, observe_event=True)
+    assert isinstance(ev_synth.payload.get("usage"), dict)
+    assert ev_synth.payload["usage"]["last_call_input_tokens"] == 120_000
+    assert ev_synth.payload["usage"]["last_call_cache_hit_ratio"] == pytest.approx(0.9)
+    assert ev_synth.payload["usage"]["effective_compaction_count"] == 2
+    assert ev_synth.payload["usage"]["recent_step_ttft_ms"] == pytest.approx(3500.0)
+    assert ev_synth.payload["usage"]["baseline_step_ttft_ms"] == pytest.approx(3500.0)
+    await store.append(ev_synth)
+
+    # Turn 2: 0-tool turn where usage only arrives on TURN_COMPLETED (135K) -> must NOT stamp stale 120K!
+    tracker.on_turn_started(now_mono=100.0, now_wall=1090.0)
+    ev_t2 = _ev(
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "completed", "usage": {"input": 135_000, "cached": 108_000}},
+        turn_id="t2",
+    )
+    tailer._stamp_turn_efficiency_usage(ev_t2, transport, observe_event=True)
+    assert ev_t2.payload["usage"]["last_call_input_tokens"] == 135_000
+    assert ev_t2.payload["usage"]["last_call_cache_hit_ratio"] == pytest.approx(0.8)
+    await store.append(ev_t2)
+
+    # Turn 3: 1-tool turn (2 LLM steps) with NO raw single-call usage -> must NOT fall back to 2-step sum
+    # and must NOT stamp Turn 2's stale 135K.
+    tracker.on_turn_started(now_mono=200.0, now_wall=1190.0)
+    tracker.observe_event(
+        _ev(AgentStreamEventType.TOOL_CALL_STARTED, {"name": "read_file"}, call_id="c1"),
+        now_mono=202.0,
+    )
+    tracker.observe_event(
+        _ev(AgentStreamEventType.TOOL_CALL_COMPLETED, {"status": "completed"}, call_id="c1"),
+        now_mono=203.0,
+    )
+    ev_t3 = _ev(
+        AgentStreamEventType.TURN_COMPLETED,
+        {"status": "completed", "usage": {"input": 290_000, "cached": 250_000}},
+        turn_id="t3",
+    )
+    tailer._stamp_turn_efficiency_usage(ev_t3, transport, observe_event=True)
+    assert "last_call_input_tokens" not in ev_t3.payload["usage"]
+    assert ev_t3.payload["usage"]["effective_compaction_count"] == 2
+
+    # Rebuild tailer with fresh tracker -> prewarm restores compaction_count=2 and 135K watermark!
+    fresh_tracker = LiveEfficiencyTracker(session_id="s-p02", tab_id="tab-p02", agent_type="claude")
+    fresh_transport = MagicMock()
+    fresh_transport.efficiency_tracker = fresh_tracker
+    fresh_transport.turn_in_flight = False
+    rebuilt_tailer = SessionTailer(
+        workspace_id="terminal-tabs",
+        session_id="s-p02",
+        adapter=adapter,
+        session_getter=lambda: ms,
+        store=store,
+        native_transport=fresh_transport,
+    )
+    await rebuilt_tailer._prewarm_efficiency_tracker_locked()
+    assert fresh_tracker.compaction_count == 2
+    assert fresh_tracker.last_call_input_tokens == 135_000
+    assert fresh_tracker.baseline_step_llm_ms == pytest.approx(3500.0)
+    assert fresh_tracker.saw_single_call_this_turn is False
+
+
+def test_p0_3_provider_normalization_anti_2x_idempotency_cursor_maso_codex_claude() -> None:
+    """P0-3: anti-2x Antigravity, idempotent Cursor/Claude, MASO c1855fff false compactions, Codex/Claude compaction status."""
+    from claude_hub.models.agent_stream import normalize_provider_usage
+    from claude_hub.services.agent_stream.antigravity_events import _normalize_usage as agy_norm
+    from claude_hub.services.agent_stream.base import NormalizeContext
+    from claude_hub.services.agent_stream.claude_jsonl import ClaudeJsonlAdapter
+    from claude_hub.services.agent_stream.codex_jsonl import CodexJsonlAdapter
+
+    # 1. Antigravity _normalize_usage must NOT double-count cached tokens and stays idempotent.
+    agy_u = agy_norm(
+        {
+            "input_tokens": 8_684,
+            "cache_read_tokens": 302_167,
+            "cache_creation_tokens": 0,
+            "output_tokens": 500,
+            "thinking_tokens": 200,
+            "total_tokens": 9_184,
+        }
+    )
+    assert agy_u is not None
+    assert agy_u["input"] == 310_851
+    assert agy_u["cached"] == 302_167
+    assert agy_u["total"] == 9_184
+    assert normalize_provider_usage(agy_u, "antigravity") == agy_u
+
+    # Antigravity live tracker ignores ACTIVE partial updates and includes cache_creation_tokens.
+    tr_agy = LiveEfficiencyTracker(session_id="agy-p03", agent_type="antigravity")
+    tr_agy.observe_raw_record(
+        {
+            "event": "step_update",
+            "step_update": {
+                "state": "ACTIVE",
+                "usage": {"input_tokens": 5_000, "cache_read_tokens": 50_000},
+            },
+        },
+        now_mono=1.0,
+    )
+    assert tr_agy.last_call_input_tokens is None
+    tr_agy.observe_raw_record(
+        {
+            "event": "step_update",
+            "step_update": {
+                "state": "DONE",
+                "usage": {
+                    "input_tokens": 8_000,
+                    "cache_read_tokens": 300_000,
+                    "cache_creation_tokens": 2_000,
+                },
+            },
+        },
+        now_mono=2.0,
+    )
+    assert tr_agy.last_call_input_tokens == 310_000
+
+    # 2. Cursor low-cache (<=50%) normalization fixes Bug 7a AND re-normalization is strictly idempotent.
+    cur_first = normalize_provider_usage(
+        {"inputTokens": 700, "cacheReadTokens": 300, "outputTokens": 100},
+        "cursor",
+    )
+    assert cur_first is not None
+    assert cur_first["input"] == 1000
+    assert cur_first["cached"] == 300
+    assert cur_first["total"] == 800
+    cur_second = normalize_provider_usage(cur_first, "cursor")
+    assert cur_second == cur_first  # Idempotent for session_timing_parser!
+
+    # Claude idempotent re-normalization.
+    cl_first = normalize_provider_usage(
+        {
+            "input_tokens": 700,
+            "cache_read_input_tokens": 300,
+            "cache_creation_input_tokens": 50,
+            "output_tokens": 100,
+        },
+        "claude",
+    )
+    assert cl_first is not None and cl_first["input"] == 1050
+    assert normalize_provider_usage(cl_first, "claude") == cl_first
+
+    # Cursor stream-json model_call extracts single-call usage; ACP without usage marks metering_unavailable.
+    tr_cur = LiveEfficiencyTracker(session_id="cur-1", agent_type="cursor")
+    tr_cur.observe_raw_record(
+        {
+            "type": "usage",
+            "subtype": "model_call",
+            "inputTokens": 700,
+            "cacheReadTokens": 300,
+            "outputTokens": 100,
+        },
+        now_mono=1.0,
+    )
+    assert tr_cur.last_call_input_tokens == 1000
+    assert tr_cur.last_call_cache_hit_ratio == pytest.approx(0.3)
+
+    # Legacy Cursor cumulative transcript (e6299cac): never divide cumulative input or invent compactions.
+    t_base = datetime.now(timezone.utc) - timedelta(minutes=5)
+    cursor_legacy = [
+        _ev(
+            AgentStreamEventType.TURN_COMPLETED,
+            {"usage": {"input": 1_366_000}},
+            turn_id="c1",
+            created_at=t_base,
+            seq=1,
+        ).model_copy(update={"agent_type": AgentType.CURSOR}),
+        _ev(
+            AgentStreamEventType.TURN_COMPLETED,
+            {"usage": {"input": 1_451_000}},
+            turn_id="c2",
+            created_at=t_base + timedelta(seconds=30),
+            seq=2,
+        ).model_copy(update={"agent_type": AgentType.CURSOR}),
+    ]
+    cur_hyd = hydrate_snapshot_from_events(cursor_legacy, agent_type="cursor")
+    assert cur_hyd.last_call_input_tokens is None
+    assert cur_hyd.compaction_count == 0
+    assert cur_hyd.metering_unavailable is True
+
+    # 3. MASO: ignore dropped=True and non-{post_llm_response, turn_end}; c1855fff 4 fake condenses -> 0 compactions.
+    tr_maso = LiveEfficiencyTracker(session_id="c1855fff", agent_type="maso")
+    tr_maso.observe_raw_record(
+        {
+            "type": "agent_end",
+            "root_agent_id": "root",
+            "data": {"agent_id": "root", "usage": {"prompt_tokens": 9_999_999}},
+        },
+        now_mono=1.0,
+    )
+    tr_maso.observe_raw_record(
+        {
+            "type": "post_llm_response",
+            "root_agent_id": "root",
+            "data": {"agent_id": "root", "dropped": True, "usage": {"prompt_tokens": 8_888_888}},
+        },
+        now_mono=2.0,
+    )
+    assert tr_maso.last_call_input_tokens is None
+
+    for idx, toks in enumerate((180_000, 200_000, 220_000, 247_204)):
+        tr_maso.observe_raw_record(
+            {
+                "type": "post_llm_response",
+                "root_agent_id": "root",
+                "data": {
+                    "agent_id": "root",
+                    "usage": {"prompt_tokens": toks, "cached_tokens": int(toks * 0.98)},
+                },
+            },
+            now_mono=10.0 + idx * 30,
+        )
+        tr_maso.observe_raw_record(
+            {"type": "context_condensed", "root_agent_id": "root", "data": {"agent_id": "root"}},
+            now_mono=15.0 + idx * 30,
+        )
+    assert tr_maso.compaction_count == 0  # Tokens kept rising -> 0 effective compactions!
+
+    # Strict AND gate: 20% drop of only 10K fails >=15K; 14% drop of 20K fails >=15%; 16% & 20K succeeds.
+    tr_and = LiveEfficiencyTracker(session_id="and-gate", agent_type="maso")
+    tr_and.record_single_call_usage(50_000, now_mono=1.0)
+    tr_and.record_pending_compaction(now_mono=2.0)
+    tr_and.record_single_call_usage(40_000, now_mono=3.0)  # 20% drop, but only 10K (<15K)
+    assert tr_and.compaction_count == 0
+    tr_and.record_single_call_usage(150_000, now_mono=10.0)
+    tr_and.record_pending_compaction(now_mono=11.0)
+    tr_and.record_single_call_usage(130_000, now_mono=12.0)  # 20K drop, but 13.3% (<15%)
+    assert tr_and.compaction_count == 0
+    tr_and.record_pending_compaction(now_mono=20.0)
+    tr_and.record_single_call_usage(105_000, now_mono=21.0)  # 25K drop (19.2%) -> BOTH met!
+    assert tr_and.compaction_count == 1
+
+    # 4. Codex event_msg token_count + contextCompaction + Claude compact_boundary & 1h TTL detection.
+    tr_codex = LiveEfficiencyTracker(session_id="cdx-1", agent_type="codex")
+    tr_codex.observe_raw_record(
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 139_564, "cached_input_tokens": 138_800},
+                    "model_context_window": 258_400,
+                },
+            },
+        },
+        now_mono=1.0,
+    )
+    assert tr_codex.last_call_input_tokens == 139_564
+    assert tr_codex.snapshot().context_window == 258_400
+    tr_codex.observe_raw_record(
+        {
+            "method": "item/completed",
+            "params": {"item": {"id": "cmp-1", "type": "contextCompaction"}},
+        },
+        now_mono=5.0,
+    )
+    assert tr_codex.compaction_count == 1
+
+    codex_adapter = CodexJsonlAdapter()
+    ctx_cdx = NormalizeContext(
+        session_id="cdx-1", tab_id="tab-cdx", agent_type=AgentType.CODEX, run_epoch=1, turn_id="t1"
+    )
+    cdx_evs = codex_adapter.normalize_line(
+        {
+            "method": "item/completed",
+            "params": {"item": {"id": "cmp-1", "type": "contextCompaction"}},
+        },
+        ctx_cdx,
+    )
+    assert len(cdx_evs) == 1
+    assert cdx_evs[0].type == AgentStreamEventType.STATUS
+    assert cdx_evs[0].payload["provider_status"] == "context_compacted"
+
+    claude_adapter = ClaudeJsonlAdapter()
+    ctx_cl = NormalizeContext(
+        session_id="cl-1", tab_id="tab-cl", agent_type=AgentType.CLAUDE, run_epoch=1, turn_id="t1"
+    )
+    cl_evs = claude_adapter.normalize_line(
+        {"type": "system", "subtype": "compact_boundary"},
+        ctx_cl,
+    )
+    assert len(cl_evs) == 1
+    assert cl_evs[0].type == AgentStreamEventType.STATUS
+    assert cl_evs[0].payload["provider_status"] == "context_compacted"
+
+    tr_cl = LiveEfficiencyTracker(session_id="cl-1", agent_type="claude")
+    tr_cl.observe_raw_record(
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-opus-4-6",
+                "usage": {
+                    "input_tokens": 1_000,
+                    "cache_read_input_tokens": 90_000,
+                    "cache_creation_input_tokens": 9_000,
+                    "cache_creation": {"ephemeral_1h_input_tokens": 9_000},
+                },
+            },
+        },
+        now_mono=1.0,
+    )
+    assert tr_cl.last_call_input_tokens == 100_000
+    assert tr_cl.snapshot().cache_ttl_seconds == 3600.0
+
+
+def test_p0_4_median_ttft_thinking_delta_approval_and_d8727d0c_outlier_replay() -> None:
+    """P0-4: replay d8727d0c 57.6s outlier + parallel tools, THINKING_DELTA stop, MASO ttft_ms, Codex approval release."""
+    # 1. Exact d8727d0c Turn 2 6-step replay: [8.625s, 57.595s, 0.052s, 0.110s, 0.058s, 7.572s].
+    tr = LiveEfficiencyTracker(session_id="d8727d0c", agent_type="antigravity")
+    tr.on_turn_started(now_mono=0.0, now_wall=1000.0)
+    t = 0.0
+    step_gaps = [8.625, 57.5954, 0.0523, 0.1098, 0.0578]
+    for i, gap in enumerate(step_gaps):
+        t += gap
+        tr.observe_event(
+            _ev(
+                AgentStreamEventType.TOOL_CALL_STARTED,
+                {"name": "run_command", "args": {"command": f"cmd-{i}"}},
+                call_id=f"c-{i}",
+            ),
+            now_mono=t,
+        )
+        t += 0.01
+        tr.observe_event(
+            _ev(
+                AgentStreamEventType.TOOL_CALL_COMPLETED, {"status": "completed"}, call_id=f"c-{i}"
+            ),
+            now_mono=t,
+        )
+    t += 7.5717
+    tr.observe_event(_ev(AgentStreamEventType.TEXT_DELTA, {"text": "done"}), now_mono=t)
+    snap = tr.snapshot(now_mono=t)
+    assert snap.avg_recent_step_llm_ms is not None
+    # Median of [52.3, 57.8, 109.8, 7571.7, 8625.0, 57595.4] = 3840.75 ms (~4s), NOT 12.3s!
+    assert snap.avg_recent_step_llm_ms == pytest.approx(3840.75, abs=2.0)
+
+    # 2. THINKING_DELTA stops TTFT timer so long thinking generation doesn't look like LLM wait.
+    tr_th = LiveEfficiencyTracker(session_id="think", agent_type="antigravity")
+    tr_th.on_turn_started(now_mono=0.0, now_wall=1000.0)
+    tr_th.observe_event(_ev(AgentStreamEventType.THINKING_DELTA, {"text": "plan..."}), now_mono=2.5)
+    # 30 seconds of thinking later, text arrives -> TTFT remains 2.5s!
+    tr_th.observe_event(_ev(AgentStreamEventType.TEXT_DELTA, {"text": "answer"}), now_mono=32.5)
+    assert tr_th.snapshot(now_mono=33.0).avg_recent_step_llm_ms == pytest.approx(2500.0)
+
+    # 3. MASO native post_llm_response.ttft_ms overrides wall-clock estimate for the same step.
+    tr_m = LiveEfficiencyTracker(session_id="maso-ttft", agent_type="maso")
+    tr_m.on_turn_started(now_mono=0.0, now_wall=1000.0)
+    tr_m.observe_event(_ev(AgentStreamEventType.TEXT_DELTA, {"text": "hi"}), now_mono=14.0)
+    tr_m.observe_raw_record(
+        {
+            "type": "post_llm_response",
+            "root_agent_id": "root",
+            "data": {
+                "agent_id": "root",
+                "ttft_ms": 3100,
+                "usage": {"prompt_tokens": 180_000, "cached_tokens": 175_000},
+            },
+        },
+        now_mono=15.0,
+    )
+    assert tr_m.snapshot(now_mono=15.0).avg_recent_step_llm_ms == pytest.approx(3100.0)
+
+    # 4. Codex request_user_input: APPROVAL_REQUIRED clears wait & APPROVAL_RESOLVED frees _open_calls.
+    tr_q = LiveEfficiencyTracker(session_id="codex-q", agent_type="codex")
+    tr_q.on_turn_started(now_mono=0.0, now_wall=1000.0)
+    tr_q.observe_event(
+        _ev(
+            AgentStreamEventType.TOOL_CALL_STARTED,
+            {"name": "request_user_input", "args": {}},
+            call_id="q-1",
+        ),
+        now_mono=2.0,
+    )
+    tr_q.observe_event(
+        _ev(AgentStreamEventType.APPROVAL_REQUIRED, {"tool_call_id": "q-1"}, call_id="q-1"),
+        now_mono=2.1,
+    )
+    # Human takes 120s to answer -> APPROVAL_RESOLVED frees q-1 and re-arms wait at t=122.1.
+    tr_q.observe_event(
+        _ev(AgentStreamEventType.APPROVAL_RESOLVED, {"tool_call_id": "q-1"}, call_id="q-1"),
+        now_mono=122.1,
+    )
+    assert not tr_q._open_calls
+    tr_q.observe_event(_ev(AgentStreamEventType.TEXT_DELTA, {"text": "proceeding"}), now_mono=125.1)
+    # Samples: [2000ms, 3000ms] -> median 2500ms (120s human wait excluded!).
+    assert tr_q.snapshot(now_mono=126.0).avg_recent_step_llm_ms == pytest.approx(2500.0)
+
+    # 5. Parallel tool calls sharing the same message_id record ONE latency sample.
+    tr_par = LiveEfficiencyTracker(session_id="par", agent_type="claude")
+    tr_par.on_turn_started(now_mono=0.0, now_wall=1000.0)
+    e1 = _ev(
+        AgentStreamEventType.TOOL_CALL_STARTED, {"name": "read_file"}, call_id="p1"
+    ).model_copy(update={"message_id": "msg-batch-1"})
+    e2 = _ev(
+        AgentStreamEventType.TOOL_CALL_STARTED, {"name": "read_file"}, call_id="p2"
+    ).model_copy(update={"message_id": "msg-batch-1"})
+    tr_par.observe_event(e1, now_mono=3.0)
+    tr_par.observe_event(
+        _ev(AgentStreamEventType.TOOL_CALL_COMPLETED, {}, call_id="p1"), now_mono=3.05
+    )
+    tr_par.observe_event(e2, now_mono=3.10)
+    assert tr_par.snapshot(now_mono=3.2).step_latency_sample_count == 1
+
+
+def test_p1_model_context_profiles_and_four_state_banner_d8727d0c() -> None:
+    """P1-1 & P1-2: model profile registry and 4-state banner accurately classify d8727d0c (311K, 97.2% cache)."""
+    from claude_hub.services.model_context_profiles import resolve_model_context_profile
+
+    p_gem = resolve_model_context_profile("antigravity", "gemini-4-neon-xhigh")
+    assert p_gem.context_window == 1_000_000
+    assert p_gem.price_cliff_tokens == 200_000
+    assert p_gem.cache_ttl_seconds == 1200.0
+
+    p_cl46 = resolve_model_context_profile(
+        "claude", "claude-opus-4-6", detected_cache_ttl_seconds=3600.0
+    )
+    assert p_cl46.context_window == 1_000_000
+    assert p_cl46.price_cliff_tokens is None
+    assert p_cl46.cache_ttl_seconds == 3600.0
+
+    p_cl45 = resolve_model_context_profile("claude", "claude-sonnet-4-5")
+    assert p_cl45.price_cliff_tokens == 200_000
+    assert p_cl45.cache_ttl_seconds == 1200.0
+    assert (
+        resolve_model_context_profile("claude", "claude-opus-4-20250514").price_cliff_tokens
+        == 200_000
+    )
+    assert resolve_model_context_profile("claude", "claude-opus-5").price_cliff_tokens is None
+    assert resolve_model_context_profile("claude", "claude-opus-5").context_window == 1_000_000
+
+    p_cdx = resolve_model_context_profile("codex", "gpt-6.3-astra")
+    assert p_cdx.context_window == 272_000
+    assert p_cdx.price_cliff_tokens == 272_000
+    assert p_cdx.cache_ttl_seconds == 1800.0
+
+    p_sol = resolve_model_context_profile("codex", "gpt-6.2-sol")
+    assert p_sol.context_window == 500_000
+    assert p_sol.price_cliff_tokens == 272_000
+
+    p_unk = resolve_model_context_profile("claude", "evo_server/20b")
+    assert p_unk.context_window == 200_000
+    assert p_unk.price_cliff_tokens is None
+    assert p_unk.cache_ttl_seconds == 1200.0
+
+    # d8727d0c Turn 2: 311K, 97.2% cache, ~3.84s median TTFT -> mild price_cliff_crossed warning, NOT context_heavy_slow!
+    d87_snap = EfficiencySnapshot(
+        last_call_input_tokens=310_851,
+        last_call_cache_hit_ratio=0.972,
+        compaction_count=0,
+        avg_recent_step_llm_ms=3_840.8,
+        baseline_step_llm_ms=2_851.6,
+        idle_seconds=12.0,
+        last_activity_wall_at=1_800_000_000.0,
+        cache_ttl_seconds=1200.0,
+        step_latency_sample_count=6,
+        model="gemini-4-neon-xhigh",
+        context_window=1_000_000,
+    )
+    d87_dict = d87_snap.to_dict()
+    assert d87_dict["last_activity_wall_at"] == 1_800_000_000.0
+    assert d87_dict["cache_ttl_seconds"] == 1200.0
+
+    d87_banner = evaluate_main_chat_banner(d87_snap, profile=p_gem)
+    assert d87_banner.should_show is True
+    assert d87_banner.reason == "price_cliff_crossed"
+    assert d87_banner.severity == "warning"
+    assert "311K" in d87_banner.headline
+    assert "200K 阶梯计价线" in d87_banner.headline
+    assert "97%" in d87_banner.headline
+
+    # Poor cache hit (<60%) on heavy context triggers high-severity context_heavy_slow.
+    poor_cache_banner = evaluate_main_chat_banner(
+        EfficiencySnapshot(
+            last_call_input_tokens=220_000,
+            last_call_cache_hit_ratio=0.42,
+            avg_recent_step_llm_ms=4_000.0,
+            idle_seconds=5.0,
+        ),
+        profile=p_gem,
+    )
+    assert poor_cache_banner.should_show is True
+    assert poor_cache_banner.reason == "context_heavy_slow"
+    assert poor_cache_banner.severity == "high"
+
+    # Claude 4.6 1M with detected 1h TTL at 220K & 25m idle stays hidden (no 5m/20m false alarm).
+    cl_healthy = evaluate_main_chat_banner(
+        EfficiencySnapshot(
+            last_call_input_tokens=220_000,
+            last_call_cache_hit_ratio=0.98,
+            avg_recent_step_llm_ms=4_000.0,
+            idle_seconds=25 * 60.0,
+            cache_ttl_seconds=3600.0,
+        ),
+        profile=p_cl46,
+    )
+    assert cl_healthy.should_show is False
+
+    # Low-tool 1-sample relative slowdown (12s vs 5s baseline): 1 turn hidden, 2 consecutive turns trigger.
+    low_sample_1 = evaluate_main_chat_banner(
+        EfficiencySnapshot(
+            last_call_input_tokens=160_000,
+            avg_recent_step_llm_ms=12_000.0,
+            baseline_step_llm_ms=5_000.0,
+            step_latency_sample_count=1,
+            consecutive_slow_turns=1,
+        )
+    )
+    assert low_sample_1.should_show is False
+    low_sample_2 = evaluate_main_chat_banner(
+        EfficiencySnapshot(
+            last_call_input_tokens=160_000,
+            avg_recent_step_llm_ms=12_000.0,
+            baseline_step_llm_ms=5_000.0,
+            step_latency_sample_count=1,
+            consecutive_slow_turns=2,
+        )
+    )
+    assert low_sample_2.should_show is True
+    assert low_sample_2.reason == "context_heavy_slow"
+
+
+@pytest.mark.asyncio
+async def test_p0_p1_efficiency_endpoint_hydrated_d8727d0c_and_sessioncore_deferred_ttft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify GET /api/tabs/{id}/efficiency hydrates via projection for d8727d0c and SessionCore defers first-step TTFT."""
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path))
+    from claude_hub.models import ManagedSession, ManagedSessionStatus, WorkspaceSessionRole
+    from claude_hub.services.agent_stream.providers.session import SessionCore
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    # 1. Hydrated GET /api/tabs/d8727d0c/efficiency with NO live tailer.
+    store = AgentStreamStore("terminal-tabs", "terminal-tab-d8727d0c")
+    t_now = datetime.now(timezone.utc)
+    await store.replace_all(
+        [
+            _ev(
+                AgentStreamEventType.TURN_STARTED,
+                {"summary": "audit 130b master"},
+                turn_id="t2",
+                created_at=t_now - timedelta(seconds=60),
+                seq=1,
+            ).model_copy(update={"agent_type": AgentType.ANTIGRAVITY}),
+            _ev(
+                AgentStreamEventType.TURN_COMPLETED,
+                {
+                    "status": "completed",
+                    "model": "gemini-4-neon-xhigh",
+                    "usage": {
+                        "input": 2_400_000,
+                        "last_call_input_tokens": 310_851,
+                        "last_call_cache_hit_ratio": 0.972,
+                        "effective_compaction_count": 0,
+                        "recent_step_ttft_ms": 3840.8,
+                        "baseline_step_ttft_ms": 2851.6,
+                    },
+                },
+                turn_id="t2",
+                created_at=t_now - timedelta(seconds=10),
+                seq=2,
+            ).model_copy(update={"agent_type": AgentType.ANTIGRAVITY}),
+        ]
+    )
+
+    tab_d87 = TerminalTab(
+        id="d8727d0c",
+        name="130b master可行性 (续)",
+        port=0,
+        created_at=t_now - timedelta(minutes=30),
+        is_active=True,
+        cwd=str(tmp_path),
+        agent_type=AgentType.ANTIGRAVITY,
+        session_kind=SessionKind.CHAT,
+        chat_mode=ChatMode.DEFAULT,
+        target=ExecutionTarget.LOCAL,
+        solo_mode=True,
+    )
+    empty_tailer_mgr = MagicMock()
+    empty_tailer_mgr.get_tailer = MagicMock(return_value=None)
+
+    app = FastAPI()
+    app.include_router(tabs_router)
+    app.dependency_overrides[get_current_user] = lambda: User(
+        open_id="local", name="Tester", email="tester@example.com"
+    )
+    with (
+        patch("claude_hub.api.tabs.ttyd_manager.get_tab", return_value=tab_d87),
+        patch("claude_hub.api.tabs._get_tab_tailer_manager", return_value=empty_tailer_mgr),
+        patch.object(
+            AgentStreamStore,
+            "read_conversation_tail",
+            side_effect=AssertionError("must never call read_conversation_tail for /efficiency"),
+        ),
+    ):
+        with TestClient(app) as client:
+            res = client.get("/api/tabs/d8727d0c/efficiency")
+            assert res.status_code == 200, res.text
+            body = res.json()
+            assert body["snapshot"]["last_call_input_tokens"] == 310_851
+            assert body["snapshot"]["last_call_cache_hit_ratio"] == pytest.approx(0.972)
+            assert body["snapshot"]["avg_recent_step_llm_ms"] == pytest.approx(3840.8)
+            assert body["snapshot"]["cache_ttl_seconds"] == 1200.0
+            assert body["snapshot"]["last_activity_wall_at"] is not None
+            assert body["banner"]["should_show"] is True
+            assert body["banner"]["reason"] == "price_cliff_crossed"
+            assert body["banner"]["severity"] == "warning"
+
+    # 2. SessionCore.send_message defers _llm_wait_started_at until AFTER _send_text.
+    class _DeferredTimingSession(SessionCore):
+        wait_armed_during_prefix: Optional[bool] = None
+        wait_armed_during_send: Optional[bool] = None
+
+        @property
+        def _runtime(self) -> Any:
+            rt = MagicMock()
+            rt.wrap_runtime_guidance.return_value = lambda text, **_kw: text
+            return rt
+
+        def _build_command(self) -> List[str]:
+            return ["echo"]
+
+        async def start(self) -> None:
+            self._started = True
+
+        async def stop(self) -> None:
+            self._started = False
+
+        def _invalidate_stdout_stream(self) -> None:
+            pass
+
+        async def _terminate_process(self, *, reason: str = "unspecified") -> None:
+            pass
+
+        async def _with_first_turn_prefixes(self, text: str) -> tuple[str, bool]:
+            self.wait_armed_during_prefix = (
+                self._efficiency_tracker._llm_wait_started_at is not None
+            )
+            return text, False
+
+        async def _send_text(self, text: str) -> None:
+            self.wait_armed_during_send = self._efficiency_tracker._llm_wait_started_at is not None
+
+    ms = ManagedSession(
+        id="terminal-tab-defer",
+        workspace_id="terminal-tabs",
+        tab_id="defer",
+        title="defer",
+        role=next(iter(WorkspaceSessionRole)),
+        status=next(iter(ManagedSessionStatus)),
+        workspace_path=str(tmp_path),
+        tmux_session="tmux-defer",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        created_at=t_now,
+        updated_at=t_now,
+    )
+    sess = _DeferredTimingSession(ms)
+    await sess.send_message("hello", [])
+    assert sess.wait_armed_during_prefix is False
+    assert sess.wait_armed_during_send is False
+    assert sess._efficiency_tracker._llm_wait_started_at is not None

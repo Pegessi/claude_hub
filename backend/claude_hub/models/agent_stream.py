@@ -46,12 +46,13 @@ def normalize_provider_usage(
     Input semantics across providers:
     - OpenAI / Codex / MASO report ``input_tokens`` / ``prompt_tokens`` as the
       total prompt tokens processed (including ``cached_tokens``).
-    - Anthropic / Claude Code reports ``input_tokens`` as ONLY the uncached
-      tail after the last cache breakpoint, alongside separate
-      ``cache_read_input_tokens`` and ``cache_creation_input_tokens``.
-      For Claude records we normalize ``input`` to the total input processed
-      (``uncached + cache_read + cache_write``) so ``input`` and ``cached``
-      have consistent semantics across every provider.
+    - Anthropic / Claude Code and Cursor CLI ``--print`` report ``input_tokens`` /
+      ``inputTokens`` as ONLY the uncached tail after the last cache breakpoint,
+      alongside separate cache read/write counters. For raw Claude/Cursor records
+      (``"input" not in candidate``) we normalize ``input`` to the total input
+      processed (``uncached + cache_read + cache_write``) so ``input`` and
+      ``cached`` have consistent semantics across every provider while keeping
+      re-normalization of already-normalized dicts strictly idempotent.
     """
     if not isinstance(raw, dict):
         return None
@@ -148,21 +149,12 @@ def normalize_provider_usage(
     )
     total_tokens = count("total", "total_tokens", "totalTokens")
 
-    # Anthropic/Claude reports uncached input_tokens separately from
-    # cache_read_input_tokens and cache_creation_input_tokens. Convert to
-    # total input tokens so `input` is always >= `cached + cache_write`.
-    has_anthropic_cache_keys = any(
-        key in candidate
-        for key in (
-            "cache_read_input_tokens",
-            "cacheReadInputTokens",
-            "cache_creation_input_tokens",
-            "cacheCreationInputTokens",
-        )
-    )
-    if source == "claude" and (
-        (has_anthropic_cache_keys and "input" not in candidate) or cached_tokens > raw_input
-    ):
+    # Anthropic/Claude and Cursor CLI report uncached input separately from
+    # cache read/write counters. Only sum on raw (not yet normalized) records
+    # where `"input"` is absent so re-normalizing an already-normalized dict
+    # (e.g. session_timing_parser) is strictly idempotent and Antigravity's
+    # pre-summed payload is never double-counted.
+    if source in {"claude", "cursor"} and "input" not in candidate:
         input_tokens = raw_input + cached_tokens + cache_write_tokens
     elif cached_tokens > raw_input:
         input_tokens = raw_input + cached_tokens + cache_write_tokens

@@ -213,6 +213,7 @@ class SessionState(ABC):
         self._teardown_cancelled_snapshot: Optional[InterruptedTurnContext] = None
         self._teardown_carried_turns: List[InterruptedTurnContext] = []
         self._teardown_user_initiated: bool = False
+        self._efficiency_tracker_prewarmed: bool = False
 
         # Semantic coalescer for text_delta / thinking_delta bursts. Merges
         # consecutive same-stream deltas within a ~60ms window so the fanout
@@ -659,4 +660,14 @@ class SessionState(ABC):
 
     @abstractmethod
     def peek_task_execution_ref(self, tab_id: str) -> Optional[Dict[str, Any]]:
+        raise NotImplementedError()
+
+    @abstractmethod
+    def _stamp_turn_efficiency_usage(
+        self,
+        event: AgentStreamEvent,
+        transport: Optional[ProviderSession],
+        *,
+        observe_event: bool = False,
+    ) -> None:
         raise NotImplementedError()

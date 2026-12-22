@@ -4,8 +4,9 @@ Tracks three orthogonal dimensions with zero extra LLM calls and zero disk IO:
 
 1. **Single-call context watermark & cache health**: tracks ``last_call_input_tokens``
    (single API request prompt size, distinct from cumulative multi-step sums),
-   automatic compaction counts, step LLM latency (excluding capacity queues / retries),
-   and session idle duration.
+   verified effective compaction counts, robust median step TTFT (excluding
+   capacity queues, retries, startup IO, and human approval waits), and session
+   idle duration.
 2. **Progress novelty vs pathological loops**: hashes full canonical tool arguments
    with SHA-256 (never truncated previews, preventing false collisions on shared shell
    prefixes), tracks newly reached files and successful edits/writes, and distinguishes
@@ -25,32 +26,50 @@ import re
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from typing import Any, Deque, Dict, Iterable, List, Literal, Mapping, Optional, Set, Tuple
+from typing import Any, Deque, Dict, List, Literal, Mapping, Optional, Set, Tuple
 
 from ..models.agent_stream import (
     AgentStreamEvent,
     AgentStreamEventType,
-    normalize_provider_usage,
 )
-
-EfficiencyState = Literal[
-    "healthy",
-    "exact_repeat",
-    "ping_pong",
-    "error_loop",
-    "read_stall",
-    "polling_blocked",
-]
-NudgeCategory = Literal[
-    "serial_readonly_chain",
-    "redundant_file_read",
-    "large_tool_output",
-]
-BannerReason = Literal[
-    "idle_cache_cold",
-    "compaction_drift",
-    "context_heavy_slow",
-]
+from .efficiency_hydration import (
+    BANNER_COMPACTION_COUNT_THRESHOLD as BANNER_COMPACTION_COUNT_THRESHOLD,
+)
+from .efficiency_hydration import BANNER_HEALTHY_CACHE_HIT_RATIO as BANNER_HEALTHY_CACHE_HIT_RATIO
+from .efficiency_hydration import BANNER_HEAVY_CONTEXT_TOKENS as BANNER_HEAVY_CONTEXT_TOKENS
+from .efficiency_hydration import BANNER_IDLE_CONTEXT_TOKENS as BANNER_IDLE_CONTEXT_TOKENS
+from .efficiency_hydration import BANNER_IDLE_SECONDS as BANNER_IDLE_SECONDS
+from .efficiency_hydration import BANNER_LOW_CACHE_HIT_RATIO as BANNER_LOW_CACHE_HIT_RATIO
+from .efficiency_hydration import BANNER_SLOW_STEP_ABS_MS as BANNER_SLOW_STEP_ABS_MS
+from .efficiency_hydration import BANNER_SLOW_STEP_MIN_MS as BANNER_SLOW_STEP_MIN_MS
+from .efficiency_hydration import BANNER_SLOW_STEP_RATIO as BANNER_SLOW_STEP_RATIO
+from .efficiency_hydration import COMPACTION_DEDUPE_SECONDS as COMPACTION_DEDUPE_SECONDS
+from .efficiency_hydration import COMPACTION_DROP_MIN_TOKENS as COMPACTION_DROP_MIN_TOKENS
+from .efficiency_hydration import COMPACTION_DROP_RATIO as COMPACTION_DROP_RATIO
+from .efficiency_hydration import (
+    EXPLICIT_COMPACTION_CONFIRM_MIN_TOKENS as EXPLICIT_COMPACTION_CONFIRM_MIN_TOKENS,
+)
+from .efficiency_hydration import (
+    EXPLICIT_COMPACTION_CONFIRM_RATIO as EXPLICIT_COMPACTION_CONFIRM_RATIO,
+)
+from .efficiency_hydration import BannerReason as BannerReason
+from .efficiency_hydration import EfficiencyNudge as EfficiencyNudge
+from .efficiency_hydration import EfficiencySnapshot as EfficiencySnapshot
+from .efficiency_hydration import EfficiencyState as EfficiencyState
+from .efficiency_hydration import MainChatBannerState as MainChatBannerState
+from .efficiency_hydration import NudgeCategory as NudgeCategory
+from .efficiency_hydration import _extract_single_call_usage as _extract_single_call_usage
+from .efficiency_hydration import (
+    compute_median_ms,
+)
+from .efficiency_hydration import evaluate_main_chat_banner as evaluate_main_chat_banner
+from .efficiency_hydration import extract_single_call_metadata as _extract_single_call_metadata
+from .efficiency_hydration import hydrate_snapshot_from_events as hydrate_snapshot_from_events
+from .model_context_profiles import (
+    DEFAULT_CACHE_TTL_SECONDS,
+)
+from .model_context_profiles import ModelContextProfile as ModelContextProfile
+from .model_context_profiles import resolve_model_context_profile as resolve_model_context_profile
 
 PATHOLOGICAL_STATES = frozenset({"exact_repeat", "ping_pong", "error_loop", "polling_blocked"})
 
@@ -69,19 +88,8 @@ LARGE_OUTPUT_BYTES_THRESHOLD = 12 * 1024
 LARGE_OUTPUT_STREAK_THRESHOLD = 2
 NUDGE_COOLDOWN_SECONDS = 60.0
 
-# Main-window 32px banner trigger thresholds (user-confirmed defaults).
-BANNER_HEAVY_CONTEXT_TOKENS = 140_000
-BANNER_IDLE_SECONDS = 20 * 60.0
-BANNER_IDLE_CONTEXT_TOKENS = 100_000
-BANNER_COMPACTION_COUNT_THRESHOLD = 2
-BANNER_SLOW_STEP_ABS_MS = 15_000.0
-BANNER_SLOW_STEP_MIN_MS = 10_000.0
-BANNER_SLOW_STEP_RATIO = 2.0
-
-# Compaction drop detection when a provider does not emit an explicit status event.
-COMPACTION_DROP_RATIO = 0.30
-COMPACTION_DROP_MIN_TOKENS = 25_000
-COMPACTION_DEDUPE_SECONDS = 20.0
+# Pending MASO condensation latch expires if no token drop arrives within 10m.
+_PENDING_COMPACTION_MAX_AGE_SECONDS = 600.0
 
 _RECENT_CALL_WINDOW = 20
 _RECENT_STEPS_BRIEF_MAX = 3
@@ -337,212 +345,6 @@ def _brief_step(tool_name: str, args: Any, status: Optional[str] = None) -> str:
     return f"{tool_name}({target}){suffix}" if target else f"{tool_name}{suffix}"
 
 
-def _extract_single_call_usage(
-    record: Mapping[str, Any],
-    agent_type: str,
-    *,
-    main_thread_id: Optional[str] = None,
-) -> Tuple[Optional[int], Optional[float], bool]:
-    """Extract ``(input_tokens, cache_hit_ratio, is_compaction)`` for a single LLM API call.
-
-    Returns ``(None, None, False)`` for records that do not carry main-thread
-    single-call usage, and strictly ignores subagent child threads.
-    """
-    agent = agent_type.lower()
-    is_compaction = False
-    usage: Optional[Dict[str, Any]] = None
-
-    if agent == "maso":
-        kind = record.get("type")
-        data = record.get("data")
-        if not isinstance(data, Mapping):
-            return (None, None, False)
-        root = record.get("root_agent_id")
-        agent_id = data.get("agent_id", root)
-        if isinstance(root, str) and isinstance(agent_id, str) and agent_id != root:
-            return (None, None, False)
-        if kind == "context_condensed" and not data.get("error"):
-            is_compaction = True
-        if "usage" in data or "input_tokens" in data or "prompt_tokens" in data:
-            usage = normalize_provider_usage(dict(data), "maso")
-
-    elif agent == "claude":
-        if record.get("parent_tool_use_id"):
-            return (None, None, False)
-        rtype = record.get("type")
-        if rtype == "assistant":
-            msg = record.get("message")
-            if isinstance(msg, Mapping) and isinstance(msg.get("usage"), Mapping):
-                usage = normalize_provider_usage(dict(msg["usage"]), "claude")
-        elif rtype == "stream_event":
-            ev = record.get("event")
-            if isinstance(ev, Mapping) and ev.get("type") == "message_start":
-                msg = ev.get("message")
-                if isinstance(msg, Mapping) and isinstance(msg.get("usage"), Mapping):
-                    usage = normalize_provider_usage(dict(msg["usage"]), "claude")
-        elif rtype == "system" and record.get("subtype") in {"compact_boundary", "compacted"}:
-            is_compaction = True
-
-    elif agent in {"codex", "traex"}:
-        method = str(record.get("method") or "")
-        raw_params = record.get("params")
-        params: Mapping[str, Any] = raw_params if isinstance(raw_params, Mapping) else {}
-        thread_id = params.get("threadId") or record.get("threadId")
-        if (
-            main_thread_id
-            and isinstance(thread_id, str)
-            and thread_id
-            and thread_id != main_thread_id
-        ):
-            return (None, None, False)
-        if method == "thread/tokenUsage/updated" or record.get("type") == "token_count":
-            raw_payload = dict(params) if params else dict(record)
-            token_usage = raw_payload.get("tokenUsage")
-            info = raw_payload.get("info")
-            # Only accept single-call (`last` / `last_token_usage`) counters; never
-            # fall back to cumulative `total` counters which span multiple steps.
-            has_single_call = (
-                (isinstance(token_usage, Mapping) and isinstance(token_usage.get("last"), Mapping))
-                or (isinstance(info, Mapping) and isinstance(info.get("last_token_usage"), Mapping))
-                or isinstance(raw_payload.get("last_token_usage"), Mapping)
-                or isinstance(raw_payload.get("lastTokenUsage"), Mapping)
-            )
-            if has_single_call:
-                usage = normalize_provider_usage(raw_payload, "codex", prefer_cumulative=False)
-        elif method in {"thread/compacted", "context/compacted"}:
-            is_compaction = True
-
-    elif agent == "antigravity":
-        if record.get("event") == "step_update":
-            step = record.get("step_update") or record.get("step")
-            if (
-                isinstance(step, Mapping)
-                and not step.get("subagent_id")
-                and str(step.get("step_type") or "").strip().lower() != "subagent"
-            ):
-                raw_usage = step.get("usage")
-                if isinstance(raw_usage, Mapping):
-                    inp = raw_usage.get("input_tokens")
-                    cached = raw_usage.get("cache_read_tokens", 0)
-                    if (
-                        isinstance(inp, int)
-                        and not isinstance(inp, bool)
-                        and isinstance(cached, int)
-                        and not isinstance(cached, bool)
-                        and inp >= 0
-                        and cached >= 0
-                    ):
-                        total_in = inp + cached
-                        ratio = (cached / total_in) if total_in > 0 else 0.0
-                        return (total_in, ratio, False)
-
-    elif agent == "cursor":
-        if record.get("type") in {"assistant", "message"}:
-            raw_u = record.get("usage")
-            if isinstance(raw_u, Mapping):
-                usage = normalize_provider_usage(dict(raw_u), "cursor")
-
-    if usage is None:
-        return (None, None, is_compaction)
-    inp_val = usage.get("input")
-    if not isinstance(inp_val, int) or isinstance(inp_val, bool) or inp_val <= 0:
-        return (None, None, is_compaction)
-    cached_val = usage.get("cached", 0)
-    cached_int = (
-        cached_val if isinstance(cached_val, int) and not isinstance(cached_val, bool) else 0
-    )
-    cache_ratio = min(1.0, max(0.0, cached_int / inp_val)) if inp_val > 0 else 0.0
-    return (inp_val, cache_ratio, is_compaction)
-
-
-@dataclass(frozen=True)
-class EfficiencyNudge:
-    """One in-flight efficiency coaching hint emitted at most once per category per turn."""
-
-    category: NudgeCategory
-    message: str
-
-
-@dataclass(frozen=True)
-class MainChatBannerState:
-    """UI presentation contract for the 32px main-chat efficiency strip."""
-
-    should_show: bool = False
-    reason: Optional[BannerReason] = None
-    reasons: Tuple[BannerReason, ...] = ()
-    severity: Literal["none", "warning", "high"] = "none"
-    headline: str = ""
-    detail: str = ""
-    cta_label: str = "一键带摘要开新窗"
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "should_show": self.should_show,
-            "reason": self.reason,
-            "reasons": list(self.reasons),
-            "severity": self.severity,
-            "headline": self.headline,
-            "detail": self.detail,
-            "cta_label": self.cta_label,
-        }
-
-
-@dataclass(frozen=True)
-class EfficiencySnapshot:
-    """Immutable O(1) snapshot of a session's live efficiency state."""
-
-    efficiency_state: EfficiencyState = "healthy"
-    advisory_reason: Optional[str] = None
-    last_call_input_tokens: Optional[int] = None
-    first_call_input_tokens: Optional[int] = None
-    peak_call_input_tokens: Optional[int] = None
-    last_call_cache_hit_ratio: Optional[float] = None
-    compaction_count: int = 0
-    novel_progress_count: int = 0
-    tool_calls_total: int = 0
-    unique_call_ratio: float = 1.0
-    err_streak: int = 0
-    read_stall_streak: int = 0
-    poll_blocked_seconds: float = 0.0
-    poll_time_ratio: float = 0.0
-    avg_recent_step_llm_ms: Optional[float] = None
-    baseline_step_llm_ms: Optional[float] = None
-    idle_seconds: float = 0.0
-    turn_in_flight: bool = False
-    recent_steps_brief: Tuple[str, ...] = ()
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "efficiency_state": self.efficiency_state,
-            "advisory_reason": self.advisory_reason,
-            "last_call_input_tokens": self.last_call_input_tokens,
-            "first_call_input_tokens": self.first_call_input_tokens,
-            "peak_call_input_tokens": self.peak_call_input_tokens,
-            "last_call_cache_hit_ratio": self.last_call_cache_hit_ratio,
-            "compaction_count": self.compaction_count,
-            "novel_progress_count": self.novel_progress_count,
-            "tool_calls_total": self.tool_calls_total,
-            "unique_call_ratio": round(self.unique_call_ratio, 3),
-            "err_streak": self.err_streak,
-            "read_stall_streak": self.read_stall_streak,
-            "poll_blocked_seconds": round(self.poll_blocked_seconds, 1),
-            "poll_time_ratio": round(self.poll_time_ratio, 3),
-            "avg_recent_step_llm_ms": (
-                round(self.avg_recent_step_llm_ms, 1)
-                if self.avg_recent_step_llm_ms is not None
-                else None
-            ),
-            "baseline_step_llm_ms": (
-                round(self.baseline_step_llm_ms, 1)
-                if self.baseline_step_llm_ms is not None
-                else None
-            ),
-            "idle_seconds": round(self.idle_seconds, 1),
-            "turn_in_flight": self.turn_in_flight,
-            "recent_steps_brief": list(self.recent_steps_brief),
-        }
-
-
 @dataclass
 class _OpenToolCall:
     call_id: str
@@ -581,6 +383,9 @@ class LiveEfficiencyTracker:
     compaction_count: int = 0
     _last_compaction_mono: Optional[float] = None
     _pending_explicit_compaction_drop: bool = False
+    _pending_compaction_baseline: Optional[int] = None
+    _pending_compaction_mono: Optional[float] = None
+    _pending_compaction_turns_left: int = 0
     last_activity_at: float = field(default_factory=time.monotonic)
     last_activity_wall_at: float = field(default_factory=time.time)
     last_turn_completed_wall_at: Optional[float] = None
@@ -588,11 +393,19 @@ class LiveEfficiencyTracker:
     _recent_step_llm_ms: Deque[float] = field(default_factory=lambda: deque(maxlen=6))
     _baseline_samples: List[float] = field(default_factory=list)
     _seen_files_session: Set[str] = field(default_factory=set)
+    _consecutive_slow_turns: int = 0
+    _detected_cache_ttl_seconds: Optional[float] = None
+    _detected_context_window: Optional[int] = None
+    _last_model: Optional[str] = None
 
     # Active-turn state.
     turn_in_flight: bool = False
+    _saw_single_call_this_turn: bool = False
     _turn_started_at: Optional[float] = None
     _llm_wait_started_at: Optional[float] = None
+    _last_recorded_step_key: Optional[str] = None
+    _last_step_sample_wall_clock: bool = False
+    _turn_step_ttft_ms: List[float] = field(default_factory=list)
     _step_counter: int = 0
     _current_step_tool_count: int = 0
     _current_step_all_readonly: bool = True
@@ -620,21 +433,87 @@ class LiveEfficiencyTracker:
     _state: EfficiencyState = "healthy"
     _advisory_reason: Optional[str] = None
 
+    @property
+    def saw_single_call_this_turn(self) -> bool:
+        """Whether single-call prompt tokens were observed during the latest turn."""
+        return self._saw_single_call_this_turn
+
     # ── lifecycle hooks ──────────────────────────────────────────────────
 
+    def seed_from_snapshot(self, snap: EfficiencySnapshot) -> None:
+        """Prewarm cross-turn history after tailer rebuild or restart (fixes Bug 8)."""
+        if self.last_call_input_tokens is None and snap.last_call_input_tokens is not None:
+            self.last_call_input_tokens = snap.last_call_input_tokens
+        if self.last_call_cache_hit_ratio is None and snap.last_call_cache_hit_ratio is not None:
+            self.last_call_cache_hit_ratio = snap.last_call_cache_hit_ratio
+        if snap.compaction_count > self.compaction_count:
+            self.compaction_count = snap.compaction_count
+        if self.baseline_step_llm_ms is None and snap.baseline_step_llm_ms is not None:
+            self.baseline_step_llm_ms = snap.baseline_step_llm_ms
+            if not self._baseline_samples:
+                self._baseline_samples = [snap.baseline_step_llm_ms]
+        if not self._recent_step_llm_ms and snap.avg_recent_step_llm_ms is not None:
+            self._recent_step_llm_ms.append(snap.avg_recent_step_llm_ms)
+        if (
+            not self.turn_in_flight
+            and self.last_turn_completed_wall_at is None
+            and snap.last_activity_wall_at is not None
+        ):
+            self.last_turn_completed_wall_at = snap.last_activity_wall_at
+            self.last_activity_wall_at = snap.last_activity_wall_at
+        if self._last_model is None and snap.model:
+            self._last_model = snap.model
+        if self._detected_context_window is None and snap.context_window:
+            self._detected_context_window = snap.context_window
+        if (
+            self._detected_cache_ttl_seconds is None
+            and snap.cache_ttl_seconds > 0
+            and snap.cache_ttl_seconds != DEFAULT_CACHE_TTL_SECONDS
+        ):
+            self._detected_cache_ttl_seconds = snap.cache_ttl_seconds
+        if snap.consecutive_slow_turns > self._consecutive_slow_turns:
+            self._consecutive_slow_turns = snap.consecutive_slow_turns
+
     def on_turn_started(
-        self, *, now_mono: Optional[float] = None, now_wall: Optional[float] = None
+        self,
+        *,
+        now_mono: Optional[float] = None,
+        now_wall: Optional[float] = None,
+        start_llm_wait: bool = True,
     ) -> None:
         now = time.monotonic() if now_mono is None else now_mono
         wall = time.time() if now_wall is None else now_wall
         self.turn_in_flight = True
+        self._saw_single_call_this_turn = False
         self._turn_started_at = now
-        self._llm_wait_started_at = now
+        self._llm_wait_started_at = now if start_llm_wait else None
+        self._last_recorded_step_key = None
+        self._last_step_sample_wall_clock = False
+        self._turn_step_ttft_ms = []
         self.last_activity_at = now
         self.last_activity_wall_at = wall
         self.first_call_input_tokens = None
         self.peak_call_input_tokens = None
         self._reset_turn_windows()
+
+    def mark_prompt_sent(
+        self,
+        *,
+        now_mono: Optional[float] = None,
+        now_wall: Optional[float] = None,
+    ) -> None:
+        """Start first-step TTFT timing after prefix IO and subprocess spawn complete."""
+        now = time.monotonic() if now_mono is None else now_mono
+        wall = time.time() if now_wall is None else now_wall
+        if (
+            self.turn_in_flight
+            and self._llm_wait_started_at is None
+            and self._step_counter == 0
+            and not self._turn_step_ttft_ms
+        ):
+            self._llm_wait_started_at = now
+        self.last_activity_at = now
+        self.last_activity_wall_at = wall
 
     def on_turn_completed(
         self, *, now_mono: Optional[float] = None, now_wall: Optional[float] = None
@@ -642,8 +521,23 @@ class LiveEfficiencyTracker:
         now = time.monotonic() if now_mono is None else now_mono
         wall = time.time() if now_wall is None else now_wall
         self._finalize_current_step(now)
+        turn_med = compute_median_ms(self._turn_step_ttft_ms)
+        if turn_med is not None:
+            is_slow_turn = turn_med >= BANNER_SLOW_STEP_ABS_MS or (
+                self.baseline_step_llm_ms is not None
+                and self.baseline_step_llm_ms > 0
+                and turn_med >= BANNER_SLOW_STEP_MIN_MS
+                and turn_med >= self.baseline_step_llm_ms * BANNER_SLOW_STEP_RATIO
+            )
+            self._consecutive_slow_turns = (self._consecutive_slow_turns + 1) if is_slow_turn else 0
+        if self._pending_compaction_baseline is not None:
+            self._pending_compaction_turns_left -= 1
+            if self._pending_compaction_turns_left <= 0:
+                self._pending_compaction_baseline = None
+                self._pending_compaction_mono = None
         self.turn_in_flight = False
         self._llm_wait_started_at = None
+        self._last_step_sample_wall_clock = False
         self._open_calls.clear()
         self.last_activity_at = now
         self.last_activity_wall_at = wall
@@ -713,18 +607,42 @@ class LiveEfficiencyTracker:
         effective_agent = agent_type or self.agent_type
         if not effective_agent:
             return
-        input_tokens, cache_ratio, is_compaction = _extract_single_call_usage(
-            record, effective_agent, main_thread_id=main_thread_id
-        )
-        if is_compaction:
+        meta = _extract_single_call_metadata(record, effective_agent, main_thread_id=main_thread_id)
+        if meta.model:
+            self._last_model = meta.model
+        if meta.detected_cache_ttl_seconds is not None:
+            self._detected_cache_ttl_seconds = meta.detected_cache_ttl_seconds
+        if meta.detected_context_window is not None:
+            self._detected_context_window = meta.detected_context_window
+        if meta.is_pending_compaction:
+            self.record_pending_compaction(now_mono=now)
+        elif meta.is_compaction:
             self.record_compaction(now_mono=now, explicit=True)
-        if input_tokens is not None:
+        if meta.native_ttft_ms is not None:
+            self._record_native_ttft_ms(meta.native_ttft_ms)
+        if meta.input_tokens is not None:
             self.record_single_call_usage(
-                input_tokens,
-                cache_hit_ratio=cache_ratio,
+                meta.input_tokens,
+                cache_hit_ratio=meta.cache_hit_ratio,
                 now_mono=now,
                 now_wall=wall,
             )
+
+    def record_pending_compaction(self, *, now_mono: Optional[float] = None) -> None:
+        """Latch an optimistic provider condensation signal awaiting token-drop proof.
+
+        MASO can emit ``context_condensed`` without an error field even when
+        condensation timed out or did not reduce prompt size. Requiring a real
+        subsequent drop (>=15% AND >=15K) eliminates false compaction drift.
+        """
+        now = time.monotonic() if now_mono is None else now_mono
+        if self._pending_compaction_baseline is not None:
+            # Already latched (e.g. raw + normalized STATUS double-path).
+            return
+        if self.last_call_input_tokens is not None and self.last_call_input_tokens > 0:
+            self._pending_compaction_baseline = self.last_call_input_tokens
+            self._pending_compaction_mono = now
+            self._pending_compaction_turns_left = 2
 
     def record_compaction(
         self, *, now_mono: Optional[float] = None, explicit: bool = False
@@ -756,8 +674,32 @@ class LiveEfficiencyTracker:
         now = time.monotonic() if now_mono is None else now_mono
         wall = time.time() if now_wall is None else now_wall
         prev = self.last_call_input_tokens
+
+        # 1. Resolve any pending optimistic compaction latch (MASO context_condensed).
+        handled_pending = False
+        if self._pending_compaction_baseline is not None:
+            base = self._pending_compaction_baseline
+            age = (
+                (now - self._pending_compaction_mono)
+                if self._pending_compaction_mono is not None
+                else 0.0
+            )
+            self._pending_compaction_baseline = None
+            self._pending_compaction_mono = None
+            self._pending_compaction_turns_left = 0
+            if age <= _PENDING_COMPACTION_MAX_AGE_SECONDS and base > 0:
+                drop = base - input_tokens
+                if (
+                    drop >= EXPLICIT_COMPACTION_CONFIRM_MIN_TOKENS
+                    and (drop / base) >= EXPLICIT_COMPACTION_CONFIRM_RATIO
+                ):
+                    self.record_compaction(now_mono=now, explicit=False)
+                    handled_pending = True
+
+        # 2. Fallback implicit drop detection for providers without explicit signals.
         if (
-            prev is not None
+            not handled_pending
+            and prev is not None
             and prev >= COMPACTION_DROP_MIN_TOKENS
             and (prev - input_tokens) >= COMPACTION_DROP_MIN_TOKENS
             and (prev - input_tokens) / prev >= COMPACTION_DROP_RATIO
@@ -770,9 +712,11 @@ class LiveEfficiencyTracker:
                 self.record_compaction(now_mono=now, explicit=False)
         elif prev is not None and input_tokens > prev:
             self._pending_explicit_compaction_drop = False
+
         if self.first_call_input_tokens is None:
             self.first_call_input_tokens = input_tokens
         self.last_call_input_tokens = input_tokens
+        self._saw_single_call_this_turn = True
         if self.peak_call_input_tokens is None or input_tokens > self.peak_call_input_tokens:
             self.peak_call_input_tokens = input_tokens
         if cache_hit_ratio is not None:
@@ -780,20 +724,53 @@ class LiveEfficiencyTracker:
         self.last_activity_at = now
         self.last_activity_wall_at = wall
 
-    def _record_step_llm_latency(self, now: float, *, waiting_for_capacity: bool) -> None:
+    def _record_step_llm_latency(
+        self,
+        now: float,
+        *,
+        waiting_for_capacity: bool,
+        step_key: Optional[str] = None,
+    ) -> None:
         if waiting_for_capacity:
             self._llm_wait_started_at = None
             return
         if self._llm_wait_started_at is None:
             return
+        if step_key and step_key == self._last_recorded_step_key:
+            self._llm_wait_started_at = None
+            return
         elapsed_ms = max(0.0, (now - self._llm_wait_started_at) * 1000.0)
         self._llm_wait_started_at = None
+        if step_key:
+            self._last_recorded_step_key = step_key
         if elapsed_ms <= 0.0:
             return
         self._recent_step_llm_ms.append(elapsed_ms)
+        self._turn_step_ttft_ms.append(elapsed_ms)
+        self._last_step_sample_wall_clock = True
         if len(self._baseline_samples) < 4:
             self._baseline_samples.append(elapsed_ms)
-            self.baseline_step_llm_ms = sum(self._baseline_samples) / len(self._baseline_samples)
+            self.baseline_step_llm_ms = compute_median_ms(self._baseline_samples)
+
+    def _record_native_ttft_ms(self, ttft_ms: float) -> None:
+        """Adopt provider-native TTFT (e.g. MASO ``post_llm_response.ttft_ms``)."""
+        if ttft_ms <= 0.0:
+            return
+        self._llm_wait_started_at = None
+        if self._last_step_sample_wall_clock and self._recent_step_llm_ms:
+            self._recent_step_llm_ms[-1] = ttft_ms
+            if self._turn_step_ttft_ms:
+                self._turn_step_ttft_ms[-1] = ttft_ms
+            if self._baseline_samples and len(self._baseline_samples) <= 4:
+                self._baseline_samples[-1] = ttft_ms
+        else:
+            self._recent_step_llm_ms.append(ttft_ms)
+            self._turn_step_ttft_ms.append(ttft_ms)
+            if len(self._baseline_samples) < 4:
+                self._baseline_samples.append(ttft_ms)
+        self._last_step_sample_wall_clock = False
+        if self._baseline_samples:
+            self.baseline_step_llm_ms = compute_median_ms(self._baseline_samples)
 
     # ── normalized event observation ─────────────────────────────────────
 
@@ -963,16 +940,43 @@ class LiveEfficiencyTracker:
 
         if event.type == AgentStreamEventType.STATUS:
             provider_status = str(payload.get("provider_status") or "").strip().lower()
+            status_text = str(payload.get("text") or "").strip().lower()
             if provider_status == "context_condensed":
-                status_text = str(payload.get("text") or "").strip().lower()
+                if not payload.get("error") and "failed" not in status_text:
+                    self.record_pending_compaction(now_mono=now)
+            elif provider_status in {"context_compacted", "compact_boundary", "compacted"}:
                 if not payload.get("error") and "failed" not in status_text:
                     self.record_compaction(now_mono=now, explicit=True)
             elif provider_status in {"queued", "retrying", "queue/status", "provider/reconnecting"}:
                 self._llm_wait_started_at = None
             return None
 
-        if event.type == AgentStreamEventType.TEXT_DELTA:
-            self._record_step_llm_latency(now, waiting_for_capacity=waiting_for_capacity)
+        if event.type == AgentStreamEventType.APPROVAL_REQUIRED:
+            # Human approval/question wait is not LLM wait.
+            self._llm_wait_started_at = None
+            self.last_activity_at = now
+            self.last_activity_wall_at = wall
+            return None
+
+        if event.type == AgentStreamEventType.APPROVAL_RESOLVED:
+            # Codex `request_user_input` emits TOOL_CALL_STARTED + APPROVAL_REQUIRED
+            # without a matching TOOL_CALL_COMPLETED; release its open call here.
+            call_id = str(event.call_id or payload.get("tool_call_id") or "")
+            removed = self._open_calls.pop(call_id, None) if call_id else None
+            if not self._open_calls and self.turn_in_flight:
+                if removed is not None or self._llm_wait_started_at is None:
+                    self._llm_wait_started_at = now
+                self._finalize_current_step(now)
+            self.last_activity_at = now
+            self.last_activity_wall_at = wall
+            return None
+
+        if event.type in (AgentStreamEventType.TEXT_DELTA, AgentStreamEventType.THINKING_DELTA):
+            self._record_step_llm_latency(
+                now,
+                waiting_for_capacity=waiting_for_capacity,
+                step_key=event.message_id,
+            )
             self.last_activity_at = now
             self.last_activity_wall_at = wall
             return None
@@ -981,8 +985,14 @@ class LiveEfficiencyTracker:
             if not self.turn_in_flight:
                 self.on_turn_started(now_mono=now, now_wall=wall)
             nudge: Optional[EfficiencyNudge] = None
+            raw_step_id = payload.get("step_id")
+            step_key = event.message_id or (str(raw_step_id) if raw_step_id is not None else None)
             if not self._open_calls:
-                self._record_step_llm_latency(now, waiting_for_capacity=waiting_for_capacity)
+                self._record_step_llm_latency(
+                    now,
+                    waiting_for_capacity=waiting_for_capacity,
+                    step_key=step_key,
+                )
                 prev_nudge = self._finalize_current_step(now)
                 if prev_nudge is not None:
                     nudge = prev_nudge
@@ -1127,22 +1137,55 @@ class LiveEfficiencyTracker:
             return nudge
 
         if event.type == AgentStreamEventType.TURN_COMPLETED:
+            raw_model = payload.get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                self._last_model = raw_model.strip()
             usage = payload.get("usage")
             if isinstance(usage, Mapping):
-                # Prefer explicit single-call watermark if present; only fall back to
-                # turn usage input when no single-call usage was recorded yet and the
-                # turn had <=1 tool call (so multi-step cumulative sums never inflate it).
+                u_model = usage.get("model")
+                if isinstance(u_model, str) and u_model.strip():
+                    self._last_model = u_model.strip()
                 explicit_last = usage.get("last_call_input_tokens")
                 if (
                     isinstance(explicit_last, int)
                     and not isinstance(explicit_last, bool)
                     and explicit_last > 0
                 ):
-                    self.record_single_call_usage(explicit_last, now_mono=now, now_wall=wall)
-                elif self.last_call_input_tokens is None and self._tool_calls_total <= 1:
+                    raw_ratio = usage.get("last_call_cache_hit_ratio")
+                    ratio = (
+                        float(raw_ratio)
+                        if isinstance(raw_ratio, (int, float))
+                        and not isinstance(raw_ratio, bool)
+                        and 0.0 <= float(raw_ratio) <= 1.0
+                        else None
+                    )
+                    self.record_single_call_usage(
+                        explicit_last,
+                        cache_hit_ratio=ratio,
+                        now_mono=now,
+                        now_wall=wall,
+                    )
+                elif (
+                    not self._saw_single_call_this_turn
+                    and self._tool_calls_total == 0
+                    and self.agent_type.lower() != "cursor"
+                    and not ("children" in usage and "main" not in usage)
+                ):
+                    # Strictly 0-tool turns (1 LLM call): safe to adopt turn usage.input
+                    # without stale Turn N-1 carry-over or 1-tool (2-step) 2x inflation.
                     inp = usage.get("input") or usage.get("input_tokens")
                     if isinstance(inp, int) and not isinstance(inp, bool) and inp > 0:
-                        self.record_single_call_usage(inp, now_mono=now, now_wall=wall)
+                        cached = usage.get("cached") or usage.get("cache_read_input_tokens")
+                        ratio = (
+                            min(1.0, max(0.0, cached / inp))
+                            if isinstance(cached, int)
+                            and not isinstance(cached, bool)
+                            and cached >= 0
+                            else None
+                        )
+                        self.record_single_call_usage(
+                            inp, cache_hit_ratio=ratio, now_mono=now, now_wall=wall
+                        )
             self.on_turn_completed(now_mono=now, now_wall=wall)
             return None
 
@@ -1172,17 +1215,19 @@ class LiveEfficiencyTracker:
         unique_ratio = (
             len(set(self._recent_hashes)) / len(self._recent_hashes) if self._recent_hashes else 1.0
         )
-        avg_ms = (
-            sum(self._recent_step_llm_ms) / len(self._recent_step_llm_ms)
-            if self._recent_step_llm_ms
-            else None
-        )
+        median_ms = compute_median_ms(tuple(self._recent_step_llm_ms))
+        sample_count = len(self._recent_step_llm_ms) if self._recent_step_llm_ms else None
         idle_ref = (
             self.last_turn_completed_wall_at
             if self.last_turn_completed_wall_at is not None
             else self.last_activity_wall_at
         )
         idle_s = 0.0 if self.turn_in_flight else max(0.0, wall - idle_ref)
+        metering_unavailable = (
+            self.agent_type.lower() == "cursor"
+            and self.last_call_input_tokens is None
+            and self.last_turn_completed_wall_at is not None
+        )
         return EfficiencySnapshot(
             efficiency_state=self._state,
             advisory_reason=self._advisory_reason,
@@ -1198,211 +1243,20 @@ class LiveEfficiencyTracker:
             read_stall_streak=self._read_stall_streak,
             poll_blocked_seconds=poll_total,
             poll_time_ratio=poll_ratio,
-            avg_recent_step_llm_ms=avg_ms,
+            avg_recent_step_llm_ms=median_ms,
             baseline_step_llm_ms=self.baseline_step_llm_ms,
             idle_seconds=idle_s,
             turn_in_flight=self.turn_in_flight,
             recent_steps_brief=tuple(self._recent_steps_brief),
+            last_activity_wall_at=idle_ref,
+            cache_ttl_seconds=(
+                self._detected_cache_ttl_seconds
+                if self._detected_cache_ttl_seconds is not None
+                else DEFAULT_CACHE_TTL_SECONDS
+            ),
+            metering_unavailable=metering_unavailable,
+            step_latency_sample_count=sample_count,
+            consecutive_slow_turns=self._consecutive_slow_turns,
+            model=self._last_model,
+            context_window=self._detected_context_window,
         )
-
-
-def evaluate_main_chat_banner(snap: EfficiencySnapshot) -> MainChatBannerState:
-    """Evaluate the 3 user-confirmed main-window banner trigger conditions.
-
-    Returns ``should_show=False`` during normal healthy sessions so the UI
-    stays completely uncluttered.
-    """
-    reasons: List[BannerReason] = []
-    tokens = snap.last_call_input_tokens or 0
-    tokens_k = max(1, round(tokens / 1000))
-
-    # Condition 2: Idle >= 20 min (cache likely expired) AND context >= 100K.
-    if (
-        not snap.turn_in_flight
-        and snap.idle_seconds >= BANNER_IDLE_SECONDS
-        and tokens >= BANNER_IDLE_CONTEXT_TOKENS
-    ):
-        reasons.append("idle_cache_cold")
-
-    # Condition 3: Automatic compaction count >= 2.
-    if snap.compaction_count >= BANNER_COMPACTION_COUNT_THRESHOLD:
-        reasons.append("compaction_drift")
-
-    # Condition 1: Single-call context >= 140K AND step response clearly slower.
-    step_slow = False
-    if snap.avg_recent_step_llm_ms is not None:
-        if snap.avg_recent_step_llm_ms >= BANNER_SLOW_STEP_ABS_MS:
-            step_slow = True
-        elif (
-            snap.baseline_step_llm_ms is not None
-            and snap.baseline_step_llm_ms > 0
-            and snap.avg_recent_step_llm_ms >= BANNER_SLOW_STEP_MIN_MS
-            and snap.avg_recent_step_llm_ms >= snap.baseline_step_llm_ms * BANNER_SLOW_STEP_RATIO
-        ):
-            step_slow = True
-    if tokens >= BANNER_HEAVY_CONTEXT_TOKENS and step_slow:
-        reasons.append("context_heavy_slow")
-
-    if not reasons:
-        return MainChatBannerState(should_show=False)
-
-    primary = reasons[0]
-    severity: Literal["none", "warning", "high"] = (
-        "high"
-        if (primary == "idle_cache_cold" or snap.compaction_count >= 3 or tokens >= 180_000)
-        else "warning"
-    )
-
-    if primary == "idle_cache_cold":
-        idle_mins = max(20, int(snap.idle_seconds // 60))
-        headline = f"会话已空闲 {idle_mins} 分钟，继续发送将全价重算约 {tokens_k}K 上下文"
-        detail = "缓存大概率已过期，建议带着会话深链与现场在新窗口接力"
-        cta = "开新窗接力"
-    elif primary == "compaction_drift":
-        headline = f"本会话已自动压缩 {snap.compaction_count} 次，早期细节可能衰减"
-        detail = (
-            f"当前单次上下文约 {tokens_k}K，建议带会话深链开新窗口以保持精准度"
-            if tokens > 0
-            else "建议带会话深链开新窗口以保持精准度"
-        )
-        cta = "开新窗接力"
-    else:
-        avg_sec = max(1, round((snap.avg_recent_step_llm_ms or 0.0) / 1000.0))
-        headline = f"单次上下文已达 {tokens_k}K，近期单步平均等待 {avg_sec}s"
-        detail = "上下文偏重导致响应变慢，可一键带会话深链在新窗口无缝接力"
-        cta = "开新窗接力"
-
-    return MainChatBannerState(
-        should_show=True,
-        reason=primary,
-        reasons=tuple(reasons),
-        severity=severity,
-        headline=headline,
-        detail=detail,
-        cta_label=cta,
-    )
-
-
-def hydrate_snapshot_from_events(
-    events: Iterable[AgentStreamEvent],
-    *,
-    now_wall: Optional[float] = None,
-) -> EfficiencySnapshot:
-    """Reconstruct a lightweight session efficiency snapshot from persisted events.
-
-    Used when a tab's live tailer has been idle-reaped (e.g. after >=20m idle)
-    so ``GET /api/tabs/{tab_id}/efficiency`` still accurately detects cold-cache
-    and compaction conditions without cold-starting the provider runtime.
-    """
-    wall = time.time() if now_wall is None else now_wall
-    compactions = 0
-    last_tokens: Optional[int] = None
-    last_cache_ratio: Optional[float] = None
-    last_completed_wall: Optional[float] = None
-    turn_started_ts: Optional[float] = None
-    recent_step_ms: Deque[float] = deque(maxlen=6)
-    baseline_samples: List[float] = []
-    turn_in_flight = False
-    open_tools = 0
-    turn_llm_steps = 1
-    last_tool_done_ts: Optional[float] = None
-    saw_explicit_compaction_since_usage = False
-
-    for event in events:
-        payload = event.payload if isinstance(event.payload, Mapping) else {}
-        if payload.get("subagent_thread"):
-            continue
-        ts = event.created_at.timestamp() if event.created_at is not None else wall
-        if event.type == AgentStreamEventType.TURN_STARTED:
-            turn_in_flight = True
-            turn_started_ts = ts
-            last_tool_done_ts = ts
-            open_tools = 0
-            turn_llm_steps = 1
-        elif event.type == AgentStreamEventType.STATUS:
-            if str(payload.get("provider_status") or "").strip().lower() == "context_condensed":
-                status_text = str(payload.get("text") or "").strip().lower()
-                if not payload.get("error") and "failed" not in status_text:
-                    compactions += 1
-                    saw_explicit_compaction_since_usage = True
-        elif event.type == AgentStreamEventType.TOOL_CALL_STARTED:
-            if open_tools == 0:
-                turn_llm_steps += 1
-                if last_tool_done_ts is not None:
-                    delta_ms = max(0.0, (ts - last_tool_done_ts) * 1000.0)
-                    if 0.0 < delta_ms < 600_000.0:
-                        recent_step_ms.append(delta_ms)
-                        if len(baseline_samples) < 4:
-                            baseline_samples.append(delta_ms)
-            open_tools += 1
-        elif event.type == AgentStreamEventType.TOOL_CALL_COMPLETED:
-            open_tools = max(0, open_tools - 1)
-            if open_tools == 0:
-                last_tool_done_ts = ts
-        elif event.type == AgentStreamEventType.TURN_COMPLETED:
-            turn_in_flight = False
-            last_completed_wall = ts
-            open_tools = 0
-            if turn_started_ts is not None and not recent_step_ms:
-                delta_ms = max(0.0, (ts - turn_started_ts) * 1000.0)
-                if 0.0 < delta_ms < 600_000.0:
-                    recent_step_ms.append(delta_ms)
-            usage = payload.get("usage")
-            if isinstance(usage, Mapping):
-                # Prefer explicit single-call watermark; otherwise estimate by
-                # dividing cumulative turn input by observed LLM step count so
-                # multi-step turns never masquerade as a giant single prompt.
-                raw_last = usage.get("last_call_input_tokens")
-                candidate_single: Optional[int] = None
-                if isinstance(raw_last, int) and not isinstance(raw_last, bool) and raw_last > 0:
-                    candidate_single = raw_last
-                else:
-                    inp = usage.get("input") or usage.get("input_tokens")
-                    if isinstance(inp, int) and not isinstance(inp, bool) and inp > 0:
-                        candidate_single = inp // max(1, turn_llm_steps)
-                if candidate_single is not None:
-                    if last_tokens is not None and last_tokens >= COMPACTION_DROP_MIN_TOKENS:
-                        if (last_tokens - candidate_single) >= COMPACTION_DROP_MIN_TOKENS and (
-                            last_tokens - candidate_single
-                        ) / last_tokens >= COMPACTION_DROP_RATIO:
-                            if saw_explicit_compaction_since_usage:
-                                saw_explicit_compaction_since_usage = False
-                            else:
-                                compactions += 1
-                        elif candidate_single > last_tokens:
-                            saw_explicit_compaction_since_usage = False
-                    last_tokens = candidate_single
-                cached = usage.get("cached") or usage.get("cache_read_input_tokens") or 0
-                if (
-                    isinstance(cached, int)
-                    and not isinstance(cached, bool)
-                    and last_tokens
-                    and last_tokens > 0
-                ):
-                    total_in_raw = usage.get("input") or usage.get("input_tokens") or last_tokens
-                    denom = (
-                        total_in_raw
-                        if isinstance(total_in_raw, int)
-                        and not isinstance(total_in_raw, bool)
-                        and total_in_raw > 0
-                        else last_tokens
-                    )
-                    last_cache_ratio = min(1.0, max(0.0, cached / denom))
-
-    idle_s = (
-        0.0
-        if turn_in_flight or last_completed_wall is None
-        else max(0.0, wall - last_completed_wall)
-    )
-    avg_ms = sum(recent_step_ms) / len(recent_step_ms) if recent_step_ms else None
-    baseline_ms = sum(baseline_samples) / len(baseline_samples) if baseline_samples else None
-    return EfficiencySnapshot(
-        efficiency_state="healthy",
-        last_call_input_tokens=last_tokens,
-        last_call_cache_hit_ratio=last_cache_ratio,
-        compaction_count=compactions,
-        avg_recent_step_llm_ms=avg_ms,
-        baseline_step_llm_ms=baseline_ms,
-        idle_seconds=idle_s,
-        turn_in_flight=turn_in_flight,
-    )

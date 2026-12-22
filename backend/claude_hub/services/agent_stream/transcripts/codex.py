@@ -94,6 +94,17 @@ class CodexTranscript(CodexItems):
             events.append(ctx.event(AgentStreamEventType.TURN_STARTED, payload))
         elif method == "thread/tokenUsage/updated":
             self._record_codex_usage_update(params, ctx, sub_thread=sub_thread)
+        elif method in {"thread/compacted", "context/compacted"}:
+            events.append(
+                ctx.event(
+                    AgentStreamEventType.STATUS,
+                    {
+                        "text": "Context compacted",
+                        "provider_status": "context_compacted",
+                    },
+                    sub_thread_id=sub_thread,
+                )
+            )
         elif method == "thread/settings/updated":
             settings = params.get("settings")
             model = settings.get("model") if isinstance(settings, dict) else params.get("model")

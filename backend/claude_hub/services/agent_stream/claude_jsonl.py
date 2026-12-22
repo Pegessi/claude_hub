@@ -495,6 +495,19 @@ class ClaudeJsonlAdapter(AgentStreamAdapter):
             events.append(ctx.event(AgentStreamEventType.TURN_COMPLETED, completed))
             return events
 
+        if top_type == "system" and raw.get("subtype") in {"compact_boundary", "compacted"}:
+            if not ctx.sub_thread_id:
+                events.append(
+                    ctx.event(
+                        AgentStreamEventType.STATUS,
+                        {
+                            "text": "Context compacted",
+                            "provider_status": "context_compacted",
+                        },
+                    )
+                )
+            return events
+
         msg = raw.get("message")
         if not isinstance(msg, dict):
             return events

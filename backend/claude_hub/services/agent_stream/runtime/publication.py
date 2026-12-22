@@ -335,6 +335,14 @@ class PublicationMixin(SessionState):
                 {"tool_call_id": card.call_id},
                 call_id=card.call_id,
             )
+            transport = self._native_transport
+            eff_obs = (
+                getattr(transport, "observe_efficiency_event", None)
+                if transport is not None
+                else None
+            )
+            if callable(eff_obs):
+                eff_obs(event)
             event = redact_event(event)
             try:
                 await (publisher or self._publish)(event)

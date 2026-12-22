@@ -2282,15 +2282,32 @@ async def test_persistent_tailer_recovers_mid_turn_transient_404_with_conversati
         usage = completions[0].payload["usage"]
         # Attempt 0: input=35975+80546=116521, cached=80546, output=1261, reasoning=968, total=37236
         # Attempt 1: input=10000+90000=100000, cached=90000, output=500, reasoning=200, total=10500
-        assert usage == {
+        assert {
+            key: usage[key]
+            for key in (
+                "input",
+                "cached",
+                "output",
+                "reasoning",
+                "total",
+                "last_call_input_tokens",
+                "last_call_cache_hit_ratio",
+                "effective_compaction_count",
+                "source",
+            )
+        } == {
             "input": 216521,
             "cached": 170546,
             "output": 1761,
             "reasoning": 1168,
             "total": 47736,
             "last_call_input_tokens": 100000,
+            "last_call_cache_hit_ratio": 0.9,
+            "effective_compaction_count": 0,
             "source": "antigravity",
         }
+        assert usage["recent_step_ttft_ms"] > 0
+        assert usage["baseline_step_ttft_ms"] > 0
         assert not tailer.hard_failed
     finally:
         await tailer.stop()

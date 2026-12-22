@@ -60,8 +60,11 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { getActivePinia } from 'pinia'
 import { useTerminalStore } from '@/stores/terminalStore'
 import {
+  bannerDismissMemberKey,
+  computeIdleCacheRefreshDelayMs,
   formatEfficiencyMetricsBadge,
   shouldDisplayEfficiencyBanner,
+  type EfficiencyDismissScope,
   type TabEfficiencyPayload,
 } from '../presentation/chatEfficiency'
 
@@ -73,7 +76,10 @@ const props = defineProps<{
 }>()
 
 const payload = ref<TabEfficiencyPayload | null>(null)
-const dismissedTurnKey = ref<string | null>(null)
+const dismissedScope = ref<EfficiencyDismissScope>({
+  turnKey: '',
+  dismissedKeys: new Set<string>(),
+})
 const isHandingOff = ref(false)
 const handoffError = ref<string | null>(null)
 
@@ -81,10 +87,33 @@ const currentTurnKey = computed(() => `${props.tabId}:${props.turnCount}`)
 const banner = computed(() => payload.value?.banner ?? null)
 const metricsBadge = computed(() => formatEfficiencyMetricsBadge(payload.value?.snapshot))
 const isVisible = computed(() =>
-  shouldDisplayEfficiencyBanner(banner.value, dismissedTurnKey.value, currentTurnKey.value),
+  shouldDisplayEfficiencyBanner(banner.value, dismissedScope.value, currentTurnKey.value),
 )
 
 let fetchGeneration = 0
+let idleRefreshTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearIdleRefreshTimer() {
+  if (idleRefreshTimer !== null) {
+    clearTimeout(idleRefreshTimer)
+    idleRefreshTimer = null
+  }
+}
+
+function scheduleIdleRefresh() {
+  clearIdleRefreshTimer()
+  const delayMs = computeIdleCacheRefreshDelayMs(payload.value?.snapshot, {
+    active: props.active,
+    turnInFlight: props.turnInFlight,
+  })
+  if (delayMs === null) return
+  idleRefreshTimer = setTimeout(() => {
+    idleRefreshTimer = null
+    if (props.active && !props.turnInFlight) {
+      void refreshEfficiency()
+    }
+  }, delayMs)
+}
 
 async function refreshEfficiency() {
   if (!props.tabId || !props.active || typeof fetch !== 'function') return
@@ -95,6 +124,7 @@ async function refreshEfficiency() {
     const data = await res.json() as TabEfficiencyPayload
     if (gen === fetchGeneration && data && data.tab_id === props.tabId) {
       payload.value = data
+      scheduleIdleRefresh()
     }
   } catch {
     // Fail silent on transient network glitches; never block chat input.
@@ -102,7 +132,19 @@ async function refreshEfficiency() {
 }
 
 function dismissForCurrentRound() {
-  dismissedTurnKey.value = currentTurnKey.value
+  const memberKey = bannerDismissMemberKey(banner.value)
+  const turnKey = currentTurnKey.value
+  const nextKeys =
+    dismissedScope.value.turnKey === turnKey
+      ? new Set(dismissedScope.value.dismissedKeys)
+      : new Set<string>()
+  if (memberKey !== null) {
+    nextKeys.add(memberKey)
+  }
+  dismissedScope.value = {
+    turnKey,
+    dismissedKeys: nextKeys,
+  }
   handoffError.value = null
 }
 
@@ -131,12 +173,18 @@ watch(
   () => [props.tabId, props.active] as const,
   ([tabId, active], prev) => {
     if (prev && prev[0] !== tabId) {
+      clearIdleRefreshTimer()
       payload.value = null
-      dismissedTurnKey.value = null
+      dismissedScope.value = {
+        turnKey: `${tabId}:${props.turnCount}`,
+        dismissedKeys: new Set<string>(),
+      }
       handoffError.value = null
     }
     if (active) {
       void refreshEfficiency()
+    } else {
+      clearIdleRefreshTimer()
     }
   },
   { immediate: true },
@@ -145,9 +193,20 @@ watch(
 watch(
   () => [props.turnCount, props.turnInFlight] as const,
   ([count, inFlight], prev) => {
+    if (prev && prev[0] !== count) {
+      dismissedScope.value = {
+        turnKey: `${props.tabId}:${count}`,
+        dismissedKeys: new Set<string>(),
+      }
+    }
+    if (inFlight) {
+      clearIdleRefreshTimer()
+    }
     if (!props.active) return
     if (prev && (prev[0] !== count || (prev[1] && !inFlight))) {
       void refreshEfficiency()
+    } else if (!inFlight) {
+      scheduleIdleRefresh()
     }
   },
 )
@@ -162,6 +221,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  clearIdleRefreshTimer()
   if (typeof window !== 'undefined') {
     window.removeEventListener('focus', handleWindowFocusOrVisible)
   }

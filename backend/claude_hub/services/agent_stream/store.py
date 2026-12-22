@@ -31,6 +31,7 @@ from ..local_storage import (
     unpack,
     write_document,
 )
+from .efficiency_projection import EfficiencyProjection, read_efficiency_projection_sync
 from .history import (
     ConversationHistoryIndex,
     conversation_event_visible,
@@ -1118,6 +1119,20 @@ class AgentStreamStore:
                 max(1, limit),
             )
             return self._compact_page(page) if compact else page
+
+    def _read_efficiency_projection(self) -> EfficiencyProjection:
+        with self._read_database() as (db, name):
+            return read_efficiency_projection_sync(db, name, self._dictionary)
+
+    async def read_efficiency_projection(self) -> EfficiencyProjection:
+        """Read a bounded, index-backed projection for efficiency hydration.
+
+        Uses ``stream_kind(name, kind, sequence)`` ``UNION ALL`` queries and
+        pure-index tool counts rather than ``read_conversation_tail`` (which
+        strips ordinary tool calls) or multi-turn body decompression.
+        """
+        async with self._read_lock:
+            return await _complete_io(self._read_efficiency_projection)
 
     async def read_turn_since(
         self,
