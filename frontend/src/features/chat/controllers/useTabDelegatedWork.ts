@@ -179,9 +179,26 @@ export function resolveTaskPendingApproval(
   latestReview: AgentReport | null,
 ): boolean {
   if (task.lifecycle?.phase) {
-    return task.lifecycle.phase === 'awaiting_acceptance' && !task.lifecycle.attention
+    return task.lifecycle.phase === 'awaiting_acceptance'
   }
   return canMarkDoneTask(task, latestReport, latestReview)
+}
+
+export function resolveTaskNeedsAttention(
+  task: WorkspaceTask & { lifecycle?: { attention?: boolean; phase?: string } },
+  latestReview: AgentReport | null,
+): boolean {
+  if (task.status === 'failed') return true
+  const phase = task.lifecycle?.phase
+  if (phase === 'needs_user' || phase === 'orphaned') return true
+  if (task.latest_progress?.state === 'needs_input' || task.latest_progress?.state === 'blocked') {
+    return true
+  }
+  if (latestReview?.state === 'review_failed' || latestReview?.state === 'review_needs_input') {
+    return true
+  }
+  if (!phase && task.lifecycle?.attention) return true
+  return false
 }
 
 async function hydrateLinkedTask(
@@ -213,13 +230,7 @@ async function hydrateLinkedTask(
       payload.latest_review ??
       newestActiveReport(reports.filter(r => r.state.startsWith('review_')))
     const executionControl = task.execution_control || raw.execution_control || 'workspace'
-    const needsAttention =
-      task.status === 'failed' ||
-      Boolean(task.lifecycle?.attention) ||
-      task.latest_progress?.state === 'needs_input' ||
-      task.latest_progress?.state === 'blocked' ||
-      latestReview?.state === 'review_failed' ||
-      latestReview?.state === 'review_needs_input'
+    const needsAttention = resolveTaskNeedsAttention(task, latestReview)
     const pendingApproval = resolveTaskPendingApproval(task, latestReport, latestReview)
 
     const meta: HydratedTaskMeta = {
@@ -445,6 +456,9 @@ export function useTabDelegatedWork(tabId: Ref<string>, active?: Ref<boolean>) {
         fetchSeq += 1
         abortInFlight()
         clearTimer()
+        if (active && !active.value) {
+          cards.value = []
+        }
       }
     },
     { immediate: true },

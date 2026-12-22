@@ -172,7 +172,7 @@
               type="button"
               class="peek-seat-chip"
               :class="{ 'is-active': selectedSeat === 'worker' }"
-              @click="selectedSeat = 'worker'"
+              @click="selectSeat('worker')"
             >
               <span
                 class="peek-seat-dot"
@@ -186,7 +186,7 @@
               type="button"
               class="peek-seat-chip"
               :class="{ 'is-active': selectedSeat === 'reviewer' }"
-              @click="selectedSeat = 'reviewer'"
+              @click="selectSeat('reviewer')"
             >
               <span
                 class="peek-seat-dot"
@@ -424,6 +424,7 @@ import {
   extractReviewerSubagentId,
   invalidateTaskHydration,
   isSyntheticReviewerSession,
+  resolveTaskNeedsAttention,
   resolveTaskPendingApproval,
   statusBadgeForTask,
 } from '../controllers/useTabDelegatedWork'
@@ -484,6 +485,7 @@ let pollTimer: ReturnType<typeof setTimeout> | null = null
 let fetchEpoch = 0
 let openerEl: HTMLElement | null = null
 let previousBodyOverflow = ''
+let feedbackTimer: ReturnType<typeof setTimeout> | null = null
 
 const shortCode = computed(() =>
   target.value ? formatTaskShortCode(target.value.taskId, fullTask.value?.title || target.value.title) : '',
@@ -491,22 +493,28 @@ const shortCode = computed(() =>
 
 const effectiveStatus = computed(() => fullTask.value?.status || target.value?.status || 'working')
 
-const workerManagedSessionId = computed(
-  () => fullTask.value?.session_id || target.value?.sessionId || null,
+const workerManagedSessionId = computed(() =>
+  fullTask.value !== null ? (fullTask.value.session_id || null) : (target.value?.sessionId || null),
 )
 const workerSubagentId = computed(() => {
-  const raw = fullTask.value?.subagent_id || target.value?.subagentId || null
+  const raw =
+    fullTask.value !== null
+      ? (fullTask.value.subagent_id || null)
+      : (target.value?.subagentId || null)
   return raw && !raw.startsWith('task-') ? raw : null
 })
-const workerSubagentTabId = computed(
-  () => workerSubagentMeta.value?.tab_id || target.value?.subagentTabId || null,
-)
+const workerSubagentTabId = computed(() => {
+  if (!workerSubagentId.value) return null
+  return workerSubagentMeta.value?.tab_id || target.value?.subagentTabId || null
+})
 const hasWorkerSeat = computed(() =>
   Boolean(workerManagedSessionId.value || workerSubagentTabId.value || workerSubagentId.value),
 )
 
-const rawReviewerSessionId = computed(
-  () => fullTask.value?.review_session_id || target.value?.reviewSessionId || null,
+const rawReviewerSessionId = computed(() =>
+  fullTask.value !== null
+    ? (fullTask.value.review_session_id || null)
+    : (target.value?.reviewSessionId || null),
 )
 const reviewerManagedSessionId = computed(() =>
   rawReviewerSessionId.value && !isSyntheticReviewerSession(rawReviewerSessionId.value)
@@ -564,15 +572,10 @@ const pendingApproval = computed(() => {
 })
 
 const needsAttention = computed(() => {
-  const t = fullTask.value
-  return (
-    effectiveStatus.value === 'failed' ||
-    Boolean(t?.lifecycle?.attention) ||
-    t?.latest_progress?.state === 'needs_input' ||
-    t?.latest_progress?.state === 'blocked' ||
-    latestReview.value?.state === 'review_failed' ||
-    latestReview.value?.state === 'review_needs_input'
-  )
+  if (fullTask.value) {
+    return resolveTaskNeedsAttention(fullTask.value, latestReview.value)
+  }
+  return effectiveStatus.value === 'failed' || Boolean(target.value?.needsAttention)
 })
 
 const statusMeta = computed(() =>
@@ -670,10 +673,25 @@ function formatClock(iso: string): string {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
+function extractApiError(err: unknown, fallback: string): string {
+  const detail = (err as { detail?: unknown } | null)?.detail
+  if (typeof detail === 'string' && detail.trim()) return detail
+  return fallback
+}
+
+function clearFeedbackTimer() {
+  if (feedbackTimer !== null) {
+    clearTimeout(feedbackTimer)
+    feedbackTimer = null
+  }
+}
+
 function flashFeedback(msg: string, isError = false) {
+  clearFeedbackTimer()
   feedbackMsg.value = msg
   feedbackIsError.value = isError
-  setTimeout(() => {
+  feedbackTimer = setTimeout(() => {
+    feedbackTimer = null
     if (feedbackMsg.value === msg) feedbackMsg.value = ''
   }, 4200)
 }
@@ -745,15 +763,19 @@ async function fetchTaskStatus(taskId: string, epoch: number) {
     latestReportPayload.value = data.latest_report ?? null
     latestReviewPayload.value = data.latest_review ?? null
 
-    const wSaId = data.task?.subagent_id || target.value?.subagentId || null
+    const wSaId = data.task?.subagent_id || null
     if (wSaId && !wSaId.startsWith('task-')) {
       const meta = await fetchSubagentLite(wSaId)
       if (epoch === fetchEpoch && meta) workerSubagentMeta.value = meta
+    } else {
+      workerSubagentMeta.value = null
     }
     const rSaId = extractReviewerSubagentId(data.task?.review_session_id)
     if (rSaId) {
       const rMeta = await fetchSubagentLite(rSaId)
       if (epoch === fetchEpoch && rMeta) reviewerSubagentMeta.value = rMeta
+    } else {
+      reviewerSubagentMeta.value = null
     }
   } catch {
     // Ignore transient network errors during poll.
@@ -835,10 +857,31 @@ async function refreshAll(epoch: number, initial = false) {
   const cur = target.value
   if (!cur || epoch !== fetchEpoch) return
   if (initial) streamLoading.value = true
-  await fetchTaskStatus(cur.taskId, epoch)
-  if (epoch !== fetchEpoch) return
-  await Promise.all([fetchStreamEvents(epoch), resolveSeatTabAndChildren(epoch)])
-  if (initial && epoch === fetchEpoch) streamLoading.value = false
+  try {
+    await fetchTaskStatus(cur.taskId, epoch)
+    if (epoch !== fetchEpoch) return
+    await Promise.all([fetchStreamEvents(epoch), resolveSeatTabAndChildren(epoch)])
+  } finally {
+    if (initial && epoch === fetchEpoch) streamLoading.value = false
+  }
+}
+
+async function selectSeat(seat: 'worker' | 'reviewer') {
+  if (selectedSeat.value === seat || !target.value) return
+  selectedSeat.value = seat
+  stopPolling()
+  const epoch = ++fetchEpoch
+  rawEvents.value = []
+  stickToBottom.value = true
+  streamLoading.value = true
+  try {
+    await Promise.all([fetchStreamEvents(epoch), resolveSeatTabAndChildren(epoch)])
+  } finally {
+    if (epoch === fetchEpoch) {
+      streamLoading.value = false
+      scheduleNextPoll(epoch)
+    }
+  }
 }
 
 function stopPolling() {
@@ -871,7 +914,7 @@ async function handleApprove() {
   try {
     const { approveTask, fetchPendingApprovals } = usePendingApprovals()
     let ok = false
-    if (workerSubagentId.value) {
+    if (!workerManagedSessionId.value && workerSubagentId.value) {
       const res = await fetch(
         `${API_BASE}/subagents/${encodeURIComponent(workerSubagentId.value)}/accept-task`,
         {
@@ -920,7 +963,7 @@ async function handleStartOrRetry() {
     )
     if (!res.ok) {
       const err = await res.json().catch(() => ({}))
-      if (epoch === fetchEpoch) flashFeedback(err.detail || `启动失败 (${res.status})`, true)
+      if (epoch === fetchEpoch) flashFeedback(extractApiError(err, `启动失败 (${res.status})`), true)
       return
     }
     notifyRelatedTabs(cur)
@@ -952,7 +995,7 @@ async function stopCurrentTurn() {
     })
     if (!res.ok) {
       const err = await res.json().catch(() => ({}))
-      if (epoch === fetchEpoch) flashFeedback(err.detail || `中断失败 (${res.status})`, true)
+      if (epoch === fetchEpoch) flashFeedback(extractApiError(err, `中断失败 (${res.status})`), true)
       return
     }
     notifyRelatedTabs(cur)
@@ -983,13 +1026,13 @@ async function confirmAbortTask() {
         headers: { 'Content-Type': 'application/json' },
         credentials: 'same-origin',
         body: JSON.stringify({
-          reason: abortReason.value.trim() || null,
+          reason: abortReason.value.trim() || '操作员在透视抽屉中手动终止任务',
         }),
       },
     )
     if (!res.ok) {
       const err = await res.json().catch(() => ({}))
-      if (epoch === fetchEpoch) flashFeedback(err.detail || `终止失败 (${res.status})`, true)
+      if (epoch === fetchEpoch) flashFeedback(extractApiError(err, `终止失败 (${res.status})`), true)
       return
     }
     const { fetchPendingApprovals } = usePendingApprovals()
@@ -1030,7 +1073,7 @@ async function submitSteer() {
     })
     if (!res.ok) {
       const err = await res.json().catch(() => ({}))
-      if (epoch === fetchEpoch) flashFeedback(err.detail || `发送失败 (${res.status})`, true)
+      if (epoch === fetchEpoch) flashFeedback(extractApiError(err, `发送失败 (${res.status})`), true)
       return
     }
     notifyRelatedTabs(cur)
@@ -1129,9 +1172,17 @@ watch(
         }
         const restore = openerEl
         openerEl = null
-        if (restore && restore.isConnected) {
-          void nextTick(() => restore.focus())
-        }
+        void nextTick(() => {
+          if (restore && restore.isConnected) {
+            restore.focus()
+            return
+          }
+          if (typeof document !== 'undefined') {
+            document
+              .querySelector<HTMLElement>('[data-testid="subagent-dock"] .work-dock-pill')
+              ?.focus()
+          }
+        })
       }
       return
     }
@@ -1154,19 +1205,9 @@ watch(
   { immediate: true },
 )
 
-watch(selectedSeat, () => {
-  if (!target.value) return
-  stopPolling()
-  const epoch = ++fetchEpoch
-  rawEvents.value = []
-  stickToBottom.value = true
-  void Promise.all([fetchStreamEvents(epoch), resolveSeatTabAndChildren(epoch)]).finally(() =>
-    scheduleNextPoll(epoch),
-  )
-})
-
 onBeforeUnmount(() => {
   stopPolling()
+  clearFeedbackTimer()
   fetchEpoch += 1
   if (target.value) syncBodyScrollLock(false)
   if (typeof window !== 'undefined') {

@@ -92,6 +92,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { useViewport } from '@/composables/useViewport'
+import { useAppStore } from '@/stores/appStore'
 import type { TerminalTab } from '@/types'
 import { useNativeSubagentDock } from '../controllers/nativeSubagentDock'
 import { useTabDelegatedWork } from '../controllers/useTabDelegatedWork'
@@ -120,12 +121,14 @@ const emit = defineEmits<{
   (event: 'jump', chip: SubagentJumpChip): void
 }>()
 
+const appStore = useAppStore()
 const nativeDock = useNativeSubagentDock()
 const { isMobile } = useViewport()
 const { inspectedTask } = useWorkInspector()
 
 const tabIdRef = computed(() => props.tabId)
-const { cards: taskCards } = useTabDelegatedWork(tabIdRef)
+const isActiveRef = computed(() => Boolean(props.tabId) && !props.managedChat && !props.tab?.archived)
+const { cards: taskCards } = useTabDelegatedWork(tabIdRef, isActiveRef)
 
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
@@ -159,13 +162,13 @@ const pillLabel = computed(() => {
   const parts: string[] = []
   if (runningCount.value > 0) parts.push(`${runningCount.value} 运行中`)
   if (pendingCount.value > 0) parts.push(`${pendingCount.value} 待验收`)
-  if (failCount.value > 0 && pendingCount.value === 0) parts.push(`${failCount.value} 需介入`)
+  if (failCount.value > 0) parts.push(`${failCount.value} 需介入`)
   if (parts.length > 0) return parts.join(' · ')
   return `Subagents (${counts.value.total})`
 })
 
 const pillTitle = computed(() => {
-  return `Subagents：共 ${counts.value.total} 个（${runningCount.value} 运行中，${pendingCount.value} 待验收）`
+  return `Subagents：共 ${counts.value.total} 个（${runningCount.value} 运行中，${pendingCount.value} 待验收，${failCount.value} 需介入）`
 })
 
 const gutter = computed(() => (paneWidth.value - CHAT_COLUMN_PX) / 2 - 20)
@@ -203,7 +206,7 @@ onMounted(() => {
     })
     resizeObserver.observe(pane)
   }
-  startClock()
+  if (counts.value.total > 0) startClock()
 })
 
 watch(
@@ -211,8 +214,10 @@ watch(
   present => {
     if (!present) {
       open.value = false
+      stopClock()
       return
     }
+    startClock()
     if (resizeObserver || typeof ResizeObserver === 'undefined') return
     void nextTick(() => {
       const pane = rootRef.value?.closest('.terminal-pane')
@@ -279,6 +284,7 @@ function onOutsidePointer(event: PointerEvent) {
 
 function onDismissKey(event: KeyboardEvent) {
   if (event.key !== 'Escape' || !open.value || event.isComposing) return
+  if (appStore?.quickSearchVisible) return
   if (typeof document !== 'undefined' && document.querySelector('dialog[open]') !== null) return
   event.stopPropagation()
   closeAndFocusPill()

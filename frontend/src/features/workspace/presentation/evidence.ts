@@ -53,7 +53,7 @@ export function parseUtcTimestampMs(iso: string | null | undefined): number {
   const trimmed = iso.trim()
   if (!trimmed) return Number.NaN
   const normalized =
-    /^d{4}-d{2}-d{2}[T ]d{2}:d{2}:d{2}(?:.d+)?$/.test(trimmed)
+    /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(trimmed)
       ? trimmed.replace(' ', 'T') + 'Z'
       : trimmed
   return Date.parse(normalized)
@@ -249,12 +249,13 @@ export function taskEvidence(
   const report = evidenceReport(activeReports)
   const progress = task.latest_progress ?? null
   const failureReason = evidenceLine(task.failure_reason)
+  const abortReason = task.manual_aborted_at ? evidenceLine(task.manual_abort_reason) : null
   const progressSummary = evidenceLine(progress?.summary)
   const reportSummary = evidenceLine(report?.message_en || report?.message)
   const outcomeIsFailure = task.status === 'failed' && Boolean(failureReason)
   const outcome = outcomeIsFailure
     ? failureReason
-    : progressSummary || reportSummary || failureReason
+    : abortReason || (task.manual_aborted_at ? reportSummary : null) || progressSummary || reportSummary || failureReason
 
   const validation = progress?.validation?.trim() || report?.validation?.trim() || null
   const risks = progress?.risks?.trim() || report?.risks?.trim() || null

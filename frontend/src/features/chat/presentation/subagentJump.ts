@@ -287,8 +287,8 @@ export function mergeTaskCardsIntoSubagentChips(
     matchedTaskIds.add(baseTask.taskId)
     const enrichedTask: DelegatedWorkspaceTaskCard = {
       ...baseTask,
-      subagentId: chip.subagentId,
-      subagentTabId: chip.tabId,
+      subagentId: baseTask.sessionId ? baseTask.subagentId : (baseTask.subagentId || chip.subagentId),
+      subagentTabId: baseTask.sessionId ? baseTask.subagentTabId : (baseTask.subagentTabId || chip.tabId),
     }
     const { group, state } = deriveTaskChipPlacement(enrichedTask)
     return {

@@ -12,6 +12,7 @@ export interface InspectedWorkspaceTaskTarget {
   title: string
   status: string
   pendingApproval?: boolean
+  needsAttention?: boolean
   worktreeBranch?: string | null
   cwd?: string | null
   summary?: string

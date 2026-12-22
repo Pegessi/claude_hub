@@ -591,7 +591,8 @@ export function buildTriageTaskViewModel(input: {
 
   const liveStep =
     bucket === 'working'
-      ? (evidenceLine(task.latest_progress?.summary) ||
+      ? ((task.manual_aborted_at ? evidenceLine(task.manual_abort_reason) : null) ||
+         evidenceLine(task.latest_progress?.summary) ||
          evidenceLine(
            activeReports[activeReports.length - 1]?.summary_zh ||
              activeReports[activeReports.length - 1]?.message_zh ||

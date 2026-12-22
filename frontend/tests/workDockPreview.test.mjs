@@ -107,6 +107,14 @@ test('Runtime: filterActiveAttemptReports and newestActiveReport handle descendi
   assert.deepEqual(filteredWorking.map(r => r.id), ['r2'])
 
   // 2. Restarted task that failed before started_at was written still suppresses prior abort via queued_at/failed_at
+  //    (including Z-suffixed staleAbort vs naive UTC queued_at across any timezone!)
+  const staleAbortWithZ = {
+    id: 'r0',
+    state: 'blocked',
+    risk_level: 'manual_control',
+    message: '旧轮次终止',
+    created_at: '2026-12-22T10:00:00Z',
+  }
   const earlyFailedTask = {
     id: 't1',
     status: 'failed',
@@ -115,7 +123,7 @@ test('Runtime: filterActiveAttemptReports and newestActiveReport handle descendi
     queued_at: '2026-12-22T10:02:00',
     failed_at: '2026-12-22T10:03:00',
   }
-  assert.deepEqual(filterActiveAttemptReports(earlyFailedTask, [staleAbort]).length, 0)
+  assert.equal(filterActiveAttemptReports(earlyFailedTask, [staleAbort, staleAbortWithZ]).length, 0)
 
   // 3. Currently aborted task preserves manual_control report
   const abortedTask = {
@@ -125,6 +133,61 @@ test('Runtime: filterActiveAttemptReports and newestActiveReport handle descendi
     started_at: null,
   }
   assert.equal(filterActiveAttemptReports(abortedTask, [staleAbort]).length, 1)
+})
+
+test('Runtime: resolveTaskPendingApproval & resolveTaskNeedsAttention respect backend awaiting_acceptance with attention=true', async () => {
+  const vueStub = `data:text/javascript;base64,${Buffer.from(
+    'export const ref = v => ({ value: v }); export const computed = fn => ({ get value() { return fn() } }); export const watch = () => {}; export const onMounted = () => {}; export const onUnmounted = () => {};',
+  ).toString('base64')}`
+  const reportsMod = transpileTsWithMocks('features/workspace/presentation/reports.ts')
+  const evidenceMod = transpileTsWithMocks('features/workspace/presentation/evidence.ts', {
+    './reports': reportsMod,
+  })
+  const taskAcceptanceMod = transpileTsWithMocks('utils/taskAcceptance.ts', {
+    '@/features/workspace/presentation/reports': reportsMod,
+  })
+  const utdwMod = transpileTsWithMocks('features/chat/controllers/useTabDelegatedWork.ts', {
+    vue: vueStub,
+    pinia: `data:text/javascript;base64,${Buffer.from('export const getActivePinia = () => null;').toString('base64')}`,
+    '@/composables/usePendingApprovals': `data:text/javascript;base64,${Buffer.from(
+      'export const useBackgroundTasksRevision = () => ({ value: {} }); export const usePendingApprovals = () => ({});',
+    ).toString('base64')}`,
+    '@/features/workspace/presentation/evidence': evidenceMod,
+    '@/features/workspace/presentation/reports': reportsMod,
+    '@/stores/appStore': `data:text/javascript;base64,${Buffer.from(
+      'export const useAppStore = () => ({ mode: "terminal" });',
+    ).toString('base64')}`,
+    '@/utils/taskAcceptance': taskAcceptanceMod,
+    './workInspector': `data:text/javascript;base64,${Buffer.from(
+      'export const formatTaskShortCode = id => "#" + id;',
+    ).toString('base64')}`,
+  })
+  const { resolveTaskPendingApproval, resolveTaskNeedsAttention } = await import(utdwMod)
+
+  // Backend sets lifecycle.attention = true on awaiting_acceptance!
+  const awaitingTask = {
+    id: 't-accept',
+    status: 'review',
+    lifecycle: { phase: 'awaiting_acceptance', attention: true },
+  }
+  assert.equal(resolveTaskPendingApproval(awaitingTask, null, null), true)
+  assert.equal(resolveTaskNeedsAttention(awaitingTask, null), false)
+
+  // Backend sets phase = needs_user with attention = true -> needsAttention=true, pendingApproval=false
+  const needsUserTask = {
+    id: 't-block',
+    status: 'review',
+    lifecycle: { phase: 'needs_user', attention: true },
+  }
+  assert.equal(resolveTaskPendingApproval(needsUserTask, null, null), false)
+  assert.equal(resolveTaskNeedsAttention(needsUserTask, null), true)
+
+  // review_failed report -> needsAttention=true even before lifecycle refreshes
+  const reviewFailedTask = { id: 't-rf', status: 'review' }
+  assert.equal(
+    resolveTaskNeedsAttention(reviewFailedTask, { id: 'rev-1', state: 'review_failed' }),
+    true,
+  )
 })
 
 test('Runtime: mergeTaskCardsIntoSubagentChips deduplicates same taskId, handles fallback & separates running vs pending counts', async () => {
