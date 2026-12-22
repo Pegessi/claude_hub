@@ -155,34 +155,35 @@ async def sweep_idle_feishu_triage_tabs(
         eligible.append(tab)
 
     archived_ids: list[str] = []
-    for tab in eligible:
-        if dry_run:
-            archived_ids.append(tab.id)
-            continue
-        try:
-            session = (
-                manager.sessions.get(tab.managed_session_id)
-                if manager is not None and tab.managed_session_id
-                else None
-            )
-            if (
-                manager is not None
-                and session is not None
-                and not session.archived
-                and session.workspace_id in manager.workspaces
-            ):
-                await manager.archive_session(session.workspace_id, session.id)
+    with ttyd_manager.defer_state_save():
+        for tab in eligible:
+            if dry_run:
                 archived_ids.append(tab.id)
-            else:
-                archived = await ttyd_manager.archive_tab(tab.id)
-                if archived is not None:
+                continue
+            try:
+                session = (
+                    manager.sessions.get(tab.managed_session_id)
+                    if manager is not None and tab.managed_session_id
+                    else None
+                )
+                if (
+                    manager is not None
+                    and session is not None
+                    and not session.archived
+                    and session.workspace_id in manager.workspaces
+                ):
+                    await manager.archive_session(session.workspace_id, session.id)
                     archived_ids.append(tab.id)
-        except Exception:
-            logger.warning(
-                "Failed to auto-archive idle Feishu triage tab %s",
-                tab.id,
-                exc_info=True,
-            )
+                else:
+                    archived = await ttyd_manager.archive_tab(tab.id)
+                    if archived is not None:
+                        archived_ids.append(tab.id)
+            except Exception:
+                logger.warning(
+                    "Failed to auto-archive idle Feishu triage tab %s",
+                    tab.id,
+                    exc_info=True,
+                )
 
     return {
         "dry_run": dry_run,

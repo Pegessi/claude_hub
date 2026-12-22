@@ -6,7 +6,16 @@ import asyncio
 from abc import ABC, abstractmethod
 from datetime import datetime
 from functools import cached_property
-from typing import TYPE_CHECKING, AsyncContextManager, Dict, Iterable, List, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    AsyncContextManager,
+    ContextManager,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+)
 
 from ....models import (
     AgentRuntimeStatus,
@@ -81,6 +90,14 @@ class ManagerHost(ABC):
 
     @abstractmethod
     def _persist_state(self) -> None:
+        raise NotImplementedError()
+
+    @abstractmethod
+    def defer_state_save(self) -> ContextManager[None]:
+        raise NotImplementedError()
+
+    @abstractmethod
+    def _request_state_save(self) -> None:
         raise NotImplementedError()
 
     @abstractmethod

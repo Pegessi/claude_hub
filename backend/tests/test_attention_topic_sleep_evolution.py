@@ -1655,6 +1655,7 @@ async def test_push_to_tab_promotes_sleep_evolution_digest_interactive_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from types import SimpleNamespace
+
     from claude_hub.api import feishu_bot as fb
 
     digest_id = "digest-20261222-040000-a1b2c3"

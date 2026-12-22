@@ -431,7 +431,11 @@ async def test_real_managed_persistence_callback_is_not_skipped_or_swallowed(
 
     saved = read_document(wm._workspace_state_file("w"))
     assert saved["sessions"][0]["agent_session_id"] == "new"
-    monkeypatch.setattr(wm, "_save_state", lambda: (_ for _ in ()).throw(OSError("disk failed")))
+    monkeypatch.setattr(
+        wm,
+        "_save_workspace_state",
+        lambda _workspace_id: (_ for _ in ()).throw(OSError("disk failed")),
+    )
     with pytest.raises(OSError, match="disk failed"):
         manager._persist_session_id(record.id, "uncommitted")
     assert wm.sessions[record.id].agent_session_id == "new"

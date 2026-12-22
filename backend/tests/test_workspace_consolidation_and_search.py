@@ -1329,3 +1329,329 @@ async def test_workspace_merge_broad_parent_fails_closed_on_start_and_preserves_
     )
     await workspace_manager.merge_workspaces([ws_other.id], ws_target.id, dry_run=False)
     assert controls.state(ws_target.id, now).scan_cursor == ""
+
+
+@pytest.mark.asyncio
+async def test_bulk_cleanup_review_batches_persistence_and_isolates_workspaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """30+ review tasks should batch task/session/tab saves without rewriting other workspaces."""
+    _isolate_hub_runtime(tmp_path, monkeypatch)
+    repo_target = _init_git_repo(tmp_path / "repo_target")
+    repo_other = _init_git_repo(tmp_path / "repo_other")
+
+    # Create a merged feature branch and then remove its worktree directory to verify
+    # _resolve_existing_repo_path falls back to ws.path when task.worktree_path is gone.
+    subprocess.run(
+        ["git", "checkout", "-b", "feat/merged-branch"],
+        cwd=repo_target,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    (repo_target / "merged.txt").write_text("merged\n", encoding="utf-8")
+    subprocess.run(["git", "add", "merged.txt"], cwd=repo_target, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feat: merged"],
+        cwd=repo_target,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    subprocess.run(
+        ["git", "checkout", "main"],
+        cwd=repo_target,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    subprocess.run(
+        ["git", "merge", "--no-ff", "feat/merged-branch", "-m", "Merge feat/merged-branch"],
+        cwd=repo_target,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+
+    ws_target = workspace_manager.create_workspace(
+        WorkspaceCreate(name="target", path=str(repo_target))
+    )
+    ws_other = workspace_manager.create_workspace(
+        WorkspaceCreate(name="other", path=str(repo_other))
+    )
+    now = workspace_manager._runtime_now()
+
+    total_tasks = 32
+    for idx in range(total_tasks):
+        tid = f"task-batch-{idx:02d}"
+        sid = f"sess-batch-{idx:02d}"
+        tab_id = f"tab-batch-{idx:02d}"
+        _add_mock_tab(
+            tab_id=tab_id,
+            name=f"Worker {idx}",
+            cwd=str(repo_target),
+            created_at=now - timedelta(hours=100),
+            workspace_id=ws_target.id,
+            workspace_name=ws_target.name,
+            workspace_role=WorkspaceSessionRole.WORKER,
+            managed_session_id=sid,
+        )
+        workspace_manager.sessions[sid] = ManagedSession(
+            id=sid,
+            workspace_id=ws_target.id,
+            title=f"Worker {idx}",
+            role=WorkspaceSessionRole.WORKER,
+            agent_type=AgentType.CLAUDE,
+            session_kind=SessionKind.CHAT,
+            tab_id=tab_id,
+            tmux_session=f"tmux-{tab_id}",
+            workspace_path=str(repo_target),
+            ephemeral=True,
+            current_task_id=tid,
+            status=ManagedSessionStatus.IDLE,
+            created_at=now - timedelta(hours=100),
+            updated_at=now - timedelta(hours=100),
+        )
+        is_merged_case = idx < 6
+        is_readonly_case = 6 <= idx < 16
+        workspace_manager.tasks[tid] = WorkspaceTask(
+            id=tid,
+            workspace_id=ws_target.id,
+            title=f"Readonly audit {idx}" if is_readonly_case else f"Review task {idx}",
+            prompt="test",
+            agent_type=AgentType.CLAUDE,
+            session_kind=SessionKind.CHAT,
+            status=WorkspaceTaskStatus.REVIEW,
+            session_id=sid,
+            worktree_branch=(
+                "feat/merged-branch"
+                if is_merged_case
+                else (None if is_readonly_case else f"feat/unmerged-{idx}")
+            ),
+            worktree_path=str(tmp_path / f"deleted_wt_{idx}") if is_merged_case else None,
+            review_completed_at=(
+                now - timedelta(hours=4)
+                if (is_merged_case or is_readonly_case)
+                else now - timedelta(hours=96)
+            ),
+            created_at=now - timedelta(hours=100),
+            updated_at=now - timedelta(hours=96),
+        )
+        workspace_manager.reports[f"rep-{idx:02d}"] = AgentReport(
+            id=f"rep-{idx:02d}",
+            workspace_id=ws_target.id,
+            task_id=tid,
+            session_id=sid,
+            state=AgentReportState.COMPLETED,
+            message="done",
+            changed_files=[] if is_readonly_case else ["src/app.py"],
+            created_at=now - timedelta(hours=96),
+        )
+
+    workspace_manager._save_state()
+
+    full_save_calls = 0
+    ws_save_calls: list[str] = []
+    tab_save_calls = 0
+    orig_full_save = workspace_manager._save_state
+    orig_ws_save = workspace_manager._save_workspace_state
+    orig_tab_save = ttyd_manager._save_state
+
+    def _spy_full_save() -> None:
+        nonlocal full_save_calls
+        full_save_calls += 1
+        orig_full_save()
+
+    def _spy_ws_save(wid: str) -> None:
+        ws_save_calls.append(wid)
+        orig_ws_save(wid)
+
+    def _spy_tab_save() -> None:
+        nonlocal tab_save_calls
+        tab_save_calls += 1
+        orig_tab_save()
+
+    monkeypatch.setattr(workspace_manager, "_save_state", _spy_full_save)
+    monkeypatch.setattr(workspace_manager, "_save_workspace_state", _spy_ws_save)
+    monkeypatch.setattr(ttyd_manager, "_save_state", _spy_tab_save)
+
+    res = await bulk_cleanup_review_tasks(
+        workspace_manager,
+        workspace_id=ws_target.id,
+        older_than_hours=72.0,
+        dry_run=False,
+    )
+    assert res["matched_count"] == total_tasks
+    assert res["closed_count"] == total_tasks
+    assert full_save_calls == 0
+    assert ws_other.id not in ws_save_calls
+    assert len(ws_save_calls) <= 2
+    assert set(ws_save_calls) == {ws_target.id}
+    assert tab_save_calls == 1
+
+    for idx in range(total_tasks):
+        task_after = workspace_manager.tasks[f"task-batch-{idx:02d}"]
+        sess_after = workspace_manager.sessions[f"sess-batch-{idx:02d}"]
+        assert task_after.status == WorkspaceTaskStatus.DONE
+        assert task_after.closed_reason == ("mr_merged" if idx < 6 else "accepted")
+        assert sess_after.archived is True
+        assert sess_after.current_task_id is None
+        assert ttyd_manager.processes[f"tab-batch-{idx:02d}"].archived is True
+
+
+@pytest.mark.asyncio
+async def test_bulk_cleanup_session_archive_save_failure_quarantines_sessions_without_reverting_done_tasks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.models import AgentRuntimeStatus
+
+    _isolate_hub_runtime(tmp_path, monkeypatch)
+    repo = _init_git_repo(tmp_path / "repo_rollback")
+    ws = workspace_manager.create_workspace(WorkspaceCreate(name="rollback", path=str(repo)))
+    now = workspace_manager._runtime_now()
+
+    _add_mock_tab(
+        tab_id="tab-rb-1",
+        name="Worker RB",
+        cwd=str(repo),
+        created_at=now - timedelta(hours=100),
+        workspace_id=ws.id,
+        workspace_name=ws.name,
+        workspace_role=WorkspaceSessionRole.WORKER,
+        managed_session_id="sess-rb-1",
+    )
+    workspace_manager.sessions["sess-rb-1"] = ManagedSession(
+        id="sess-rb-1",
+        workspace_id=ws.id,
+        title="Worker RB",
+        role=WorkspaceSessionRole.WORKER,
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        tab_id="tab-rb-1",
+        tmux_session="tmux-tab-rb-1",
+        workspace_path=str(repo),
+        ephemeral=True,
+        current_task_id="task-rb-1",
+        status=ManagedSessionStatus.IDLE,
+        created_at=now - timedelta(hours=100),
+        updated_at=now - timedelta(hours=100),
+    )
+    workspace_manager.tasks["task-rb-1"] = WorkspaceTask(
+        id="task-rb-1",
+        workspace_id=ws.id,
+        title="Readonly task",
+        prompt="readonly",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        status=WorkspaceTaskStatus.REVIEW,
+        session_id="sess-rb-1",
+        review_completed_at=now - timedelta(hours=5),
+        created_at=now - timedelta(hours=10),
+        updated_at=now - timedelta(hours=5),
+    )
+    workspace_manager.reports["rep-rb-1"] = AgentReport(
+        id="rep-rb-1",
+        workspace_id=ws.id,
+        task_id="task-rb-1",
+        session_id="sess-rb-1",
+        state=AgentReportState.COMPLETED,
+        message="done",
+        changed_files=[],
+        created_at=now - timedelta(hours=5),
+    )
+    workspace_manager._save_state()
+
+    orig_ws_save = workspace_manager._save_workspace_state
+    save_count = 0
+
+    def _fail_on_second_save(wid: str) -> None:
+        nonlocal save_count
+        save_count += 1
+        if save_count == 2:
+            raise OSError("simulated disk failure during batch session archive save")
+        orig_ws_save(wid)
+
+    monkeypatch.setattr(workspace_manager, "_save_workspace_state", _fail_on_second_save)
+
+    res = await bulk_cleanup_review_tasks(workspace_manager, workspace_id=ws.id, dry_run=False)
+    assert res["closed_count"] == 1
+    assert workspace_manager.tasks["task-rb-1"].status == WorkspaceTaskStatus.DONE
+    sess = workspace_manager.sessions["sess-rb-1"]
+    assert sess.archived is False
+    assert sess.runtime_status == AgentRuntimeStatus.ATTENTION
+    assert sess.chat_paused is True
+
+
+@pytest.mark.asyncio
+async def test_session_lifecycle_narrows_save_unless_workspace_row_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archiving/unarchiving a worker session saves only its workspace; retiring resident saves index."""
+    _isolate_hub_runtime(tmp_path, monkeypatch)
+    repo = _init_git_repo(tmp_path / "repo_save_narrow")
+    ws = workspace_manager.create_workspace(WorkspaceCreate(name="narrow", path=str(repo)))
+    now = workspace_manager._runtime_now()
+
+    for sid, tab_id, role in (
+        ("sess-worker", "tab-worker", WorkspaceSessionRole.WORKER),
+        ("sess-resident", "tab-resident", WorkspaceSessionRole.RESIDENT),
+    ):
+        _add_mock_tab(
+            tab_id=tab_id,
+            name=sid,
+            cwd=str(repo),
+            created_at=now,
+            workspace_id=ws.id,
+            workspace_name=ws.name,
+            workspace_role=role,
+            managed_session_id=sid,
+        )
+        workspace_manager.sessions[sid] = ManagedSession(
+            id=sid,
+            workspace_id=ws.id,
+            title=sid,
+            role=role,
+            agent_type=AgentType.CLAUDE,
+            session_kind=SessionKind.CHAT,
+            tab_id=tab_id,
+            tmux_session=f"tmux-{tab_id}",
+            workspace_path=str(repo),
+            ephemeral=(role == WorkspaceSessionRole.WORKER),
+            status=ManagedSessionStatus.IDLE,
+            created_at=now,
+            updated_at=now,
+        )
+
+    workspace_manager.workspaces[ws.id].resident_agent_session_id = "sess-resident"
+    workspace_manager._save_state()
+
+    full_saves = 0
+    ws_saves: list[str] = []
+    orig_full = workspace_manager._save_state
+    orig_ws = workspace_manager._save_workspace_state
+
+    def _spy_full() -> None:
+        nonlocal full_saves
+        full_saves += 1
+        orig_full()
+
+    def _spy_ws(wid: str) -> None:
+        ws_saves.append(wid)
+        orig_ws(wid)
+
+    monkeypatch.setattr(workspace_manager, "_save_state", _spy_full)
+    monkeypatch.setattr(workspace_manager, "_save_workspace_state", _spy_ws)
+
+    await workspace_manager.archive_session(ws.id, "sess-worker")
+    assert full_saves == 0
+    assert ws_saves == [ws.id]
+
+    await workspace_manager.unarchive_session(ws.id, "sess-worker")
+    assert full_saves == 0
+    assert ws_saves == [ws.id, ws.id]
+
+    # Archiving the resident session clears ws.resident_agent_session_id on the Workspace row,
+    # which must persist INDEX_FILE via _save_state().
+    await workspace_manager.archive_session(ws.id, "sess-resident")
+    assert workspace_manager.workspaces[ws.id].resident_agent_session_id is None
+    assert full_saves == 1

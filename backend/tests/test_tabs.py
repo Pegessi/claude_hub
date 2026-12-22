@@ -972,3 +972,82 @@ async def test_unarchive_tab_route_returns_409_for_managed_subagent(
     response = await client.post("/api/tabs/subagent-tab/unarchive")
     assert response.status_code == 409
     assert "cannot be restored as manual tabs" in response.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_archive_tabs_coalesces_state_save_and_preserves_order(
+    client: AsyncClient, monkeypatch: MonkeyPatch
+) -> None:
+    from claude_hub.services.ttyd_manager import TTYDProcess
+
+    manager = api_tabs_module.ttyd_manager
+    monkeypatch.setattr(manager, "processes", {})
+    monkeypatch.setattr(manager, "_tab_order", [])
+
+    for idx in range(5):
+        tid = f"manual-{idx}"
+        proc = TTYDProcess(
+            tab_id=tid,
+            name=f"Chat {idx}",
+            port=0,
+            cwd="/tmp/repo",
+            agent_type=AgentType.CODEX,
+            session_kind=SessionKind.CHAT,
+        )
+        manager.processes[tid] = proc
+        manager._tab_order.append(tid)
+
+    already_archived = TTYDProcess(
+        tab_id="already-archived",
+        name="Archived",
+        port=0,
+        cwd="/tmp/repo",
+        agent_type=AgentType.CODEX,
+        session_kind=SessionKind.CHAT,
+        archived=True,
+    )
+    manager.processes["already-archived"] = already_archived
+    manager._tab_order.append("already-archived")
+
+    subagent_proc = TTYDProcess(
+        tab_id="subagent-1",
+        name="Subagent",
+        port=0,
+        cwd="/tmp/repo",
+        agent_type=AgentType.CODEX,
+        session_kind=SessionKind.CHAT,
+        subagent_id="sa-1",
+    )
+    manager.processes["subagent-1"] = subagent_proc
+    manager._tab_order.append("subagent-1")
+
+    save_calls = 0
+
+    def _spy_save_state() -> None:
+        nonlocal save_calls
+        save_calls += 1
+
+    monkeypatch.setattr(manager, "_save_state", _spy_save_state)
+
+    response = await client.post(
+        "/api/tabs/bulk-archive",
+        json={
+            "tab_ids": [
+                "manual-0",
+                "already-archived",
+                "manual-1",
+                "missing-tab",
+                "subagent-1",
+                "manual-2",
+                "manual-3",
+                "manual-4",
+            ]
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["archived_ids"] == [f"manual-{i}" for i in range(5)]
+    assert body["skipped_ids"] == ["already-archived", "missing-tab", "subagent-1"]
+    assert save_calls == 1
+    for i in range(5):
+        assert manager.processes[f"manual-{i}"].archived is True

@@ -6613,3 +6613,72 @@ async def test_list_tab_agent_statuses_batches_panes_and_chat_summaries(
     assert by_id["chat-batch-2"].last_reply_excerpt == "hello-2"
     assert by_id["term-live"].detail == "claude is waiting"
     assert by_id["term-dead"].status == AgentRuntimeStatus.OFFLINE
+
+
+def test_defer_state_save_coalesces_batch_saves_and_flushes_after_failure(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Batched archives must flush once, never lose a pending save, and restore nesting."""
+    manager = TTYDManager.__new__(TTYDManager)
+    saves: list[str] = []
+    monkeypatch.setattr(manager, "_save_state", lambda: saves.append("save"))
+
+    manager._request_state_save()
+    assert saves == ["save"], "an unserialized request still writes immediately"
+
+    with manager.defer_state_save():
+        manager._request_state_save()
+        manager._request_state_save()
+        with manager.defer_state_save():
+            manager._request_state_save()
+        assert saves == ["save"], "an inner scope must not flush the outer batch"
+    assert saves == ["save", "save"], "the outermost scope flushes exactly once"
+
+    with pytest.raises(RuntimeError):
+        with manager.defer_state_save():
+            manager._request_state_save()
+            raise RuntimeError("archive batch aborted")
+    assert saves == ["save", "save", "save"], "an aborted batch still flushes committed state"
+
+    flushed = len(saves)
+    with manager.defer_state_save():
+        pass
+    assert len(saves) == flushed, "a scope with no requested save never writes"
+
+    manager._request_state_save()
+    assert len(saves) == flushed + 1, "deferral state is fully restored after the failure"
+
+
+async def test_defer_state_save_survives_out_of_order_overlapping_scopes(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Two batches can overlap across awaits; the last one out flushes and never strands the guard."""
+    manager = TTYDManager.__new__(TTYDManager)
+    saves: list[str] = []
+    monkeypatch.setattr(manager, "_save_state", lambda: saves.append("save"))
+
+    a_entered = asyncio.Event()
+    b_entered = asyncio.Event()
+    a_exited = asyncio.Event()
+
+    async def scope_a() -> None:
+        with manager.defer_state_save():
+            manager._request_state_save()
+            a_entered.set()
+            await b_entered.wait()
+        a_exited.set()
+
+    async def scope_b() -> None:
+        await a_entered.wait()
+        with manager.defer_state_save():
+            manager._request_state_save()
+            b_entered.set()
+            await a_exited.wait()
+
+    await asyncio.gather(scope_a(), scope_b())
+    assert saves == [
+        "save"
+    ], "the batch still open keeps deferring, and the last scope flushes once"
+
+    manager._request_state_save()
+    assert saves == ["save", "save"], "an out-of-order exit must not leave the guard stuck closed"

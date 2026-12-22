@@ -826,17 +826,17 @@ def test_archive_state_commit_failure_retains_owner_for_retry(
     if operation == "unarchive":
         assert client.post(url + "/archive").status_code == 200
 
-    def fail_save() -> None:
+    def fail_save(_workspace_id: str) -> None:
         raise RuntimeError("state storage unavailable")
 
-    monkeypatch.setattr(workspace_manager, "_save_state", fail_save)
+    monkeypatch.setattr(workspace_manager, "_save_workspace_state", fail_save)
     response = client.post(url + "/" + operation)
     assert response.status_code == 409
     retained = workspace_manager.sessions[session.id]
     assert retained.archived == (operation == "unarchive")
     assert retained.chat_paused
     assert retained.agent_session_id == "provider-conversation"
-    monkeypatch.setattr(workspace_manager, "_save_state", lambda: None)
+    monkeypatch.setattr(workspace_manager, "_save_workspace_state", lambda _workspace_id: None)
     assert client.post(url + "/" + operation).status_code == 200
     assert workspace_manager.sessions[session.id].archived == (operation == "archive")
 

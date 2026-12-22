@@ -279,6 +279,7 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
         session_id: str,
         *,
         before_archive: Callable[[], bool] | None = None,
+        persist_state: bool = True,
     ) -> ManagedSession: ...
 
     @abstractmethod
@@ -637,7 +638,9 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
     async def _await_lifecycle_cleanup(task: "asyncio.Task[Any]") -> None: ...
 
     @abstractmethod
-    def _quarantine_failed_session_deletion(self, session_id: str) -> None: ...
+    def _quarantine_failed_session_deletion(
+        self, session_id: str, *, persist: bool = True
+    ) -> None: ...
 
     @staticmethod
     @abstractmethod

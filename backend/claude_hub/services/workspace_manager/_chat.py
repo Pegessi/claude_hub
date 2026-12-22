@@ -146,7 +146,10 @@ class _ChatMixin(_WorkspaceManagerBase):
                 "updated_at": _now(),
             }
         )
-        self._save_state()
+        if session.workspace_id in self.workspaces:
+            self._save_workspace_state(session.workspace_id)
+        else:
+            self._save_state()
 
     async def cancel_chat_session(
         self, session_id: str, *, expected_turn_id: Optional[str] = None
@@ -183,7 +186,10 @@ class _ChatMixin(_WorkspaceManagerBase):
                             "updated_at": _now(),
                         }
                     )
-                    self._save_state()
+                    if session.workspace_id in self.workspaces:
+                        self._save_workspace_state(session.workspace_id)
+                    else:
+                        self._save_state()
                 return parked or cancelled
 
     async def _reset_session_context(self, session: ManagedSession) -> None:
