@@ -6,6 +6,7 @@ from typing import Any, Optional
 from claude_hub.services.dot.prompts import (
     MORNING_PATROL_CRON,
     MORNING_PATROL_MESSAGE,
+    RETIRED_PATROL_MESSAGES,
     RETIRED_TIDY_MESSAGES,
 )
 from claude_hub.services.dot.runtime.common import (
@@ -77,7 +78,7 @@ def _classify_dot_system_turn(
             return True, False, True
         if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES:
             return True, True, False
-        if text == MORNING_PATROL_MESSAGE:
+        if text == MORNING_PATROL_MESSAGE or text in RETIRED_PATROL_MESSAGES:
             return True, False, True
         return True, False, False
     if origin == "scheduled_task":
@@ -87,7 +88,7 @@ def _classify_dot_system_turn(
     # Exact schedule prompt match only for direct unit-test calls without turn_metadata
     if text == TIDY_MESSAGE or text in RETIRED_TIDY_MESSAGES:
         return True, True, False
-    if text == MORNING_PATROL_MESSAGE:
+    if text == MORNING_PATROL_MESSAGE or text in RETIRED_PATROL_MESSAGES:
         return True, False, True
     if text == WAKE_MESSAGE or text in RETIRED_WAKE_MESSAGES:
         return True, False, False
@@ -199,6 +200,11 @@ class DotSessionService(object):
             state.get("tidy_schedule_id"),
             state.get("patrol_schedule_id"),
         )
+
+    def is_tidy_schedule(self, schedule_id: Optional[str]) -> bool:
+        """True when ``schedule_id`` is Dot's standing memory-tidy schedule."""
+        state = self._peek_state()
+        return bool(schedule_id) and schedule_id == state.get("tidy_schedule_id")
 
     def is_system_turn(self, turn_id: Optional[str]) -> bool:
         """The Chat turn is a run of Dot's wake-up, tidy, or patrol schedule."""
@@ -389,7 +395,7 @@ class DotSessionService(object):
                     "Dot morning obligation check",
                     {"cron": MORNING_PATROL_CRON},
                     MORNING_PATROL_MESSAGE,
-                    (),
+                    RETIRED_PATROL_MESSAGES,
                 )
             )
         for key, name, timing, message, retired_messages in timings:
@@ -480,14 +486,19 @@ class DotSessionService(object):
         turn_metadata: Optional[dict[str, Any]] = None,
     ) -> TurnPlan:
         from ...agent_stream.turn_source import is_feishu_provider_text
+        from .obligations import local_patrol_stamp
 
         state = self.store.read_state()
         now = self._utc_now()
         stripped = text.lstrip()
         hub, tidy, patrol = _classify_dot_system_turn(stripped, turn_metadata, state=state)
         patrol_seed = ""
-        patrol_stamp = now.strftime("%Y-%m-%d")
+        patrol_stamp = local_patrol_stamp(now)
         patrol_focus_ids: list[str] = []
+        patrol_actions: list[dict[str, Any]] = []
+        patrol_weekly_action_keys: list[str] = []
+        turn_obligations: Optional[dict[str, Any]] = None
+        turn_attention: Optional[dict[str, Any]] = None
         if patrol:
             from ... import workspace_manager
             from .obligations import apply_morning_patrol_scan
@@ -498,12 +509,26 @@ class DotSessionService(object):
                 stamp=patrol_stamp,
                 advance_reminders=False,
                 emit_event=True,
+                now=now,
             )
+            turn_obligations = scan
+            if (
+                scan.get("active_chats_by_project")
+                or scan.get("active_topics")
+                or scan.get("friday_parked_review")
+            ):
+                turn_attention = scan
             if state.get("last_patrol_reminder_stamp") != patrol_stamp:
                 patrol_focus_ids = [
                     str(item["id"])
                     for item in (scan.get("focus_waiting_on_user") or [])
                     if isinstance(item.get("id"), str) and item.get("id")
+                ]
+                patrol_actions = list(scan.get("remindable_actions") or [])
+                patrol_weekly_action_keys = [
+                    str(item.get("action_key") or "")
+                    for item in (scan.get("friday_parked_review") or [])
+                    if item.get("action_key")
                 ]
             seed_parts: list[str] = []
             for bucket in (
@@ -516,12 +541,56 @@ class DotSessionService(object):
                     title = str(entry.get("title") or "").strip()
                     if title:
                         seed_parts.append(title)
+            for group in scan.get("active_chats_by_project") or []:
+                for chat in group.get("chats") or []:
+                    title = str(chat.get("title") or "").strip()
+                    if title:
+                        seed_parts.append(title)
+            for topic in scan.get("active_topics") or []:
+                title = str(topic.get("title") or "").strip()
+                if title:
+                    seed_parts.append(title)
             if not seed_parts:
                 for focus_item in self.store.list_focus():
                     title = str(focus_item.get("title") or "").strip()
                     if title:
                         seed_parts.append(title)
             patrol_seed = " ".join(seed_parts)
+        elif not hub:
+            low_text = stripped.lower()
+            inventory_ask = any(
+                token in low_text
+                for token in (
+                    "早报",
+                    "盘点",
+                    "主线",
+                    "在忙",
+                    "进展",
+                    "待办",
+                    "briefing",
+                    "morning patrol",
+                    "attention",
+                    "inventory",
+                )
+            )
+            if inventory_ask:
+                from ... import workspace_manager
+                from .obligations import build_unified_attention_snapshot
+
+                snap = build_unified_attention_snapshot(
+                    self.store,
+                    workspace_manager,
+                    now=now,
+                    include_topics=True,
+                )
+                if (
+                    snap.get("active_chats_by_project")
+                    or snap.get("active_topics")
+                    or snap.get("friday_parked_review")
+                ):
+                    turn_attention = snap
+                if snap.get("total"):
+                    turn_obligations = snap
         started = _parse_time(state.get("session_started_at"))
         turns = int(state.get("session_turns") or 0)
         same_session = bool(conversation_id) and conversation_id == state.get(
@@ -568,6 +637,8 @@ class DotSessionService(object):
             wake=hub,
             exclude_event_ids=self._in_flight_hub_event_ids(state),
             previous_snapshot=prev_snapshot,
+            obligations=turn_obligations,
+            attention=turn_attention,
             reach=reach_note(
                 (
                     ("tidy" if tidy else "patrol" if patrol else "wake")
@@ -610,6 +681,10 @@ class DotSessionService(object):
             sent["patrol_stamp"] = patrol_stamp
             if patrol_focus_ids:
                 sent["patrol_focus_ids"] = patrol_focus_ids
+            if patrol_actions:
+                sent["patrol_actions"] = patrol_actions
+            if patrol_weekly_action_keys:
+                sent["patrol_weekly_action_keys"] = patrol_weekly_action_keys
         updates: dict[str, Any] = {
             "session_conversation_id": None if rotate else conversation_id,
             "session_prepared_generation": prepared_generation,
@@ -740,15 +815,41 @@ class DotSessionService(object):
                 and patrol_stamp
                 and state.get("last_patrol_reminder_stamp") != patrol_stamp
             ):
+                from .obligations import advance_patrol_action_reminders
+
                 changes["last_patrol_reminder_stamp"] = patrol_stamp
-                focus_by_id = {str(item.get("id") or ""): item for item in self.store.list_focus()}
-                for fid in turn.get("patrol_focus_ids") or []:
-                    live_focus = focus_by_id.get(str(fid))
-                    if live_focus and live_focus.get("waiting_on") == "user":
-                        self.store.update_focus(
-                            str(fid),
-                            remind_count=int(live_focus.get("remind_count") or 0) + 1,
-                        )
+                patrol_actions = turn.get("patrol_actions")
+                weekly_keys = [
+                    str(key) for key in (turn.get("patrol_weekly_action_keys") or []) if key
+                ]
+                if isinstance(patrol_actions, list) and patrol_actions:
+                    advance_patrol_action_reminders(
+                        self.store,
+                        patrol_actions,
+                        stamp=patrol_stamp,
+                        friday_action_keys=weekly_keys,
+                    )
+                else:
+                    from ...agent_stream.redaction import mask_secrets
+
+                    focus_by_id = {
+                        str(item.get("id") or ""): item for item in self.store.list_focus()
+                    }
+                    for fid in turn.get("patrol_focus_ids") or []:
+                        live_focus = focus_by_id.get(str(fid))
+                        if live_focus and live_focus.get("waiting_on") == "user":
+                            next_count = int(live_focus.get("remind_count") or 0) + 1
+                            self.store.update_focus(str(fid), remind_count=next_count)
+                            self.store.advance_action_reminder(
+                                f"focus:{fid}",
+                                kind="focus",
+                                ref_id=str(fid),
+                                label=mask_secrets(str(live_focus.get("title") or fid)),
+                                stamp=patrol_stamp,
+                                baseline_count=next_count - 1,
+                            )
+                    if weekly_keys:
+                        self.store.mark_weekly_cleanup_prompted(weekly_keys, stamp=patrol_stamp)
             self.store.update_state(**changes)
             ids = [str(one) for one in turn.get("ids") or [] if one]
             if ids and finished:

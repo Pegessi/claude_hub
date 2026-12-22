@@ -176,7 +176,7 @@ async def test_fresh_batch_concurrency_cooldown_failure_and_restart(
 
 
 @pytest.mark.asyncio
-async def test_disabled_busy_native_and_manual_reaper_suppress_auto(
+async def test_disabled_and_active_reaper_suppress_auto_without_foreground_starvation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     now = datetime(2026, 10, 5, 10)
@@ -186,30 +186,10 @@ async def test_disabled_busy_native_and_manual_reaper_suppress_auto(
     dispatch = AsyncMock(return_value=SimpleNamespace(id="run-1", task_id="reaper"))
     monkeypatch.setattr(manager, "_summarize_workspace_feedback_locked", dispatch)
     await manager._tick_feedback_automation()
+    dispatch.assert_not_awaited()
+
     manager.configure_feedback_automation("ws", FeedbackAutomationSettings())
-    manager._feedback_chat_busy = lambda: True
-    await manager._tick_feedback_automation()
-    dispatch.assert_not_awaited()
-    monkeypatch.setattr(wm, "_now", lambda: now + timedelta(minutes=2))
-    manager._feedback_chat_busy = lambda: False
-    manager.sessions = {
-        "worker": ManagedSession(
-            id="worker",
-            workspace_id="ws",
-            tab_id="tab-worker",
-            role=WorkspaceSessionRole.WORKER,
-            agent_type=AgentType.CLAUDE,
-            status=ManagedSessionStatus.WORKING,
-            title="Worker",
-            workspace_path=str(tmp_path),
-            tmux_session="worker",
-            created_at=now,
-            updated_at=now,
-        )
-    }
-    await manager._tick_feedback_automation()
-    dispatch.assert_not_awaited()
-    manager.sessions = {}
+    # Active manual/legacy feedback reaper prevents re-entrant auto runs.
     manager.tasks = {
         "manual": WorkspaceTask(
             id="manual",
@@ -226,6 +206,29 @@ async def test_disabled_busy_native_and_manual_reaper_suppress_auto(
     }
     await manager._tick_feedback_automation()
     dispatch.assert_not_awaited()
+
+    # Once no reaper is running, an active foreground Chat or workspace worker
+    # MUST NOT starve background incremental feedback distillation.
+    manager.tasks = {}
+    manager._feedback_chat_busy = lambda: True
+    manager.sessions = {
+        "worker": ManagedSession(
+            id="worker",
+            workspace_id="ws",
+            tab_id="tab-worker",
+            role=WorkspaceSessionRole.WORKER,
+            agent_type=AgentType.CLAUDE,
+            status=ManagedSessionStatus.WORKING,
+            title="Worker",
+            workspace_path=str(tmp_path),
+            tmux_session="worker",
+            created_at=now,
+            updated_at=now,
+        )
+    }
+    monkeypatch.setattr(wm, "_now", lambda: now + timedelta(minutes=2))
+    await manager._tick_feedback_automation()
+    dispatch.assert_awaited_once()
 
 
 @pytest.mark.asyncio

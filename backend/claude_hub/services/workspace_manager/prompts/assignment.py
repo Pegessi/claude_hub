@@ -1,6 +1,11 @@
 """Prompt builders split from the compatibility mixin."""
 
 from claude_hub.services.dot.context import recall_worker_preferences
+from claude_hub.services.evo_topic import (
+    DEFAULT_EVO_TOPIC_SNAPSHOT_MAX_CHARS,
+    DEFAULT_EVO_TOPIC_TIMEOUT_SECONDS,
+    fetch_evo_topic_snapshot,
+)
 from claude_hub.services.task_dependencies import task_dependency_blockers
 
 from .._constants import *  # noqa: F401,F403
@@ -8,6 +13,27 @@ from .bootstrap import _BootstrapPromptsMixin
 
 
 class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
+    def _evo_topic_snapshot_block(
+        self,
+        workspace: Workspace,
+        task: WorkspaceTask,
+        session: ManagedSession,
+    ) -> str:
+        """Return a masked, one-shot evo_workspace topic snapshot block for task startup."""
+        if workspace.target != ExecutionTarget.LOCAL:
+            return ""
+        resolved_cwd = task.worktree_path or task.cwd or session.workspace_path or workspace.path
+        if not resolved_cwd:
+            return ""
+        snapshot = fetch_evo_topic_snapshot(
+            resolved_cwd,
+            max_chars=DEFAULT_EVO_TOPIC_SNAPSHOT_MAX_CHARS,
+            timeout_seconds=DEFAULT_EVO_TOPIC_TIMEOUT_SECONDS,
+            workspace=workspace,
+            workspaces=getattr(self, "workspaces", None),
+        )
+        return f"{snapshot}\n\n" if snapshot else ""
+
     def _build_task_assignment_prompt(
         self,
         workspace: Workspace,
@@ -15,10 +41,15 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
         session: ManagedSession,
         *,
         lesson_context: list[dict[str, Any]] | None = None,
+        topic_snapshot: str | None = None,
     ) -> str:
         if task.task_mode == WorkspaceTaskMode.SUBAGENT:
             return self._build_subagent_assignment_prompt(
-                workspace, task, session, lesson_context=lesson_context
+                workspace,
+                task,
+                session,
+                lesson_context=lesson_context,
+                topic_snapshot=topic_snapshot,
             )
         clear_note = (
             "This task is unrelated to prior work. Treat prior conversation context as stale.\n\n"
@@ -46,6 +77,11 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             workspace.name,
             f"{task.title}\n{task.prompt}",
             writable=task.recipe != WorkspaceTaskRecipe.TRIAGE_DIAGNOSE,
+        )
+        evo_topic_block = (
+            topic_snapshot
+            if topic_snapshot is not None
+            else self._evo_topic_snapshot_block(workspace, task, session)
         )
         assignment_attempt = max(task.dispatch_attempt, 1)
         started_call_id = self._report_prompt_call_id(
@@ -93,7 +129,7 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"{self._task_state_line(task)}\n"
             f"Dispatch reason: {task.dispatch_reason or 'not specified'}\n\n"
             f"{clear_note}{failure_note}Task description:\n{task.prompt}\n\n"
-            f"{attachment_note}{lesson_context_block}{worker_pref_block}{contract}\n"
+            f"{attachment_note}{lesson_context_block}{worker_pref_block}{evo_topic_block}{contract}\n"
             f"{self._recipe_assignment_block(workspace, task, session)}"
             f"{self._execution_complexity_assignment_block(task)}"
             f"{self._autonomous_assignment_block(task, session.agent_type)}"
@@ -125,6 +161,7 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
         session: ManagedSession,
         *,
         lesson_context: list[dict[str, Any]] | None = None,
+        topic_snapshot: str | None = None,
     ) -> str:
         """Minimal assignment prompt for subagent mode.
 
@@ -159,6 +196,11 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"{task.title}\n{task.prompt}",
             writable=task.recipe != WorkspaceTaskRecipe.TRIAGE_DIAGNOSE,
         )
+        evo_topic_block = (
+            topic_snapshot
+            if topic_snapshot is not None
+            else self._evo_topic_snapshot_block(workspace, task, session)
+        )
         assignment_attempt = max(task.dispatch_attempt, 1)
         started_call_id = self._report_prompt_call_id(
             task.id, "started", attempt=assignment_attempt
@@ -178,6 +220,7 @@ class _AssignmentPromptsMixin(_BootstrapPromptsMixin):
             f"{attachment_note}"
             f"{lesson_context_block}"
             f"{worker_pref_block}"
+            f"{evo_topic_block}"
             f"{recipe_block}"
             "You are a sub-agent executing a task delegated by another agent.\n"
             "The caller owns acceptance and any required review; no separate Goal Packet or bilingual "

@@ -15,6 +15,7 @@ from ._constants import *  # noqa: F401,F403
 # stays bounded.
 _CANONICAL_FP_RE = re.compile(r"^(workspace|family|global):[0-9a-f]{16}$")
 _MAX_FP_LEN_HARD = 64  # absolute ceiling — anything longer is treated as legacy
+_AUTO_FEEDBACK_MAX_BATCH_RECORDS = 5
 
 
 from ._base import _WorkspaceManagerBase
@@ -40,19 +41,26 @@ class _FeedbackMixin(_WorkspaceManagerBase):
                 self._feedback_automation_task = None
         await self._stop_feedback_reaper_jobs()
 
+    def _has_active_reaper_or_legacy(self, workspace_id: str) -> bool:
+        """True when either a silent reaper job or a legacy feedback_reaper task is active."""
+        if self._has_active_feedback_reaper_job(workspace_id):
+            return True
+        legacy = self._active_feedback_summary_task(workspace_id)
+        return legacy is not None and legacy.status != WorkspaceTaskStatus.TODO
+
+    def _feedback_reaper_busy(self, workspace_id: str) -> bool:
+        """True only when a feedback distillation job is already in flight (reentrancy guard)."""
+        if self._has_active_reaper_or_legacy(workspace_id):
+            return True
+        lock = self._feedback_summary_locks.get(workspace_id)
+        return bool(lock is not None and lock.locked())
+
     def _feedback_foreground_busy(self, workspace_id: str) -> bool:
-        active = any(
-            session.workspace_id == workspace_id
-            and not session.archived
-            and (
-                session.status in {ManagedSessionStatus.SPAWNING, ManagedSessionStatus.WORKING}
-                or session.runtime_status == AgentRuntimeStatus.WORKING
-                or session.pending_call_ids
-                or session.processing_call_ids
-            )
-            for session in self.sessions.values()
-        )
-        return bool(active or (self._feedback_chat_busy and self._feedback_chat_busy()))
+        """Foreground chats/workers no longer starve silent background feedback distillation.
+
+        Only guards against re-entrant concurrent feedback distillation jobs.
+        """
+        return self._feedback_reaper_busy(workspace_id)
 
     def feedback_automation_status(self, workspace_id: str) -> dict[str, Any]:
         if workspace_id not in self.workspaces:
@@ -121,27 +129,31 @@ class _FeedbackMixin(_WorkspaceManagerBase):
                     ):
                         controls.save(workspace_id, state)
                         continue
-                    if self._feedback_foreground_busy(workspace_id):
-                        state.last_outcome = "foreground_busy"
+                    if self._feedback_reaper_busy(workspace_id):
+                        state.last_outcome = "reaper_busy"
                         controls.save(workspace_id, state)
                         continue
                     lock = self._feedback_summary_locks.setdefault(workspace_id, asyncio.Lock())
                     if lock.locked():
                         continue
+                    batch_limit = min(
+                        max(int(state.settings.max_records), 1),
+                        _AUTO_FEEDBACK_MAX_BATCH_RECORDS,
+                    )
                     async with lock:
                         summary_input = await asyncio.to_thread(
                             store.prepare_summary_input,
                             workspace_id,
                             self._workspace_task_records_dir(workspace_id),
                             mode=FeedbackSummaryMode.INCREMENTAL,
-                            limit=state.settings.max_records,
+                            limit=batch_limit,
                             force=False,
                             now=now,
                             automatic_since=state.initialized_at,
                             automatic_cursor=state.scan_cursor,
                         )
                         latest = controls.state(workspace_id, now)
-                        if latest.settings != state.settings or self._feedback_foreground_busy(
+                        if latest.settings != state.settings or self._has_active_reaper_or_legacy(
                             workspace_id
                         ):
                             continue
@@ -159,7 +171,7 @@ class _FeedbackMixin(_WorkspaceManagerBase):
                         try:
                             run = await self._summarize_workspace_feedback_locked(
                                 workspace_id,
-                                FeedbackSummaryRequest(limit=state.settings.max_records),
+                                FeedbackSummaryRequest(limit=batch_limit),
                                 summary_input=summary_input,
                             )
                             state.last_run_id = run.id

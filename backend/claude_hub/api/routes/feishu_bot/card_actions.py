@@ -15,7 +15,7 @@ import time
 import uuid
 from collections import deque
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
@@ -34,6 +34,13 @@ from ....services.chat_message_inbox import InboxError
 from ....services.feishu_bot import FeishuBotClient, FeishuMessageEvent
 from ....services.feishu_bot_pool import FeishuBotPoolError
 from ....services.feishu_message_format import build_feishu_question_card_payload
+from ....services.sleep_evolution import (
+    SLEEP_EVOLUTION_ACTION_KIND,
+    SLEEP_EVOLUTION_DECISIONS,
+    SleepEvolutionDecision,
+    is_valid_sleep_evolution_id,
+    sleep_evolution_coordinator,
+)
 
 _rates: dict[str, deque[float]] = {}
 _mirror_locks: dict[str, asyncio.Lock] = {}
@@ -394,6 +401,104 @@ def _toast(text: str, kind: str = "info") -> dict[str, Any]:
     return {"toast": {"type": kind, "content": text}}
 
 
+def _verify_sleep_evolution_operator(
+    bot_id: str,
+    header: dict[str, Any],
+    event: dict[str, Any],
+    context: dict[str, Any],
+    operator: dict[str, Any],
+) -> tuple[str, str]:
+    """Authenticate bot callback identity and authorized private operator binding."""
+    from ... import feishu_bot as bot
+
+    try:
+        effective = bot._pool.effective(bot_id)
+    except FeishuBotPoolError:
+        raise HTTPException(403, "Bot unavailable") from None
+    entry = bot._pool.snapshot().get(bot_id)
+    if (
+        not effective.callback_enabled
+        or not effective.expected_tenant_key
+        or header.get("app_id") != effective.app_id
+        or header.get("tenant_key") != effective.expected_tenant_key
+        or operator.get("tenant_key") != effective.expected_tenant_key
+        or event.get("host") != "im_message"
+    ):
+        raise HTTPException(403, "Card binding mismatch")
+
+    stamp = header.get("create_time")
+    if not isinstance(stamp, str) or not stamp.isdecimal():
+        raise HTTPException(403, "Invalid card event time")
+    divisor = 1_000_000 if len(stamp) >= 16 else (1_000 if len(stamp) >= 13 else 1)
+    if abs(time.time() - int(stamp) / divisor) > 300:
+        raise HTTPException(403, "Invalid card event time")
+
+    chat_id = context.get("open_chat_id")
+    message_id = context.get("open_message_id")
+    open_id = operator.get("open_id")
+    if not isinstance(chat_id, str) or not chat_id or not isinstance(open_id, str) or not open_id:
+        raise HTTPException(403, "Card operator identity missing")
+
+    matched_binding = next(
+        (
+            binding
+            for binding in _entry_bindings(entry)
+            if not binding.is_group
+            and binding.chat_id == chat_id
+            and binding.sender_open_id == open_id
+            and bot._owner_is_authorized(binding.owner)
+            and bot._binding_still_routes(effective, binding)
+        ),
+        None,
+    )
+    if matched_binding is None:
+        raise HTTPException(403, "Operator is not authorized for this bot binding")
+    return chat_id, str(message_id or "")
+
+
+async def _handle_sleep_evolution_action(
+    *,
+    bot_id: str,
+    header: dict[str, Any],
+    event: dict[str, Any],
+    context: dict[str, Any],
+    operator: dict[str, Any],
+    value: dict[str, Any],
+    event_key: str,
+    fingerprint: str,
+    inbox: Any,
+) -> dict[str, Any]:
+    digest_id = value.get("digest_id")
+    item_id = value.get("item_id")
+    decision = value.get("decision")
+    if (
+        not is_valid_sleep_evolution_id(digest_id)
+        or not is_valid_sleep_evolution_id(item_id)
+        or not isinstance(decision, str)
+        or decision not in SLEEP_EVOLUTION_DECISIONS
+    ):
+        raise HTTPException(400, "Invalid sleep_evolution card payload")
+
+    chat_id, message_id = _verify_sleep_evolution_operator(bot_id, header, event, context, operator)
+
+    submission = sleep_evolution_coordinator.submit(
+        bot_id=bot_id,
+        chat_id=chat_id,
+        message_id=message_id,
+        digest_id=str(digest_id),
+        item_id=str(item_id),
+        decision=cast(SleepEvolutionDecision, decision),
+    )
+    async with inbox._lock:
+        inbox.callback_receipts[event_key] = {
+            "fingerprint": fingerprint,
+            "kind": SLEEP_EVOLUTION_ACTION_KIND,
+            "decision": decision,
+        }
+        inbox._save()
+    return _toast(submission.toast_text, submission.toast_type)
+
+
 async def handle_action(bot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     header, event = payload.get("header"), payload.get("event")
     if not isinstance(header, dict) or not isinstance(event, dict):
@@ -412,6 +517,8 @@ async def handle_action(bot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     if prior:
         if prior["fingerprint"] != fingerprint:
             raise HTTPException(409, "Callback event payload changed")
+        if prior.get("kind") == SLEEP_EVOLUTION_ACTION_KIND:
+            return _toast("操作已受理，无需重复点击")
         return _toast("Answer already received")
     context, operator, action = event.get("context"), event.get("operator"), event.get("action")
     if (
@@ -421,6 +528,18 @@ async def handle_action(bot_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     ):
         raise HTTPException(400, "Invalid card context")
     value = action.get("value")
+    if isinstance(value, dict) and value.get("kind") == SLEEP_EVOLUTION_ACTION_KIND:
+        return await _handle_sleep_evolution_action(
+            bot_id=bot_id,
+            header=header,
+            event=event,
+            context=context,
+            operator=operator,
+            value=value,
+            event_key=event_key,
+            fingerprint=fingerprint,
+            inbox=inbox,
+        )
     if (
         not isinstance(value, dict)
         or type(value.get("v")) is not int

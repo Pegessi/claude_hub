@@ -459,6 +459,14 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
     ) -> str: ...
 
     @abstractmethod
+    def _evo_topic_snapshot_block(
+        self,
+        workspace: Workspace,
+        task: WorkspaceTask,
+        session: ManagedSession,
+    ) -> str: ...
+
+    @abstractmethod
     def _build_task_assignment_prompt(
         self,
         workspace: Workspace,
@@ -466,6 +474,7 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
         session: ManagedSession,
         *,
         lesson_context: list[dict[str, Any]] | None = None,
+        topic_snapshot: str | None = None,
     ) -> str: ...
 
     @abstractmethod

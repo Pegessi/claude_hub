@@ -620,7 +620,10 @@ class SessionCore(ABC):
         if not self._hub_runtime_guidance_injected:
             self._hub_runtime_guidance_injected = True
             env_snapshot = await self._collect_startup_env_snapshot()
-            first_context = "\n\n".join(part for part in (env_snapshot, turn_context) if part)
+            topic_snapshot = await self._collect_startup_topic_snapshot(text)
+            first_context = "\n\n".join(
+                part for part in (env_snapshot, topic_snapshot, turn_context) if part
+            )
             wrap = self._runtime.wrap_runtime_guidance()
             if getattr(self.session, "subagent_id", None):
                 # Subagent Chats do not get the `agent run` recipe (bounded fan-out).
@@ -650,6 +653,45 @@ class SessionCore(ABC):
             return await asyncio.wait_for(
                 asyncio.to_thread(build_startup_env_snapshot, workspace_path),
                 timeout=0.25,
+            )
+        except Exception:
+            return ""
+
+    async def _collect_startup_topic_snapshot(self, text: str = "") -> str:
+        """Collect bounded, fail-silent Turn-1 evo_workspace topic snapshot once per session.
+
+        Injected only alongside Turn-1 guidance; never mutates fixed system prompt
+        prefixes on subsequent turns so provider KV-Cache stays intact.
+        """
+        from ...evo_topic import (
+            DEFAULT_EVO_TOPIC_SNAPSHOT_MAX_CHARS,
+            DEFAULT_EVO_TOPIC_TIMEOUT_SECONDS,
+            EVO_TOPIC_SNAPSHOT_MARKER,
+            fetch_evo_topic_snapshot,
+        )
+
+        if EVO_TOPIC_SNAPSHOT_MARKER in text:
+            return ""
+        if getattr(self.session, "target", ExecutionTarget.LOCAL) != ExecutionTarget.LOCAL:
+            return ""
+        base_url = getattr(self, "_base", None)
+        if isinstance(base_url, str) and base_url:
+            from urllib.parse import urlsplit
+
+            if urlsplit(base_url).hostname not in {None, "127.0.0.1", "localhost", "::1"}:
+                return ""
+        workspace_path = getattr(self.session, "workspace_path", None)
+        if not workspace_path:
+            return ""
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(
+                    fetch_evo_topic_snapshot,
+                    workspace_path,
+                    max_chars=DEFAULT_EVO_TOPIC_SNAPSHOT_MAX_CHARS,
+                    timeout_seconds=DEFAULT_EVO_TOPIC_TIMEOUT_SECONDS,
+                ),
+                timeout=DEFAULT_EVO_TOPIC_TIMEOUT_SECONDS + 0.1,
             )
         except Exception:
             return ""

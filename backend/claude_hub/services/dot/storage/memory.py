@@ -23,6 +23,8 @@ from claude_hub.services.hub_events import HubEventStream
 
 FOCUS_STEP_STATUSES = ("done", "active", "todo")
 FOCUS_WAITING_ON = ("user", "agent")
+ACTION_REMIND_PARK_THRESHOLD = 2
+_ATTENTION_REMINDERS_FILE = "attention_reminders.json"
 
 
 def _clean_focus_steps(raw: Any) -> list[dict[str, str]]:
@@ -111,6 +113,8 @@ class DotMemoryStore(DotRepository):
             for item in items:
                 if item.get("id") != focus_id:
                     continue
+                meaningful_keys = {"title", "why", "steps", "waiting_on", "status"}
+                meaningful_applied = False
                 for key in (
                     "title",
                     "why",
@@ -149,13 +153,226 @@ class DotMemoryStore(DotRepository):
                     elif key == "remind_count":
                         value = max(0, int(value or 0))
                     item[key] = value
+                    if key in meaningful_keys:
+                        meaningful_applied = True
                 item.setdefault("steps", [])
                 item.setdefault("waiting_on", None)
                 item.setdefault("remind_count", 0)
+                if meaningful_applied and "remind_count" not in changes:
+                    item["remind_count"] = 0
                 item["updated"] = self._now_iso()
                 self._write_json("focus.json", items)
+                if meaningful_applied:
+                    drop_records = (
+                        item.get("status", "active") != "active" or item.get("waiting_on") != "user"
+                    )
+                    self._reset_focus_action_reminders_locked(
+                        focus_id,
+                        remove=drop_records,
+                    )
                 return dict(item)
         return None
+
+    # ── action-level reminder backoff ───────────────────────────────────
+
+    def _reset_focus_action_reminders_locked(self, focus_id: str, *, remove: bool = False) -> int:
+        raw = self._read_json(_ATTENTION_REMINDERS_FILE, {}, update=True)
+        if not isinstance(raw, dict) or not raw:
+            return 0
+        prefix = f"focus:{focus_id}:step:"
+        exact = f"focus:{focus_id}"
+        changed = 0
+        now_stamp = self._now_iso()
+        for key in list(raw.keys()):
+            if key != exact and not key.startswith(prefix):
+                continue
+            if remove:
+                raw.pop(key, None)
+            else:
+                entry = raw.get(key)
+                if isinstance(entry, dict):
+                    entry["remind_count"] = 0
+                    entry["status"] = "active"
+                    entry["parked_at"] = None
+                    entry["last_reminded_stamp"] = None
+                    entry["last_weekly_prompt_stamp"] = None
+                    entry["updated"] = now_stamp
+            changed += 1
+        if changed:
+            self._write_json(_ATTENTION_REMINDERS_FILE, raw)
+        return changed
+
+    def list_action_reminders(self) -> dict[str, dict[str, Any]]:
+        """Return persisted action-level reminder records keyed by ``action_key``."""
+        self.ensure()
+        raw = self._read_json(_ATTENTION_REMINDERS_FILE, {})
+        if not isinstance(raw, dict):
+            return {}
+        return {
+            str(key): dict(val)
+            for key, val in raw.items()
+            if isinstance(key, str) and key and isinstance(val, dict)
+        }
+
+    def get_action_reminder(self, action_key: str) -> Optional[dict[str, Any]]:
+        if not action_key:
+            return None
+        return self.list_action_reminders().get(action_key)
+
+    def advance_action_reminder(
+        self,
+        action_key: str,
+        *,
+        kind: str,
+        ref_id: str,
+        label: str,
+        fingerprint: str = "",
+        stamp: str = "",
+        baseline_count: int = 0,
+    ) -> dict[str, Any]:
+        """Increment an action's reminder counter and auto-park once ``remind_count >= 2``."""
+        key = str(action_key or "").strip()
+        if not key:
+            raise ValueError("action_key is required")
+        self.ensure()
+        with self._lock:
+            raw = self._read_json(_ATTENTION_REMINDERS_FILE, {}, update=True)
+            if not isinstance(raw, dict):
+                raw = {}
+            existing = raw.get(key) if isinstance(raw.get(key), dict) else None
+            now_stamp = self._now_iso()
+            same_fp = bool(
+                existing is not None
+                and (
+                    not fingerprint
+                    or not existing.get("fingerprint")
+                    or existing.get("fingerprint") == fingerprint
+                )
+            )
+            if (
+                existing is not None
+                and stamp
+                and existing.get("last_reminded_stamp") == stamp
+                and same_fp
+            ):
+                return dict(existing)
+            if existing is not None and same_fp:
+                prev_count = max(int(existing.get("remind_count") or 0), int(baseline_count or 0))
+            elif existing is not None and not same_fp:
+                # Underlying state changed since last reminder -> fresh backoff window.
+                prev_count = 0
+            else:
+                prev_count = max(0, int(baseline_count or 0))
+            next_count = prev_count + 1
+            parked = next_count >= ACTION_REMIND_PARK_THRESHOLD
+            parked_at = (
+                (existing.get("parked_at") if existing and same_fp else None) or now_stamp
+                if parked
+                else None
+            )
+            record: dict[str, Any] = {
+                "action_key": key,
+                "kind": str(kind or "action"),
+                "ref_id": str(ref_id or ""),
+                "label": str(label or "")[:240],
+                "fingerprint": str(fingerprint or ""),
+                "remind_count": next_count,
+                "status": "parked" if parked else "active",
+                "last_reminded_at": now_stamp,
+                "last_reminded_stamp": stamp or None,
+                "parked_at": parked_at,
+                "last_weekly_prompt_stamp": (
+                    existing.get("last_weekly_prompt_stamp") if existing and same_fp else None
+                ),
+                "updated": now_stamp,
+            }
+            raw[key] = record
+            self._write_json(_ATTENTION_REMINDERS_FILE, raw)
+            return dict(record)
+
+    def acknowledge_action_reminder(
+        self,
+        action_key: str,
+        *,
+        fingerprint: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Reset an action's reminder backoff after user interaction."""
+        key = str(action_key or "").strip()
+        if not key:
+            return None
+        self.ensure()
+        with self._lock:
+            raw = self._read_json(_ATTENTION_REMINDERS_FILE, {}, update=True)
+            if not isinstance(raw, dict):
+                raw = {}
+            existing = raw.get(key)
+            now_stamp = self._now_iso()
+            # Keep step-less Focus items in focus.json in sync so baseline_count
+            # does not immediately re-park on the next obligation scan.
+            if key.startswith("focus:") and ":step:" not in key:
+                focus_id = key[len("focus:") :]
+                if focus_id:
+                    focus_items = self._read_json("focus.json", [], update=True)
+                    focus_changed = False
+                    for focus in focus_items:
+                        if focus.get("id") == focus_id and int(focus.get("remind_count") or 0) != 0:
+                            focus["remind_count"] = 0
+                            focus["updated"] = now_stamp
+                            focus_changed = True
+                    if focus_changed:
+                        self._write_json("focus.json", focus_items)
+            if not isinstance(existing, dict):
+                return None
+            existing["remind_count"] = 0
+            existing["status"] = "active"
+            existing["parked_at"] = None
+            existing["last_reminded_stamp"] = None
+            existing["last_weekly_prompt_stamp"] = None
+            if fingerprint is not None:
+                existing["fingerprint"] = str(fingerprint)
+            existing["updated"] = now_stamp
+            raw[key] = existing
+            self._write_json(_ATTENTION_REMINDERS_FILE, raw)
+            return dict(existing)
+
+    def mark_weekly_cleanup_prompted(
+        self,
+        action_keys: Iterable[str],
+        *,
+        stamp: str,
+    ) -> int:
+        """Record that parked actions were listed in the Friday weekly cleanup digest."""
+        keys = [str(k).strip() for k in action_keys if str(k).strip()]
+        if not keys or not stamp:
+            return 0
+        self.ensure()
+        with self._lock:
+            raw = self._read_json(_ATTENTION_REMINDERS_FILE, {}, update=True)
+            if not isinstance(raw, dict):
+                raw = {}
+            updated = 0
+            now_stamp = self._now_iso()
+            for key in keys:
+                entry = raw.get(key)
+                if not isinstance(entry, dict):
+                    entry = {
+                        "action_key": key,
+                        "kind": "action",
+                        "ref_id": "",
+                        "label": key,
+                        "fingerprint": "",
+                        "remind_count": ACTION_REMIND_PARK_THRESHOLD,
+                        "status": "parked",
+                        "parked_at": now_stamp,
+                    }
+                    raw[key] = entry
+                if entry.get("last_weekly_prompt_stamp") != stamp:
+                    entry["last_weekly_prompt_stamp"] = stamp
+                    entry["updated"] = now_stamp
+                    updated += 1
+            if updated:
+                self._write_json(_ATTENTION_REMINDERS_FILE, raw)
+            return updated
 
     # ── work ────────────────────────────────────────────────────────────
 
