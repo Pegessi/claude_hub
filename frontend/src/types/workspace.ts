@@ -280,6 +280,7 @@ export interface WorkspaceTask {
   autonomous_run?: AutonomousRun | null
   status: WorkspaceTaskStatus
   session_id?: string | null
+  subagent_id?: string | null
   related_task_id?: string | null
   parent_task_id?: string | null
   root_task_id?: string | null

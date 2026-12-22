@@ -9,6 +9,7 @@ import {
 
 import { API_BASE } from '@/stores/terminal/helpers'
 import { useTerminalStore } from '@/stores/terminalStore'
+import { useBackgroundTasksRevision } from '@/composables/usePendingApprovals'
 import { useAppStore } from '@/stores/appStore'
 import {
   buildSubagentJumpChips,
@@ -164,6 +165,14 @@ export function useParentSubagents(tabId: Ref<string>) {
 
   // The pane component stays mounted while the user switches its tab; a
   // tabId change means this pane is the active one, so refetch immediately.
+  const dockRevision = useBackgroundTasksRevision()
+  watch(
+    () => (tabId.value ? dockRevision.value[tabId.value] || 0 : 0),
+    rev => {
+      if (rev > 0) void refresh()
+    },
+  )
+
   watch(tabId, () => {
     summaries.value = []
     failed.value = false

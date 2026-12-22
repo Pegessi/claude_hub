@@ -32,6 +32,11 @@ export function useAppStore() {
   return globalThis.__subagentHarness.appStore;
 }
 `)
+const pendingApprovalsStubUrl = dataUrl(`
+export function useBackgroundTasksRevision() {
+  return { value: {} };
+}
+`)
 let presentationUrl = dataUrl(transpile('../src/features/chat/presentation/subagentJump.ts'))
 let composableCode = transpile('../src/features/chat/controllers/useParentSubagents.ts')
 for (const [specifier, url] of [
@@ -39,6 +44,7 @@ for (const [specifier, url] of [
   ['@/stores/terminal/helpers', helpersStubUrl],
   ['@/stores/terminalStore', terminalStoreStubUrl],
   ['@/stores/appStore', appStoreStubUrl],
+  ['@/composables/usePendingApprovals', pendingApprovalsStubUrl],
   ['../presentation/subagentJump', presentationUrl],
 ]) {
   composableCode = composableCode.replaceAll(`'${specifier}'`, JSON.stringify(url))

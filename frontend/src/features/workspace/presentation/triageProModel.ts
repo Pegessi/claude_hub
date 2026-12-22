@@ -560,8 +560,14 @@ export function buildTriageTaskViewModel(input: {
     ? evidenceLine(newestReport.summary_zh)
     : ''
 
+  const manualAbortSummary = task.manual_aborted_at
+    ? (evidenceLine(task.manual_abort_reason) ||
+       evidenceLine(newestReport?.message_zh || newestReport?.message))
+    : ''
+
   const outcomeSummary =
     (task.status === 'failed' && task.failure_reason ? evidenceLine(task.failure_reason) : '') ||
+    manualAbortSummary ||
     newestReportSummary ||
     ev.outcome ||
     evidenceLine(task.goal_packet?.objective) ||
@@ -603,11 +609,11 @@ export function buildTriageTaskViewModel(input: {
       : '') ||
     (task.latest_progress?.summary || '')
   const digest = parseStructuredDigest(rawDigestSource, task, lifecycle)
-  const deliverables = extractDeliverables(task, reports, markdownDocs)
+  const deliverables = extractDeliverables(task, activeReports, markdownDocs)
   const validation = parseStructuredValidation(ev.validation, ev.risks, ev.acceptance)
   const milestones = buildKeyMilestones({
     task,
-    reports,
+    reports: activeReports,
     events,
     sessionsById,
     currentHeadline: digest.headline,

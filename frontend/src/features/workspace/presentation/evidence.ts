@@ -48,23 +48,51 @@ const MAX_EVIDENCE_LINKS = 6
  * Exclude superseded manual-abort audit reports from a previous attempt once a
  * task has been restarted (`manual_aborted_at` cleared).
  */
+export function parseUtcTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return Number.NaN
+  const trimmed = iso.trim()
+  if (!trimmed) return Number.NaN
+  const normalized =
+    /^d{4}-d{2}-d{2}[T ]d{2}:d{2}:d{2}(?:.d+)?$/.test(trimmed)
+      ? trimmed.replace(' ', 'T') + 'Z'
+      : trimmed
+  return Date.parse(normalized)
+}
+
 export function filterActiveAttemptReports(
   task: WorkspaceTask,
   reports: readonly AgentReport[],
 ): readonly AgentReport[] {
   if (task.manual_aborted_at || reports.length === 0) return reports
-  const startedMs = task.started_at ? Date.parse(task.started_at) : Number.NaN
+  const attemptPivotIso =
+    task.started_at || task.queued_at || task.completed_at || task.failed_at || null
+  const pivotMs = parseUtcTimestampMs(attemptPivotIso)
   return reports.filter(report => {
     if (report.risk_level !== 'manual_control') return true
     if (task.status === 'working' || task.status === 'queued' || task.status === 'review') {
       return false
     }
-    const createdMs = Date.parse(report.created_at)
-    if (!Number.isNaN(startedMs) && !Number.isNaN(createdMs) && createdMs < startedMs) {
+    const createdMs = parseUtcTimestampMs(report.created_at)
+    if (!Number.isNaN(pivotMs) && !Number.isNaN(createdMs) && createdMs <= pivotMs) {
       return false
     }
     return true
   })
+}
+
+export function newestActiveReport(reports: readonly AgentReport[]): AgentReport | null {
+  if (reports.length === 0) return null
+  let best: AgentReport | null = null
+  let bestMs = Number.NEGATIVE_INFINITY
+  for (const r of reports) {
+    const ms = parseUtcTimestampMs(r.created_at)
+    const score = Number.isNaN(ms) ? Number.NEGATIVE_INFINITY : ms
+    if (best === null || score >= bestMs) {
+      best = r
+      bestMs = score
+    }
+  }
+  return best
 }
 
 /** Newest report that carries evidence; falls back to the newest report. */

@@ -229,7 +229,7 @@ import {
   type SubagentJumpChip,
   type SubagentSummary,
 } from '../presentation/subagentJump'
-import { returnToParentTaskInspector, useWorkInspector } from '../controllers/workInspector'
+import { clearParentTaskBreadcrumb, returnToParentTaskInspector, useWorkInspector } from '../controllers/workInspector'
 
 const { parentTaskBreadcrumb } = useWorkInspector()
 
@@ -524,6 +524,7 @@ async function deliverToParent() {
 }
 
 function close() {
+  clearParentTaskBreadcrumb()
   terminalStore.closeSubagentInspection()
   const target = openerEl
   openerEl = null

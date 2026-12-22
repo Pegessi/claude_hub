@@ -168,7 +168,7 @@ export function usePendingApprovals() {
       })
       if (!res.ok) return false
       pendingCards.value = pendingCards.value.filter(card => card.id !== taskId)
-      void fetch(`/api/workspaces/tasks/${encodeURIComponent(taskId)}/cleanup-session`, {
+      void fetch('/api/workspaces/tasks/' + encodeURIComponent(taskId) + '/cleanup', {
         method: 'POST',
       }).catch(() => undefined)
       return true

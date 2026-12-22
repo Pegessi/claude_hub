@@ -244,8 +244,7 @@ export function useWorkspaceTaskPresentation(inputs: WorkspaceTaskPresentationIn
     return (
       task.status === 'queued' ||
       task.status === 'working' ||
-      task.status === 'review' ||
-      task.status === 'failed'
+      task.status === 'review'
     )
   }
 

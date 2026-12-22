@@ -3,150 +3,146 @@
     <div
       v-if="target"
       class="peek-drawer-backdrop"
-      data-testid="work-peek-steer-drawer"
-      @click.self="close"
+      @click.self="closeWorkInspector"
     >
       <aside
         ref="drawerRef"
         class="peek-drawer"
         role="dialog"
         aria-modal="true"
-        :aria-label="`Task ${displayTitle}`"
+        :aria-label="`Subagent 关联 Task 检视与操控：${target.title}`"
       >
-        <!-- 1. Instant Header (<16ms using cached card state while full status hydrates) -->
-        <header class="peek-head">
-          <div class="peek-head-meta">
+        <!-- 1. Header: Code, Title, Status, Quick Board Escape Hatch & Close -->
+        <header class="peek-header">
+          <div class="peek-header-top">
+            <span class="peek-code">{{ shortCode }}</span>
             <span
               class="peek-status-pill"
-              :data-tone="statusBadge.tone"
-            >
-              <i class="peek-status-dot" />
-              {{ statusBadge.label }}
-            </span>
-            <span class="peek-code">Subagent · Task {{ shortCode }}</span>
-            <span
-              v-if="workspaceLabel"
-              class="peek-ws-name"
-            >· {{ workspaceLabel }}</span>
+              :data-tone="statusMeta.tone"
+            >{{ statusMeta.label }}</span>
             <span
               v-if="branchLabel"
               class="peek-branch"
               :title="branchLabel"
             >{{ branchLabel }}</span>
-
-            <div class="peek-head-right">
-              <button
-                type="button"
-                class="peek-link-btn"
-                title="在任务看板查看关联 Task 的完整提交记录与文件对比"
-                @click="openFullBoard"
-              >
-                关联 Task ↗
-              </button>
-              <button
-                type="button"
-                class="peek-close-btn"
-                aria-label="关闭透视抽屉"
-                @click="close"
-              >
-                ✕
-              </button>
-            </div>
+            <div class="peek-header-spacer" />
+            <button
+              type="button"
+              class="peek-board-link"
+              title="切换到看板查看完整代码变更与产物文件"
+              @click="jumpToFullWorkspaceBoard(target.workspaceId, target.taskId)"
+            >
+              关联 Task ↗
+            </button>
+            <button
+              ref="closeBtnRef"
+              type="button"
+              class="peek-close-btn"
+              aria-label="关闭抽屉"
+              @click="closeWorkInspector"
+            >
+              ✕
+            </button>
           </div>
 
-          <h2
-            class="peek-title"
-            :title="displayTitle"
-          >
-            {{ displayTitle }}
+          <h2 class="peek-title">
+            {{ fullTask?.title || target.title }}
           </h2>
 
-          <div class="peek-pipeline-strip">
+          <!-- 1.5 Pipeline Progress Bar -->
+          <div class="peek-pipeline-bar">
             <span
               class="peek-pipe-step"
-              :class="{ 'is-active': effectiveStatus === 'working' && !reviewerSessionId }"
-            >1. Worker 执行</span>
+              :class="{
+                'is-active': effectiveStatus === 'working' && !hasRealActiveReviewer,
+                'is-done': effectiveStatus === 'review' || effectiveStatus === 'done' || hasRealActiveReviewer,
+              }"
+            >① Subagent 执行</span>
             <span class="peek-pipe-arrow">→</span>
             <span
               class="peek-pipe-step"
-              :class="{ 'is-active': (effectiveStatus === 'review' || Boolean(reviewerSessionId)) && !canApprove }"
-            >2. Reviewer 盲审</span>
+              :class="{
+                'is-active': (effectiveStatus === 'review' && !pendingApproval) || hasRealActiveReviewer,
+                'is-done': pendingApproval || effectiveStatus === 'done',
+              }"
+            >② 自动盲审</span>
             <span class="peek-pipe-arrow">→</span>
             <span
               class="peek-pipe-step"
-              :class="{ 'is-active': canApprove, 'is-done': effectiveStatus === 'done' }"
-            >3. 你拍板验收</span>
-            <span class="peek-pipe-owner">自动推进 · 底部随时发消息干预</span>
+              :class="{
+                'is-active': pendingApproval,
+                'is-done': effectiveStatus === 'done',
+              }"
+            >③ 你拍板验收</span>
+            <span class="peek-pipe-owner">你拥有随时纠偏、中断与终止权</span>
           </div>
 
-          <!-- 2. Explicit Action & Control Strip (No hidden disclosure, no window.prompt!) -->
-          <div class="peek-control-bar">
-            <button
-              v-if="canStart"
-              type="button"
-              class="peek-btn peek-btn--primary"
-              :disabled="actionBusy !== null"
-              @click="handleStartTask"
-            >
-              {{ actionBusy === 'start' ? '启动中…' : '▶ 启动任务' }}
-            </button>
-
+          <!-- 2. Explicit Lifecycle Action Bar (No buried <details>, no window.prompt!) -->
+          <div class="peek-actions-bar">
             <button
               v-if="canApprove"
               type="button"
               class="peek-btn peek-btn--approve"
               :disabled="actionBusy !== null"
-              @click="handleApproveTask"
+              @click="handleApprove"
             >
-              {{ actionBusy === 'approve' ? '提交中…' : '✓ 验收通过' }}
+              {{ actionBusy === 'approve' ? '验收中…' : '✓ 验收通过' }}
             </button>
 
             <button
-              v-if="hasRunningTurn && activeSessionId"
+              v-if="canStart"
+              type="button"
+              class="peek-btn peek-btn--primary"
+              :disabled="actionBusy !== null"
+              @click="handleStartOrRetry"
+            >
+              {{ actionBusy === 'start' ? '启动中…' : (effectiveStatus === 'failed' ? '↻ 重新派发' : '▶ 启动任务') }}
+            </button>
+
+            <button
+              v-if="canStopCurrentTurn"
               type="button"
               class="peek-btn peek-btn--warn"
               :disabled="actionBusy !== null"
-              title="仅中断当前正在生成的单步轮次，不销毁工单或工作树"
-              @click="handleStopCurrentTurn"
+              title="仅中断当前正在生成的这一步，不终止整个任务"
+              @click="stopCurrentTurn"
             >
-              {{ actionBusy === 'cancel' ? '中断中…' : '⏹ 中断当前步' }}
+              {{ actionBusy === 'stop_turn' ? '中断中…' : '⏸ 中断当前步' }}
             </button>
 
             <button
               v-if="canAbort"
               type="button"
               class="peek-btn peek-btn--danger"
-              data-testid="peek-abort-btn"
+              :class="{ 'is-active': abortConfirmOpen }"
               :disabled="actionBusy !== null"
               @click="toggleAbortConfirm"
             >
-              {{ abortConfirmOpen ? '收起终止确认' : '✕ 终止任务' }}
+              ✕ 终止任务
             </button>
 
             <span
-              v-if="feedbackBanner"
+              v-if="feedbackMsg"
               class="peek-feedback"
-              :data-kind="feedbackBanner.kind"
-            >
-              {{ feedbackBanner.text }}
-            </span>
+              :data-error="feedbackIsError"
+            >{{ feedbackMsg }}</span>
           </div>
 
-          <!-- Inline Non-Blocking Abort Confirmation Strip -->
+          <!-- Inline Non-blocking Abort Confirmation -->
           <div
-            v-if="abortConfirmOpen && canAbort"
-            class="peek-abort-strip"
-            data-testid="peek-abort-confirm"
+            v-if="abortConfirmOpen"
+            class="peek-abort-popover"
           >
             <div class="peek-abort-label">
-              确认终止该后台任务并退回待办（保留已有分支代码）？
+              确认终止该任务并回收执行会话？（可选填写原因）
             </div>
             <div class="peek-abort-row">
               <input
                 v-model="abortReason"
                 type="text"
                 class="peek-abort-input"
-                placeholder="终止原因（审计留痕）"
+                placeholder="例如：方向调整 / 已在主对话解决…"
+                @keydown.enter.prevent="confirmAbortTask"
               >
               <button
                 type="button"
@@ -168,11 +164,11 @@
 
           <!-- 3. Execution Topology & Seat Switcher (Worker / Reviewer / Nested Sub-agents) -->
           <div
-            v-if="workerSessionId || reviewerSessionId || childSubagents.length > 0"
+            v-if="hasWorkerSeat || hasReviewerSeat || childSubagents.length > 0"
             class="peek-topology-bar"
           >
             <button
-              v-if="workerSessionId"
+              v-if="hasWorkerSeat"
               type="button"
               class="peek-seat-chip"
               :class="{ 'is-active': selectedSeat === 'worker' }"
@@ -180,13 +176,13 @@
             >
               <span
                 class="peek-seat-dot"
-                :data-live="effectiveStatus === 'working' && !reviewerSessionId"
+                :data-live="effectiveStatus === 'working' && !hasRealActiveReviewer"
               />
               <span>Worker · {{ agentBadge }}</span>
             </button>
 
             <button
-              v-if="reviewerSessionId"
+              v-if="hasReviewerSeat"
               type="button"
               class="peek-seat-chip"
               :class="{ 'is-active': selectedSeat === 'reviewer' }"
@@ -194,7 +190,7 @@
             >
               <span
                 class="peek-seat-dot"
-                :data-live="effectiveStatus === 'review' || effectiveStatus === 'working'"
+                :data-live="(effectiveStatus === 'review' && !pendingApproval) || hasRealActiveReviewer"
               />
               <span>Reviewer · R{{ Math.max(1, fullTask?.review_attempts || 1) }}</span>
             </button>
@@ -248,14 +244,14 @@
           </div>
 
           <div
-            v-else-if="!activeSessionId && turns.length === 0"
+            v-else-if="!hasActiveStreamSource && turns.length === 0"
             class="peek-empty-state"
           >
             <template v-if="effectiveStatus === 'todo' || effectiveStatus === 'queued'">
               任务尚未分配运行会话，可点击上方「▶ 启动任务」立即执行。
             </template>
             <template v-else>
-              该任务的临时执行会话已回收，上方展示归档交付摘要；如需查看完整变更文件可点右上角「完整看板 ↗」。
+              该任务的临时执行会话已回收，上方展示归档交付摘要；如需查看完整变更文件可点右上角「关联 Task ↗」。
             </template>
           </div>
 
@@ -263,7 +259,7 @@
             v-else-if="turns.length === 0"
             class="peek-empty-state"
           >
-            会话已就绪（{{ activeSessionId }}），正在等待首轮输出…
+            会话已就绪（{{ activeTargetLabel }}），正在等待首轮输出…
           </div>
 
           <div
@@ -382,20 +378,20 @@
 
         <!-- 6. Pinned Live Steer Composer -->
         <footer
-          v-if="activeSessionId"
+          v-if="canSteerCurrentSeat"
           class="peek-steer-footer"
         >
           <textarea
             v-model="steerText"
             rows="2"
             class="peek-steer-input"
-            :placeholder="`向 ${selectedSeat === 'reviewer' ? 'Reviewer' : 'Worker'} 发送实时干预指令（补充约束、纠偏方向或回答提问，⌘+Enter 发送）…`"
+            :placeholder="steerPlaceholder"
             @keydown.meta.enter.prevent="submitSteer"
             @keydown.ctrl.enter.prevent="submitSteer"
           />
           <div class="peek-steer-actions">
             <span class="peek-steer-hint">
-              当前目标会话：<code>{{ activeSessionId }}</code>
+              当前目标：<code>{{ activeTargetLabel }}</code>
             </span>
             <button
               type="button"
@@ -403,7 +399,7 @@
               :disabled="!steerText.trim() || actionBusy !== null"
               @click="submitSteer"
             >
-              {{ actionBusy === 'steer' ? '发送中…' : '发送干预指令' }}
+              {{ actionBusy === 'steer' ? '发送中…' : steerButtonLabel }}
             </button>
           </div>
         </footer>
@@ -414,143 +410,253 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
+import { getActivePinia } from 'pinia'
 import MarkdownContent from '@/components/MarkdownContent.vue'
+import { usePendingApprovals } from '@/composables/usePendingApprovals'
+import { newestActiveReport } from '@/features/workspace/presentation/evidence'
+import { useAppStore } from '@/stores/appStore'
 import { API_BASE } from '@/stores/terminal/helpers'
-import { bumpBackgroundTasksRevision, usePendingApprovals } from '@/composables/usePendingApprovals'
-import { filterActiveAttemptReports } from '@/features/workspace/presentation/evidence'
 import type { AgentReport, AgentStreamEvent, WorkspaceTask } from '@/types'
 import { renderAgentDirectives } from '@/utils/agentDirectives'
 import { groupEventsIntoTurns } from '../timeline/reducer'
-import { statusBadgeForTask } from '../controllers/useTabDelegatedWork'
+import {
+  deriveCleanSummary,
+  extractReviewerSubagentId,
+  invalidateTaskHydration,
+  isSyntheticReviewerSession,
+  resolveTaskPendingApproval,
+  statusBadgeForTask,
+} from '../controllers/useTabDelegatedWork'
 import {
   closeWorkInspector,
   drillIntoChildSubagent,
   formatTaskShortCode,
   jumpToFullWorkspaceBoard,
+  notifyWorkDockTabs,
   useWorkInspector,
+  type InspectedWorkspaceTaskTarget,
 } from '../controllers/workInspector'
 
-interface ChildSubagentRow {
+interface ChildSubagentSummary {
   id: string
   tab_id: string | null
   name: string
   last_status: string
 }
 
-const { inspectedTask } = useWorkInspector()
-const { approveTask } = usePendingApprovals()
+interface SubagentRecordLite {
+  id: string
+  tab_id: string | null
+  parent_tab_id: string | null
+  last_status?: string
+  closed?: boolean
+}
 
-const target = computed(() => inspectedTask.value)
+const { inspectedTask: target } = useWorkInspector()
+const appStore = getActivePinia() ? useAppStore() : null
+
+const drawerRef = ref<HTMLElement | null>(null)
+const closeBtnRef = ref<HTMLButtonElement | null>(null)
 const fullTask = ref<(WorkspaceTask & { lifecycle?: { attention?: boolean; phase?: string } }) | null>(null)
-const reports = ref<AgentReport[]>([])
-const events = shallowRef<AgentStreamEvent[]>([])
-const childSubagents = ref<ChildSubagentRow[]>([])
+const taskReports = ref<AgentReport[]>([])
+const latestReportPayload = ref<AgentReport | null>(null)
+const latestReviewPayload = ref<AgentReport | null>(null)
+const rawEvents = shallowRef<AgentStreamEvent[]>([])
+const childSubagents = ref<ChildSubagentSummary[]>([])
+const seatTabId = ref<string | null>(null)
+const workerSubagentMeta = ref<SubagentRecordLite | null>(null)
+const reviewerSubagentMeta = ref<SubagentRecordLite | null>(null)
 
 const selectedSeat = ref<'worker' | 'reviewer'>('worker')
 const seatAutoSelectedForTask = ref<string | null>(null)
 const streamLoading = ref(false)
-const actionBusy = ref<'steer' | 'cancel' | 'abort' | 'approve' | 'start' | null>(null)
-const feedbackBanner = ref<{ kind: 'ok' | 'err'; text: string } | null>(null)
-const steerText = ref('')
+const actionBusy = ref<'approve' | 'start' | 'stop_turn' | 'abort' | 'steer' | null>(null)
 const abortConfirmOpen = ref(false)
-const abortReason = ref('操作员在对话透视抽屉中手动终止任务')
+const abortReason = ref('')
+const steerText = ref('')
+const feedbackMsg = ref('')
+const feedbackIsError = ref(false)
 
-const drawerRef = ref<HTMLElement | null>(null)
 const streamBoxRef = ref<HTMLElement | null>(null)
 const stickToBottom = ref(true)
 
-let pollTimer: ReturnType<typeof setInterval> | null = null
+let pollTimer: ReturnType<typeof setTimeout> | null = null
 let fetchEpoch = 0
+let openerEl: HTMLElement | null = null
+let previousBodyOverflow = ''
 
-const displayTitle = computed(() => fullTask.value?.title || target.value?.title || '后台任务')
 const shortCode = computed(() =>
-  target.value ? formatTaskShortCode(target.value.taskId, displayTitle.value) : '#TASK',
+  target.value ? formatTaskShortCode(target.value.taskId, fullTask.value?.title || target.value.title) : '',
 )
-const workspaceLabel = computed(() => target.value?.workspaceName || '')
-const branchLabel = computed(
-  () => (fullTask.value as { worktree_branch?: string | null } | null)?.worktree_branch || target.value?.worktreeBranch || '',
-)
+
 const effectiveStatus = computed(() => fullTask.value?.status || target.value?.status || 'working')
 
-const workerSessionId = computed(() => fullTask.value?.session_id || target.value?.sessionId || null)
-const reviewerSessionId = computed(
-  () => fullTask.value?.review_session_id || target.value?.reviewSessionId || null,
+const workerManagedSessionId = computed(
+  () => fullTask.value?.session_id || target.value?.sessionId || null,
+)
+const workerSubagentId = computed(() => {
+  const raw = fullTask.value?.subagent_id || target.value?.subagentId || null
+  return raw && !raw.startsWith('task-') ? raw : null
+})
+const workerSubagentTabId = computed(
+  () => workerSubagentMeta.value?.tab_id || target.value?.subagentTabId || null,
+)
+const hasWorkerSeat = computed(() =>
+  Boolean(workerManagedSessionId.value || workerSubagentTabId.value || workerSubagentId.value),
 )
 
-const activeSessionId = computed(() => {
-  if (selectedSeat.value === 'reviewer' && reviewerSessionId.value) {
-    return reviewerSessionId.value
-  }
-  return workerSessionId.value || reviewerSessionId.value || null
-})
+const rawReviewerSessionId = computed(
+  () => fullTask.value?.review_session_id || target.value?.reviewSessionId || null,
+)
+const reviewerManagedSessionId = computed(() =>
+  rawReviewerSessionId.value && !isSyntheticReviewerSession(rawReviewerSessionId.value)
+    ? rawReviewerSessionId.value
+    : null,
+)
+const reviewerSubagentId = computed(() => extractReviewerSubagentId(rawReviewerSessionId.value))
+const reviewerSubagentTabId = computed(() => reviewerSubagentMeta.value?.tab_id || null)
+const hasReviewerSeat = computed(() =>
+  Boolean(reviewerManagedSessionId.value || reviewerSubagentTabId.value || reviewerSubagentId.value),
+)
 
-const agentBadge = computed(() => {
-  const agent = fullTask.value?.agent_type || target.value?.agentType || 'agent'
-  const model = fullTask.value?.model || target.value?.model
-  return model ? `${agent} (${model.slice(0, 18)})` : agent
-})
+const hasRealActiveReviewer = computed(
+  () =>
+    Boolean(reviewerManagedSessionId.value) &&
+    (effectiveStatus.value === 'review' || effectiveStatus.value === 'working'),
+)
+
+const activeManagedSessionId = computed(() =>
+  selectedSeat.value === 'reviewer' ? reviewerManagedSessionId.value : workerManagedSessionId.value,
+)
+const activeSubagentId = computed(() =>
+  selectedSeat.value === 'reviewer' ? reviewerSubagentId.value : workerSubagentId.value,
+)
+const activeSubagentTabId = computed(() =>
+  selectedSeat.value === 'reviewer' ? reviewerSubagentTabId.value : workerSubagentTabId.value,
+)
+const hasActiveStreamSource = computed(() =>
+  Boolean(activeManagedSessionId.value || activeSubagentTabId.value),
+)
+const activeTargetLabel = computed(
+  () =>
+    activeManagedSessionId.value ||
+    activeSubagentId.value ||
+    activeSubagentTabId.value ||
+    (effectiveStatus.value === 'review' || effectiveStatus.value === 'failed'
+      ? `Task ${shortCode.value}`
+      : ''),
+)
+
+const latestReport = computed(
+  () => latestReportPayload.value ?? newestActiveReport(taskReports.value),
+)
+const latestReview = computed(
+  () =>
+    latestReviewPayload.value ??
+    newestActiveReport(taskReports.value.filter(r => r.state.startsWith('review_'))),
+)
 
 const pendingApproval = computed(() => {
   if (fullTask.value) {
-    return (
-      fullTask.value.status === 'review' &&
-      Boolean(fullTask.value.review_completed_at || fullTask.value.human_acceptance_requested_at)
-    )
+    return resolveTaskPendingApproval(fullTask.value, latestReport.value, latestReview.value)
   }
-  return Boolean(target.value?.pendingApproval)
+  return effectiveStatus.value === 'review' && Boolean(target.value?.pendingApproval)
 })
 
 const needsAttention = computed(() => {
   const t = fullTask.value
-  if (!t) return effectiveStatus.value === 'failed'
   return (
-    t.status === 'failed' ||
-    Boolean(t.lifecycle?.attention) ||
-    t.latest_progress?.state === 'needs_input' ||
-    t.latest_progress?.state === 'blocked'
+    effectiveStatus.value === 'failed' ||
+    Boolean(t?.lifecycle?.attention) ||
+    t?.latest_progress?.state === 'needs_input' ||
+    t?.latest_progress?.state === 'blocked' ||
+    latestReview.value?.state === 'review_failed' ||
+    latestReview.value?.state === 'review_needs_input'
   )
 })
 
-const statusBadge = computed(() =>
+const statusMeta = computed(() =>
   statusBadgeForTask(
     effectiveStatus.value,
     pendingApproval.value,
     needsAttention.value,
-    Boolean(reviewerSessionId.value),
+    hasRealActiveReviewer.value || (effectiveStatus.value === 'review' && !pendingApproval.value),
   ),
 )
 
+const branchLabel = computed(
+  () =>
+    (fullTask.value as { worktree_branch?: string | null } | null)?.worktree_branch ||
+    target.value?.worktreeBranch ||
+    null,
+)
+
+const agentBadge = computed(() => {
+  const model = fullTask.value?.model || target.value?.model
+  const agent = fullTask.value?.agent_type || target.value?.agentType || 'agent'
+  return model ? `${agent} (${model.slice(0, 18)})` : agent
+})
+
+const turns = computed(() => groupEventsIntoTurns(rawEvents.value))
+
+const hasRunningTurn = computed(() => {
+  if (turns.value.some(t => !t.completed)) return true
+  if (selectedSeat.value === 'worker' && effectiveStatus.value === 'working') {
+    return Boolean(workerManagedSessionId.value || workerSubagentId.value)
+  }
+  return false
+})
+
+const canStart = computed(() => ['todo', 'failed'].includes(effectiveStatus.value))
 const canAbort = computed(() =>
-  ['queued', 'working', 'review', 'failed'].includes(effectiveStatus.value) &&
-  (fullTask.value?.execution_control ?? 'workspace') !== 'initiator',
+  ['queued', 'working', 'review'].includes(effectiveStatus.value),
+)
+const canApprove = computed(() => pendingApproval.value && !needsAttention.value)
+
+const canStopCurrentTurn = computed(() => {
+  if (!hasRunningTurn.value) return false
+  if (selectedSeat.value === 'reviewer') {
+    return Boolean(
+      reviewerManagedSessionId.value ||
+        (reviewerSubagentId.value && !reviewerSubagentMeta.value?.closed),
+    )
+  }
+  return Boolean(workerManagedSessionId.value || workerSubagentId.value)
+})
+
+const useTaskContinueMode = computed(
+  () =>
+    selectedSeat.value === 'worker' &&
+    !workerManagedSessionId.value &&
+    !(workerSubagentId.value && effectiveStatus.value === 'working') &&
+    ['review', 'failed'].includes(effectiveStatus.value),
 )
 
-const canApprove = computed(
-  () => effectiveStatus.value === 'review' && (pendingApproval.value || Boolean(fullTask.value)),
-)
+const canSteerCurrentSeat = computed(() => {
+  if (selectedSeat.value === 'reviewer') {
+    return Boolean(reviewerManagedSessionId.value)
+  }
+  if (workerManagedSessionId.value) return true
+  if (workerSubagentId.value && effectiveStatus.value === 'working') return true
+  return useTaskContinueMode.value
+})
 
-const canStart = computed(
-  () => ['todo', 'failed'].includes(effectiveStatus.value),
-)
+const steerPlaceholder = computed(() => {
+  if (useTaskContinueMode.value) {
+    return '补充修改意见或重试要求，直接唤醒该任务继续推进（⌘+Enter 发送）…'
+  }
+  const role = selectedSeat.value === 'reviewer' ? 'Reviewer' : 'Subagent'
+  return `向 ${role} 发送实时干预指令（补充约束、纠偏方向或回答提问，⌘+Enter 发送）…`
+})
 
-const turns = computed(() => groupEventsIntoTurns(events.value))
-const seatTabId = computed(() => events.value[0]?.tab_id || null)
-const hasRunningTurn = computed(() => turns.value.some(t => !t.completed))
+const steerButtonLabel = computed(() =>
+  useTaskContinueMode.value ? '继续推进任务' : '发送干预指令',
+)
 
 const cleanDigest = computed(() => {
   const t = fullTask.value
-  if (t) {
-    if (t.status === 'failed' && t.failure_reason) return t.failure_reason
-    if (t.latest_progress?.summary) return t.latest_progress.summary
-    const active = filterActiveAttemptReports(t, reports.value)
-    for (let i = active.length - 1; i >= 0; i -= 1) {
-      const r = active[i]
-      const text = (r.summary_zh || r.message_zh || r.message || '').trim()
-      if (text) return text
-    }
-    return ''
-  }
-  return target.value?.summary || ''
+  if (!t) return target.value?.summary || ''
+  return deriveCleanSummary(t, taskReports.value, target.value?.summary || '')
 })
 
 function collapseOneLine(text: string, maxLen: number): string {
@@ -564,11 +670,12 @@ function formatClock(iso: string): string {
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }
 
-function setFeedback(kind: 'ok' | 'err', text: string) {
-  feedbackBanner.value = { kind, text }
+function flashFeedback(msg: string, isError = false) {
+  feedbackMsg.value = msg
+  feedbackIsError.value = isError
   setTimeout(() => {
-    if (feedbackBanner.value?.text === text) feedbackBanner.value = null
-  }, 4000)
+    if (feedbackMsg.value === msg) feedbackMsg.value = ''
+  }, 4200)
 }
 
 function onStreamScroll() {
@@ -577,203 +684,229 @@ function onStreamScroll() {
   stickToBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight < 64
 }
 
-function scrollToBottomIfNeeded() {
+async function scrollStreamToBottomIfNeeded() {
   if (!stickToBottom.value) return
-  void nextTick(() => {
-    const el = streamBoxRef.value
-    if (el) el.scrollTop = el.scrollHeight
-  })
+  await nextTick()
+  const el = streamBoxRef.value
+  if (el) el.scrollTop = el.scrollHeight
 }
 
-async function fetchStatusAndStream(epoch: number) {
-  const cur = target.value
-  if (!cur) return
+function notifyRelatedTabs(cur: InspectedWorkspaceTaskTarget) {
+  invalidateTaskHydration(cur.taskId)
+  notifyWorkDockTabs(
+    fullTask.value?.source?.tab_id,
+    cur.originTabId,
+    workerSubagentMeta.value?.parent_tab_id,
+  )
+}
+
+async function fetchSubagentLite(subagentId: string): Promise<SubagentRecordLite | null> {
   try {
-    const statusRes = await fetch(
-      `${API_BASE}/workspaces/tasks/${encodeURIComponent(cur.taskId)}/status?reports_limit=12`,
+    const res = await fetch(`${API_BASE}/subagents/${encodeURIComponent(subagentId)}`, {
+      credentials: 'same-origin',
+    })
+    if (!res.ok) return null
+    return (await res.json()) as SubagentRecordLite
+  } catch {
+    return null
+  }
+}
+
+async function fetchTaskStatus(taskId: string, epoch: number) {
+  try {
+    const res = await fetch(
+      `${API_BASE}/workspaces/tasks/${encodeURIComponent(taskId)}/status?reports_limit=10`,
       { credentials: 'same-origin' },
     )
-    if (statusRes.ok && epoch === fetchEpoch) {
-      const data = (await statusRes.json()) as {
-        task?: WorkspaceTask & { lifecycle?: { attention?: boolean; phase?: string } }
-        reports?: AgentReport[]
-      }
-      if (data.task) {
-        fullTask.value = data.task
-        reports.value = Array.isArray(data.reports) ? data.reports : []
-        if (seatAutoSelectedForTask.value !== data.task.id) {
-          seatAutoSelectedForTask.value = data.task.id
-          if (data.task.review_session_id && (data.task.status === 'review' || !data.task.session_id)) {
-            selectedSeat.value = 'reviewer'
-          } else {
-            selectedSeat.value = 'worker'
-          }
+    if (!res.ok || epoch !== fetchEpoch) return
+    const data = (await res.json()) as {
+      task?: WorkspaceTask & { lifecycle?: { attention?: boolean; phase?: string } }
+      reports?: AgentReport[]
+      latest_report?: AgentReport | null
+      latest_review?: AgentReport | null
+    }
+    if (epoch !== fetchEpoch) return
+    if (data.task) {
+      fullTask.value = data.task
+      if (seatAutoSelectedForTask.value !== taskId) {
+        seatAutoSelectedForTask.value = taskId
+        const realRev =
+          data.task.review_session_id && !isSyntheticReviewerSession(data.task.review_session_id)
+        if (realRev && (data.task.status === 'review' || data.task.status === 'working')) {
+          selectedSeat.value = 'reviewer'
+        } else {
+          selectedSeat.value = 'worker'
         }
       }
     }
-  } catch {
-    // Keep cached task summary when status call fails transiently.
-  }
+    if (Array.isArray(data.reports)) {
+      taskReports.value = data.reports
+    }
+    latestReportPayload.value = data.latest_report ?? null
+    latestReviewPayload.value = data.latest_review ?? null
 
-  if (epoch !== fetchEpoch) return
-  const sid = activeSessionId.value
-  if (!sid) {
-    events.value = []
-    childSubagents.value = []
+    const wSaId = data.task?.subagent_id || target.value?.subagentId || null
+    if (wSaId && !wSaId.startsWith('task-')) {
+      const meta = await fetchSubagentLite(wSaId)
+      if (epoch === fetchEpoch && meta) workerSubagentMeta.value = meta
+    }
+    const rSaId = extractReviewerSubagentId(data.task?.review_session_id)
+    if (rSaId) {
+      const rMeta = await fetchSubagentLite(rSaId)
+      if (epoch === fetchEpoch && rMeta) reviewerSubagentMeta.value = rMeta
+    }
+  } catch {
+    // Ignore transient network errors during poll.
+  }
+}
+
+async function resolveSeatTabAndChildren(epoch: number) {
+  const managedSid = activeManagedSessionId.value
+  const subTabId = activeSubagentTabId.value
+
+  if (managedSid) {
+    try {
+      const sRes = await fetch(
+        `${API_BASE}/workspaces/sessions/${encodeURIComponent(managedSid)}`,
+        { credentials: 'same-origin' },
+      )
+      if (!sRes.ok || epoch !== fetchEpoch) return
+      const sData = (await sRes.json()) as { tab_id?: string | null }
+      const tabId = sData.tab_id || null
+      seatTabId.value = tabId
+      if (!tabId) {
+        childSubagents.value = []
+        return
+      }
+      const subRes = await fetch(
+        `${API_BASE}/subagents?parent_tab_id=${encodeURIComponent(tabId)}`,
+        { credentials: 'same-origin' },
+      )
+      if (!subRes.ok || epoch !== fetchEpoch) return
+      const subs = (await subRes.json()) as ChildSubagentSummary[]
+      childSubagents.value = Array.isArray(subs) ? subs : []
+    } catch {
+      // Optional enrichment only.
+    }
     return
   }
 
+  seatTabId.value = subTabId || null
+  if (!subTabId) {
+    childSubagents.value = []
+    return
+  }
   try {
-    const evRes = await fetch(
-      `${API_BASE}/workspaces/sessions/${encodeURIComponent(sid)}/stream/events?since_sequence=-1&limit=180&compact=true`,
+    const subRes = await fetch(
+      `${API_BASE}/subagents?parent_tab_id=${encodeURIComponent(subTabId)}`,
       { credentials: 'same-origin' },
     )
-    if (evRes.ok && epoch === fetchEpoch) {
-      const page = (await evRes.json()) as { events?: AgentStreamEvent[] }
-      const nextEvents = Array.isArray(page.events) ? page.events : []
-      const prevLen = events.value.length
-      events.value = nextEvents
-      if (nextEvents.length !== prevLen) scrollToBottomIfNeeded()
-
-      const parentTab = nextEvents[0]?.tab_id
-      if (parentTab) {
-        const subRes = await fetch(
-          `${API_BASE}/subagents?parent_tab_id=${encodeURIComponent(parentTab)}&include_closed=true`,
-          { credentials: 'same-origin' },
-        )
-        if (subRes.ok && epoch === fetchEpoch) {
-          const subs = (await subRes.json()) as ChildSubagentRow[]
-          childSubagents.value = Array.isArray(subs) ? subs : []
-        }
-      } else {
-        childSubagents.value = []
-      }
-    }
+    if (!subRes.ok || epoch !== fetchEpoch) return
+    const subs = (await subRes.json()) as ChildSubagentSummary[]
+    childSubagents.value = Array.isArray(subs) ? subs : []
   } catch {
-    // Ignore transient stream fetch errors.
+    childSubagents.value = []
   }
+}
+
+async function fetchStreamEvents(epoch: number) {
+  const managedSid = activeManagedSessionId.value
+  const subTabId = activeSubagentTabId.value
+  if (!managedSid && !subTabId) {
+    rawEvents.value = []
+    return
+  }
+  const url = managedSid
+    ? `${API_BASE}/workspaces/sessions/${encodeURIComponent(managedSid)}/stream/events?since_sequence=-1&limit=180&compact=true`
+    : `${API_BASE}/workspaces/tabs/${encodeURIComponent(subTabId!)}/stream/events?since_sequence=-1&limit=180&compact=true`
+  try {
+    const res = await fetch(url, { credentials: 'same-origin' })
+    if (!res.ok || epoch !== fetchEpoch) return
+    const page = (await res.json()) as { events?: AgentStreamEvent[] }
+    if (epoch !== fetchEpoch) return
+    rawEvents.value = Array.isArray(page.events) ? page.events : []
+    await scrollStreamToBottomIfNeeded()
+  } catch {
+    // Keep last rendered stream snapshot.
+  }
+}
+
+async function refreshAll(epoch: number, initial = false) {
+  const cur = target.value
+  if (!cur || epoch !== fetchEpoch) return
+  if (initial) streamLoading.value = true
+  await fetchTaskStatus(cur.taskId, epoch)
+  if (epoch !== fetchEpoch) return
+  await Promise.all([fetchStreamEvents(epoch), resolveSeatTabAndChildren(epoch)])
+  if (initial && epoch === fetchEpoch) streamLoading.value = false
 }
 
 function stopPolling() {
   if (pollTimer !== null) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
 }
 
-function syncPolling(epoch: number) {
+function scheduleNextPoll(epoch: number) {
   stopPolling()
-  if (!target.value) return
-  if (['working', 'queued', 'review'].includes(effectiveStatus.value)) {
-    pollTimer = setInterval(() => {
-      void fetchStatusAndStream(epoch)
-    }, 2500)
-  }
-}
-
-async function submitSteer() {
-  const sid = activeSessionId.value
-  const msg = steerText.value.trim()
-  if (!sid || !msg || actionBusy.value !== null) return
-  actionBusy.value = 'steer'
-  try {
-    const res = await fetch(`${API_BASE}/workspaces/sessions/${encodeURIComponent(sid)}/send`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      body: JSON.stringify({ message: msg, attachments: [] }),
-    })
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { detail?: string }
-      throw new Error(err.detail || `发送失败 (${res.status})`)
+  if (epoch !== fetchEpoch || !target.value) return
+  if (effectiveStatus.value === 'done' && !hasRunningTurn.value) return
+  pollTimer = setTimeout(() => {
+    pollTimer = null
+    if (epoch !== fetchEpoch || !target.value) return
+    if (typeof document !== 'undefined' && document.hidden) {
+      scheduleNextPoll(epoch)
+      return
     }
-    steerText.value = ''
-    stickToBottom.value = true
-    setFeedback('ok', '✓ 干预指令已实时送达会话')
-    await fetchStatusAndStream(fetchEpoch)
-  } catch (e) {
-    setFeedback('err', e instanceof Error ? e.message : '发送干预指令失败')
-  } finally {
-    actionBusy.value = null
-  }
+    void refreshAll(epoch, false).finally(() => scheduleNextPoll(epoch))
+  }, 2400)
 }
 
-async function handleStopCurrentTurn() {
-  const sid = activeSessionId.value
-  if (!sid || actionBusy.value !== null) return
-  actionBusy.value = 'cancel'
-  try {
-    const res = await fetch(`${API_BASE}/sessions/${encodeURIComponent(sid)}/stream/cancel`, {
-      method: 'POST',
-      credentials: 'same-origin',
-    })
-    if (!res.ok) throw new Error(`中断失败 (${res.status})`)
-    setFeedback('ok', '✓ 已请求中断当前轮次')
-    await fetchStatusAndStream(fetchEpoch)
-  } catch (e) {
-    setFeedback('err', e instanceof Error ? e.message : '中断轮次失败')
-  } finally {
-    actionBusy.value = null
-  }
-}
-
-function toggleAbortConfirm() {
-  abortConfirmOpen.value = !abortConfirmOpen.value
-}
-
-async function confirmAbortTask() {
+async function handleApprove() {
   const cur = target.value
-  if (!cur || actionBusy.value !== null) return
-  actionBusy.value = 'abort'
-  try {
-    const res = await fetch(
-      `${API_BASE}/workspaces/tasks/${encodeURIComponent(cur.taskId)}/abort`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({
-          reason: abortReason.value.trim() || '操作员手动终止任务',
-        }),
-      },
-    )
-    if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { detail?: string }
-      throw new Error(err.detail || `终止失败 (${res.status})`)
-    }
-    abortConfirmOpen.value = false
-    const srcTabId = fullTask.value?.source?.tab_id
-    if (srcTabId) bumpBackgroundTasksRevision(srcTabId)
-    setFeedback('ok', '✓ 任务已终止并退回待办')
-    await fetchStatusAndStream(fetchEpoch)
-  } catch (e) {
-    setFeedback('err', e instanceof Error ? e.message : '终止任务失败')
-  } finally {
-    actionBusy.value = null
-  }
-}
-
-async function handleApproveTask() {
-  const cur = target.value
-  if (!cur || actionBusy.value !== null) return
+  if (!cur) return
+  const epoch = fetchEpoch
   actionBusy.value = 'approve'
   try {
-    const ok = await approveTask(cur.taskId)
-    if (!ok) throw new Error('验收请求未成功')
-    const srcTabId = fullTask.value?.source?.tab_id
-    if (srcTabId) bumpBackgroundTasksRevision(srcTabId)
-    setFeedback('ok', '✓ 已验收通过并归档临时会话')
-    await fetchStatusAndStream(fetchEpoch)
-  } catch (e) {
-    setFeedback('err', e instanceof Error ? e.message : '验收失败')
+    const { approveTask, fetchPendingApprovals } = usePendingApprovals()
+    let ok = false
+    if (workerSubagentId.value) {
+      const res = await fetch(
+        `${API_BASE}/subagents/${encodeURIComponent(workerSubagentId.value)}/accept-task`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({}),
+        },
+      )
+      if (res.ok) {
+        ok = true
+        void fetchPendingApprovals()
+      } else if (res.status === 404 || res.status === 405) {
+        ok = await approveTask(cur.taskId)
+      }
+    } else {
+      ok = await approveTask(cur.taskId)
+    }
+    notifyRelatedTabs(cur)
+    if (epoch !== fetchEpoch) return
+    if (ok) {
+      flashFeedback('已验收通过并归档会话')
+      await refreshAll(epoch)
+    } else {
+      flashFeedback('验收请求未通过，请查看盲审或风险提示', true)
+    }
   } finally {
-    actionBusy.value = null
+    if (epoch === fetchEpoch) actionBusy.value = null
   }
 }
 
-async function handleStartTask() {
+async function handleStartOrRetry() {
   const cur = target.value
-  if (!cur || actionBusy.value !== null) return
+  if (!cur) return
+  const epoch = fetchEpoch
   actionBusy.value = 'start'
   try {
     const res = await fetch(
@@ -786,83 +919,259 @@ async function handleStartTask() {
       },
     )
     if (!res.ok) {
-      const err = (await res.json().catch(() => ({}))) as { detail?: string }
-      throw new Error(err.detail || `启动失败 (${res.status})`)
+      const err = await res.json().catch(() => ({}))
+      if (epoch === fetchEpoch) flashFeedback(err.detail || `启动失败 (${res.status})`, true)
+      return
     }
-    const srcTabId = fullTask.value?.source?.tab_id
-    if (srcTabId) bumpBackgroundTasksRevision(srcTabId)
-    setFeedback('ok', '✓ 任务已启动执行')
-    await fetchStatusAndStream(fetchEpoch)
-    syncPolling(fetchEpoch)
-  } catch (e) {
-    setFeedback('err', e instanceof Error ? e.message : '启动任务失败')
+    notifyRelatedTabs(cur)
+    if (epoch !== fetchEpoch) return
+    flashFeedback('任务已启动派发')
+    await refreshAll(epoch)
+    scheduleNextPoll(epoch)
+  } catch {
+    if (epoch === fetchEpoch) flashFeedback('网络异常，启动失败', true)
   } finally {
-    actionBusy.value = null
+    if (epoch === fetchEpoch) actionBusy.value = null
   }
 }
 
-function openFullBoard() {
-  if (!target.value) return
-  jumpToFullWorkspaceBoard(target.value.workspaceId, target.value.taskId)
+async function stopCurrentTurn() {
+  const cur = target.value
+  const managedSid = activeManagedSessionId.value
+  const saId = activeSubagentId.value
+  if (!cur || (!managedSid && !saId)) return
+  const epoch = fetchEpoch
+  actionBusy.value = 'stop_turn'
+  try {
+    const url = managedSid
+      ? `${API_BASE}/workspaces/sessions/${encodeURIComponent(managedSid)}/stream/cancel`
+      : `${API_BASE}/subagents/${encodeURIComponent(saId!)}/cancel`
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}))
+      if (epoch === fetchEpoch) flashFeedback(err.detail || `中断失败 (${res.status})`, true)
+      return
+    }
+    notifyRelatedTabs(cur)
+    if (epoch !== fetchEpoch) return
+    flashFeedback('已中断当前生成轮次，可在下方输入新指令纠偏')
+    await refreshAll(epoch)
+  } catch {
+    if (epoch === fetchEpoch) flashFeedback('中断请求发送失败', true)
+  } finally {
+    if (epoch === fetchEpoch) actionBusy.value = null
+  }
 }
 
-function close() {
-  closeWorkInspector()
+function toggleAbortConfirm() {
+  abortConfirmOpen.value = !abortConfirmOpen.value
+}
+
+async function confirmAbortTask() {
+  const cur = target.value
+  if (!cur) return
+  const epoch = fetchEpoch
+  actionBusy.value = 'abort'
+  try {
+    const res = await fetch(
+      `${API_BASE}/workspaces/tasks/${encodeURIComponent(cur.taskId)}/abort`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({
+          reason: abortReason.value.trim() || null,
+        }),
+      },
+    )
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}))
+      if (epoch === fetchEpoch) flashFeedback(err.detail || `终止失败 (${res.status})`, true)
+      return
+    }
+    const { fetchPendingApprovals } = usePendingApprovals()
+    void fetchPendingApprovals()
+    notifyRelatedTabs(cur)
+    if (epoch !== fetchEpoch) return
+    abortConfirmOpen.value = false
+    abortReason.value = ''
+    flashFeedback('任务已手动终止并回收执行会话')
+    await refreshAll(epoch)
+  } catch {
+    if (epoch === fetchEpoch) flashFeedback('终止请求发送失败', true)
+  } finally {
+    if (epoch === fetchEpoch) actionBusy.value = null
+  }
+}
+
+async function submitSteer() {
+  const cur = target.value
+  const message = steerText.value.trim()
+  if (!cur || !message || !canSteerCurrentSeat.value) return
+  const epoch = fetchEpoch
+  actionBusy.value = 'steer'
+  try {
+    let url = ''
+    if (activeManagedSessionId.value) {
+      url = `${API_BASE}/workspaces/sessions/${encodeURIComponent(activeManagedSessionId.value)}/send`
+    } else if (activeSubagentId.value && effectiveStatus.value === 'working') {
+      url = `${API_BASE}/subagents/${encodeURIComponent(activeSubagentId.value)}/steer`
+    } else {
+      url = `${API_BASE}/workspaces/tasks/${encodeURIComponent(cur.taskId)}/continue`
+    }
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ message }),
+    })
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}))
+      if (epoch === fetchEpoch) flashFeedback(err.detail || `发送失败 (${res.status})`, true)
+      return
+    }
+    notifyRelatedTabs(cur)
+    if (epoch !== fetchEpoch) return
+    steerText.value = ''
+    stickToBottom.value = true
+    flashFeedback(useTaskContinueMode.value ? '已唤醒任务继续推进' : '干预指令已送达当前会话')
+    await refreshAll(epoch)
+    scheduleNextPoll(epoch)
+  } catch {
+    if (epoch === fetchEpoch) flashFeedback('干预指令发送失败', true)
+  } finally {
+    if (epoch === fetchEpoch) actionBusy.value = null
+  }
+}
+
+function syncBodyScrollLock(locked: boolean) {
+  if (typeof document === 'undefined' || !document.body) return
+  if (locked) {
+    previousBodyOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+  } else {
+    document.body.style.overflow = previousBodyOverflow
+  }
 }
 
 function onKeydown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && target.value) {
+  if (!target.value || event.isComposing || event.defaultPrevented) return
+  if (typeof document !== 'undefined' && document.querySelector('dialog[open]') !== null) return
+  if (appStore?.quickSearchVisible) return
+
+  if (event.key === 'Escape') {
     event.preventDefault()
     event.stopPropagation()
-    close()
+    if (abortConfirmOpen.value) {
+      abortConfirmOpen.value = false
+      return
+    }
+    closeWorkInspector()
+    return
+  }
+
+  if (event.key !== 'Tab') return
+  const root = drawerRef.value
+  if (!root) return
+  const focusables = [
+    ...root.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), summary, [tabindex]:not([tabindex="-1"])',
+    ),
+  ].filter(el => el.getClientRects().length > 0)
+  if (focusables.length === 0) return
+  const first = focusables[0]
+  const last = focusables[focusables.length - 1]
+  const active = document.activeElement
+  if (!root.contains(active)) {
+    event.preventDefault()
+    ;(event.shiftKey ? last : first).focus()
+    return
+  }
+  if (event.shiftKey && active === first) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && active === last) {
+    event.preventDefault()
+    first.focus()
   }
 }
 
 watch(
   () => target.value?.taskId ?? null,
-  async nextTaskId => {
+  (taskId, prevTaskId) => {
     stopPolling()
     fetchEpoch += 1
-    const epoch = fetchEpoch
     fullTask.value = null
-    reports.value = []
-    events.value = []
+    taskReports.value = []
+    latestReportPayload.value = null
+    latestReviewPayload.value = null
+    rawEvents.value = []
     childSubagents.value = []
+    seatTabId.value = null
+    workerSubagentMeta.value = null
+    reviewerSubagentMeta.value = null
     abortConfirmOpen.value = false
-    feedbackBanner.value = null
+    abortReason.value = ''
+    steerText.value = ''
+    feedbackMsg.value = ''
     stickToBottom.value = true
+    selectedSeat.value = 'worker'
+    seatAutoSelectedForTask.value = null
 
-    if (!nextTaskId) {
-      document.removeEventListener('keydown', onKeydown, true)
+    if (!taskId) {
+      if (prevTaskId) {
+        syncBodyScrollLock(false)
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('keydown', onKeydown, true)
+        }
+        const restore = openerEl
+        openerEl = null
+        if (restore && restore.isConnected) {
+          void nextTick(() => restore.focus())
+        }
+      }
       return
     }
-    document.addEventListener('keydown', onKeydown, true)
-    streamLoading.value = true
-    await fetchStatusAndStream(epoch)
-    if (epoch !== fetchEpoch) return
-    streamLoading.value = false
-    scrollToBottomIfNeeded()
-    syncPolling(epoch)
+
+    if (!prevTaskId) {
+      openerEl =
+        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null
+      syncBodyScrollLock(true)
+      if (typeof window !== 'undefined') {
+        window.addEventListener('keydown', onKeydown, true)
+      }
+      void nextTick(() => closeBtnRef.value?.focus())
+    }
+
+    const epoch = fetchEpoch
+    void refreshAll(epoch, true).finally(() => scheduleNextPoll(epoch))
   },
   { immediate: true },
 )
 
-watch(selectedSeat, async () => {
+watch(selectedSeat, () => {
   if (!target.value) return
-  streamLoading.value = true
+  stopPolling()
+  const epoch = ++fetchEpoch
+  rawEvents.value = []
   stickToBottom.value = true
-  await fetchStatusAndStream(fetchEpoch)
-  streamLoading.value = false
-  scrollToBottomIfNeeded()
-})
-
-watch(effectiveStatus, () => {
-  if (target.value) syncPolling(fetchEpoch)
+  void Promise.all([fetchStreamEvents(epoch), resolveSeatTabAndChildren(epoch)]).finally(() =>
+    scheduleNextPoll(epoch),
+  )
 })
 
 onBeforeUnmount(() => {
   stopPolling()
-  document.removeEventListener('keydown', onKeydown, true)
+  fetchEpoch += 1
+  if (target.value) syncBodyScrollLock(false)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onKeydown, true)
+  }
 })
 </script>
 
@@ -870,126 +1179,120 @@ onBeforeUnmount(() => {
 .peek-drawer-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 120;
-  background: rgba(6, 8, 12, 0.42);
+  z-index: 1020;
+  background: var(--ch-color-backdrop);
   display: flex;
   justify-content: flex-end;
 }
 
 .peek-drawer {
-  width: min(580px, 94vw);
+  width: min(560px, 94vw);
   height: 100%;
+  background: var(--ch-color-surface);
+  border-left: 1px solid var(--ch-color-border);
+  box-shadow: var(--ch-shadow-dialog);
   display: flex;
   flex-direction: column;
-  background: var(--ch-color-surface-base, #111318);
-  border-left: 1px solid var(--ch-color-border-strong, var(--ch-color-border-muted));
-  box-shadow: -20px 0 48px rgba(0, 0, 0, 0.48);
-  animation: peek-slide-in 0.14s cubic-bezier(0.16, 1, 0.3, 1);
+  color: var(--ch-color-text);
+  overflow: hidden;
 }
 
-@keyframes peek-slide-in {
-  from { transform: translateX(24px); opacity: 0.7; }
-  to { transform: translateX(0); opacity: 1; }
-}
-
-.peek-head {
+.peek-header {
   padding: 14px 16px 12px;
   border-bottom: 1px solid var(--ch-color-border-muted);
   background: var(--ch-color-surface-raised);
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
-.peek-head-meta {
+.peek-header-top {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  font-size: 11px;
-  color: var(--ch-color-text-muted);
-}
-
-.peek-head-right {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.peek-status-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  background: var(--ch-color-surface-control);
-  color: var(--ch-color-text-primary);
-}
-
-.peek-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
-
-.peek-status-pill[data-tone='working'] {
-  color: var(--ch-color-warning);
-  background: color-mix(in srgb, var(--ch-color-warning) 15%, transparent);
-}
-
-.peek-status-pill[data-tone='review'] {
-  color: var(--ch-color-accent);
-  background: color-mix(in srgb, var(--ch-color-accent) 16%, transparent);
-}
-
-.peek-status-pill[data-tone='attention'] {
-  color: var(--ch-color-danger, #ef4444);
-  background: color-mix(in srgb, var(--ch-color-danger, #ef4444) 16%, transparent);
-}
-
-.peek-status-pill[data-tone='done'] {
-  color: var(--ch-color-success);
-  background: color-mix(in srgb, var(--ch-color-success) 16%, transparent);
+  gap: 7px;
+  min-width: 0;
 }
 
 .peek-code {
   font-family: var(--ch-font-mono, monospace);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--ch-color-surface-control);
+  color: var(--ch-color-text-muted);
+}
+
+.peek-status-pill {
+  font-size: 11px;
   font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--ch-color-surface-control);
+  color: var(--ch-color-text-muted);
+}
+
+.peek-status-pill[data-tone='working'] {
+  background: var(--ch-color-accent-soft);
+  color: var(--ch-color-accent);
+}
+
+.peek-status-pill[data-tone='review'] {
+  background: var(--ch-color-success-bg);
+  color: var(--ch-color-success);
+}
+
+.peek-status-pill[data-tone='attention'] {
+  background: var(--ch-color-warning-bg);
+  color: var(--ch-color-warning);
 }
 
 .peek-branch {
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--ch-color-surface-control);
   font-family: var(--ch-font-mono, monospace);
-  font-size: 10px;
-  max-width: 190px;
+  font-size: 11px;
+  color: var(--ch-color-text-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  max-width: 170px;
 }
 
-.peek-link-btn,
-.peek-close-btn {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
+.peek-header-spacer {
+  flex: 1;
+}
+
+.peek-board-link {
   border: 1px solid var(--ch-color-border-muted);
-  background: var(--ch-color-surface-control);
-  color: var(--ch-color-text-secondary);
+  background: transparent;
+  color: var(--ch-color-text-muted);
   font-size: 11px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.peek-board-link:hover {
+  color: var(--ch-color-text-strong);
+  background: var(--ch-color-surface-hover);
+}
+
+.peek-close-btn {
+  border: none;
+  background: transparent;
+  color: var(--ch-color-text-muted);
+  font-size: 14px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
   cursor: pointer;
 }
 
-.peek-link-btn:hover,
 .peek-close-btn:hover {
-  color: var(--ch-color-text-primary);
-  border-color: var(--ch-color-accent);
+  background: var(--ch-color-surface-hover);
+  color: var(--ch-color-text-strong);
 }
 
 .peek-title {
@@ -997,117 +1300,123 @@ onBeforeUnmount(() => {
   font-size: 14px;
   font-weight: 600;
   line-height: 1.35;
-  color: var(--ch-color-text-primary);
+  color: var(--ch-color-text-strong);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
-.peek-control-bar {
+.peek-actions-bar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 7px;
 }
 
 .peek-btn {
-  height: 26px;
-  padding: 0 10px;
-  border-radius: 6px;
   border: 1px solid var(--ch-color-border-muted);
   background: var(--ch-color-surface-control);
-  color: var(--ch-color-text-primary);
-  font-size: 11px;
+  color: var(--ch-color-text);
+  font-size: 11.5px;
   font-weight: 600;
+  padding: 4px 10px;
+  border-radius: 6px;
   cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
 }
 
 .peek-btn:disabled {
-  opacity: 0.55;
+  opacity: 0.5;
   cursor: not-allowed;
 }
 
 .peek-btn--primary {
+  background: var(--ch-color-accent-strong);
   border-color: transparent;
-  background: var(--ch-color-accent-fill);
-  color: var(--ch-color-on-accent, #fff);
+  color: var(--ch-color-text-inverse);
+}
+
+.peek-btn--primary:hover:not(:disabled) {
+  background: var(--ch-color-accent-fill-hover);
 }
 
 .peek-btn--approve {
+  background: var(--ch-color-success-hover);
   border-color: transparent;
-  background: var(--ch-color-success);
-  color: #fff;
+  color: var(--ch-color-text-inverse);
 }
 
 .peek-btn--warn {
-  border-color: color-mix(in srgb, var(--ch-color-warning) 50%, var(--ch-color-border-muted));
+  background: var(--ch-color-warning-bg);
+  border-color: color-mix(in srgb, var(--ch-color-warning) 45%, transparent);
   color: var(--ch-color-warning);
 }
 
 .peek-btn--danger {
-  border-color: color-mix(in srgb, var(--ch-color-danger, #ef4444) 55%, var(--ch-color-border-muted));
-  color: var(--ch-color-danger, #ef4444);
-  background: color-mix(in srgb, var(--ch-color-danger, #ef4444) 10%, transparent);
-}
-
-.peek-btn--danger:hover {
-  background: color-mix(in srgb, var(--ch-color-danger, #ef4444) 20%, transparent);
+  background: var(--ch-color-danger-bg);
+  border-color: color-mix(in srgb, var(--ch-color-danger) 42%, transparent);
+  color: var(--ch-color-danger);
 }
 
 .peek-btn--danger-solid {
+  background: var(--ch-color-danger-hover);
   border-color: transparent;
-  background: var(--ch-color-danger, #ef4444);
-  color: #fff;
+  color: var(--ch-color-text-inverse);
 }
 
 .peek-feedback {
   font-size: 11px;
-  font-weight: 500;
   color: var(--ch-color-success);
+  margin-left: 4px;
 }
 
-.peek-feedback[data-kind='err'] {
-  color: var(--ch-color-danger, #ef4444);
+.peek-feedback[data-error='true'] {
+  color: var(--ch-color-danger);
 }
 
-.peek-abort-strip {
+.peek-abort-popover {
   padding: 9px 10px;
   border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--ch-color-danger, #ef4444) 45%, var(--ch-color-border-muted));
-  background: color-mix(in srgb, var(--ch-color-danger, #ef4444) 10%, var(--ch-color-surface-control));
+  border: 1px solid color-mix(in srgb, var(--ch-color-danger) 45%, var(--ch-color-border));
+  background: var(--ch-color-danger-bg);
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .peek-abort-label {
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  color: var(--ch-color-text-primary);
+  color: var(--ch-color-danger);
 }
 
 .peek-abort-row {
   display: flex;
+  align-items: center;
   gap: 6px;
 }
 
 .peek-abort-input {
   flex: 1;
   min-width: 0;
-  height: 26px;
-  padding: 0 8px;
-  border-radius: 5px;
+  padding: 4px 8px;
+  border-radius: 6px;
   border: 1px solid var(--ch-color-border-muted);
-  background: var(--ch-color-surface-base, #111318);
-  color: var(--ch-color-text-primary);
-  font-size: 11px;
+  background: var(--ch-color-surface-sunken);
+  color: var(--ch-color-text);
+  font-size: max(12px, var(--ch-editable-font-min, 0px));
 }
 
-.peek-pipeline-strip {
+.peek-pipeline-bar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 5px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: var(--ch-color-surface-control);
+  gap: 6px;
+  padding: 5px 9px;
+  border-radius: 7px;
+  background: var(--ch-color-surface-sunken);
+  border: 1px solid var(--ch-color-border-muted);
   font-size: 11px;
   color: var(--ch-color-text-muted);
 }
@@ -1155,7 +1464,7 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   border: 1px solid var(--ch-color-border-muted);
   background: var(--ch-color-surface-control);
-  color: var(--ch-color-text-secondary);
+  color: var(--ch-color-text-muted);
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
@@ -1163,8 +1472,8 @@ onBeforeUnmount(() => {
 
 .peek-seat-chip.is-active {
   border-color: var(--ch-color-accent);
-  background: color-mix(in srgb, var(--ch-color-accent) 16%, transparent);
-  color: var(--ch-color-text-primary);
+  background: var(--ch-color-accent-soft);
+  color: var(--ch-color-text-strong);
   font-weight: 600;
 }
 
@@ -1184,7 +1493,7 @@ onBeforeUnmount(() => {
 .peek-digest-box {
   padding: 9px 16px;
   border-bottom: 1px solid var(--ch-color-border-muted);
-  background: color-mix(in srgb, var(--ch-color-surface-raised) 65%, transparent);
+  background: var(--ch-color-surface-sunken);
   flex-shrink: 0;
 }
 
@@ -1201,7 +1510,7 @@ onBeforeUnmount(() => {
   margin: 0;
   font-size: 12px;
   line-height: 1.45;
-  color: var(--ch-color-text-secondary);
+  color: var(--ch-color-text);
   max-height: 68px;
   overflow-y: auto;
 }
@@ -1251,7 +1560,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  color: var(--ch-color-text-secondary);
+  color: var(--ch-color-text);
   user-select: none;
 }
 
@@ -1280,11 +1589,11 @@ onBeforeUnmount(() => {
   word-break: break-word;
   max-height: 220px;
   overflow-y: auto;
-  color: var(--ch-color-text-secondary);
+  color: var(--ch-color-text);
 }
 
 .peek-fold-result {
-  background: rgba(0, 0, 0, 0.18);
+  background: var(--ch-color-surface-sunken);
 }
 
 .peek-tool-group {
@@ -1296,7 +1605,7 @@ onBeforeUnmount(() => {
 .peek-tool-name {
   font-family: var(--ch-font-mono, monospace);
   font-weight: 600;
-  color: var(--ch-color-text-primary);
+  color: var(--ch-color-text-strong);
 }
 
 .peek-tool-status {
@@ -1315,21 +1624,21 @@ onBeforeUnmount(() => {
 }
 
 .peek-tool-status[data-status='failed'] {
-  color: var(--ch-color-danger, #ef4444);
+  color: var(--ch-color-danger);
 }
 
 .peek-assistant-md {
   font-size: 13px;
   line-height: 1.55;
-  color: var(--ch-color-text-primary);
+  color: var(--ch-color-text);
 }
 
 .peek-stream-error {
   padding: 8px 10px;
   border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--ch-color-danger, #ef4444) 45%, transparent);
-  background: color-mix(in srgb, var(--ch-color-danger, #ef4444) 12%, transparent);
-  color: var(--ch-color-danger, #ef4444);
+  border: 1px solid color-mix(in srgb, var(--ch-color-danger) 45%, transparent);
+  background: var(--ch-color-danger-bg);
+  color: var(--ch-color-danger);
   font-size: 12px;
 }
 
@@ -1370,16 +1679,26 @@ onBeforeUnmount(() => {
   padding: 7px 10px;
   border-radius: 8px;
   border: 1px solid var(--ch-color-border-muted);
-  background: var(--ch-color-surface-base, #111318);
-  color: var(--ch-color-text-primary);
-  font-size: 12px;
+  background: var(--ch-color-surface-sunken);
+  color: var(--ch-color-text);
+  font-size: max(12px, var(--ch-editable-font-min, 0px));
   font-family: inherit;
   resize: none;
 }
 
-.peek-steer-input:focus {
+.peek-steer-input:focus,
+.peek-abort-input:focus {
   outline: none;
   border-color: var(--ch-color-accent);
+}
+
+.peek-close-btn:focus-visible,
+.peek-board-link:focus-visible,
+.peek-btn:focus-visible,
+.peek-seat-chip:focus-visible,
+.peek-subagent-chip:focus-visible {
+  outline: 2px solid var(--ch-color-accent);
+  outline-offset: 1px;
 }
 
 .peek-steer-actions {
@@ -1395,5 +1714,13 @@ onBeforeUnmount(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .peek-btn,
+  .peek-spinner {
+    transition: none;
+    animation: none;
+  }
 }
 </style>

@@ -1070,12 +1070,21 @@ a.tp-deliverable-item:hover {
   font-size: 12px;
 }
 .tp-meta-disclosure summary {
+  list-style: none;
   cursor: pointer;
   user-select: none;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  font-weight: 500;
+  color: var(--tp-fg-2);
+}
+.tp-meta-disclosure summary::-webkit-details-marker {
+  display: none;
+}
+.tp-meta-disclosure summary > .tp-mono {
+  margin-left: auto;
 }
 .tp-meta-disclosure summary::before {
   content: '▸';
@@ -1086,12 +1095,6 @@ a.tp-deliverable-item:hover {
 }
 .tp-meta-disclosure[open] > summary::before {
   transform: rotate(90deg);
-}
-.tp-meta-disclosure summary {
-  justify-content: space-between;
-  gap: 8px;
-  font-weight: 500;
-  color: var(--tp-fg-2);
 }
 .tp-disclosure-body {
   margin-top: 12px;
