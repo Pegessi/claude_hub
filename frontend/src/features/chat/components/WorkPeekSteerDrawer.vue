@@ -12,6 +12,10 @@
         aria-modal="true"
         :aria-label="`Subagent 关联 Task 检视与操控：${target.title}`"
       >
+        <span
+          class="peek-mobile-grip"
+          aria-hidden="true"
+        />
         <!-- 1. Header: Code, Title, Status, Quick Board Escape Hatch & Close -->
         <header class="peek-header">
           <div class="peek-header-top">
@@ -1263,6 +1267,10 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+.peek-mobile-grip {
+  display: none;
+}
+
 .peek-header {
   padding: 14px 16px 12px;
   border-bottom: 1px solid var(--ch-color-border-muted);
@@ -1782,7 +1790,54 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
+@media (max-width: 768px) {
+  .peek-drawer-backdrop {
+    align-items: flex-end;
+    justify-content: stretch;
+  }
+
+  .peek-drawer {
+    width: 100%;
+    height: auto;
+    max-height: min(78dvh, calc(var(--visual-viewport-height, 100dvh) - 24px - env(safe-area-inset-top, 0px)));
+    border-left: 0;
+    border-top: 1px solid var(--ch-color-border-muted);
+    border-radius: var(--ch-radius-xl) var(--ch-radius-xl) 0 0;
+    background: var(--ch-color-surface-raised);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+    animation: peek-sheet-in var(--ch-motion-standard) ease-out;
+  }
+
+  .peek-mobile-grip {
+    display: block;
+    align-self: center;
+    width: 36px;
+    height: 4px;
+    margin-top: 8px;
+    flex-shrink: 0;
+    border-radius: 999px;
+    background: var(--ch-color-border-strong);
+  }
+
+  .peek-header {
+    padding: 8px 12px 10px;
+    gap: 6px;
+  }
+
+  .peek-steer-bar {
+    padding: 8px 10px;
+  }
+
+  @keyframes peek-sheet-in {
+    from {
+      transform: translateY(24px);
+      opacity: 0;
+    }
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .peek-drawer,
   .peek-btn,
   .peek-spinner {
     transition: none;

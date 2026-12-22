@@ -13,7 +13,7 @@
         data-testid="subagent-sheet"
         role="dialog"
         aria-modal="true"
-        aria-label="Sub-agents"
+        aria-label="Subagents"
         @keydown.tab="onTab"
       >
         <span
@@ -21,7 +21,7 @@
           aria-hidden="true"
         />
         <header class="subagent-sheet-head">
-          <strong>Sub-agents</strong>
+          <strong>Subagents</strong>
           <span class="subagent-sheet-count">{{ props.chips.length }}</span>
           <button
             ref="closeRef"
@@ -126,7 +126,7 @@ onBeforeUnmount(() => {
 
 .subagent-sheet {
   width: 100%;
-  max-height: min(70dvh, calc(var(--visual-viewport-height, 100dvh) - 24px - env(safe-area-inset-top, 0px)));
+  max-height: min(56dvh, 420px, calc(var(--visual-viewport-height, 100dvh) - 48px - env(safe-area-inset-top, 0px)));
   display: flex;
   flex-direction: column;
   border: 1px solid var(--ch-color-border-muted);
@@ -159,9 +159,9 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 14px 8px;
+  padding: 5px 12px 7px;
   border-bottom: 1px solid var(--ch-color-border-muted);
-  font-size: 13px;
+  font-size: 12px;
   color: var(--ch-color-text-strong);
 }
 
@@ -173,14 +173,15 @@ onBeforeUnmount(() => {
 }
 
 .subagent-sheet-close {
-  min-height: 32px;
-  padding: 0 10px;
+  min-height: 28px;
+  padding: 0 8px;
   border: 0;
   border-radius: var(--ch-radius-md);
   background: none;
   color: var(--ch-color-accent);
   font: inherit;
-  font-size: 13px;
+  font-size: 12px;
+  font-weight: 500;
   cursor: pointer;
 }
 

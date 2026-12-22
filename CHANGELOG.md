@@ -7,6 +7,11 @@
 
 ## Released
 
+### fix(chat): align mobile Subagents chrome pill to 24px sibling controls and unify bottom-sheet drawers
+
+- Unify `ChatUnifiedWorkDock.vue` `.work-dock-pill` with `.pane-session-name` and `FeishuBindingPanel` `.trigger` (`24px` `--pane-chrome-control-size`, matching raised surface, hairline border, and soft elevation shadow), replacing the oversized `@media (pointer: coarse) { min-height: 36px }` rule with an invisible `::after` touch hit-slop, restoring left-of-session-name chrome placement and responsive `.pane-chrome` width in `TerminalPane.vue`, and dismissing open reveals on mobile/desktop breakpoint transitions.
+- Compact `ChatSubagentSheet.vue` (`56dvh` / `420px` cap, unified `Subagents` header) and add `@media (max-width: 768px)` bottom-sheet styling with grip handle to `WorkPeekSteerDrawer.vue` so mobile Task inspection matches the native bottom-sheet overlays.
+
 ### feat(subagents,tasks): unify Subagent execution engine with on-demand WorkspaceTask lifecycle hooks
 
 - Extend Subagent and WorkspaceTask contracts (`models/subagent.py`, `models/schema_domains/tasks.py`, `api/subagents.py`, `cli/commands/subagents.py`, `cli/client.py`): add optional `task_id`, `create_task`, `task_title`, `task_goal`, `task_worktree`, and `task_mode` fields on `SubagentCreate` (and matching `--task-id`, `--create-task`, `--task-title`, `--task-goal`, `--worktree/--no-worktree`, `--task-mode` CLI options on `claude-hub agent run`), bidirectional `Subagent.task_id` <-> `WorkspaceTask.subagent_id` linkage, live `task_status` and `pending_approval` projection on `SubagentSummary` (`GET /api/subagents`), and `POST /api/subagents/{subagent_id}/accept-task` with atomic reciprocal ownership and approval-state validation.

@@ -102,13 +102,6 @@
           </svg>
         </span>
       </button>
-      <span
-        class="pane-session-name"
-        :title="tabName"
-      ><ThemeChromeIcon
-        kind="emblem"
-        :size="12"
-      />{{ tabName }}</span>
       <ChatUnifiedWorkDock
         v-if="isChatSession"
         :tab-id="pane.tabId || ''"
@@ -117,6 +110,13 @@
         :chips="subagentRows"
         @jump="subagentDock.jump"
       />
+      <span
+        class="pane-session-name"
+        :title="tabName"
+      ><ThemeChromeIcon
+        kind="emblem"
+        :size="12"
+      />{{ tabName }}</span>
       <FeishuBindingPanel
         v-if="isChatSession && !isManagedChat"
         :tab-id="pane.tabId"
@@ -399,6 +399,13 @@ onUnmounted(() => {
   align-items: center;
   gap: 5px;
   max-width: 55%;
+}
+
+@media (max-width: 767px) {
+  .pane-chrome {
+    gap: 4px;
+    max-width: calc(100% - 16px);
+  }
 }
 
 /* Tiny icon-only reconnect control, styled to match the floating name pill:

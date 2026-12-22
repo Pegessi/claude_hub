@@ -33,9 +33,11 @@
       />
       <span class="work-dock-label">{{ pillLabel }}</span>
       <span
-        class="work-dock-caret"
+        v-if="!isMobile"
+        class="work-dock-chevron"
+        :class="{ 'is-open': railFits ? railMode : open }"
         aria-hidden="true"
-      >{{ (railFits ? railMode : open) ? '▴' : '▾' }}</span>
+      />
     </button>
 
     <!-- Desktop / Tablet Popover -->
@@ -43,16 +45,23 @@
       v-if="open && !railFits && !isMobile"
       :id="popoverId"
       class="work-dock-popover"
-      role="region"
+      role="dialog"
       aria-label="Subagents"
       data-testid="subagent-popover"
+      @click.stop
     >
-      <ChatSubagentList
-        :chips="unifiedChips"
-        :now-ms="now"
-        @jump="onSubagentJump"
-        @open="onNativeOpen"
-      />
+      <header class="work-dock-popover-head">
+        <strong>Subagents</strong>
+        <span class="work-dock-popover-count">{{ unifiedChips.length }}</span>
+      </header>
+      <div class="work-dock-popover-body">
+        <ChatSubagentList
+          :chips="unifiedChips"
+          :now-ms="now"
+          @jump="onSubagentJump"
+          @open="onNativeOpen"
+        />
+      </div>
     </div>
 
     <!-- Wide-screen Right Gutter Rail -->
@@ -163,7 +172,10 @@ const pillLabel = computed(() => {
   if (runningCount.value > 0) parts.push(`${runningCount.value} 运行中`)
   if (pendingCount.value > 0) parts.push(`${pendingCount.value} 待验收`)
   if (failCount.value > 0) parts.push(`${failCount.value} 需介入`)
-  if (parts.length > 0) return parts.join(' · ')
+  if (parts.length > 0) {
+    if (isMobile.value && parts.length > 1) return `${parts[0]} +${parts.length - 1}`
+    return parts.join(' · ')
+  }
   return `Subagents (${counts.value.total})`
 })
 
@@ -233,6 +245,10 @@ watch(
 
 watch(railFits, fits => {
   if (fits) open.value = false
+})
+
+watch(isMobile, () => {
+  if (open.value) closeAndFocusPill()
 })
 
 watch(inspectedTask, target => {
@@ -323,7 +339,9 @@ onBeforeUnmount(() => {
   position: static;
 }
 
+/* Matches .pane-session-name and FeishuBindingPanel .trigger (24px raised chrome pill). */
 .work-dock-pill {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -333,39 +351,35 @@ onBeforeUnmount(() => {
   padding: 0 9px;
   border: 1px solid var(--ch-color-border-muted);
   border-radius: 999px;
-  background-color: var(--ch-color-surface-raised);
+  background: var(--ch-color-surface-raised);
+  box-shadow: 0 1px 4px var(--ch-shadow-color-soft);
   color: var(--ch-color-text-muted);
   font: inherit;
   font-size: 11px;
   font-weight: 500;
-  line-height: 1;
+  line-height: 1.5;
   white-space: nowrap;
   cursor: pointer;
-  outline: none;
   transition:
-    background-color 0.14s ease,
-    border-color 0.14s ease,
-    color 0.14s ease;
+    color var(--ch-motion-fast),
+    border-color var(--ch-motion-fast),
+    background-color var(--ch-motion-fast);
 }
 
-.work-dock-pill:hover {
-  background-color: var(--ch-color-surface-hover);
-  color: var(--ch-color-text-strong);
-}
-
+.work-dock-pill:hover,
 .work-dock-pill.is-open {
-  border-color: color-mix(in srgb, var(--ch-color-accent) 55%, var(--ch-color-border-muted));
-  background-color: var(--ch-color-surface-hover);
   color: var(--ch-color-text-strong);
+  border-color: var(--ch-color-border-strong);
 }
 
 .work-dock-pill:focus-visible {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ch-color-accent) 45%, transparent);
+  outline: 2px solid var(--ch-color-accent);
+  outline-offset: 1px;
 }
 
 .work-dock-pill.is-running {
-  color: var(--ch-color-text-strong);
-  border-color: color-mix(in srgb, var(--ch-color-accent) 38%, var(--ch-color-border-muted));
+  color: var(--ch-color-text);
+  border-color: var(--ch-color-accent-ring);
 }
 
 .work-dock-pill.is-attention {
@@ -390,9 +404,20 @@ onBeforeUnmount(() => {
   background-color: var(--ch-color-warning);
 }
 
-.work-dock-caret {
-  font-size: 9px;
-  opacity: 0.72;
+.work-dock-chevron {
+  width: 5px;
+  height: 5px;
+  margin: -2px 0 0 1px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  opacity: 0.7;
+  transform: rotate(45deg);
+  transition: transform var(--ch-motion-fast);
+}
+
+.work-dock-chevron.is-open {
+  margin-top: 2px;
+  transform: rotate(-135deg);
 }
 
 .work-dock-popover {
@@ -400,14 +425,36 @@ onBeforeUnmount(() => {
   top: calc(100% + 6px);
   right: 0;
   z-index: 45;
-  width: min(392px, calc(100vw - 24px));
-  max-height: min(460px, 68vh);
-  overflow-y: auto;
-  padding: 6px;
-  border: 1px solid var(--ch-color-border);
+  width: min(376px, calc(100vw - 24px));
+  max-height: min(440px, 68vh);
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--ch-color-border-muted);
   border-radius: var(--ch-radius-lg);
   background-color: var(--ch-color-surface-raised);
   box-shadow: var(--ch-shadow-popover);
+  overflow: hidden;
+}
+
+.work-dock-popover-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px 6px;
+  border-bottom: 1px solid var(--ch-color-border-muted);
+  font-size: 12px;
+  color: var(--ch-color-text-strong);
+}
+
+.work-dock-popover-count {
+  font-size: 11px;
+  color: var(--ch-color-text-subtle);
+  font-variant-numeric: tabular-nums;
+}
+
+.work-dock-popover-body {
+  overflow-y: auto;
+  padding: 6px;
 }
 
 .work-dock-rail {
@@ -453,21 +500,32 @@ onBeforeUnmount(() => {
   50% { opacity: 0.35; }
 }
 
+@media (max-width: 767px) {
+  .work-dock-pill {
+    gap: 5px;
+    padding: 0 8px;
+  }
+}
+
+/* Invisible touch-target expansion so coarse pointers get a comfortable 36px
+   tap zone while keeping the visual pill strictly aligned to 24px siblings. */
+@media (pointer: coarse) {
+  .work-dock-pill::after {
+    content: '';
+    position: absolute;
+    inset: -6px -2px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .work-dock-pill,
+  .work-dock-chevron,
   .subagent-rail :deep(.subagent-action) {
     transition: none;
   }
 
   .work-dock-dot.is-running {
     animation: none;
-  }
-}
-
-@media (pointer: coarse) {
-  .work-dock-pill {
-    min-height: 36px;
-    padding: 0 11px;
   }
 }
 </style>

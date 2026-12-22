@@ -408,3 +408,24 @@ test('Runtime: mergeTaskCardsIntoSubagentChips deduplicates same taskId, handles
   assert.equal(counts.history, 2)
   assert.equal(counts.total, 4)
 })
+
+test('mobile Subagents pill matches 24px pane-chrome controls and sheets use compact bottom-sheet layout', () => {
+  const dock = readSrc('features/chat/components/ChatUnifiedWorkDock.vue')
+  const pane = readSrc('components/TerminalPane.vue')
+  const sheet = readSrc('features/chat/components/ChatSubagentSheet.vue')
+  const drawer = readSrc('features/chat/components/WorkPeekSteerDrawer.vue')
+
+  // Visual height stays 24px matching .pane-session-name; coarse touch uses ::after hit-slop, never min-height: 36px
+  assert.match(dock, /height:\s*var\(--pane-chrome-control-size,\s*24px\)/)
+  assert.match(dock, /box-shadow:\s*0 1px 4px var\(--ch-shadow-color-soft\)/)
+  assert.doesNotMatch(dock, /min-height:\s*36px/)
+  assert.match(dock, /@media \(pointer: coarse\)[\s\S]*?\.work-dock-pill::after/)
+
+  // Subagent dock precedes session-name pill in TerminalPane chrome
+  assert.ok(pane.indexOf('<ChatUnifiedWorkDock') < pane.indexOf('class="pane-session-name"'))
+
+  // Mobile bottom sheets share unified naming and bounded height
+  assert.match(sheet, /<strong>Subagents<\/strong>/)
+  assert.match(sheet, /max-height:\s*min\(56dvh,\s*420px/)
+  assert.match(drawer, /@media \(max-width: 768px\)[\s\S]*?border-radius:\s*var\(--ch-radius-xl\) var\(--ch-radius-xl\) 0 0/)
+})
