@@ -1,6 +1,6 @@
 """Session/task cleanup entry points and conversation-id updates."""
 
-from typing import Callable
+from typing import Any, Callable
 
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
@@ -58,12 +58,16 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
         session_id: str,
         *,
         before_archive: Callable[[], bool] | None = None,
+        persist_state: bool = True,
+        on_archived: Callable[[ManagedSession, ManagedSession, dict[str, Any]], None] | None = None,
     ) -> ManagedSession:
         return await self._set_session_archived(
             workspace_id,
             session_id,
             archived=True,
             before_change=before_archive,
+            persist_state=persist_state,
+            on_archived=on_archived,
         )
 
     async def unarchive_session(self, workspace_id: str, session_id: str) -> ManagedSession:
@@ -76,6 +80,8 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
         *,
         archived: bool,
         before_change: Callable[[], bool] | None = None,
+        persist_state: bool = True,
+        on_archived: Callable[[ManagedSession, ManagedSession, dict[str, Any]], None] | None = None,
     ) -> ManagedSession:
         async with self.workspace_mutation_lock(workspace_id):
             pump_lock = self._pump_locks.setdefault(session_id, asyncio.Lock())
@@ -99,7 +105,9 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
                     )
                 cleanup = asyncio.create_task(
                     (
-                        self._archive_session_locked(session)
+                        self._archive_session_locked(
+                            session, persist_state=persist_state, on_archived=on_archived
+                        )
                         if archived
                         else self._unarchive_session_locked(session)
                     ),
@@ -273,7 +281,10 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
         session.agent_session_id = agent_session_id
         session.agent_session_id_verified = True
         try:
-            self._save_state()
+            if session.workspace_id in self.workspaces:
+                self._save_workspace_state(session.workspace_id)
+            else:
+                self._save_state()
         except BaseException:
             if session.agent_type == AgentType.MASO:
                 session.agent_session_id, session.agent_session_id_verified = previous

@@ -249,7 +249,7 @@ class ManagerRetirementMixin(ManagerHost):
             except Exception:
                 logger.exception("Failed to stop stream tailer for archived tab %s", tab_id)
             process.is_active = False
-            self._save_state()
+            self._request_state_save()
             notify_tab_retired(tab_id)
             return process.to_schema()
 

@@ -985,6 +985,9 @@ async def _switch_tab_env_locked(
     return tab
 
 
+_BULK_ARCHIVE_CONCURRENCY = 8
+
+
 @router.post("/bulk-archive")
 async def bulk_archive_tabs(
     req: BulkArchiveTabsRequest,
@@ -994,6 +997,7 @@ async def bulk_archive_tabs(
     archived_ids: list[str] = []
     skipped_ids: list[str] = []
     seen: set[str] = set()
+    ordered_entries: list[tuple[str, bool]] = []
     for raw_id in req.tab_ids:
         tab_id = str(raw_id or "").strip()
         if not tab_id or tab_id in seen:
@@ -1007,16 +1011,32 @@ async def bulk_archive_tabs(
             or _is_internal_workspace_tab(tab)
             or _is_dot_execution_tab(tab_id)
         ):
-            skipped_ids.append(tab_id)
-            continue
-        try:
-            archived = await ttyd_manager.archive_tab(tab_id)
-            if archived is not None:
-                archived_ids.append(tab_id)
-            else:
-                skipped_ids.append(tab_id)
-        except Exception:
-            logger.exception("Failed to archive tab %s in bulk_archive_tabs", tab_id)
+            ordered_entries.append((tab_id, False))
+        else:
+            ordered_entries.append((tab_id, True))
+
+    candidate_ids = [tab_id for tab_id, eligible in ordered_entries if eligible]
+    outcome_by_id: dict[str, bool] = {}
+    if candidate_ids:
+        sem = asyncio.Semaphore(_BULK_ARCHIVE_CONCURRENCY)
+
+        async def _archive_one(tid: str) -> tuple[str, bool]:
+            async with sem:
+                try:
+                    archived = await ttyd_manager.archive_tab(tid)
+                    return tid, archived is not None
+                except Exception:
+                    logger.exception("Failed to archive tab %s in bulk_archive_tabs", tid)
+                    return tid, False
+
+        with ttyd_manager.defer_state_save():
+            results = await asyncio.gather(*(_archive_one(tid) for tid in candidate_ids))
+            outcome_by_id = dict(results)
+
+    for tab_id, eligible in ordered_entries:
+        if eligible and outcome_by_id.get(tab_id, False):
+            archived_ids.append(tab_id)
+        else:
             skipped_ids.append(tab_id)
     return {"archived_ids": archived_ids, "skipped_ids": skipped_ids}
 

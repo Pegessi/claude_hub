@@ -190,7 +190,7 @@ import ThemeChromeIcon from '@/features/app-shell/components/ThemeChromeIcon.vue
 import { writeClipboard } from '@/utils/clipboard'
 import { buildWorkspaceShareText } from '@/utils/deepLink'
 import WorkspacePicker from './WorkspacePicker.vue'
-import { usePendingApprovals } from '@/composables/usePendingApprovals'
+import { buildBulkCleanupNotification, usePendingApprovals } from '@/composables/usePendingApprovals'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useTerminalStore } from '@/stores/terminalStore'
 import {
@@ -239,27 +239,20 @@ const { bulkCleanupWorkspace } = usePendingApprovals()
 let copyTimer: ReturnType<typeof setTimeout> | null = null
 
 async function handleBulkCleanupReview() {
+  if (bulkCleaningReview.value) return
   bulkCleaningReview.value = true
   try {
     const res = await bulkCleanupWorkspace(activeWorkspaceId.value || null, {
       dryRun: false,
       olderThanHours: 72,
     })
-    if (res && res.closed_count > 0) {
-      terminalStore.pushNotification({
-        type: 'success',
-        message: `已归档 ${res.closed_count} 单历史 / 已合入 / 只读评审单`,
-        autoDismissMs: 4000,
-      })
-      if (activeWorkspaceId.value) {
+    terminalStore.pushNotification(buildBulkCleanupNotification(res, 'header'))
+    if (activeWorkspaceId.value && (res.closed_count > 0 || !res.ok)) {
+      try {
         await workspaceStore.fetchBoard(activeWorkspaceId.value, { reset: true })
+      } catch {
+        // `fetchBoard` already surfaced the failure; keep the cleanup notification authoritative.
       }
-    } else {
-      terminalStore.pushNotification({
-        type: 'info',
-        message: '当前没有符合条件的可清理历史评审单',
-        autoDismissMs: 3000,
-      })
     }
   } finally {
     bulkCleaningReview.value = false

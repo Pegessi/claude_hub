@@ -1132,7 +1132,7 @@ async def test_delete_session_save_failure_preserves_evidence_and_allows_retry(
     deleted_tabs: list[str] = []
     discarded: list[str] = []
 
-    def fail_first_save() -> None:
+    def fail_first_save(_workspace_id: str) -> None:
         nonlocal save_attempts
         save_attempts += 1
         if save_attempts == 1:
@@ -1151,7 +1151,7 @@ async def test_delete_session_save_failure_preserves_evidence_and_allows_retry(
 
     import claude_hub.services.agent_stream as agent_stream
 
-    monkeypatch.setattr(manager, "_save_state", fail_first_save)
+    monkeypatch.setattr(manager, "_save_workspace_state", fail_first_save)
     monkeypatch.setattr(ttyd_manager, "delete_tab", fake_delete_tab)
     monkeypatch.setattr(agent_stream, "discard_session_stream", fake_discard)
 

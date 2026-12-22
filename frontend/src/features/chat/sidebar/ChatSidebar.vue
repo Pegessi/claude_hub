@@ -227,10 +227,11 @@
                   type="button"
                   class="chat-sidebar__dormant-bulk-btn"
                   data-testid="dormant-bulk-archive"
+                  :disabled="archivingDormantGroups.has(group.key)"
                   title="归档该工作区全部休眠窗口（保留完整历史，随时可 Cmd+K 搜回）"
-                  @click.stop="archiveDormantTabs(group.dormantTabs)"
+                  @click.stop="archiveDormantTabs(group.key, group.dormantTabs)"
                 >
-                  批量归档
+                  {{ archivingDormantGroups.has(group.key) ? '归档中…' : '批量归档' }}
                 </button>
               </div>
               <div
@@ -527,6 +528,7 @@ const collapsedGroups = ref<Set<string>>(new Set())
 const pinnedCollapsed = ref(false)
 const expandedGroups = ref<Set<string>>(new Set())
 const expandedDormantGroups = ref<Set<string>>(new Set())
+const archivingDormantGroups = ref<Set<string>>(new Set())
 const { sidebarWidth, sidebarStyle, isResizing, startResize, resetSidebarWidth, resizeWithKeyboard } =
   useSidebarResize(sidebarCollapsed)
 const { renamingTabId, renamingTabName, setRenameInputRef, startRename, cancelRename, handleRenameTab } =
@@ -611,14 +613,24 @@ async function wakeDormantTab(tabId: string) {
   await openOrWakeTab(tabId)
 }
 
-async function archiveDormantTabs(tabsToArchive: TerminalTab[]) {
-  const count = await store.bulkArchiveTabs(tabsToArchive.map(t => t.id))
-  if (count > 0) {
-    store.pushNotification({
-      type: 'success',
-      message: `已归档 ${count} 个休眠窗口（历史完整保留，Cmd+K 可随时搜回）`,
-      autoDismissMs: 4000,
-    })
+async function archiveDormantTabs(groupKey: string, tabsToArchive: TerminalTab[]) {
+  if (archivingDormantGroups.value.has(groupKey)) return
+  const next = new Set(archivingDormantGroups.value)
+  next.add(groupKey)
+  archivingDormantGroups.value = next
+  try {
+    const count = await store.bulkArchiveTabs(tabsToArchive.map(t => t.id))
+    if (count > 0) {
+      store.pushNotification({
+        type: 'success',
+        message: `已归档 ${count} 个休眠窗口（历史完整保留，Cmd+K 可随时搜回）`,
+        autoDismissMs: 4000,
+      })
+    }
+  } finally {
+    const after = new Set(archivingDormantGroups.value)
+    after.delete(groupKey)
+    archivingDormantGroups.value = after
   }
 }
 
@@ -629,17 +641,40 @@ function toggleExpanded(cwd: string) {
   expandedGroups.value = next
 }
 
+const {
+  byWorkspaceId: pendingByWorkspace,
+  fetchPendingApprovals,
+  refreshPendingApprovalsIfStale,
+} = usePendingApprovals()
+
+function handleWindowFocusOrVisible() {
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+  void refreshPendingApprovalsIfStale()
+}
+
+// Workspace-mode actions (accepting a card, cleaning history) run while this sidebar is merely
+// hidden by `v-show`, so switching modes back is the only signal that the counter may be stale.
+watch(mode, () => {
+  void refreshPendingApprovalsIfStale()
+})
+
 // Navigation from another surface should never land on an invisible row.
 watch(activeTabId, () => {
   filterText.value = ''
+  void refreshPendingApprovalsIfStale()
   // Off-screen drawer rows must not yank page scroll while the drawer is shut.
   if (isMobile.value && !mobileDrawerOpen.value) return
   nextTick(() => document.querySelector('.chat-sidebar__item.active')?.scrollIntoView({ block: 'nearest' }))
 })
 
-const { byWorkspaceId: pendingByWorkspace, fetchPendingApprovals } = usePendingApprovals()
 onMounted(() => {
   void fetchPendingApprovals()
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('focus', handleWindowFocusOrVisible)
+  }
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleWindowFocusOrVisible)
+  }
 })
 
 const { draggedTabId, draggedGroupCwd, dropTarget, groupDropTarget,
@@ -648,7 +683,15 @@ const { draggedTabId, draggedGroupCwd, dropTarget, groupDropTarget,
   setChatPinned: store.setChatPinned, reorderTabById: store.reorderTabById, reorderChatWorkspace: store.reorderChatWorkspace,
 })
 
-onUnmounted(() => window.removeEventListener('keydown', handleDrawerKeydown))
+onUnmounted(() => {
+  if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+    window.removeEventListener('keydown', handleDrawerKeydown)
+    window.removeEventListener('focus', handleWindowFocusOrVisible)
+  }
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', handleWindowFocusOrVisible)
+  }
+})
 
 // The archived-sessions browser opens above the drawer; dismiss the drawer.
 function openArchive() {

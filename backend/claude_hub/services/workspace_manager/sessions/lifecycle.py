@@ -1,5 +1,7 @@
 """Cancellation-safe retirement and task deletion lifecycle."""
 
+from typing import Any, Callable
+
 import claude_hub.services.agent_stream as agent_stream
 import claude_hub.services.managed_chat as managed_chat
 from claude_hub.services.agent_stream import tailer as stream_lifecycle
@@ -26,7 +28,24 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
         if cancellation is not None:
             raise cancellation
 
-    def _quarantine_failed_session_deletion(self, session_id: str) -> None:
+    def _save_session_mutation(
+        self, workspace_id: str, *, workspace_row_changed: bool = False
+    ) -> None:
+        """Persist a single-workspace session change unless the Workspace index row changed."""
+        if not workspace_row_changed and workspace_id in self.workspaces:
+            self._save_workspace_state(workspace_id)
+        else:
+            self._save_state()
+
+    def _quarantine_failed_session_deletion(self, session_id: str, *, persist: bool = True) -> None:
+        """Mark a session retained after a deletion failure.
+
+        ``persist`` stays ``True`` by default and uses the full save because quarantining follows a
+        *failed* durable write: the index row and the per-workspace state can disagree at that point
+        (a partial ``_save_state`` may already have committed ``INDEX_FILE``), so re-committing both
+        is the only way to leave memory and disk describing the same thing. Batch callers that
+        quarantine several sessions pass ``persist=False`` and issue one consolidated save.
+        """
         session = self.sessions.get(session_id)
         if session is None:
             return
@@ -38,6 +57,8 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
         if session.session_kind == SessionKind.CHAT:
             update["chat_paused"] = True
         self.sessions[session_id] = session.model_copy(update=update)
+        if not persist:
+            return
         try:
             self._save_state()
         except Exception:
@@ -96,9 +117,11 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
 
             snapshot = self._snapshot_report_intake_workspace(session.workspace_id)
             self.sessions.pop(session.id, None)
-            self._clear_retired_session_pointers(session)
+            workspace_changed = bool(self._clear_retired_session_pointers(session))
             try:
-                self._save_state()
+                self._save_session_mutation(
+                    session.workspace_id, workspace_row_changed=workspace_changed
+                )
             except BaseException:
                 self._restore_report_intake_workspace(session.workspace_id, snapshot)
                 raise
@@ -111,8 +134,21 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
         finally:
             self._retiring_session_ids.discard(session.id)
 
-    async def _archive_session_locked(self, session: ManagedSession) -> None:
-        """Release runtime under workspace/pump locks, retaining all evidence."""
+    async def _archive_session_locked(
+        self,
+        session: ManagedSession,
+        *,
+        persist_state: bool = True,
+        on_archived: Callable[[ManagedSession, ManagedSession, dict[str, Any]], None] | None = None,
+    ) -> None:
+        """Release runtime under workspace/pump locks, retaining all evidence.
+
+        ``on_archived`` is invoked synchronously at the moment ``self.sessions[session.id]``
+        becomes archived, while the workspace and pump locks are still held. Batched callers use
+        it to capture the pre-archive image and the pointers cleared on the Workspace row: the
+        lifecycle task is shielded, so a caller cancelled while waiting for it still lets the
+        transition happen, and recording after the ``await`` would miss exactly that case.
+        """
         self._retiring_session_ids.add(session.id)
         try:
             provider_fenced = await agent_stream.fence_session_stream(session.id)
@@ -131,9 +167,17 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
             # Provider shutdown may durably capture its conversation id. Preserve
             # that latest identity instead of restoring the pre-fence snapshot.
             session = self.sessions[session.id]
-            snapshot = self._snapshot_report_intake_workspace(session.workspace_id)
+            # Batched callers pass persist_state=False and commit once per workspace, so the
+            # rollback image (a deep copy of every task, session, report and mailbox event in the
+            # workspace) would be built and discarded once per session.
+            snapshot = (
+                self._snapshot_report_intake_workspace(session.workspace_id)
+                if persist_state
+                else None
+            )
             now = self._runtime_now()
-            self.sessions[session.id] = session.model_copy(
+            previous_session = session
+            archived_session = session.model_copy(
                 update={
                     "archived": True,
                     "archive_provider_fenced": provider_fenced,
@@ -144,23 +188,46 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
                     "updated_at": now,
                 }
             )
-            self._clear_retired_session_pointers(session)
-            try:
-                self._save_state()
-            except BaseException:
-                self._restore_report_intake_workspace(session.workspace_id, snapshot)
-                raise
+            self.sessions[session.id] = archived_session
+            cleared_pointers = self._clear_retired_session_pointers(session)
+            workspace_changed = bool(cleared_pointers)
+            if on_archived is not None:
+                # No await between the assignment above and this call, so a caller that is
+                # cancelled right after this task finishes still sees the recorded snapshot.
+                on_archived(previous_session, archived_session, dict(cleared_pointers))
+            if persist_state:
+                try:
+                    self._save_session_mutation(
+                        session.workspace_id, workspace_row_changed=workspace_changed
+                    )
+                except BaseException:
+                    if snapshot is not None:
+                        self._restore_report_intake_workspace(session.workspace_id, snapshot)
+                    raise
         finally:
             self._retiring_session_ids.discard(session.id)
 
-    def _clear_retired_session_pointers(self, session: ManagedSession) -> None:
+    def _clear_retired_session_pointers(self, session: ManagedSession) -> dict[str, Any]:
+        """Clear Workspace pointers to the retired session and report what was cleared.
+
+        The returned mapping holds the *previous* values of the fields this call cleared, so a
+        failed batch commit can put back only those pointers instead of replacing the whole row it
+        read before the mutation.
+        """
         workspace = self.workspaces.get(session.workspace_id)
         if workspace is None:
-            return
+            return {}
         update: dict[str, Any] = {}
+        cleared: dict[str, Any] = {}
         if workspace.dispatcher_session_id == session.id:
+            cleared["dispatcher_session_id"] = workspace.dispatcher_session_id
             update["dispatcher_session_id"] = None
         if workspace.resident_agent_session_id == session.id:
+            cleared.update(
+                resident_agent_session_id=workspace.resident_agent_session_id,
+                resident_agent_last_run_at=workspace.resident_agent_last_run_at,
+                resident_agent_enabled=workspace.resident_agent_enabled,
+            )
             update.update(
                 resident_agent_session_id=None,
                 resident_agent_last_run_at=None,
@@ -169,6 +236,8 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
         if update:
             update["updated_at"] = self._runtime_now()
             self.workspaces[workspace.id] = workspace.model_copy(update=update)
+            return cleared
+        return {}
 
     async def _unarchive_session_locked(self, session: ManagedSession) -> None:
         # Keep the managed session unavailable until the backing tab is restored.
@@ -187,7 +256,7 @@ class _SessionLifecycleMixin(_WorkspaceManagerBase):
             }
         )
         try:
-            self._save_state()
+            self._save_session_mutation(session.workspace_id)
         except BaseException:
             self.sessions[session.id] = session
             raise

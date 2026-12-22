@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextlib import contextmanager
 from dataclasses import asdict
 from functools import cached_property
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Tuple
 
 from ....config import settings
 from ....models import (
@@ -252,6 +253,36 @@ class ManagerStateMixin(ManagerHost):
         self._state_confirmed = True
         if self._maso_archive_source is not None:
             self._maso_archive_source.committed()
+
+    @contextmanager
+    def defer_state_save(self) -> Iterator[None]:
+        """Coalesce repeated ``_save_state()`` calls in a batch into a single flush.
+
+        Live scopes are tracked as a set of tokens rather than a depth counter because callers hold
+        the scope across ``await``: two batches can overlap and exit in any order, and restoring a
+        counter to the value captured on entry would strand it above zero as soon as the inner
+        scope finishes first, silently disabling every later write. Whichever scope leaves the set
+        empty flushes the pending write, including when it exits through an exception.
+        """
+        token = object()
+        scopes: set[object] = getattr(self, "_defer_save_scopes", None) or set()
+        self._defer_save_scopes = scopes
+        if not scopes:
+            self._deferred_save_dirty = False
+        scopes.add(token)
+        try:
+            yield
+        finally:
+            scopes.discard(token)
+            if not scopes and getattr(self, "_deferred_save_dirty", False):
+                self._deferred_save_dirty = False
+                self._save_state()
+
+    def _request_state_save(self) -> None:
+        if getattr(self, "_defer_save_scopes", None):
+            self._deferred_save_dirty = True
+            return
+        self._save_state()
 
     def _save_state(self) -> None:
         try:

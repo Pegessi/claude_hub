@@ -133,7 +133,11 @@ import { computed, ref } from 'vue'
 import { useAppStore } from '@/stores/appStore'
 import { useTerminalStore } from '@/stores/terminalStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
-import { usePendingApprovals, type PendingApprovalCard } from '@/composables/usePendingApprovals'
+import {
+  buildBulkCleanupNotification,
+  usePendingApprovals,
+  type PendingApprovalCard,
+} from '@/composables/usePendingApprovals'
 
 const props = defineProps<{
   workspaceId: string
@@ -209,21 +213,22 @@ async function submitReject(card: PendingApprovalCard) {
 }
 
 async function handleBulkCleanup() {
+  if (cleaning.value) return
   cleaning.value = true
   try {
     const res = await bulkCleanupWorkspace(props.workspaceId, { dryRun: false, olderThanHours: 72 })
-    if (res && res.closed_count > 0) {
-      terminalStore.pushNotification({
-        type: 'success',
-        message: `已清理 ${res.closed_count} 单历史/已合入/只读评审单`,
-        autoDismissMs: 4000,
-      })
-    } else {
-      terminalStore.pushNotification({
-        type: 'info',
-        message: '暂无可自动清理的超期 / 已合入 / 只读评审单',
-        autoDismissMs: 3000,
-      })
+    terminalStore.pushNotification(buildBulkCleanupNotification(res, 'sidebar'))
+    // A timeout may still have closed tasks server-side, so realign the board too. Only the active
+    // workspace has a board in the store; `fetchBoard` re-throws after surfacing its own error toast.
+    if (
+      (res.closed_count > 0 || !res.ok)
+      && workspaceStore.activeWorkspaceId === props.workspaceId
+    ) {
+      try {
+        await workspaceStore.fetchBoard(props.workspaceId, { reset: true })
+      } catch {
+        // The cleanup toast above already explains the outcome; do not mask it with a second one.
+      }
     }
   } finally {
     cleaning.value = false
