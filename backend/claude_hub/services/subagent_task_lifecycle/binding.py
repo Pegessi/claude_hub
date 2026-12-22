@@ -177,6 +177,7 @@ async def prepare_task_for_subagent(
     effort: Optional[str],
     fast: Optional[bool],
     attribution: Optional[Tuple[str, str]],
+    env_preset: Optional[str] = None,
     error_cls: type[Exception],
     active_subagents: Optional[Dict[str, Subagent]] = None,
     replacement_fence: Optional[ReplacementTaskFence] = None,
@@ -184,6 +185,9 @@ async def prepare_task_for_subagent(
     """Create or atomically bind a delivery WorkspaceTask (and optional isolated worktree)."""
     if not req.task_id and not req.create_task:
         return None
+    # A preset resolved by SubagentService wins over the raw request field; the
+    # task must persist it so continuation respawns with the same endpoint.
+    resolved_env_preset = (env_preset or req.env_preset or "").strip() or None
 
     wm = get_workspace_manager()
     parent_id = parent.id if parent is not None else None
@@ -425,6 +429,7 @@ async def prepare_task_for_subagent(
                     "model": model,
                     "effort": effort,
                     "fast": fast,
+                    "env_preset": resolved_env_preset or live.env_preset,
                     "started_at": live.started_at or now,
                     "review_cycle": next_cycle,
                     "cwd": persisted_task_cwd,
@@ -540,7 +545,7 @@ async def prepare_task_for_subagent(
         model=model,
         effort=effort,
         fast=fast,
-        env_preset=req.env_preset,
+        env_preset=resolved_env_preset,
     )
     if req.task_worktree and workspace.target != ExecutionTarget.LOCAL:
         raise error_cls(

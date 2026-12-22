@@ -452,6 +452,117 @@ async def test_create_task_with_worktree_and_existing_task_binding_project_summa
         await service.stop()
 
 
+@pytest.mark.asyncio
+async def test_task_binding_persists_priority_env_preset(
+    env: Dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resolved priority preset must be persisted on created and rebound Tasks."""
+    from claude_hub.models.goal_run import SubagentModelPreference
+    from claude_hub.services import cross_review_settings as settings_module
+    from claude_hub.services import env_preset_resolver as resolver_module
+    from claude_hub.services.cross_review_settings import SubagentPrioritySettings
+    from claude_hub.services.env_presets import EnvPresetManager
+
+    service: SubagentService = env["service"]
+    wm: WorkspaceManager = env["wm"]
+    chats: FakeLifecycleChats = env["chats"]
+    manager = EnvPresetManager(path=env["storage_dir"] / "env_presets.json")
+    preset = manager.create_preset(
+        name="task preset",
+        preset_id="custom-task-preset",
+        text="ANTHROPIC_BASE_URL=https://task-preset.example/anthropic\nANTHROPIC_MODEL=task-model",
+    )
+    monkeypatch.setattr(resolver_module, "env_preset_manager", manager)
+    settings_module.write_subagent_settings(
+        SubagentPrioritySettings(
+            preferred_candidates=[
+                SubagentModelPreference(provider="claude", model=None, env_preset=preset.id)
+            ]
+        )
+    )
+    await service.start()
+    try:
+        created, _turn = await service.create(
+            SubagentCreate(
+                agent_type=AgentType.CLAUDE,
+                prompt="Bound with a preset",
+                parent_tab_id="parent-1",
+                create_task=True,
+                task_mode="direct",
+            )
+        )
+        assert created.task_id is not None
+        assert created.env_preset == preset.id
+        created_task = wm.tasks[created.task_id]
+        assert created_task.env_preset == preset.id
+        assert chats.create_calls[-1]["env"]["ANTHROPIC_BASE_URL"] == (
+            "https://task-preset.example/anthropic"
+        )
+
+        existing = wm.create_task(
+            "ws-demo",
+            WorkspaceTaskCreate(
+                title="Existing preset task",
+                prompt="Do existing work",
+                agent_type=AgentType.CLAUDE,
+                session_kind=SessionKind.CHAT,
+                task_mode=WorkspaceTaskMode.DIRECT,
+            ),
+        )
+        assert existing.env_preset is None
+        rebound, _turn = await service.create(
+            SubagentCreate(
+                agent_type=AgentType.CLAUDE,
+                prompt="Rebind with a preset",
+                parent_tab_id="parent-1",
+                task_id=existing.id,
+            )
+        )
+        assert rebound.env_preset == preset.id
+        assert wm.tasks[existing.id].env_preset == preset.id
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_existing_task_binding_keeps_live_env_preset_when_caller_omits(
+    env: Dict[str, Any],
+) -> None:
+    """Binding without a newly resolved preset must not clear a stored preset."""
+    from claude_hub.services.subagent_task_lifecycle.binding import prepare_task_for_subagent
+
+    wm: WorkspaceManager = env["wm"]
+    existing = wm.create_task(
+        "ws-demo",
+        WorkspaceTaskCreate(
+            title="Legacy preset task",
+            prompt="Do existing work",
+            agent_type=AgentType.CLAUDE,
+            session_kind=SessionKind.CHAT,
+            task_mode=WorkspaceTaskMode.DIRECT,
+            env_preset="legacy-preset",
+        ),
+    )
+    prepared = await prepare_task_for_subagent(
+        SubagentCreate(
+            agent_type=AgentType.CLAUDE,
+            prompt="Bind without a new preset",
+            task_id=existing.id,
+        ),
+        subagent_id="sub-fallback",
+        parent=None,
+        cwd=str(env["repo_dir"]),
+        agent_type=AgentType.CLAUDE,
+        model="claude-opus-4",
+        effort=None,
+        fast=None,
+        attribution=None,
+        error_cls=SubagentError,
+    )
+    assert prepared is not None
+    assert wm.tasks[existing.id].env_preset == "legacy-preset"
+
+
 # ── 2. Hook 1: Detach-on-Parent-Archive (all three paths) ────────────────────
 
 

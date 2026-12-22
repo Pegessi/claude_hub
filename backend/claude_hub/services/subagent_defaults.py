@@ -141,7 +141,11 @@ async def resolve_subagent_target_defaults(
                     pref_env = env
                     preset = None
             cand = CrossReviewCandidate(
-                pref.provider, pref_model, pref.effort, pref_env, env_preset=preset
+                pref.provider,
+                pref_model,
+                pref.effort,
+                pref_env,
+                env_preset=(req.env_preset or preset),
             )
             if agent_type == AgentType.MASO and pref.effort and catalog:
                 resolved_pref = resolve_candidate_variant(cand, catalog)
@@ -211,7 +215,10 @@ async def resolve_subagent_target_defaults(
             fast = True if getattr(chosen, "fast", False) else None
         elif req.agent_type is None and extract_resolved_fast(agent_type, model, env):
             fast = True
-    candidate = CrossReviewCandidate(agent_type.value, model, effort, env)
+    effective_preset = (req.env_preset or env.get(PRIORITY_ENV_PRESET_KEY) or "").strip() or None
+    candidate = CrossReviewCandidate(
+        agent_type.value, model, effort, env, env_preset=effective_preset
+    )
     if agent_type in {AgentType.MASO, AgentType.CURSOR} and (
         effort or (fast and agent_type == AgentType.CURSOR)
     ):
@@ -229,7 +236,9 @@ async def resolve_subagent_target_defaults(
             from .cross_reviewer import resolve_cursor_fast_model
 
             model = resolve_cursor_fast_model(model, catalog)
-            candidate = CrossReviewCandidate(agent_type.value, model, effort, env)
+            candidate = CrossReviewCandidate(
+                agent_type.value, model, effort, env, env_preset=effective_preset
+            )
     from .agent_stream.providers.model_options import apply_provider_fast_env
 
     apply_provider_fast_env(agent_type, env, model=model, fast=fast)

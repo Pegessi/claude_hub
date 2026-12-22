@@ -460,6 +460,90 @@ async def test_subagent_create_records_and_launches_with_entry_preset(
 
 
 @pytest.mark.asyncio
+async def test_subagent_create_entry_preset_skips_exhausted_native_quota(
+    presets, tmp_path, monkeypatch
+) -> None:
+    async def exhausted_quota():
+        return {"claude": exhausted_claude_quota()}
+
+    monkeypatch.setattr(routing, "read_cached_quota_map", exhausted_quota)
+    from claude_hub.services.env_preset_resolver import merge_env_with_preset
+
+    chats = FakeChats()
+    chats.add_tab("parent", cwd=str(tmp_path), solo_mode=True)
+    runtime = dataclasses.replace(
+        chats.runtime(),
+        resolve_env=lambda preset, env: merge_env_with_preset(preset=preset, explicit_env=env),
+    )
+    service = SubagentService(
+        tmp_path / "subagents.json",
+        runtime,
+        archive_grace_seconds=0,
+        timeout_retention_seconds=0,
+    )
+    await service.start()
+    try:
+        settings_module.write_subagent_settings(
+            SubagentPrioritySettings(preferred_candidates=[claude_pref(None, presets.first_id)])
+        )
+        # The native Claude quota window is exhausted, but the stored preset
+        # redirects the endpoint to a third-party gateway with its own budget.
+        record, _turn = await service.create(
+            SubagentCreate(agent_type=AgentType.CLAUDE, prompt="hello", parent_tab_id="parent")
+        )
+        await asyncio.sleep(0)
+        assert record.env_preset == presets.first_id
+        assert record.model == PRESET_MODEL
+        assert chats.create_calls[-1]["env"]["ANTHROPIC_BASE_URL"] == PRESET_ENDPOINT
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
+async def test_subagent_create_explicit_preset_skips_exhausted_native_quota(
+    presets, tmp_path, monkeypatch
+) -> None:
+    async def exhausted_quota():
+        return {"claude": exhausted_claude_quota()}
+
+    monkeypatch.setattr(routing, "read_cached_quota_map", exhausted_quota)
+    from claude_hub.services.env_preset_resolver import merge_env_with_preset
+
+    chats = FakeChats()
+    chats.add_tab("parent", cwd=str(tmp_path), solo_mode=True)
+    runtime = dataclasses.replace(
+        chats.runtime(),
+        resolve_env=lambda preset, env: merge_env_with_preset(preset=preset, explicit_env=env),
+    )
+    service = SubagentService(
+        tmp_path / "subagents.json",
+        runtime,
+        archive_grace_seconds=0,
+        timeout_retention_seconds=0,
+    )
+    await service.start()
+    try:
+        # The saved preference has no preset; the explicit request preset must
+        # still mark the quota candidate as a custom endpoint.
+        settings_module.write_subagent_settings(
+            SubagentPrioritySettings(preferred_candidates=[claude_pref("opus")])
+        )
+        record, _turn = await service.create(
+            SubagentCreate(
+                agent_type=AgentType.CLAUDE,
+                prompt="hello",
+                parent_tab_id="parent",
+                env_preset=presets.second_id,
+            )
+        )
+        await asyncio.sleep(0)
+        assert record.env_preset == presets.second_id
+        assert chats.create_calls[-1]["env"]["ANTHROPIC_BASE_URL"] == OTHER_ENDPOINT
+    finally:
+        await service.stop()
+
+
+@pytest.mark.asyncio
 async def test_dot_default_delegate_target_returns_entry_preset_env(presets) -> None:
     from claude_hub.services.dot.runtime.priority_target import (
         _resolve_default_delegate_target,

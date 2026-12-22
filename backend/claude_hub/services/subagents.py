@@ -915,6 +915,7 @@ class SubagentService(_SubagentTurnOpsMixin):
                 effort=effort,
                 fast=effective_fast,
                 attribution=attribution,
+                env_preset=effective_env_preset,
                 error_cls=SubagentError,
                 active_subagents=self._subagents,
                 replacement_fence=replacement_fence,

@@ -77,6 +77,18 @@ desktop grid and collapses to one column at the mobile breakpoint.
   literal `ERROR: ` prefix check; validation runs with `FORCE_COLOR`/`COLORTERM`
   unset, matching CI's non-TTY behavior.
 
+## Rework round 1
+
+- Blind review found that `SubagentService.create` built its final
+  `CrossReviewCandidate` without the resolved preset, so an exhausted native Claude
+  quota rejected a custom-endpoint preset with 503; the candidate (and the
+  preference candidate) now carry the effective preset, and regression tests cover
+  both the stored-entry and explicit-request paths.
+- `prepare_task_for_subagent` now accepts the effective preset, writes it on
+  `WorkspaceTaskCreate`, and preserves it on rebound tasks (falling back to the live
+  task preset when the caller has none). Tests assert a created task, a rebound task,
+  and the no-new-preset fallback all keep the preset.
+
 ## Risks
 
 - Browser-level visual verification at 390px was not run (no Chromium binary); the
