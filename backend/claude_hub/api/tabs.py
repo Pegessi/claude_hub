@@ -205,7 +205,13 @@ class DispatchBackgroundTaskRequest(BaseModel):
 
 
 class ForkTabRequest(BaseModel):
-    """Body for forking a tab from a specific turn (by durable ``turn_id`` or ``ordinal``)."""
+    """Body for forking a tab from a specific turn.
+
+    ``turn_id`` names the provider turn directly. A client that only holds the
+    newest slice of a long transcript cannot compute a conversation-wide
+    ordinal, so the Hub resolves it from the durable stream instead of slicing
+    at a tail-local index.
+    """
 
     ordinal: int
     turn_id: Optional[str] = None
@@ -230,13 +236,7 @@ def _workspaces_cache_fingerprint(
     source = workspace_manager.workspaces if workspaces is None else workspaces
     return tuple(
         sorted(
-            (
-                ws.id,
-                ws.name,
-                ws.path,
-                tuple(ws.member_paths),
-                ws.target.value,
-            )
+            (ws.id, ws.name, ws.path, tuple(ws.member_paths), ws.target.value)
             for ws in source.values()
         )
     )
@@ -262,62 +262,30 @@ def _lookup_cached_display_workspaces(
     return resolved, misses
 
 
-def _resolve_single_display_workspace_sync(
-    cwd: str,
-    fingerprint: tuple[tuple[str, str, str, tuple[str, ...], str], ...],
-    *,
-    deadline: float | None = None,
-) -> tuple[bool, tuple[str, str] | None]:
-    key = (fingerprint, cwd)
-    now = time.monotonic()
-    own_event: threading.Event | None = None
-    with _DISPLAY_WS_CACHE_LOCK:
-        cached = _DISPLAY_WS_CACHE.get(key)
-        if cached is not None and (now - cached[0]) <= _DISPLAY_WS_CACHE_TTL_SECONDS:
-            _DISPLAY_WS_CACHE.move_to_end(key)
-            return True, cached[1]
-        wait_event = _DISPLAY_WS_INFLIGHT.get(key)
-        if wait_event is None:
-            _DISPLAY_WS_INFLIGHT[key] = own_event = threading.Event()
-
-    if wait_event is not None:
-        if not wait_event.wait(timeout=max(0.0, deadline - time.monotonic()) if deadline else 5.0):
-            return False, None
-        with _DISPLAY_WS_CACHE_LOCK:
-            cached = _DISPLAY_WS_CACHE.get(key)
-            return (True, cached[1]) if cached is not None else (False, None)
-
-    assert own_event is not None
-    value: tuple[str, str] | None = None
-    succeeded = False
-    try:
-        match = workspace_manager.find_workspace_for_local_path(cwd)
-        value = (match.id, match.name) if match is not None else None
-        succeeded = True
-        return True, value
-    finally:
-        with _DISPLAY_WS_CACHE_LOCK:
-            if succeeded:
-                _DISPLAY_WS_CACHE[key] = (time.monotonic(), value)
-                _DISPLAY_WS_CACHE.move_to_end(key)
-                while len(_DISPLAY_WS_CACHE) > _DISPLAY_WS_CACHE_MAX_ENTRIES:
-                    _DISPLAY_WS_CACHE.popitem(last=False)
-            _DISPLAY_WS_INFLIGHT.pop(key, None)
-            own_event.set()
-
-
 def _resolve_display_workspaces_sync(
     cwds: Iterable[str],
     fingerprint: tuple[tuple[str, str, str, tuple[str, ...], str], ...],
     *,
     probe_budget_seconds: float | None = None,
 ) -> dict[str, tuple[str, str] | None]:
+    from ..services.workspace_identity import resolve_singleflight_display_workspace
+
     resolved, misses = _lookup_cached_display_workspaces(cwds, fingerprint)
     deadline = time.monotonic() + probe_budget_seconds if probe_budget_seconds is not None else None
     for cwd in misses:
         if deadline is not None and time.monotonic() >= deadline:
             break
-        ok, value = _resolve_single_display_workspace_sync(cwd, fingerprint, deadline=deadline)
+        ok, value = resolve_singleflight_display_workspace(
+            cwd,
+            fingerprint,
+            cache=_DISPLAY_WS_CACHE,
+            lock=_DISPLAY_WS_CACHE_LOCK,
+            inflight=_DISPLAY_WS_INFLIGHT,
+            ttl_seconds=_DISPLAY_WS_CACHE_TTL_SECONDS,
+            max_entries=_DISPLAY_WS_CACHE_MAX_ENTRIES,
+            resolver=workspace_manager.find_workspace_for_local_path,
+            deadline=deadline,
+        )
         if ok:
             resolved[cwd] = value
     return resolved
@@ -327,28 +295,16 @@ def _schedule_display_ws_background_warm(
     cwds: Sequence[str],
     fingerprint: tuple[tuple[str, str, str, tuple[str, ...], str], ...],
 ) -> None:
-    with _DISPLAY_WS_CACHE_LOCK:
-        to_warm = [c for c in cwds if (fingerprint, c) not in _DISPLAY_WS_BG_WARMING]
-        _DISPLAY_WS_BG_WARMING.update((fingerprint, c) for c in to_warm)
-    if not to_warm:
-        return
+    from ..services.workspace_identity import schedule_display_ws_background_warm
 
-    async def _warm() -> None:
-        try:
-            await asyncio.to_thread(_resolve_display_workspaces_sync, to_warm, fingerprint)
-        except Exception:
-            logger.debug("Background display workspace warm failed", exc_info=True)
-        finally:
-            with _DISPLAY_WS_CACHE_LOCK:
-                _DISPLAY_WS_BG_WARMING.difference_update((fingerprint, c) for c in to_warm)
-
-    try:
-        task = asyncio.get_running_loop().create_task(_warm())
-        _DISPLAY_WS_BG_TASKS.add(task)
-        task.add_done_callback(_DISPLAY_WS_BG_TASKS.discard)
-    except RuntimeError:
-        with _DISPLAY_WS_CACHE_LOCK:
-            _DISPLAY_WS_BG_WARMING.difference_update((fingerprint, c) for c in to_warm)
+    schedule_display_ws_background_warm(
+        cwds,
+        fingerprint,
+        lock=_DISPLAY_WS_CACHE_LOCK,
+        warming=_DISPLAY_WS_BG_WARMING,
+        bg_tasks=_DISPLAY_WS_BG_TASKS,
+        batch_resolver=_resolve_display_workspaces_sync,
+    )
 
 
 async def _attach_display_workspaces(
@@ -547,7 +503,13 @@ async def update_tab_order(
 
 
 def _valid_pinnable_tab_ids() -> set[str]:
-    """Ids this user may pin: plain Chat tabs, live or archived (read directly from processes)."""
+    """Ids this user may pin: plain Chat tabs, live or archived.
+
+    The pin list only needs four identity fields, so read the runtime records
+    directly instead of materializing a full ``TerminalTab`` schema per tab.
+    The schema path cost ~230 ms for a 2.6k-tab Hub on an endpoint the Chat
+    sidebar polls, which is pure validation work for fields nobody reads.
+    """
     return {
         process.tab_id
         for process in ttyd_manager.processes.values()
@@ -614,7 +576,10 @@ async def duplicate_tab(
     tab_id: str,
     current_user: User = Depends(get_current_user),
 ) -> TerminalTab:
-    """Duplicate a terminal tab, preserving launch configuration like solo mode."""
+    """Duplicate a terminal tab, preserving launch configuration like solo mode.
+
+    Returns 404 if the source tab is missing and 429 at the live tab limit.
+    """
     logger.info(f"Duplicating tab {tab_id}, user={current_user.email}")
     _reject_managed_chat_tab_mutation(tab_id)
     try:
@@ -634,9 +599,21 @@ async def duplicate_tab(
 class HandoffNewTabRequest(BaseModel):
     """Options for creating a clean continuation Chat tab with a pre-filled handoff draft."""
 
-    extra_instruction: Optional[str] = Field(default=None, max_length=2000)
-    name: Optional[str] = Field(default=None, max_length=200)
-    share_text: Optional[str] = Field(default=None, max_length=4000)
+    extra_instruction: Optional[str] = Field(
+        default=None,
+        max_length=2000,
+        description="Optional extra next-step instruction appended to the draft.",
+    )
+    name: Optional[str] = Field(
+        default=None,
+        max_length=200,
+        description="Optional override title for the new continuation Chat tab.",
+    )
+    share_text: Optional[str] = Field(
+        default=None,
+        max_length=4000,
+        description="Optional Copy Link header built by the frontend deepLink utility.",
+    )
 
 
 class HandoffNewTabResponse(BaseModel):
@@ -959,7 +936,14 @@ async def fork_tab(
     req: ForkTabRequest,
     current_user: User = Depends(get_current_user),
 ) -> TerminalTab:
-    """Fork a new tab from a specific turn (0-based ordinal, inclusive)."""
+    """Fork a new tab from a specific turn (0-based ordinal, inclusive).
+
+    The forked tab copies the source's structured history up to and including
+    the given turn and starts a fresh provider conversation with the same
+    launch configuration. Returns 404 if the source tab is missing, 400 if
+    the ordinal is out of range, and 429 if the source tab's fork cap is
+    reached.
+    """
     logger.info(f"Forking tab {tab_id} at ordinal {req.ordinal}, user={current_user.email}")
     _reject_managed_chat_tab_mutation(tab_id)
     try:
@@ -980,7 +964,14 @@ async def switch_tab_env(
     req: SwitchEnvRequest,
     current_user: User = Depends(get_current_user),
 ) -> TerminalTab:
-    """Hot-swap environment variables and/or solo mode for a live local Claude/Codex tab."""
+    """Hot-swap environment variables and/or solo mode for a live local Claude/Codex tab.
+
+    Rewrites the launch wrapper (and settings.json for Claude) and uses
+    ``tmux respawn-pane -k`` to relaunch the agent with resume flags so
+    conversation history is preserved (``--resume`` for Claude,
+    ``codex resume --last`` for Codex).
+    Returns 400 for non-Claude/Codex, remote, or stopped tabs.
+    """
     async with _dot_tab_mutation_guard(tab_id):
         return await _switch_tab_env_locked(tab_id, req, current_user)
 
@@ -1144,7 +1135,10 @@ async def list_archived_tabs(
     include_subagents: bool = Query(default=True),
     current_user: User = Depends(get_current_user),
 ) -> List[TerminalTab]:
-    """List archived (soft-deleted) tabs, most recently archived first."""
+    """List archived (soft-deleted) tabs, most recently archived first.
+
+    Declared before ``GET /{tab_id}`` so "archived" is not captured as a tab id.
+    """
     archived = ttyd_manager.list_archived_tabs()
     if not include_subagents:
         archived = [tab for tab in archived if not _is_subagent_tab(tab)]
@@ -1157,7 +1151,11 @@ async def archive_tab(
     tab_id: str,
     current_user: User = Depends(get_current_user),
 ) -> TerminalTab:
-    """Archive a tab: release its runtime resources but keep its history."""
+    """Archive a tab: release its runtime resources but keep its history.
+
+    The tab is hidden from the default list and its agent is stopped, but the
+    JSONL conversation log is retained so it can be restored later.
+    """
     logger.info(f"Archiving tab {tab_id}, user={current_user.email}")
     async with _dot_tab_mutation_guard(tab_id):
         _reject_managed_chat_tab_mutation(tab_id)
@@ -1189,7 +1187,10 @@ async def unarchive_tab(
     tab_id: str,
     current_user: User = Depends(get_current_user),
 ) -> TerminalTab:
-    """Restore an archived tab and best-effort restart its runtime."""
+    """Restore an archived tab and best-effort restart its runtime.
+
+    Returns 404 if the tab is missing and 429 at the live tab limit.
+    """
     logger.info(f"Unarchiving tab {tab_id}, user={current_user.email}")
     async with _dot_tab_mutation_guard(tab_id):
         _reject_managed_chat_tab_mutation(tab_id)
@@ -1488,4 +1489,8 @@ async def delete_tab(
         try:
             chat_sidebar_preferences.get_store().remove_tab(tab_id)
         except OSError:
+            # The destructive operation already succeeded. A stale preference is
+            # filtered from every API response, so do not misreport the deletion
+            # as failed solely because best-effort preference cleanup could not be
+            # persisted.
             logger.exception("Failed to remove deleted tab %s from Chat pins", tab_id)

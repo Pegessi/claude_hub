@@ -372,16 +372,6 @@ export const useTerminalStore = defineStore('terminal', () => {
     cachedManualTabs.value = saveCachedManualTabs(sourceTabs)
   }
 
-  watch(
-    tabs,
-    (nextTabs) => {
-      if (hasLoadedTabs.value) {
-        syncCachedManualTabs(nextTabs)
-      }
-    },
-    { deep: true },
-  )
-
   function fetchTabs(options: {
     force?: boolean
     activeTabReplacement?: { from: string, to: string }
@@ -405,7 +395,6 @@ export const useTerminalStore = defineStore('terminal', () => {
         const nextTabs = snapshot as TerminalTab[]
         hasLoadedTabs.value = true
         tabsLoadError.value = null
-        syncCachedManualTabs(nextTabs)
         const nextIds = new Set(nextTabs.map(tab => tab.id))
         const subagentIds = new Set(nextTabs.filter(tab => isSubagentTab(tab)).map(tab => tab.id))
         // Decide at snapshot application, not before the request: a later user
@@ -424,6 +413,7 @@ export const useTerminalStore = defineStore('terminal', () => {
           .map(tab => tab.id)
           .filter(tabId => !nextIds.has(tabId))
         tabs.value = nextTabs
+        syncCachedManualTabs(nextTabs)
         if (removedIds.length > 0 || subagentIds.size > 0) {
           const evicted = new Set([...removedIds, ...subagentIds])
           for (const pane of panes.value) {
@@ -490,6 +480,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       const newTab = await response.json()
       invalidateTabSnapshots()
       tabs.value.unshift(newTab)
+      syncCachedManualTabs()
       activeTabId.value = newTab.id
       // Auto-assign new tab to active pane
       if (activePaneId.value) {
@@ -513,6 +504,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       const newTab = await response.json()
       invalidateTabSnapshots()
       tabs.value.unshift(newTab)
+      syncCachedManualTabs()
       activeTabId.value = newTab.id
       if (activePaneId.value) {
         assignTabToPane(newTab.id, activePaneId.value)
@@ -552,6 +544,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       const newTab = await response.json()
       invalidateTabSnapshots()
       tabs.value.unshift(newTab)
+      syncCachedManualTabs()
       // Is the user still looking at the source tab? The active pane's tab is
       // the ground truth for what is on screen right now. If yes → auto-switch
       // to the fork (legacy behavior). If they switched away → leave them
@@ -634,6 +627,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       const newTab = result.tab
       invalidateTabSnapshots()
       tabs.value.unshift(newTab)
+      syncCachedManualTabs()
       if (typeof result.draft_text === 'string' && result.draft_text.trim()) {
         setPendingTabDraft(newTab.id, result.draft_text)
       }
@@ -676,6 +670,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       const index = tabs.value.findIndex(tab => tab.id === tabId)
       if (index !== -1) {
         tabs.value[index] = updatedTab
+        syncCachedManualTabs()
       }
       return updatedTab
     } catch (e) {
@@ -707,6 +702,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       if (!response.ok) throw await tabRequestError(response, 'Failed to delete tab')
       invalidateTabSnapshots()
       tabs.value = tabs.value.filter(tab => tab.id !== tabId)
+      syncCachedManualTabs()
       discardQueuedChat(tabId)
       // Remove tab from all panes
       panes.value.forEach(pane => {
@@ -758,6 +754,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       if (!response.ok) throw await tabRequestError(response, 'Failed to archive tab')
       invalidateTabSnapshots()
       tabs.value = tabs.value.filter(tab => tab.id !== tabId)
+      syncCachedManualTabs()
       discardQueuedChat(tabId)
       // Remove tab from all panes, remembering the first pane that lost it so
       // the fallback tab can take its slot.
@@ -804,6 +801,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       if (archivedSet.size > 0) {
         invalidateTabSnapshots()
         tabs.value = tabs.value.filter(tab => !archivedSet.has(tab.id))
+        syncCachedManualTabs()
         for (const id of archivedSet) discardQueuedChat(id)
         for (const pane of panes.value) {
           if (pane.tabId && archivedSet.has(pane.tabId)) pane.tabId = null
@@ -999,6 +997,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     reorderedManualTabs.splice(toIndex, 0, removed)
     invalidateTabSnapshots()
     tabs.value = [...reorderedManualTabs, ...managedTabs.value]
+    syncCachedManualTabs()
     // Save the new order to backend
     saveTabOrder()
   }
@@ -1011,6 +1010,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     if (next === tabs.value) return
     invalidateTabSnapshots()
     tabs.value = next
+    syncCachedManualTabs()
     void saveTabOrder()
   }
 
@@ -1043,6 +1043,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     )
     invalidateTabSnapshots()
     tabs.value = [...reorderedManualTabs, ...managedTabs.value]
+    syncCachedManualTabs()
     void saveTabOrder()
   }
 

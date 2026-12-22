@@ -404,3 +404,20 @@ def test_pure_fs_git_identity_and_attribution_index_zero_subprocesses(
     assert wi.find_best_workspace_for_local_path(workspaces, member_wt) == ws_umbrella
     assert wi.find_best_workspace_for_local_path(workspaces, nested_unrelated) == ws_umbrella
     assert wi.find_best_workspace_for_local_path(workspaces, tmp_path) is None
+
+    # Non-routing Workspace updates (e.g. default_branch, resident_agent_*, session pointers)
+    # do not change the index cache key, yet find_best_workspace_for_local_path must return
+    # the live Workspace instance from the caller's iterable rather than a stale cached object.
+    ws_primary_updated = ws_primary.model_copy(
+        update={
+            "default_branch": "develop",
+            "resident_agent_enabled": True,
+            "resident_agent_session_id": "sess-live-123",
+        }
+    )
+    updated_workspaces = [ws_umbrella, ws_primary_updated]
+    matched_live = wi.find_best_workspace_for_local_path(updated_workspaces, primary_wt)
+    assert matched_live is ws_primary_updated
+    assert matched_live is not None
+    assert matched_live.default_branch == "develop"
+    assert matched_live.resident_agent_session_id == "sess-live-123"

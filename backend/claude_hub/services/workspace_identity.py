@@ -622,24 +622,30 @@ def workspace_local_path_match_rank(
 
 @dataclass(frozen=True)
 class _WorkspaceAttributionIndex:
-    """Precomputed lookup index mapping Git common_dirs and directory roots to workspaces."""
+    """Precomputed lookup index mapping Git common_dirs and directory roots to workspace IDs."""
 
-    by_common_dir: dict[str, tuple[tuple[tuple[int, int], int, Workspace], ...]]
-    non_git_primary_roots: tuple[tuple[Path, int, bool, int, Workspace], ...]
-    non_git_member_roots: tuple[tuple[Path, int, int, Workspace], ...]
+    by_common_dir: dict[str, tuple[tuple[tuple[int, int], int, str], ...]]
+    non_git_primary_roots: tuple[tuple[Path, int, bool, int, str], ...]
+    non_git_member_roots: tuple[tuple[Path, int, int, str], ...]
 
-    def match_source_path(self, source_path: Path) -> Optional[Workspace]:
+    def match_source_path(
+        self,
+        source_path: Path,
+        ws_by_id: dict[str, Workspace],
+    ) -> Optional[Workspace]:
         cwd_identity = _git_identity_for_path_or_ancestor(source_path)
-        best_by_ws_id: dict[str, tuple[tuple[int, int], int, Workspace]] = {}
+        best_by_ws_id: dict[str, tuple[tuple[int, int], int, str]] = {}
 
-        def _record(rank: tuple[int, int], ws_order: int, ws: Workspace) -> None:
-            prev = best_by_ws_id.get(ws.id)
+        def _record(rank: tuple[int, int], ws_order: int, ws_id: str) -> None:
+            if ws_id not in ws_by_id:
+                return
+            prev = best_by_ws_id.get(ws_id)
             if prev is None or rank < prev[0]:
-                best_by_ws_id[ws.id] = (rank, ws_order, ws)
+                best_by_ws_id[ws_id] = (rank, ws_order, ws_id)
 
         if cwd_identity is not None and cwd_identity.is_git:
-            for rank, ws_order, ws in self.by_common_dir.get(cwd_identity.common_dir, ()):
-                _record(rank, ws_order, ws)
+            for rank, ws_order, ws_id in self.by_common_dir.get(cwd_identity.common_dir, ()):
+                _record(rank, ws_order, ws_id)
 
         if self.non_git_primary_roots or self.non_git_member_roots:
             parents_set = set(source_path.parents)
@@ -648,29 +654,31 @@ class _WorkspaceAttributionIndex:
                 ws_depth,
                 ws_is_broad,
                 ws_order,
-                ws,
+                ws_id,
             ) in self.non_git_primary_roots:
                 if source_path == ws_path:
-                    _record((1, -ws_depth), ws_order, ws)
+                    _record((1, -ws_depth), ws_order, ws_id)
                 elif not ws_is_broad and ws_path in parents_set:
                     if cwd_identity is None or not cwd_identity.is_git:
-                        _record((1, -ws_depth), ws_order, ws)
+                        _record((1, -ws_depth), ws_order, ws_id)
                     else:
-                        _record((4, -ws_depth), ws_order, ws)
+                        _record((4, -ws_depth), ws_order, ws_id)
 
-            for member_root, member_depth, ws_order, ws in self.non_git_member_roots:
+            for member_root, member_depth, ws_order, ws_id in self.non_git_member_roots:
                 if source_path == member_root or member_root in parents_set:
-                    _record((3, -member_depth), ws_order, ws)
+                    _record((3, -member_depth), ws_order, ws_id)
 
         if not best_by_ws_id:
             return None
 
         best_rank = min(item[0] for item in best_by_ws_id.values())
         candidates = [
-            ws
-            for rank, _, ws in sorted(best_by_ws_id.values(), key=lambda item: item[1])
-            if rank == best_rank
+            ws_by_id[ws_id]
+            for rank, _, ws_id in sorted(best_by_ws_id.values(), key=lambda item: item[1])
+            if rank == best_rank and ws_id in ws_by_id
         ]
+        if not candidates:
+            return None
         if len(candidates) == 1:
             return candidates[0]
         try:
@@ -682,16 +690,16 @@ class _WorkspaceAttributionIndex:
 def _build_workspace_attribution_index(
     ordered_local_workspaces: Sequence[Workspace],
 ) -> _WorkspaceAttributionIndex:
-    by_common_dir_lists: dict[str, list[tuple[tuple[int, int], int, Workspace]]] = defaultdict(list)
-    non_git_primary: list[tuple[Path, int, bool, int, Workspace]] = []
-    non_git_members: list[tuple[Path, int, int, Workspace]] = []
+    by_common_dir_lists: dict[str, list[tuple[tuple[int, int], int, str]]] = defaultdict(list)
+    non_git_primary: list[tuple[Path, int, bool, int, str]] = []
+    non_git_members: list[tuple[Path, int, int, str]] = []
 
     for ws_order, ws in enumerate(ordered_local_workspaces):
         ws_path = resolve_path(ws.path)
         ws_depth = len(ws_path.parts)
         ws_identity = git_repo_identity(ws_path)
         if ws_identity.is_git:
-            by_common_dir_lists[ws_identity.common_dir].append(((0, -ws_depth), ws_order, ws))
+            by_common_dir_lists[ws_identity.common_dir].append(((0, -ws_depth), ws_order, ws.id))
         else:
             non_git_primary.append(
                 (
@@ -699,7 +707,7 @@ def _build_workspace_attribution_index(
                     ws_depth,
                     is_broad_parent_workspace_path(ws_path),
                     ws_order,
-                    ws,
+                    ws.id,
                 )
             )
 
@@ -709,10 +717,10 @@ def _build_workspace_attribution_index(
             member_identity = git_repo_identity(member_root)
             if member_identity.is_git:
                 by_common_dir_lists[member_identity.common_dir].append(
-                    ((2, -member_depth), ws_order, ws)
+                    ((2, -member_depth), ws_order, ws.id)
                 )
             else:
-                non_git_members.append((member_root, member_depth, ws_order, ws))
+                non_git_members.append((member_root, member_depth, ws_order, ws.id))
 
     return _WorkspaceAttributionIndex(
         by_common_dir={k: tuple(v) for k, v in by_common_dir_lists.items()},
@@ -722,12 +730,8 @@ def _build_workspace_attribution_index(
 
 
 def _get_workspace_attribution_index(
-    workspaces: Iterable[Workspace],
+    ordered_local: Sequence[Workspace],
 ) -> Optional[_WorkspaceAttributionIndex]:
-    ordered_local = sorted(
-        (ws for ws in workspaces if ws.target == ExecutionTarget.LOCAL),
-        key=lambda item: (item.created_at, item.id),
-    )
     if not ordered_local:
         return None
 
@@ -775,10 +779,100 @@ def find_best_workspace_for_local_path(
     if not source_path.is_dir():
         return None
 
-    index = _get_workspace_attribution_index(workspaces)
+    ordered_local = sorted(
+        (ws for ws in workspaces if ws.target == ExecutionTarget.LOCAL),
+        key=lambda item: (item.created_at, item.id),
+    )
+    if not ordered_local:
+        return None
+    index = _get_workspace_attribution_index(ordered_local)
     if index is None:
         return None
-    return index.match_source_path(source_path)
+    ws_by_id = {ws.id: ws for ws in ordered_local}
+    return index.match_source_path(source_path, ws_by_id)
+
+
+def resolve_singleflight_display_workspace(
+    cwd: str,
+    fingerprint: Any,
+    *,
+    cache: OrderedDict[tuple[Any, str], tuple[float, tuple[str, str] | None]],
+    lock: threading.Lock,
+    inflight: dict[tuple[Any, str], threading.Event],
+    ttl_seconds: float,
+    max_entries: int,
+    resolver: Any,
+    deadline: float | None = None,
+) -> tuple[bool, tuple[str, str] | None]:
+    """Resolve one ``(fingerprint, cwd)`` with cross-thread singleflight deduplication."""
+    key = (fingerprint, cwd)
+    now = time.monotonic()
+    own_event: threading.Event | None = None
+    with lock:
+        cached = cache.get(key)
+        if cached is not None and (now - cached[0]) <= ttl_seconds:
+            cache.move_to_end(key)
+            return True, cached[1]
+        wait_event = inflight.get(key)
+        if wait_event is None:
+            inflight[key] = own_event = threading.Event()
+
+    if wait_event is not None:
+        if not wait_event.wait(timeout=max(0.0, deadline - time.monotonic()) if deadline else 5.0):
+            return False, None
+        with lock:
+            cached = cache.get(key)
+            return (True, cached[1]) if cached is not None else (False, None)
+
+    assert own_event is not None
+    value: tuple[str, str] | None = None
+    succeeded = False
+    try:
+        match = resolver(cwd)
+        value = (match.id, match.name) if match is not None else None
+        succeeded = True
+        return True, value
+    finally:
+        with lock:
+            if succeeded:
+                cache[key] = (time.monotonic(), value)
+                cache.move_to_end(key)
+                while len(cache) > max_entries:
+                    cache.popitem(last=False)
+            inflight.pop(key, None)
+            own_event.set()
+
+
+def schedule_display_ws_background_warm(
+    cwds: Sequence[str],
+    fingerprint: Any,
+    *,
+    lock: threading.Lock,
+    warming: set[tuple[Any, str]],
+    bg_tasks: set[Any],
+    batch_resolver: Any,
+) -> None:
+    """Schedule background cache warming for uncached ``(fingerprint, cwd)`` pairs."""
+    import asyncio
+    from contextlib import suppress
+
+    with lock:
+        to_warm = [c for c in cwds if (fingerprint, c) not in warming]
+        warming.update((fingerprint, c) for c in to_warm)
+    if not to_warm:
+        return
+
+    async def _warm() -> None:
+        try:
+            await asyncio.to_thread(batch_resolver, to_warm, fingerprint)
+        finally:
+            with lock:
+                warming.difference_update((fingerprint, c) for c in to_warm)
+
+    with suppress(RuntimeError):
+        task = asyncio.get_running_loop().create_task(_warm())
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
 
 
 def git_repo_identity(path: str | Path) -> GitRepoIdentity:

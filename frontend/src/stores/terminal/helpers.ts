@@ -1,4 +1,5 @@
 import type { LayoutType, TerminalAgentStatus, TerminalTab } from '@/types'
+import { isBackgroundTab } from '@/utils/managedChatSurface'
 
 export const API_BASE = '/api'
 export const STORAGE_KEY_LAYOUT = 'claude_hub_layout_type'
@@ -7,15 +8,6 @@ export const STORAGE_KEY_PINNED_CHATS = 'claude_hub_pinned_chat_ids'
 export const STORAGE_KEY_CACHED_TABS = 'claude_hub_cached_manual_tabs_v1'
 export const MAX_CACHED_MANUAL_TABS = 120
 export const STATUS_POLL_INTERVAL_MS = 5000
-
-function isManualSurfaceTab(tab: Partial<TerminalTab> | Record<string, unknown>): boolean {
-  return Boolean(
-    !tab.workspace_role
-    && !tab.managed_session_id
-    && !tab.subagent_id
-    && !tab.parent_tab_id,
-  )
-}
 
 export function loadCachedManualTabs(): TerminalTab[] {
   try {
@@ -28,7 +20,7 @@ export function loadCachedManualTabs(): TerminalTab[] {
     for (const item of parsed) {
       if (!item || typeof item !== 'object') continue
       const candidate = item as Record<string, unknown>
-      if (!isManualSurfaceTab(candidate)) continue
+      if (isBackgroundTab(candidate as Partial<TerminalTab>)) continue
       if (typeof candidate.id !== 'string' || !candidate.id.trim()) continue
       if (typeof candidate.name !== 'string') continue
       if (typeof candidate.created_at !== 'string') continue
@@ -44,7 +36,6 @@ export function loadCachedManualTabs(): TerminalTab[] {
         is_active: candidate.is_active !== false,
         last_viewed_at: typeof candidate.last_viewed_at === 'string' ? candidate.last_viewed_at : null,
         is_unread: Boolean(candidate.is_unread),
-        workspace_id: typeof candidate.workspace_id === 'string' ? candidate.workspace_id : null,
         display_workspace_id: typeof candidate.display_workspace_id === 'string' ? candidate.display_workspace_id : null,
         display_workspace_name: typeof candidate.display_workspace_name === 'string' ? candidate.display_workspace_name : null,
       }
@@ -60,7 +51,7 @@ export function loadCachedManualTabs(): TerminalTab[] {
 export function saveCachedManualTabs(tabs: TerminalTab[]): TerminalTab[] {
   const summaries: TerminalTab[] = []
   for (const tab of tabs) {
-    if (!tab || !isManualSurfaceTab(tab)) continue
+    if (!tab || isBackgroundTab(tab)) continue
     summaries.push({
       id: tab.id,
       name: tab.name,
@@ -73,7 +64,6 @@ export function saveCachedManualTabs(tabs: TerminalTab[]): TerminalTab[] {
       is_active: tab.is_active !== false,
       last_viewed_at: tab.last_viewed_at ?? null,
       is_unread: Boolean(tab.is_unread),
-      workspace_id: tab.workspace_id ?? null,
       display_workspace_id: tab.display_workspace_id ?? null,
       display_workspace_name: tab.display_workspace_name ?? null,
     })

@@ -19,7 +19,9 @@ function moduleUrl(text, replacements = {}) {
 const chatGroupsUrl = moduleUrl(await source('utils/chatGroups.ts'))
 const managedChatSurfaceUrl = moduleUrl(await source('utils/managedChatSurface.ts'))
 const reconnectUrl = moduleUrl(await source('utils/terminalReconnect.ts'), { vue: vueUrl })
-const helpersUrl = moduleUrl(await source('stores/terminal/helpers.ts'))
+const helpersUrl = moduleUrl(await source('stores/terminal/helpers.ts'), {
+  '@/utils/managedChatSurface': managedChatSurfaceUrl,
+})
 const notificationsUrl = moduleUrl(await source('stores/notifications.ts'), { vue: vueUrl })
 const mobileDrawerUrl = moduleUrl(await source('stores/terminal/mobileDrawer.ts'), { vue: vueUrl })
 const queuedChatUrl = moduleUrl(await source('stores/terminal/queuedChatRuntime.ts'), { vue: vueUrl })

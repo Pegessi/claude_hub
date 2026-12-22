@@ -926,6 +926,17 @@ test('fetchTabs persists compact manual tab summaries in localStorage and tracks
       workspace_role: 'dispatcher',
       managed_session_id: 'ms-1',
     },
+    {
+      id: 'ws-bound-only',
+      name: 'Workspace-bound handoff tab',
+      port: 7684,
+      agent_type: 'claude',
+      session_kind: 'chat',
+      target: 'local',
+      cwd: '/home/tiger/evo_workspace',
+      created_at: '2026-10-18T10:03:00Z',
+      workspace_id: 'ws-evo',
+    },
   ]
   globalThis.fetch.mock.mockImplementation(async url => {
     if (url === '/api/tabs') return { ok: true, json: async () => serverTabs }
@@ -946,4 +957,29 @@ test('fetchTabs persists compact manual tab summaries in localStorage and tracks
   assert.equal(rawCached[0].id, 'chat-1')
   assert.equal(rawCached[0].display_workspace_name, 'evo_workspace')
   assert.equal(rawCached[0].env, undefined, 'sensitive/bulky env must not be persisted in localStorage cache')
+
+  // 3) If localStorage contains a stale workspace_id-only entry, loadCachedManualTabs rejects it on store init.
+  globalThis.localStorage.setItem(
+    'claude_hub_cached_manual_tabs_v1',
+    JSON.stringify([
+      ...rawCached,
+      {
+        id: 'ws-stale',
+        name: 'Stale workspace-bound tab',
+        port: 7685,
+        agent_type: 'claude',
+        session_kind: 'chat',
+        target: 'local',
+        cwd: '/home/tiger/evo_workspace',
+        created_at: '2026-10-18T10:04:00Z',
+        workspace_id: 'ws-evo',
+      },
+    ]),
+  )
+  setActivePinia(createPinia())
+  const freshStore = useTerminalStore()
+  assert.deepEqual(
+    freshStore.cachedManualTabs.map(tab => tab.id),
+    ['chat-1'],
+  )
 })
