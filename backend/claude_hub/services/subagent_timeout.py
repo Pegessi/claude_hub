@@ -811,6 +811,7 @@ async def steer_subagent_turn(
     restart_with_salvage: bool,
     error_cls: type[Exception],
     digest_fn: Callable[[dict[str, Any]], str],
+    boundary_call_id: Optional[tuple[str, str]] = None,
 ) -> SubagentSteerResponse:
     import uuid
 
@@ -875,12 +876,48 @@ async def steer_subagent_turn(
             )
 
         if restart_with_salvage:
+            from .subagent_task_lifecycle import (
+                confirm_subagent_owns_working_task,
+                on_subagent_interrupted,
+            )
+
             service._acknowledge_turn_escalation(record, turn, "steer", unlock_renewal=True)
             await service._retire_parent_advisory(record, turn, reason="steered_restart")
             service._restarting_for_steer.add(record.id)
+            spawned_replacement = False
+            save_attempted = False
+            new_turn: Optional[SubagentTurn] = None
             try:
-                await service._cancel_running(record, turn_id=turn.turn_id)
+                await service._cancel_running(record, turn_id=turn.turn_id, sync_task=False)
+                # Require the previous worker coroutine to have terminated before spawning
+                # a replacement turn so two workers never run concurrently on the same tab.
+                live_prev = service._tasks.get(turn.turn_id)
+                if turn.status == SubagentTurnStatus.RUNNING or (
+                    live_prev is not None and not live_prev.done()
+                ):
+                    raise error_cls(
+                        409,
+                        f"Previous turn {turn.turn_id} on subagent {subagent_id} did not finish "
+                        "cancelling in time; refusing overlapping restart",
+                    )
                 salvage = await collect_turn_salvage(service.runtime.collect_salvage, record, turn)
+                if (
+                    service._shutting_down
+                    or record.closed
+                    or record.id in service._closing
+                    or any(t.status == SubagentTurnStatus.RUNNING for t in record.turns)
+                ):
+                    raise error_cls(
+                        409,
+                        f"Subagent {subagent_id} closed or changed state during salvage restart",
+                    )
+                if record.task_id and not await confirm_subagent_owns_working_task(
+                    record, expected_cycle=turn.task_review_cycle
+                ):
+                    raise error_cls(
+                        409,
+                        f"Linked WorkspaceTask {record.task_id} changed before steer restart",
+                    )
                 salvage_block = render_salvage(salvage) if salvage is not None else ""
                 followup_prompt = (
                     f"{salvage_block}\n\n{steer_prompt}" if salvage_block else steer_prompt
@@ -892,11 +929,84 @@ async def steer_subagent_turn(
                     digest_fn({"steer_restart": cleaned, "from_turn": turn.turn_id}),
                 )
                 new_turn.notify_parent = turn.notify_parent
+                new_turn.task_review_cycle = turn.task_review_cycle
                 record.turns.append(new_turn)
-                await service._save()
+                service._pending_spawn_turns.add(new_turn.turn_id)
+                save_attempted = True
+                try:
+                    await service._save()
+                except (OSError, ValueError, TypeError):
+                    save_attempted = False
+                    raise
+                if record.task_id and not await confirm_subagent_owns_working_task(
+                    record, expected_cycle=turn.task_review_cycle
+                ):
+                    raise error_cls(
+                        409,
+                        f"Linked WorkspaceTask {record.task_id} changed before steer respawn",
+                    )
+                # Final synchronous check after the last await: candidate turn must still be
+                # present, latest, RUNNING, and uninvalidated before _spawn().
+                if (
+                    service._shutting_down
+                    or record.closed
+                    or record.id in service._closing
+                    or new_turn not in record.turns
+                    or record.turns[-1] is not new_turn
+                    or new_turn.status != SubagentTurnStatus.RUNNING
+                    or new_turn.turn_id not in service._pending_spawn_turns
+                    or any(
+                        t.status == SubagentTurnStatus.RUNNING and t.turn_id != new_turn.turn_id
+                        for t in record.turns
+                    )
+                ):
+                    raise error_cls(
+                        409,
+                        f"Subagent {subagent_id} closed, cancelled, or changed state before steer respawn",
+                    )
+                stale_grace = getattr(service, "_grace_close_tasks", {}).pop(record.id, None)
+                if stale_grace is not None and not stale_grace.done():
+                    stale_grace.cancel()
+                service._pending_spawn_turns.discard(new_turn.turn_id)
                 service._spawn(record, new_turn, followup_prompt, cleaned)
+                spawned_replacement = True
+            except BaseException as exc:
+                if new_turn is not None:
+                    service._pending_spawn_turns.discard(new_turn.turn_id)
+                    if new_turn in record.turns:
+                        record.turns.remove(new_turn)
+                if save_attempted:
+                    try:
+                        await asyncio.shield(service._save())
+                    except Exception:
+                        logger.debug(
+                            "Failed to persist dropped steer restart turn on %s",
+                            record.id,
+                            exc_info=True,
+                        )
+                if (
+                    record.task_id
+                    and not spawned_replacement
+                    and not service._shutting_down
+                    and turn.status != SubagentTurnStatus.RUNNING
+                ):
+                    try:
+                        await asyncio.shield(
+                            on_subagent_interrupted(
+                                record,
+                                reason=f"Steer restart with salvage failed before respawn: {exc}",
+                            )
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Failed to reconcile task %s after failed steer restart",
+                            record.task_id,
+                            exc_info=True,
+                        )
+                raise
             finally:
                 service._restarting_for_steer.discard(record.id)
+            assert new_turn is not None
             return SubagentSteerResponse(
                 subagent_id=record.id,
                 turn_id=new_turn.turn_id,
@@ -911,7 +1021,25 @@ async def steer_subagent_turn(
 
         service._acknowledge_turn_escalation(record, turn, "steer", unlock_renewal=False)
         await service._retire_parent_advisory(record, turn, reason="steered_queued_boundary")
+        # Re-check turn is still running after advisory retirement await before queueing.
+        if (
+            service._shutting_down
+            or record.closed
+            or record.id in service._closing
+            or turn.status != SubagentTurnStatus.RUNNING
+        ):
+            raise error_cls(
+                409,
+                f"Subagent {subagent_id} turn ended before steer could be queued; "
+                "use `agent send` for a follow-up turn",
+            )
+        # Register boundary steer text and its TaskMailbox call_id atomically together
+        # under turns:{subagent_id} BEFORE any await so drain/discard handles both together.
         service._pending_boundary_steers.setdefault(record.id, []).append(steer_prompt)
+        if boundary_call_id is not None:
+            pending_call_id_map = getattr(service, "_pending_boundary_steer_call_ids", None)
+            if isinstance(pending_call_id_map, dict):
+                pending_call_id_map.setdefault(record.id, []).append(boundary_call_id)
         try:
             await service._save()
         except Exception:
@@ -1033,33 +1161,119 @@ async def drain_queued_boundary_steer(
 ) -> bool:
     import uuid
 
+    from .subagent_task_lifecycle import (
+        ack_boundary_steer_call_ids,
+        confirm_subagent_owns_working_task,
+        release_boundary_steer_call_ids,
+    )
+
+    queued_call_ids: list[tuple[str, str]] = []
+    spawned = False
+    save_attempted = False
+    next_turn: Optional[SubagentTurn] = None
     async with service._keyed(f"turns:{record.id}"):
         queued_steers = service._pending_boundary_steers.pop(record.id, [])
-        if (
-            not queued_steers
-            or record.closed
-            or record.id in service._closing
-            or record.id in service._restarting_for_steer
-            or service._shutting_down
-            or any(t.status == SubagentTurnStatus.RUNNING for t in record.turns)
-        ):
-            return False
-        combined = "\n\n".join(queued_steers)
-        service._tasks.pop(turn.turn_id, None)
-        next_turn = service._new_turn(
-            f"agent-steer-boundary-{uuid.uuid4().hex[:12]}",
-            turn.initial_timeout_seconds or turn.timeout_seconds,
-            digest_fn({"boundary_steer": combined, "after_turn": turn.turn_id}),
-        )
-        next_turn.notify_parent = turn.notify_parent
-        record.turns.append(next_turn)
+        pending_call_id_map = getattr(service, "_pending_boundary_steer_call_ids", None)
+        if isinstance(pending_call_id_map, dict):
+            queued_call_ids = pending_call_id_map.pop(record.id, [])
         try:
-            await service._save()
-        except Exception:
-            logger.exception("Failed to persist boundary steer turn %s", next_turn.turn_id)
-        finally:
+            if (
+                not queued_steers
+                or record.closed
+                or record.id in service._closing
+                or record.id in service._restarting_for_steer
+                or service._shutting_down
+                or any(t.status == SubagentTurnStatus.RUNNING for t in record.turns)
+            ):
+                if queued_call_ids:
+                    await asyncio.shield(release_boundary_steer_call_ids(queued_call_ids))
+                return False
+            if record.task_id and not await confirm_subagent_owns_working_task(
+                record, expected_cycle=turn.task_review_cycle
+            ):
+                if queued_call_ids:
+                    await asyncio.shield(release_boundary_steer_call_ids(queued_call_ids))
+                return False
+            combined = "\n\n".join(queued_steers)
+            next_turn = service._new_turn(
+                f"agent-steer-boundary-{uuid.uuid4().hex[:12]}",
+                turn.initial_timeout_seconds or turn.timeout_seconds,
+                digest_fn({"boundary_steer": combined, "after_turn": turn.turn_id}),
+            )
+            next_turn.notify_parent = turn.notify_parent
+            next_turn.task_review_cycle = turn.task_review_cycle
+            record.turns.append(next_turn)
+            service._pending_spawn_turns.add(next_turn.turn_id)
+            save_attempted = True
+            try:
+                await service._save()
+            except (OSError, ValueError, TypeError):
+                save_attempted = False
+                raise
+            if record.task_id and not await confirm_subagent_owns_working_task(
+                record, expected_cycle=turn.task_review_cycle
+            ):
+                service._pending_spawn_turns.discard(next_turn.turn_id)
+                if next_turn in record.turns:
+                    record.turns.remove(next_turn)
+                await asyncio.shield(service._save())
+                if queued_call_ids:
+                    await asyncio.shield(release_boundary_steer_call_ids(queued_call_ids))
+                return False
+            # Final synchronous check after the last await: candidate turn must still be
+            # present, latest, RUNNING, and uninvalidated before _spawn().
+            if (
+                service._shutting_down
+                or record.closed
+                or record.id in service._closing
+                or record.id in service._restarting_for_steer
+                or next_turn not in record.turns
+                or record.turns[-1] is not next_turn
+                or next_turn.status != SubagentTurnStatus.RUNNING
+                or next_turn.turn_id not in service._pending_spawn_turns
+                or any(
+                    t.status == SubagentTurnStatus.RUNNING and t.turn_id != next_turn.turn_id
+                    for t in record.turns
+                )
+            ):
+                service._pending_spawn_turns.discard(next_turn.turn_id)
+                if next_turn in record.turns:
+                    record.turns.remove(next_turn)
+                await asyncio.shield(service._save())
+                if queued_call_ids:
+                    await asyncio.shield(release_boundary_steer_call_ids(queued_call_ids))
+                return False
+            service._tasks.pop(turn.turn_id, None)
             event = service._done.pop(turn.turn_id, None)
             if event is not None:
                 event.set()
-        service._spawn(record, next_turn, combined, combined)
-        return True
+            stale_grace = getattr(service, "_grace_close_tasks", {}).pop(record.id, None)
+            if stale_grace is not None and not stale_grace.done():
+                stale_grace.cancel()
+            service._pending_spawn_turns.discard(next_turn.turn_id)
+            service._spawn(record, next_turn, combined, combined)
+            spawned = True
+        except BaseException as exc:
+            if not spawned:
+                if next_turn is not None:
+                    service._pending_spawn_turns.discard(next_turn.turn_id)
+                    if next_turn in record.turns:
+                        record.turns.remove(next_turn)
+                if save_attempted:
+                    try:
+                        await asyncio.shield(service._save())
+                    except Exception:
+                        logger.debug(
+                            "Failed to drop unspawned boundary turn on %s",
+                            record.id,
+                            exc_info=True,
+                        )
+                if queued_call_ids:
+                    await asyncio.shield(release_boundary_steer_call_ids(queued_call_ids))
+                if isinstance(exc, Exception):
+                    logger.exception("Failed to drain boundary steer on %s", record.id)
+                    return False
+                raise
+    if spawned and queued_call_ids:
+        await asyncio.shield(ack_boundary_steer_call_ids(queued_call_ids))
+    return spawned

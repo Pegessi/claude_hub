@@ -20,6 +20,7 @@ from claude_hub.services.cross_reviewer import (
 )
 from claude_hub.services.maso_discovery import discover_maso_service
 from claude_hub.services.service_restart import ReviewContinuation
+from claude_hub.services.subagent_task_lifecycle import drain_post_review_followups_for_task
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_identity import resolve_path
 
@@ -341,14 +342,57 @@ class _SubagentTaskReviewMixin:
             self._save_workspace_state(workspace.id)
             if wake_targets:
                 self._wake_report_intake_runs(wake_targets)
-            await self._after_review_passed_effects(
-                task.id,
-                marker,
-                verdict_report,
-                expected_tab_id=reviewer.tab_id,
-                expected_created_at=reviewer.created_at,
+            origin_cycle = verdict_report.review_cycle or task.review_cycle
+            origin_epoch = task.execution_epoch
+            from claude_hub.services.subagent_task_lifecycle import (
+                cancel_active_task_review,
+                on_task_closed,
+                on_task_review_converged,
             )
-            self._notify_dot_task_committed(self.tasks.get(task.id))
+
+            try:
+                await self._after_review_passed_effects(
+                    task.id,
+                    marker,
+                    verdict_report,
+                    expected_tab_id=reviewer.tab_id,
+                    expected_created_at=reviewer.created_at,
+                )
+                converged_task = self.tasks.get(task.id)
+                self._notify_dot_task_committed(converged_task)
+                if converged_task is not None:
+                    await on_task_review_converged(
+                        converged_task,
+                        verdict="passed",
+                        summary=verdict_report.message,
+                        expected_review_cycle=origin_cycle,
+                        expected_execution_epoch=origin_epoch,
+                    )
+            finally:
+                latest_task = self.tasks.get(task.id)
+                if (
+                    latest_task is not None
+                    and latest_task.status == WorkspaceTaskStatus.DONE
+                    and latest_task.review_cycle == origin_cycle
+                    and latest_task.execution_epoch == origin_epoch
+                ):
+                    cancel_active_task_review(self, latest_task.id)
+                    if latest_task.subagent_id:
+                        try:
+                            await asyncio.shield(
+                                on_task_closed(
+                                    latest_task,
+                                    reason=(
+                                        latest_task.closed_reason or "linked task auto-completed"
+                                    ),
+                                )
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to close linked subagent after verified review "
+                                "auto-completion task_id=%s",
+                                latest_task.id,
+                            )
             return True
         return False
 
@@ -460,6 +504,7 @@ class _SubagentTaskReviewMixin:
             if tasks.get(task.id) is done:
                 tasks.pop(task.id)
                 tickets.pop(task.id, None)
+                drain_post_review_followups_for_task(task.id)
 
         review.add_done_callback(finished)
 
@@ -511,7 +556,12 @@ class _SubagentTaskReviewMixin:
         restart_id: str | None = None,
     ) -> None:
         worker = self.sessions.get(task.session_id) if task.session_id else None
-        cwd = task.worktree_path or (worker.workspace_path if worker else None) or workspace.path
+        cwd = (
+            task.worktree_path
+            or (worker.workspace_path if worker else None)
+            or task.cwd
+            or workspace.path
+        )
         marker = "subagent-reviewer:error"
         state = AgentReportState.REVIEW_NEEDS_INPUT
         message = "Blind review failed to run; human intervention is required."
@@ -636,9 +686,46 @@ class _SubagentTaskReviewMixin:
                 f"Previous blocking review: {previous[:8000]}\nWorker response: {trigger_report.message if previous else ''}\n"
                 f'{BLIND_REVIEW_RULES}\nEnd with <task-review>{{"verdict":"review_passed|review_failed|review_needs_input","summary":"...","validation":"...","risks":"...","findings":[{{"severity":"P0|P1|P2","file":"path:line","summary":"...","fix":"..."}}]}}</task-review>'
             )
-            worker_agent_type = worker.agent_type if worker else task.agent_type
+            linked_subagent = None
+            linked_subagent_tab = None
+            if worker is None and task.subagent_id:
+                sub_service = self._get_live_subagent_service()
+                if sub_service is not None:
+                    linked_subagent = getattr(sub_service, "_subagents", {}).get(task.subagent_id)
+                    if linked_subagent is not None and linked_subagent.tab_id:
+                        get_tab_fn = getattr(getattr(sub_service, "runtime", None), "get_tab", None)
+                        if callable(get_tab_fn):
+                            linked_subagent_tab = get_tab_fn(linked_subagent.tab_id)
+
+            worker_agent_type = (
+                worker.agent_type
+                if worker
+                else (
+                    linked_subagent.agent_type if linked_subagent is not None else task.agent_type
+                )
+            )
             worker_env = dict(worker.env or {}) if worker else {}
-            if worker and worker.tab_id:
+            if worker is None and linked_subagent_tab is not None:
+                tab_env = getattr(linked_subagent_tab, "env", None)
+                if isinstance(tab_env, dict):
+                    worker_env.update(tab_env)
+            effective_worker_model = (
+                linked_subagent.model
+                if linked_subagent is not None and linked_subagent.model
+                else task.model
+            )
+            if worker is None and effective_worker_model:
+                from claude_hub.services.agent_stream.providers.spec import get_spec
+
+                spec_key = get_spec(worker_agent_type).model_env_key or ""
+                if spec_key and not worker_env.get(spec_key):
+                    worker_env[spec_key] = effective_worker_model
+            worker_tab_id = (
+                worker.tab_id
+                if worker
+                else (linked_subagent.tab_id if linked_subagent is not None else None)
+            )
+            if worker_tab_id:
                 from claude_hub.services.agent_stream.providers.spec import get_spec
 
                 spec_key = get_spec(worker_agent_type).model_env_key or ""
@@ -647,7 +734,7 @@ class _SubagentTaskReviewMixin:
                     or worker_env.get(spec_key, "").strip().lower()
                     in {"auto", "default", "recommended"}
                 ):
-                    active_model = resolve_active_maso_tab_model(worker.tab_id)
+                    active_model = resolve_active_maso_tab_model(worker_tab_id)
                     if active_model:
                         worker_env[spec_key] = active_model
             maso_url: str | None = None
@@ -845,13 +932,52 @@ class _SubagentTaskReviewMixin:
                         update["human_acceptance_requested_at"] = (
                             now if phase == AutonomousRunPhase.PASSED else None
                         )
+                    ws_snapshot = self._snapshot_report_intake_workspace(workspace.id)
+                    readback_supported = callable(
+                        getattr(self, "_read_task_edit_state", None)
+                    ) and callable(getattr(self, "_workspace_state_payload", None))
+                    before_bytes = None
+                    before_read_failed = False
+                    if readback_supported:
+                        try:
+                            before_bytes = self._read_task_edit_state(workspace.id)
+                        except Exception:
+                            before_read_failed = True
                     self.reports[report.id] = report
                     self.tasks[live.id] = apply_task_update(live, update, cause="review_verdict")
                     wake_targets: set[tuple[str, str]] = set()
                     bridge_wake = self._bridge_report_to_agent_event(report, reviewer)
                     if bridge_wake is not None:
                         wake_targets.add(bridge_wake)
-                    self._save_workspace_state(workspace.id)
+                    expected_bytes = (
+                        json.dumps(self._workspace_state_payload(workspace.id), indent=2).encode(
+                            "utf-8"
+                        )
+                        if readback_supported
+                        else None
+                    )
+                    try:
+                        self._save_workspace_state(workspace.id)
+                    except Exception as save_exc:
+                        if readback_supported and expected_bytes is not None:
+                            try:
+                                actual_bytes = self._read_task_edit_state(workspace.id)
+                            except BaseException:
+                                actual_bytes = None
+                            if actual_bytes == expected_bytes:
+                                logger.warning(
+                                    "Blind review verdict committed despite post-commit save error "
+                                    "task_id=%s error=%s",
+                                    live.id,
+                                    save_exc,
+                                )
+                            else:
+                                if not before_read_failed and actual_bytes == before_bytes:
+                                    self._restore_report_intake_workspace(workspace.id, ws_snapshot)
+                                raise
+                        else:
+                            self._restore_report_intake_workspace(workspace.id, ws_snapshot)
+                            raise
                     if wake_targets:
                         self._wake_report_intake_runs(wake_targets)
                 await self._handle_review_report(

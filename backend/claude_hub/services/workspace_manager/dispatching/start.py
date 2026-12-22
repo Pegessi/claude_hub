@@ -14,6 +14,7 @@ from claude_hub.services.agent_stream.providers.model_options import (
     claude_model_supports_fast,
 )
 from claude_hub.services.agent_stream.providers.spec import get_spec
+from claude_hub.services.subagent_task_lifecycle import active_subagent_blocking_reason
 from claude_hub.services.task_dependencies import require_task_dependencies
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
@@ -29,6 +30,9 @@ class _TaskStartMixin(_WorkspaceManagerBase):
     ) -> None:
         if task.status == WorkspaceTaskStatus.DONE:
             raise RuntimeError("Done tasks cannot be started")
+        blocking_reason = active_subagent_blocking_reason(task, wm=self)
+        if blocking_reason:
+            raise RuntimeError(blocking_reason)
         if task.status != WorkspaceTaskStatus.WORKING:
             require_task_dependencies(self.tasks, task)
         validate_workspace_session_surface(payload.agent_type or task.agent_type, task.session_kind)
@@ -83,6 +87,9 @@ class _TaskStartMixin(_WorkspaceManagerBase):
             raise KeyError(task.workspace_id)
         if task.status == WorkspaceTaskStatus.DONE:
             raise RuntimeError("Done tasks cannot be started")
+        blocking_reason = active_subagent_blocking_reason(task, wm=self)
+        if blocking_reason:
+            raise RuntimeError(blocking_reason)
 
         if task.status != WorkspaceTaskStatus.WORKING:
             require_task_dependencies(self.tasks, task)
@@ -521,9 +528,13 @@ class _TaskStartMixin(_WorkspaceManagerBase):
                                 "next_action": self._autonomous_next_action(phase),
                             }
                         )
+                    blocking_staged = active_subagent_blocking_reason(staged_task, wm=self)
+                    if blocking_staged:
+                        raise RuntimeError(blocking_staged)
                     committed_task = staged_task.model_copy(
                         update={
                             "session_id": target.id,
+                            "subagent_id": None,
                             "clear_context": clear_context,
                             "dispatch_reason": reason,
                             "dispatch_pending": False,

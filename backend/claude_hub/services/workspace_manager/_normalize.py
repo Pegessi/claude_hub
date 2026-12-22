@@ -45,6 +45,12 @@ class _NormalizeMixin(_WorkspaceManagerBase):
         normalized["auto_push_remote"] = bool(normalized.get("auto_push_remote", False))
         normalized.setdefault("worktree_path", None)
         normalized.setdefault("worktree_branch", None)
+        raw_subagent_id = normalized.get("subagent_id")
+        normalized["subagent_id"] = (
+            raw_subagent_id.strip()
+            if isinstance(raw_subagent_id, str) and raw_subagent_id.strip()
+            else None
+        )
         normalized.setdefault("remote_pushed_ref", None)
         normalized.setdefault("remote_push_error", None)
         normalized.setdefault("infowall_synced_at", None)

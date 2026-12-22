@@ -2,11 +2,45 @@
 
 import claude_hub.services.managed_chat as managed_chat
 from claude_hub.services.session_seat import SessionSeatMismatch
+from claude_hub.services.subagent_task_lifecycle import active_subagent_blocking_reason
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
 
 
 class _MessageDeliveryMixin(_WorkspaceManagerBase):
+    def _dispatch_delivery_allowed(self, session: ManagedSession, call_id: str | None) -> bool:
+        """Reciprocal dispatch fence checked inside ``workspace_mutation_lock``."""
+        if not call_id or not call_id.startswith("dispatch:"):
+            return True
+        parts = call_id.split(":")
+        if len(parts) < 3:
+            return True
+        dispatch_tid = parts[1]
+        dispatch_task = self.tasks.get(dispatch_tid)
+        if dispatch_task is None:
+            return False
+        if dispatch_task.manual_aborted_at is not None:
+            return False
+        if dispatch_task.status not in {
+            WorkspaceTaskStatus.TODO,
+            WorkspaceTaskStatus.QUEUED,
+            WorkspaceTaskStatus.WORKING,
+        }:
+            return False
+        if dispatch_task.subagent_id is not None:
+            return False
+        if active_subagent_blocking_reason(dispatch_task, wm=self) is not None:
+            return False
+        if dispatch_task.session_id not in (None, session.id):
+            return False
+        if parts[2].isdigit() and int(parts[2]) != dispatch_task.dispatch_attempt:
+            return False
+        return (
+            (session.task_id == dispatch_tid or session.current_task_id == dispatch_tid)
+            and session.task_id in (None, dispatch_tid)
+            and session.current_task_id in (None, dispatch_tid)
+        )
+
     def _delivery_envelope(
         self, session: ManagedSession, message: str, call_id: str
     ) -> tuple[str, list[WorkspaceAttachment]]:
@@ -91,6 +125,8 @@ class _MessageDeliveryMixin(_WorkspaceManagerBase):
                     or live.created_at != expected_created_at
                 ):
                     raise KeyError(f"session {session_id} was deleted or replaced")
+                if not self._dispatch_delivery_allowed(live, call_id):
+                    return
                 if (
                     call_id
                     and call_id
@@ -374,6 +410,8 @@ class _MessageDeliveryMixin(_WorkspaceManagerBase):
                     or live.created_at != expected.created_at
                 ):
                     raise KeyError(f"session {session_id} was deleted or replaced")
+                if not self._dispatch_delivery_allowed(live, call_id):
+                    return False
                 return await self._resume_existing_call_locked(session_id, call_id)
 
     async def _resume_existing_call_locked(self, session_id: str, call_id: str) -> bool:

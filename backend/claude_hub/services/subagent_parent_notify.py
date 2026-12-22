@@ -117,7 +117,31 @@ _GOAL_CONTINUATION_REMINDER = (
 # into every persisted timeline turn event.
 _ENVELOPE_ONLY_ENTRY_KEYS = ("message", "fingerprint")
 
-_WAKEUP_HEADER_KEYS = ("Subagent:", "Name:", "Provider/model:", "Turn:", "Status:")
+_TASK_HEADER_KEYS = ("Task:", "Task Status:", "Branch:", "Review:", "Approval:")
+_WAKEUP_HEADER_KEYS = (
+    "Subagent:",
+    "Name:",
+    "Provider/model:",
+    "Turn:",
+    "Status:",
+    *_TASK_HEADER_KEYS,
+)
+
+
+def _extract_task_header_lines(raw_message: str) -> List[str]:
+    """Extract preserved Task metadata lines from a wakeup message header block."""
+    lines = raw_message.strip().split("\n")
+    if not lines or lines[0].strip() not in {"[Hub Sub-agent Result]", "[Hub Task Result]"}:
+        return []
+    extracted: List[str] = []
+    idx = 1
+    while idx < len(lines) and (
+        lines[idx].startswith(_WAKEUP_HEADER_KEYS) or lines[idx].startswith("Title:")
+    ):
+        if lines[idx].startswith(_TASK_HEADER_KEYS):
+            extracted.append(lines[idx].strip())
+        idx += 1
+    return extracted
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -215,10 +239,10 @@ def format_sibling_subagent_status(
         if last is None or last.notify_parent == "never":
             continue
         short_name = record.name[:80]
-        if (
-            not record.closed
-            and last.status == SubagentTurnStatus.RUNNING
-            and last.turn_id in service._tasks
+        if not record.closed and (
+            (last.status == SubagentTurnStatus.RUNNING and last.turn_id in service._tasks)
+            or record.id in getattr(service, "_finalizing_turns", {})
+            or (record.task_id and service._is_review_gating_parent_notify(record))
         ):
             running_items.append(f"{record.id} ({short_name})")
         elif (
@@ -229,7 +253,8 @@ def format_sibling_subagent_status(
                 SubagentTurnStatus.TIMEOUT,
             }
             and last.caller_collected_at is None
-            and effective_parent_notify_status(last)[0] in {"pending", "queued"}
+            and effective_parent_notify_status(last)[0]
+            in ({"queued"} if record.task_id else {"pending", "queued"})
         ):
             brief = subagent_summary_text(last.final_text or last.error) or last.status.value
             uncollected_terminal.append(
@@ -255,14 +280,32 @@ def format_parent_wakeup_message(
     turn: SubagentTurn,
     *,
     sibling_status_text: str = "",
+    task_context: Any = None,
+    review_summary: Optional[str] = None,
 ) -> str:
     """Format a wakeup envelope with lossless body passthrough up to hard limits."""
-    header = (
-        "[Hub Sub-agent Result]\n"
-        f"Subagent: {record.id}\nName: {record.name[:200]}\n"
-        f"Provider/model: {record.agent_type.value}/{(record.model or 'default')[:200]}\n"
-        f"Turn: {turn.turn_id}\nStatus: {turn.status.value}"
-    )
+    header_lines = [
+        "[Hub Sub-agent Result]",
+        f"Subagent: {record.id}",
+        f"Name: {record.name[:200]}",
+        f"Provider/model: {record.agent_type.value}/{(record.model or 'default')[:200]}",
+        f"Turn: {turn.turn_id}",
+        f"Status: {turn.status.value}",
+    ]
+    if task_context is not None:
+        task_label = task_context.task_id
+        if getattr(task_context, "task_title", None):
+            task_label = f"{task_label} ({str(task_context.task_title)[:120]})"
+        header_lines.append(f"Task: {task_label}")
+        if getattr(task_context, "task_status", None):
+            header_lines.append(f"Task Status: {task_context.task_status}")
+        if getattr(task_context, "worktree_branch", None):
+            header_lines.append(f"Branch: {task_context.worktree_branch}")
+        if getattr(task_context, "review_outcome", None):
+            header_lines.append(f"Review: {task_context.review_outcome}")
+        if getattr(task_context, "approval_hint", None):
+            header_lines.append(f"Approval: {task_context.approval_hint}")
+    header = "\n".join(header_lines)
     status_clean = sibling_status_text.strip()
     if status_clean:
         status_clean = _truncate_utf8(status_clean, _WAKEUP_SIBLING_STATUS_MAX_BYTES)
@@ -272,8 +315,18 @@ def format_parent_wakeup_message(
         else _CLOSING_INSTRUCTION_SINGLE
     )
     body_max_bytes = max(64, _WAKEUP_HARD_MAX_BYTES - _utf8_len(header) - _utf8_len(footer) - 4)
+    effective_final_text = turn.final_text
+    if review_summary:
+        review_clean = review_summary.strip()
+        if review_clean:
+            if effective_final_text and effective_final_text.strip():
+                effective_final_text = (
+                    f"{effective_final_text.strip()}\n\n[Blind Review Summary]\n{review_clean}"
+                )
+            else:
+                effective_final_text = f"[Blind Review Summary]\n{review_clean}"
     handoff_body = format_subagent_handoff_body(
-        final_text=turn.final_text,
+        final_text=effective_final_text,
         error=turn.error,
         subagent_id=record.id,
         turn_id=turn.turn_id,
@@ -295,9 +348,11 @@ def _strip_wakeup_envelope(raw_message: str, *, strip_header: bool = False) -> s
     if strip_header:
         lines = msg.split("\n")
         idx = 0
-        if lines and lines[0].strip() == "[Hub Sub-agent Result]":
+        if lines and lines[0].strip() in {"[Hub Sub-agent Result]", "[Hub Task Result]"}:
             idx = 1
-            while idx < len(lines) and lines[idx].startswith(_WAKEUP_HEADER_KEYS):
+            while idx < len(lines) and (
+                lines[idx].startswith(_WAKEUP_HEADER_KEYS) or lines[idx].startswith("Title:")
+            ):
                 idx += 1
             while idx < len(lines) and not lines[idx].strip():
                 idx += 1
@@ -399,6 +454,9 @@ def format_coalesced_subagent_wakeup_bounded(
         return msg, label, [0]
 
     metas = [_coalesced_entry_meta(entry, idx + 1) for idx, entry in enumerate(items)]
+    task_headers = [
+        "\n".join(_extract_task_header_lines(str(entry.get("message") or ""))) for entry in items
+    ]
     stripped_lens = [
         _utf8_len(_strip_wakeup_envelope(str(entry.get("message") or ""), strip_header=True))
         for entry in items
@@ -417,7 +475,10 @@ def format_coalesced_subagent_wakeup_bounded(
 
     def _header(pos: int, total: int) -> str:
         sid, sname, _, suffix = metas[pos]
-        return f"--- [{pos + 1}/{total}] {sid} ({sname[:120]}){suffix} ---"
+        base = f"--- [{pos + 1}/{total}] {sid} ({sname[:120]}){suffix} ---"
+        if task_headers[pos]:
+            return f"{base}\n{task_headers[pos]}"
+        return base
 
     chosen_k, chosen_avail, chosen_floors = 1, 0, []
     for k in range(len(items), 1, -1):
@@ -963,7 +1024,9 @@ def project_turn_result(result: SubagentTurnResult) -> SubagentTurnResult:
 
 
 def project_summary(summary: SubagentSummary) -> SubagentSummary:
-    """Apply the effective delivery status to a one-line subagent summary."""
+    """Apply the effective delivery status and live linked-task fields to a summary."""
+    from .subagent_task_lifecycle import project_subagent_task_fields
+
     status, error = effective_parent_notify_status(summary)
     projected = summary.model_copy(
         update={
@@ -971,7 +1034,7 @@ def project_summary(summary: SubagentSummary) -> SubagentSummary:
             "parent_notify_error": error,
         }
     )
-    return cast(SubagentSummary, projected)
+    return project_subagent_task_fields(cast(SubagentSummary, projected))
 
 
 def _notify_status(value: Optional[str]) -> Optional[SubagentParentNotifyStatus]:

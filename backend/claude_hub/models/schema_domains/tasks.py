@@ -257,6 +257,7 @@ class WorkspaceTask(BaseModel):
     autonomous_run: Optional[AutonomousRun] = None
     status: WorkspaceTaskStatus
     session_id: Optional[str] = None
+    subagent_id: Optional[str] = None
     related_task_id: Optional[str] = None
     clear_context: Optional[bool] = None
     # Task Graph: parent/root/path. related_task_id stays a dispatch hint.

@@ -42,15 +42,42 @@ class _TaskFollowupMixin(_TaskFeedbackSummaryMixin):
         elif task.status == WorkspaceTaskStatus.QUEUED:
             return
         elif task.status == WorkspaceTaskStatus.WORKING:
-            if task.session_id:
+            if task.subagent_id and not task.session_id:
+                from claude_hub.services.subagent_task_lifecycle import (
+                    deliver_task_followup_to_subagent,
+                )
+
+                await deliver_task_followup_to_subagent(self, task_id, message, call_id=call_id)
+            elif task.session_id:
                 await self._resume_chat_session(task.session_id)
                 await self.send_session_message(task.session_id, message, call_id=call_id)
-        elif task.status == WorkspaceTaskStatus.REVIEW:
-            await self.continue_task(
-                task_id,
-                ContinueTaskRequest(message=message),
-                call_id=call_id,
-            )
+        elif task.status == WorkspaceTaskStatus.REVIEW or (
+            task.status == WorkspaceTaskStatus.FAILED
+            and bool(task.subagent_id)
+            and not task.session_id
+        ):
+            if task.subagent_id and not task.session_id:
+                from claude_hub.services.subagent_task_lifecycle import (
+                    defer_followup_if_review_active,
+                )
+
+                if defer_followup_if_review_active(self, task_id, message, call_id):
+                    return
+            try:
+                await self.continue_task(
+                    task_id,
+                    ContinueTaskRequest(message=message),
+                    call_id=call_id,
+                )
+            except Exception:
+                if task.subagent_id and not task.session_id:
+                    from claude_hub.services.subagent_task_lifecycle import (
+                        defer_followup_if_review_active,
+                    )
+
+                    if defer_followup_if_review_active(self, task_id, message, call_id):
+                        return
+                raise
 
     def _followup_prompt_block(self, message: str, call_id: Optional[str]) -> str:
         followup_text = message
@@ -215,5 +242,6 @@ class _TaskFollowupMixin(_TaskFeedbackSummaryMixin):
                 self._restore_report_intake_workspace(workspace_id, snapshot)
                 raise
             self.task_mailbox._wake_compat_waiters(event)
-            await self._followup_existing_task(task.id, message, call_id)
-            return event
+        # Deliver outside the workspace mutation lock to avoid cross-service lock holding.
+        await self._followup_existing_task(task.id, message, call_id)
+        return event

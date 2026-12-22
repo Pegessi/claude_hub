@@ -1,10 +1,10 @@
-"""Hub subagents: one native Chat tab per subagent, one durable result per turn.
+"""Hub subagents: unified async execution engine with optional WorkspaceTask linkage.
 
-``claude-hub agent run`` asks another provider for help the way a native
-subagent would: one call that returns the final answer. This service owns only
-the small record that maps a subagent to its Chat tab and each turn to its
-result. Delivery reuses the external-conversation adapter
-(``dispatch_tab_chat_and_wait``) and lifecycle reuses ordinary tab archive.
+``claude-hub agent run`` starts a native Chat tab for another agent. Plain
+subagents stay lightweight (no WorkspaceTask, board entry, or review). When
+delivery tracking, an isolated worktree, blind review, or human approval is
+needed, the subagent binds to or creates a ``WorkspaceTask`` coordinated by
+``subagent_task_lifecycle``.
 
 Turns run in server-owned asyncio tasks, so a result survives the request or
 CLI process that started it. Records use the shared SQLite store under the logical ``subagents.json`` key
@@ -66,6 +66,34 @@ from .subagent_parent_notify import (
     retire_collected_turn_notification,
 )
 from .subagent_salvage import collect_turn_salvage, format_timeout_error
+from .subagent_task_lifecycle import (
+    PreparedTaskFollowup,
+    ReplacementTaskFence,
+    _retire_pending_notifications_on_record,
+)
+from .subagent_task_lifecycle import accept_subagent_task as lifecycle_accept_subagent_task
+from .subagent_task_lifecycle import (
+    cancel_task_review_for_subagent,
+    confirm_prepared_task_for_spawn,
+    confirm_subagent_owns_working_task,
+    confirm_task_followup_for_spawn,
+    deliver_manual_task_wakeup,
+    drain_post_finalization_followups,
+    is_task_review_in_flight,
+    on_subagent_closed,
+    on_subagent_interrupted,
+    on_subagent_turn_finished,
+    prepare_task_for_subagent,
+    prepare_task_for_subagent_followup,
+    reconcile_subagent_task_processing_call_ids,
+    reconcile_task_after_coordination_failure,
+    recover_orphaned_subagent_tasks_on_startup,
+    release_boundary_steer_call_ids,
+    rollback_prepared_task,
+    rollback_task_followup,
+    should_exempt_parent_retirement,
+    should_keep_open_for_linked_task,
+)
 from .subagent_timeout import (
     TurnDeadlineController,
     TurnProgressSnapshot,
@@ -81,16 +109,27 @@ from .subagent_timeout import (
     schedule_retention_reaper,
     steer_subagent_turn,
 )
+from .subagent_turn_ops import (
+    _CANCEL_JOIN_SECONDS,
+    _CHILD_CLOSE_WAIT_SECONDS,
+    _FINAL_TEXT_MAX_CHARS,
+    SubagentError,
+    SubagentInteractionRequired,
+    _bounded_text,
+    _digest,
+    _error_text,
+    _interaction_error,
+    _SubagentTurnOpsMixin,
+    _turn_digest,
+)
 
 logger = logging.getLogger(__name__)
 
 _STATE_VERSION = 1
 # Bounds keep subagents.json small: the Chat tab holds the full history.
-_FINAL_TEXT_MAX_CHARS = 64_000
 _TURNS_KEPT = 20  # per record, plus the first turn (create idempotency)
 _CLOSED_RETENTION = timedelta(days=7)
 _CLOSED_RETENTION_MAX = 500
-_CANCEL_JOIN_SECONDS = 30.0
 # Trailing provider events (usage, transcript flush) can follow the completion
 # event; archiving at once would cut them off.
 _ARCHIVE_GRACE_SECONDS = 3.0
@@ -127,18 +166,6 @@ def wrap_first_prompt(prompt: str, *, preferences: str = "") -> str:
 
 
 # How long a parent close waits for a child close already in progress.
-_CHILD_CLOSE_WAIT_SECONDS = 10.0
-
-
-class SubagentError(Exception):
-    def __init__(self, status: int, detail: str) -> None:
-        super().__init__(detail)
-        self.status = status
-        self.detail = detail
-
-
-class SubagentInteractionRequired(RuntimeError):
-    """The provider turn stopped for an approval or question nobody can answer."""
 
 
 RunTurn = Callable[..., Awaitable[str]]
@@ -204,11 +231,6 @@ class SubagentRuntime:
     retire_parent_advisory: Optional[Callable[..., Awaitable[int]]] = None
 
 
-def _digest(payload: Dict[str, Any]) -> str:
-    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
 def _create_digest(req: SubagentCreate) -> str:
     # Caller identity is context, not request content: a retry is the same call.
     return _digest(
@@ -217,56 +239,18 @@ def _create_digest(req: SubagentCreate) -> str:
             exclude={"call_id", "caller_tab_id", "caller_subagent_id"}
             | ({"notify_parent"} if req.notify_parent is None else set())
             | ({"fast"} if req.fast is None else set())
-            | ({"tier"} if req.tier == "primary" else set()),
+            | ({"tier"} if req.tier == "primary" else set())
+            | ({"task_id"} if req.task_id is None else set())
+            | ({"create_task"} if not req.create_task else set())
+            | ({"task_title"} if req.task_title is None else set())
+            | ({"task_goal"} if req.task_goal is None else set())
+            | ({"task_worktree"} if not req.task_worktree else set())
+            | ({"task_mode"} if req.task_mode is None else set()),
         )
     )
 
 
-def _turn_digest(req: SubagentTurnCreate) -> str:
-    return _digest(
-        req.model_dump(
-            mode="json",
-            exclude={"call_id"} | ({"notify_parent"} if req.notify_parent is None else set()),
-        )
-    )
-
-
-def _error_text(exc: BaseException) -> str:
-    detail = getattr(exc, "detail", None)
-    if isinstance(detail, str) and detail:
-        return detail
-    return str(exc) or type(exc).__name__
-
-
-def _bounded_text(text: str) -> Tuple[str, bool]:
-    if len(text) <= _FINAL_TEXT_MAX_CHARS:
-        return text, False
-    return (
-        text[:_FINAL_TEXT_MAX_CHARS]
-        + f"\n[... truncated by Claude Hub after {_FINAL_TEXT_MAX_CHARS} characters; "
-        "open the subagent's Chat tab for the rest]",
-        True,
-    )
-
-
-def _interaction_error(record: Subagent) -> str:
-    where = f"its Chat (tab {record.tab_id}) in Web Chat"
-    if record.solo_mode:
-        hint = "Make the prompt self-contained, or re-run with --keep and answer in " + where + "."
-    else:
-        hint = (
-            "Approvals are on (solo mode off, as inherited from the parent Chat or set with "
-            "--no-solo). Re-run with --solo to skip approvals, or with --keep and approve in "
-            + where
-            + "."
-        )
-    return (
-        "The subagent stopped for an approval or a question that `agent run` cannot answer; "
-        "the turn was retired. " + hint
-    )
-
-
-class SubagentService:
+class SubagentService(_SubagentTurnOpsMixin):
     def __init__(
         self,
         path: Path,
@@ -287,7 +271,16 @@ class SubagentService:
         self._done: Dict[str, asyncio.Event] = {}  # turn_id -> completion event
         self._controllers: Dict[str, TurnDeadlineController] = {}  # running turn_id -> controller
         self._pending_boundary_steers: Dict[str, List[str]] = {}  # subagent_id -> queued msgs
+        self._pending_boundary_steer_call_ids: Dict[str, List[Tuple[str, str]]] = {}
+        self._pending_post_finalization_followups: Dict[
+            str, List[Tuple[Any, str, str, Optional[str]]]
+        ] = {}
         self._restarting_for_steer: set[str] = set()  # subagent_ids undergoing salvage restart
+        self._finalizing_turns: Dict[str, str] = {}  # subagent_id -> turn_id in post-turn handoff
+        self._creating_subagent_ids: set[str] = set()  # subagent_ids in create/publish window
+        self._pending_durable_records: Dict[str, Subagent] = {}  # saved before publish
+        self._pending_spawn_turns: set[str] = set()  # published turns awaiting _spawn()
+        self._grace_close_tasks: Dict[str, asyncio.Task[Any]] = {}  # subagent_id -> delayed close
         self._result_polled_turns: set[str] = set()
         self._locks: Dict[str, List[Any]] = {}  # key -> [lock, holders+waiters]
         # Every task this service spawns (turns, closes), so stop() can join them.
@@ -296,6 +289,9 @@ class SubagentService:
         self._archived_lineage: Dict[str, Dict[str, Any]] = {}
         # Records whose close is in progress (claimed before the tab is archived).
         self._closing: set[str] = set()
+        # Records currently being closed because their linked Task closed/aborted
+        # (prevents re-entrant Task -> Subagent -> Task sync loops).
+        self._task_sync_closing: set[str] = set()
         # Timed-out records waiting out their retention lease, keyed by id.
         self._retain_tasks: Dict[str, asyncio.Task[None]] = {}
         self._save_lock = asyncio.Lock()
@@ -354,7 +350,8 @@ class SubagentService:
                 return
             self._prune()
             covered = self._save_requested
-            records = dict(self._subagents)
+            records = dict(self._pending_durable_records)
+            records.update(self._subagents)
             if pending is not None:
                 records[pending.id] = pending
             state: Dict[str, Any] = {
@@ -372,6 +369,8 @@ class SubagentService:
                     cancellation = cancellation or exc
                 except Exception:
                     break
+            if pending is not None and not write.cancelled() and write.exception() is None:
+                self._pending_durable_records[pending.id] = pending
             if cancellation is not None:
                 raise cancellation
             write.result()
@@ -394,7 +393,7 @@ class SubagentService:
             if index >= _CLOSED_RETENTION_MAX or (record.closed_at or record.created_at) < cutoff:
                 self._subagents.pop(record.id, None)
                 inc = set(
-                    "id name tab_id parent_tab_id caller_tab_id caller_subagent_id workspace_id agent_type model depth created_at closed_at".split()
+                    "id name tab_id parent_tab_id caller_tab_id caller_subagent_id workspace_id task_id worktree_branch agent_type model depth created_at closed_at".split()
                 )
                 d = record.model_dump(mode="json", include=inc)
                 d["call_id"] = getattr(record, "call_id", None) or next(
@@ -434,10 +433,21 @@ class SubagentService:
                     turn.completed_at = now
                     interrupted.add(record.id)
                 if turn.parent_notify_status == "pending":
-                    turn.parent_notify_status = "failed"
-                    turn.parent_notify_error = (
-                        "Claude Hub restarted before delivering the result to the parent Chat"
+                    parent_tab = (
+                        self.runtime.get_tab(record.parent_tab_id) if record.parent_tab_id else None
                     )
+                    if (
+                        record.parent_tab_id
+                        and (parent_tab is None or parent_tab.archived)
+                        and should_exempt_parent_retirement(record)
+                    ):
+                        turn.parent_notify_status = "skipped"
+                        turn.parent_notify_error = "Parent Chat is archived or deleted"
+                    else:
+                        turn.parent_notify_status = "failed"
+                        turn.parent_notify_error = (
+                            "Claude Hub restarted before delivering the result to the parent Chat"
+                        )
                     reconciled_notify = True
                 elif (
                     turn.parent_notify_status == "failed"
@@ -448,8 +458,20 @@ class SubagentService:
                     reconciled_notify = True
         if interrupted or reconciled_notify:
             await self._save()
+        # Recover any sessionless task processing_call_ids from durable turn history,
+        # and reconcile linked WorkspaceTasks that are still active (QUEUED/WORKING) after a
+        # restart — covers crashes both mid-turn and mid-finalization (git collection).
+        for rec in list(self._subagents.values()):
+            if rec.task_id:
+                await reconcile_subagent_task_processing_call_ids(rec)
+            if rec.task_id and not rec.closed:
+                await on_subagent_interrupted(
+                    rec,
+                    reason="Claude Hub restarted before linked subagent turn finished",
+                )
         self._remove_listener = add_tab_retired_listener(self._on_tab_retired)
         self._started = True
+        await recover_orphaned_subagent_tasks_on_startup(self)
         await self.purge_by_name_prefix("Patrol triage: ")
         known_tabs = {s.tab_id: s for s in self._subagents.values() if s.tab_id}
         # Retirements while the backend was down produced no notification.
@@ -459,13 +481,17 @@ class SubagentService:
             parent = record.parent_tab_id and self.runtime.get_tab(record.parent_tab_id)
             own = record.tab_id and self.runtime.get_tab(record.tab_id)
             if record.parent_tab_id and (not parent or parent.archived):
-                await self._close(record, "parent tab archived or deleted")
-            elif not own or own.archived:
+                if not should_exempt_parent_retirement(record):
+                    await self._close(record, "parent tab archived or deleted")
+                    continue
+                if await self._mark_pending_notify_skipped_for_retired_parent(record):
+                    await self._save()
+            if not own or own.archived:
                 await self._close(record, "subagent tab archived or deleted")
             elif own.subagent_id != record.id:
                 # Restored by the user as an ordinary Chat; _close keeps the tab.
                 await self._close(record, "subagent tab detached")
-            elif not record.keep:
+            elif not record.keep and not should_keep_open_for_linked_task(record):
                 if (
                     record.id not in interrupted
                     and record.retain_until is not None
@@ -509,6 +535,43 @@ class SubagentService:
             _done, pending = await asyncio.wait(tasks, timeout=_CANCEL_JOIN_SECONDS)
             if pending:
                 logger.warning("%d subagent task(s) did not stop in time", len(pending))
+        # Release any volatile queued boundary steer call_ids back to pending.
+        discarded_pairs: List[Tuple[str, str]] = []
+        for pairs in self._pending_boundary_steer_call_ids.values():
+            discarded_pairs.extend(pairs)
+        self._pending_boundary_steer_call_ids.clear()
+        self._pending_boundary_steers.clear()
+        self._pending_post_finalization_followups.clear()
+        self._grace_close_tasks.clear()
+        self._pending_spawn_turns.clear()
+        if discarded_pairs:
+            await release_boundary_steer_call_ids(discarded_pairs)
+        # Reconcile any interrupted turns (including turns cancelled before coroutine entry)
+        # and any open task-linked subagents whose linked Task is still WORKING/QUEUED.
+        shutdown_now = utc_now()
+        for record in list(self._subagents.values()):
+            for turn in record.turns:
+                if turn.status == SubagentTurnStatus.RUNNING:
+                    t_task = self._tasks.get(turn.turn_id)
+                    if t_task is None or t_task.done():
+                        turn.status = SubagentTurnStatus.FAILED
+                        turn.error = "Claude Hub shut down before this subagent turn finished"
+                        turn.completed_at = shutdown_now
+                        self._tasks.pop(turn.turn_id, None)
+                        self._controllers.pop(turn.turn_id, None)
+                        ev = self._done.pop(turn.turn_id, None)
+                        if ev is not None:
+                            ev.set()
+            if record.task_id and not record.closed:
+                try:
+                    await on_subagent_interrupted(
+                        record,
+                        reason="Claude Hub shut down before linked subagent turn finished",
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to reconcile linked task %s on shutdown", record.task_id
+                    )
         # A turn cancelled mid-save re-raises before its result is known to be
         # covered; one last save makes sure a just-finished result is on disk.
         try:
@@ -592,11 +655,13 @@ class SubagentService:
             if turn.caller_collected_at is None:
                 turn.caller_collected_at = utc_now()
                 dirty = True
-            if await retire_collected_turn_notification(
-                self,
-                record,
-                turn,
-                direct_result_poll=direct_result_poll,
+            if not record.task_id and (
+                await retire_collected_turn_notification(
+                    self,
+                    record,
+                    turn,
+                    direct_result_poll=direct_result_poll,
+                )
             ):
                 dirty = True
             if dirty:
@@ -770,12 +835,18 @@ class SubagentService:
             return None
 
     async def create(
-        self, req: SubagentCreate, *, created_by: Optional[str] = None
+        self,
+        req: SubagentCreate,
+        *,
+        created_by: Optional[str] = None,
+        _replacement_fence: Optional[ReplacementTaskFence] = None,
     ) -> Tuple[Subagent, SubagentTurn]:
         self._require_running_service()
         digest = _create_digest(req)
         if req.call_id is None:
-            return await self._create_locked(req, digest, created_by)
+            return await self._create_locked(
+                req, digest, created_by, replacement_fence=_replacement_fence
+            )
         async with self._keyed(f"create:{req.call_id}"):
             for record in self._subagents.values():
                 if record.call_id == req.call_id:
@@ -785,10 +856,17 @@ class SubagentService:
                             f"call_id {req.call_id} was already used with a different request",
                         )
                     return record, record.turns[0]
-            return await self._create_locked(req, digest, created_by)
+            return await self._create_locked(
+                req, digest, created_by, replacement_fence=_replacement_fence
+            )
 
     async def _create_locked(
-        self, req: SubagentCreate, digest: str, created_by: Optional[str]
+        self,
+        req: SubagentCreate,
+        digest: str,
+        created_by: Optional[str],
+        *,
+        replacement_fence: Optional[ReplacementTaskFence] = None,
     ) -> Tuple[Subagent, SubagentTurn]:
         from .cross_reviewer import extract_resolved_fast
 
@@ -820,262 +898,213 @@ class SubagentService:
         subagent_id = f"sa-{uuid.uuid4().hex[:12]}"
         env[SUBAGENT_ID_ENV] = subagent_id
         parent_id = parent.id if parent is not None else None
-        first_line = req.prompt.strip().splitlines()[0][:60]
-        name = req.name or f"{agent_type.value} subagent: {first_line}"
-        record = Subagent(
-            id=subagent_id,
-            parent_tab_id=parent_id,
-            agent_type=agent_type,
-            tier=req.tier or "primary",
-            model=model,
-            effort=effort,
-            fast=effective_fast,
-            cwd=cwd,
-            env_preset=req.env_preset,
-            name=name,
-            keep=req.keep,
-            notify_parent=req.notify_parent or "auto",
-            solo_mode=solo_mode,
-            created_at=utc_now(),
-            created_by=created_by,
-            call_id=req.call_id,
-            request_digest=digest,
-        )
+        self._creating_subagent_ids.add(subagent_id)
+        published_record = False
         try:
-            tab = await self.runtime.create_tab(
-                name=name,
-                cwd=cwd,
-                solo_mode=solo_mode,
-                agent_type=agent_type,
-                session_kind=SessionKind.CHAT,
-                env=env,
-                parent_tab_id=parent_id,
+            prepared_task = await prepare_task_for_subagent(
+                req,
                 subagent_id=subagent_id,
-                workspace_id=attribution[0] if attribution else None,
-                workspace_name=attribution[1] if attribution else None,
+                parent=parent,
+                cwd=cwd,
+                agent_type=agent_type,
+                model=model,
+                effort=effort,
+                fast=effective_fast,
+                attribution=attribution,
+                error_cls=SubagentError,
+                active_subagents=self._subagents,
+                replacement_fence=replacement_fence,
             )
-        except SubagentError:
-            raise
-        except ValueError as exc:
-            raise SubagentError(400, str(exc)) from exc
-        record.tab_id = tab.id
-        try:
-            # The parent may have been retired while the tab was starting.
-            current = parent_id and self.runtime.get_tab(parent_id)
-            if parent_id and (not current or current.archived):
-                raise SubagentError(409, f"Parent tab {parent_id} was closed")
-            turn = self._new_turn(req.call_id, req.timeout_seconds, digest)
-            turn.notify_parent = req.notify_parent or record.notify_parent
-            record.turns.append(turn)
-            # Durable first, then visible: a record that was never saved must
-            # not look running in memory (nor be returned to a call_id retry).
+            effective_cwd = prepared_task.effective_cwd if prepared_task is not None else cwd
+            workspace_id = (
+                prepared_task.workspace_id
+                if prepared_task is not None
+                else (attribution[0] if attribution else None)
+            )
+            workspace_name = (
+                prepared_task.workspace_name
+                if prepared_task is not None
+                else (attribution[1] if attribution else None)
+            )
+            first_line = req.prompt.strip().splitlines()[0][:60]
+            name = req.name or f"{agent_type.value} subagent: {first_line}"
+            record = Subagent(
+                id=subagent_id,
+                parent_tab_id=parent_id,
+                agent_type=agent_type,
+                tier=req.tier or "primary",
+                model=model,
+                effort=effort,
+                fast=effective_fast,
+                cwd=effective_cwd,
+                env_preset=req.env_preset,
+                name=name,
+                keep=req.keep,
+                notify_parent=req.notify_parent or "auto",
+                solo_mode=solo_mode,
+                created_at=utc_now(),
+                created_by=created_by,
+                call_id=req.call_id,
+                request_digest=digest,
+                task_id=prepared_task.task_id if prepared_task is not None else None,
+                task_execution_epoch=(
+                    prepared_task.reserved_execution_epoch if prepared_task is not None else None
+                ),
+                workspace_id=workspace_id,
+                workspace_name=workspace_name,
+                worktree_path=prepared_task.worktree_path if prepared_task is not None else None,
+                worktree_branch=(
+                    prepared_task.worktree_branch if prepared_task is not None else None
+                ),
+            )
             try:
-                await self._save(pending=record)
-            except (OSError, ValueError, TypeError) as exc:
-                logger.exception("Failed to persist new subagent %s", record.id)
-                raise SubagentError(
-                    503,
-                    f"Could not record subagent state ({exc}); its Chat tab was archived and "
-                    "nothing ran. Retry with the same call_id.",
-                ) from exc
-        except BaseException:
-            await self._archive_tab(tab.id)
-            raise
-        if self._shutting_down:
-            # stop() already joined its tasks; spawning now would outlive it.
-            await self._archive_tab(tab.id)
-            try:
-                await self._save()  # drop the never-published record from disk
-            except Exception:
-                logger.exception("Failed to drop unpublished subagent %s", record.id)
-            raise SubagentError(
-                503,
-                "Claude Hub is shutting down; the subagent's Chat tab was archived and "
-                "nothing ran. Retry with the same call_id after it restarts.",
-            )
-        self._subagents[record.id] = record
-        pref_block = ""
-        if _DOT_PREF_HEADER not in req.prompt:
-            from .dot.context import recall_worker_preferences
-
-            ws_id = attribution[0] if attribution else ""
-            ws_name = attribution[1] if attribution else Path(cwd).name
-            pref_block = recall_worker_preferences(
-                ws_id,
-                ws_name,
-                req.prompt,
-                writable=True,
-            )
-        self._spawn(
-            record,
-            turn,
-            wrap_first_prompt(req.prompt, preferences=pref_block),
-            req.prompt,
-        )
-        # A parent retired during the save found no published record to close.
-        current = parent_id and self.runtime.get_tab(parent_id)
-        if parent_id and (not current or current.archived):
-            self._track(
-                self._close(record, "parent tab archived or deleted"),
-                f"subagent-close-{record.id}",
-            )
-        return record, turn
-
-    async def send(
-        self, subagent_id: str, req: SubagentTurnCreate
-    ) -> Tuple[Subagent, SubagentTurn]:
-        self._require_running_service()
-        async with self._keyed(f"turns:{subagent_id}"):
-            record = self.get(subagent_id)
-            digest = _turn_digest(req)
-            if req.call_id is not None:
-                for turn in record.turns:
-                    if turn.call_id == req.call_id:
-                        if turn.request_digest != digest:
-                            raise SubagentError(
-                                409,
-                                f"call_id {req.call_id} was already used with a different request",
-                            )
-                        return record, turn
-            if record.closed or record.id in self._closing:
-                raise SubagentError(409, f"Subagent {subagent_id} is closed")
-            if any(t.status == SubagentTurnStatus.RUNNING for t in record.turns):
-                raise SubagentError(409, f"Subagent {subagent_id} is still running a turn")
-            retained = record.retain_until
-            if retained is not None and retained <= utc_now():
-                raise SubagentError(
-                    409,
-                    f"Subagent {subagent_id} timed out and its resume window closed at "
-                    f"{retained.isoformat(timespec='seconds')}",
+                tab = await self.runtime.create_tab(
+                    name=name,
+                    cwd=effective_cwd,
+                    solo_mode=solo_mode,
+                    agent_type=agent_type,
+                    session_kind=SessionKind.CHAT,
+                    env=env,
+                    parent_tab_id=parent_id,
+                    subagent_id=subagent_id,
+                    workspace_id=workspace_id,
+                    workspace_name=workspace_name,
                 )
-            if not record.keep and retained is None:
-                raise SubagentError(
-                    409, "Only subagents created with keep=true accept follow-up turns"
-                )
-            lease_turn_id: Optional[str] = None
-            if retained is not None:
-                # Hot resume: the lease is replaced by this live turn.
-                task = self._retain_tasks.pop(record.id, None)
-                if task is not None:
-                    task.cancel()
-                record.retain_until = None
-                lease_turn_id = record.turns[-1].turn_id if record.turns else None
-            turn = self._new_turn(req.call_id, req.timeout_seconds, digest)
-            turn.notify_parent = req.notify_parent or record.notify_parent
-            record.turns.append(turn)
+            except SubagentError:
+                await asyncio.shield(rollback_prepared_task(prepared_task, subagent_id=subagent_id))
+                raise
+            except ValueError as exc:
+                await asyncio.shield(rollback_prepared_task(prepared_task, subagent_id=subagent_id))
+                raise SubagentError(400, str(exc)) from exc
+            except BaseException:
+                await asyncio.shield(rollback_prepared_task(prepared_task, subagent_id=subagent_id))
+                raise
+            record.tab_id = tab.id
+            save_attempted = False
             try:
-                await self._save()
-            except BaseException as exc:
-                record.turns.remove(turn)
-                if retained is not None:
-                    # A failed save must not consume the timeout lease: the
-                    # caller retries with the same call_id, and the record has
-                    # to stay resumable (or be reaped) exactly as before.
-                    record.retain_until = retained
-                    if lease_turn_id is not None:
-                        schedule_retention_reaper(self, record, lease_turn_id)
-                if isinstance(exc, (OSError, ValueError, TypeError)):
-                    logger.exception("Failed to persist subagent turn on %s", subagent_id)
+                # The parent may have been retired while the tab was starting.
+                # Task-linked subagents detach gracefully instead of aborting.
+                current = parent_id and self.runtime.get_tab(parent_id)
+                if (
+                    parent_id
+                    and (not current or current.archived)
+                    and not should_exempt_parent_retirement(record)
+                ):
+                    raise SubagentError(409, f"Parent tab {parent_id} was closed")
+                turn = self._new_turn(req.call_id, req.timeout_seconds, digest)
+                turn.notify_parent = req.notify_parent or record.notify_parent
+                if prepared_task is not None:
+                    turn.task_review_cycle = prepared_task.reserved_review_cycle
+                record.turns.append(turn)
+                # Durable first, then visible: a record that was never saved must
+                # not look running in memory (nor be returned to a call_id retry).
+                save_attempted = True
+                try:
+                    await self._save(pending=record)
+                except (OSError, ValueError, TypeError) as exc:
+                    save_attempted = False
+                    logger.exception("Failed to persist new subagent %s", record.id)
                     raise SubagentError(
                         503,
-                        f"Could not record subagent state ({exc}); nothing was sent. "
-                        "Retry with the same call_id.",
+                        f"Could not record subagent state ({exc}); its Chat tab was archived and "
+                        "nothing ran. Retry with the same call_id.",
                     ) from exc
+            except BaseException:
+                self._pending_durable_records.pop(record.id, None)
+                await asyncio.shield(self._archive_tab(tab.id))
+                await asyncio.shield(rollback_prepared_task(prepared_task, subagent_id=subagent_id))
+                if save_attempted:
+                    # _save() shields its threaded write before re-raising CancelledError;
+                    # always rewrite clean state so no phantom unpublished record remains on disk.
+                    try:
+                        await asyncio.shield(self._save())
+                    except Exception:
+                        logger.exception("Failed to drop unpublished subagent %s", record.id)
                 raise
-            self._spawn(record, turn, req.prompt, req.prompt)
-            return record, turn
-
-    async def cancel(
-        self, subagent_id: str, turn_id: Optional[str] = None
-    ) -> Tuple[Subagent, Optional[SubagentTurn]]:
-        """Cancel the running turn, or only ``turn_id`` when given (no-op once it ended)."""
-        record = self.get(subagent_id)
-        if turn_id is not None:
-            turn = self._turn(record, turn_id)
-            if turn.status == SubagentTurnStatus.RUNNING:
-                self._acknowledge_turn_escalation(record, turn, "cancel")
-                await self._retire_parent_advisory(record, turn, reason="cancelled_by_parent")
-            await self._cancel_running(record, turn_id=turn_id)
-            return record, turn
-        for active_turn in record.turns:
-            if active_turn.status == SubagentTurnStatus.RUNNING:
-                self._acknowledge_turn_escalation(record, active_turn, "cancel")
-                await self._retire_parent_advisory(
-                    record, active_turn, reason="cancelled_by_parent"
-                )
-        await self._cancel_running(record)
-        return record, (record.turns[-1] if record.turns else None)
-
-    def _running_turn(self, record: Subagent) -> Optional[SubagentTurn]:
-        for turn in reversed(record.turns):
-            if turn.status == SubagentTurnStatus.RUNNING:
-                return turn
-        return None
-
-    def _acknowledge_turn_escalation(
-        self,
-        record: Subagent,
-        turn: SubagentTurn,
-        action: str,
-        *,
-        unlock_renewal: bool = True,
-    ) -> None:
-        acknowledge_turn_escalation(self, record, turn, action, unlock_renewal=unlock_renewal)
-
-    def _reset_tab_efficiency(self, tab_id: str) -> None:
-        if self.runtime.reset_efficiency is not None:
+            # Revalidate shutdown and the Task reservation immediately before publication and spawn.
+            # Wrap confirmation in cancellation-safe cleanup so cancellation during confirmation
+            # archives the unpublished tab, rolls back the Task, and drops the unpublished record.
             try:
-                self.runtime.reset_efficiency(tab_id)
-            except Exception:
-                logger.debug("Failed to reset efficiency tracker for tab %s", tab_id, exc_info=True)
+                if self._shutting_down:
+                    raise SubagentError(
+                        503,
+                        "Claude Hub is shutting down; the subagent's Chat tab was archived and "
+                        "nothing ran. Retry with the same call_id after it restarts.",
+                    )
+                if prepared_task is not None and not await confirm_prepared_task_for_spawn(
+                    prepared_task, record.id
+                ):
+                    raise SubagentError(
+                        409,
+                        f"Linked WorkspaceTask {prepared_task.task_id} was aborted or reassigned "
+                        "before the subagent started.",
+                    )
+                # Final synchronous check after the last await: zero gap before publish + _spawn().
+                if self._shutting_down or record.id in self._closing:
+                    raise SubagentError(
+                        503,
+                        "Claude Hub is shutting down; the subagent's Chat tab was archived and "
+                        "nothing ran. Retry with the same call_id after it restarts.",
+                    )
+            except BaseException:
+                self._pending_durable_records.pop(record.id, None)
+                await asyncio.shield(self._archive_tab(tab.id))
+                await asyncio.shield(rollback_prepared_task(prepared_task, subagent_id=subagent_id))
+                try:
+                    await asyncio.shield(self._save())  # drop the never-published record from disk
+                except Exception:
+                    logger.exception("Failed to drop unpublished subagent %s", record.id)
+                raise
+            pref_block = ""
+            if _DOT_PREF_HEADER not in req.prompt:
+                from .dot.context import recall_worker_preferences
 
-    async def steer(
-        self,
-        subagent_id: str,
-        message: str,
-        *,
-        restart_with_salvage: bool = False,
-    ) -> SubagentSteerResponse:
-        """Steer a running subagent in place without rejecting with 409 Still running."""
-        return await steer_subagent_turn(
-            self,
-            subagent_id,
-            message,
-            restart_with_salvage=restart_with_salvage,
-            error_cls=SubagentError,
-            digest_fn=_digest,
-        )
-
-    async def extend(
-        self,
-        subagent_id: str,
-        minutes: float,
-        *,
-        reason: Optional[str] = None,
-    ) -> SubagentExtendResponse:
-        """Explicitly extend a running subagent's budget and unlock auto-renewal."""
-        return await extend_subagent_turn(
-            self,
-            subagent_id,
-            minutes,
-            reason=reason,
-            error_cls=SubagentError,
-        )
-
-    async def close(self, subagent_id: str, reason: str = "closed by caller") -> Subagent:
-        record = self.get(subagent_id)
-        if not await self._close(record, reason) and not record.closed:
-            raise SubagentError(
-                503,
-                "Archiving the subagent's Chat tab failed; it stays open, retry close",
+                ws_id = workspace_id or ""
+                ws_name = workspace_name or Path(effective_cwd).name
+                pref_block = recall_worker_preferences(
+                    ws_id,
+                    ws_name,
+                    req.prompt,
+                    writable=True,
+                )
+            self._subagents[record.id] = record
+            self._pending_durable_records.pop(record.id, None)
+            published_record = True
+            self._spawn(
+                record,
+                turn,
+                wrap_first_prompt(req.prompt, preferences=pref_block),
+                req.prompt,
             )
-        return record
-
-    async def purge_by_name_prefix(self, prefix: str = "Patrol triage: ") -> List[str]:
-        """Remove legacy subagent records (and their owned tabs) matching ``prefix``."""
-        from .subagent_defaults import purge_subagents_by_name_prefix
-
-        return await purge_subagents_by_name_prefix(self, prefix)
+        finally:
+            self._creating_subagent_ids.discard(subagent_id)
+            self._pending_durable_records.pop(subagent_id, None)
+            if not published_record:
+                # Creation aborted/rolled back: drop buffered follow-ups (call_id stays pending).
+                self._pending_post_finalization_followups.pop(subagent_id, None)
+        deferred_on_create = self._pending_post_finalization_followups.pop(record.id, [])
+        if deferred_on_create and not self._shutting_down and not record.closed:
+            self._track(
+                drain_post_finalization_followups(deferred_on_create),
+                f"subagent-post-create-followup-{record.id}",
+            )
+        # A parent retired during the save found no published record to close.
+        # Task-linked subagents survive parent retirement and detach cleanly.
+        current = parent_id and self.runtime.get_tab(parent_id)
+        if parent_id and (not current or current.archived):
+            if should_exempt_parent_retirement(record):
+                logger.info(
+                    "Detaching new subagent %s from retired parent tab %s (active task %s)",
+                    record.id,
+                    parent_id,
+                    record.task_id,
+                )
+            else:
+                self._track(
+                    self._close(record, "parent tab archived or deleted"),
+                    f"subagent-close-{record.id}",
+                )
+        return record, turn
 
     # ── internals ────────────────────────────────────────────────────────
 
@@ -1142,296 +1171,6 @@ class SubagentService:
         reason: str = "recovered",
     ) -> int:
         return await retire_parent_advisory(self, record, turn, reason=reason)
-
-    async def _execute(
-        self,
-        record: Subagent,
-        turn: SubagentTurn,
-        text: str,
-        visible: str,
-        *,
-        controller: Optional[TurnDeadlineController] = None,
-    ) -> None:
-        status = SubagentTurnStatus.FAILED
-        final_text: Optional[str] = None
-        truncated = False
-        error: Optional[str] = None
-
-        if controller is None:
-            controller = self._build_turn_controller(record, turn)
-            self._controllers[turn.turn_id] = controller
-        try:
-            assert record.tab_id is not None
-            answer = await self.runtime.run_turn(
-                record.tab_id,
-                text,
-                turn.turn_id,
-                visible,
-                turn.timeout_seconds,
-                deadline_controller=controller,
-            )
-            status = SubagentTurnStatus.COMPLETED
-            final_text, truncated = _bounded_text(answer)
-        except asyncio.CancelledError:
-            # Cancellation is this record's own decision (cancel/close/shutdown);
-            # the adapter has already retired the provider turn.
-            if self._shutting_down:
-                error = "Claude Hub shut down before this subagent turn finished"
-            else:
-                status, error = SubagentTurnStatus.CANCELLED, "Cancelled"
-        except TimeoutError:
-            status = SubagentTurnStatus.TIMEOUT
-            turn.status = SubagentTurnStatus.TIMEOUT
-            turn.timeout_seconds = controller.effective_timeout_seconds
-            turn.renewal_count = controller.renewal_count
-            turn.wind_down_issued = controller.wind_down_issued
-            if not record.keep and self.timeout_retention_seconds > 0 and not self._shutting_down:
-                record.retain_until = utc_now() + timedelta(seconds=self.timeout_retention_seconds)
-            turn.salvage = await collect_turn_salvage(self.runtime.collect_salvage, record, turn)
-            error = format_timeout_error(record, turn)
-        except SubagentInteractionRequired:
-            error = _interaction_error(record)
-        except Exception as exc:
-            error = _error_text(exc)
-        finally:
-            self._controllers.pop(turn.turn_id, None)
-        if status != SubagentTurnStatus.TIMEOUT:
-            turn.timeout_seconds = controller.effective_timeout_seconds
-            turn.renewal_count = controller.renewal_count
-            turn.wind_down_issued = controller.wind_down_issued
-        turn.status = status
-        turn.final_text = final_text
-        turn.final_text_truncated = truncated
-        turn.error = error
-        turn.completed_at = utc_now()
-        if record.parent_tab_id and turn.advisory_message_id:
-            await self._retire_parent_advisory(record, turn, reason=f"turn_{status.value}")
-        if (
-            status == SubagentTurnStatus.COMPLETED
-            and record.id not in self._restarting_for_steer
-            and not self._shutting_down
-            and self._pending_boundary_steers.get(record.id)
-        ):
-            if await drain_queued_boundary_steer(self, record, turn, digest_fn=_digest):
-                return
-        else:
-            self._pending_boundary_steers.pop(record.id, None)
-        should_notify = (
-            status
-            in {SubagentTurnStatus.COMPLETED, SubagentTurnStatus.FAILED, SubagentTurnStatus.TIMEOUT}
-            and bool(record.parent_tab_id)
-            and record.id not in self._restarting_for_steer
-            and not self._shutting_down
-        )
-        if should_notify:
-            turn.parent_notify_status = "skipped" if turn.notify_parent == "never" else "pending"
-        self._tasks.pop(turn.turn_id, None)
-        try:
-            await self._save()
-        except Exception:
-            logger.exception("Failed to persist subagent turn %s", turn.turn_id)
-        finally:
-            event = self._done.pop(turn.turn_id, None)
-            if event is not None:
-                event.set()
-        if should_notify:
-            try:
-                if turn.notify_parent == "always":
-                    async with self._keyed(f"notify:{turn.turn_id}"):
-                        if turn.parent_notify_status == "pending":
-                            await self._deliver_parent_notification(record, turn)
-                elif turn.notify_parent == "auto":
-                    self._track(
-                        self._auto_notify_parent_after_grace(record, turn),
-                        f"subagent-notify-{turn.turn_id}",
-                    )
-            except Exception:
-                logger.exception("Failed to notify parent for subagent turn %s", turn.turn_id)
-        if (
-            not record.keep
-            and not record.closed
-            and record.id not in self._closing
-            and record.id not in self._restarting_for_steer
-            and not self._shutting_down
-        ):
-            if status == SubagentTurnStatus.TIMEOUT and record.retain_until is not None:
-                # Keep the Chat hot for one follow-up turn instead of archiving
-                # work the caller may want to finish seconds later.
-                schedule_retention_reaper(self, record, turn.turn_id)
-            else:
-                self._track(
-                    self._close_after_grace(record, f"turn {status.value}"),
-                    f"subagent-close-{record.id}",
-                )
-
-    async def _auto_notify_parent_after_grace(self, record: Subagent, turn: SubagentTurn) -> None:
-        await auto_notify_parent_after_grace(self, record, turn, error_text_fn=_error_text)
-
-    async def _deliver_parent_notification(
-        self,
-        record: Subagent,
-        turn: SubagentTurn,
-        *,
-        call_id: Optional[str] = None,
-        raise_on_error: bool = False,
-    ) -> None:
-        await deliver_parent_notification(
-            self,
-            record,
-            turn,
-            call_id=call_id,
-            raise_on_error=raise_on_error,
-            error_text_fn=_error_text,
-            error_cls=SubagentError,
-        )
-
-    async def notify_parent(
-        self, subagent_id: str, turn_id: Optional[str] = None
-    ) -> Tuple[Subagent, SubagentTurn]:
-        self._require_running_service()
-        record = self.get(subagent_id)
-        turn = self._turn(record, turn_id)
-        if turn.status == SubagentTurnStatus.RUNNING:
-            raise SubagentError(409, "Subagent turn is still running")
-        if not record.parent_tab_id:
-            raise SubagentError(409, "Subagent has no parent Chat")
-        async with self._keyed(f"notify:{turn.turn_id}"):
-            call_id = f"subagent-result:{record.id}:{turn.turn_id}"
-            if turn.parent_notify_status in {"failed", "skipped", "delivered"}:
-                call_id = (
-                    f"subagent-result-manual:{record.id}:{turn.turn_id}:{uuid.uuid4().hex[:8]}"
-                )
-            # Already queued: leave its receipt and terminal observer intact.
-            if turn.parent_notify_status != "queued":
-                await self._deliver_parent_notification(
-                    record, turn, call_id=call_id, raise_on_error=True
-                )
-        return record, turn
-
-    def observe_parent_notification_terminal(
-        self, message_id: str, state: str, error: Optional[str] = None
-    ) -> None:
-        if not apply_parent_notification_terminal(
-            self._subagents.values(), message_id, state, error
-        ):
-            return
-        if not self._shutting_down:
-            try:
-                asyncio.get_running_loop()
-            except RuntimeError:
-                return
-            self._track(self._save(), f"subagent-notify-terminal-{message_id}")
-
-    async def _close_after_grace(self, record: Subagent, reason: str) -> None:
-        if self.archive_grace_seconds > 0:
-            await asyncio.sleep(self.archive_grace_seconds)
-        await self._close(record, reason)
-
-    async def _cancel_running(self, record: Subagent, *, turn_id: Optional[str] = None) -> None:
-        tasks = [
-            self._tasks[t.turn_id]
-            for t in record.turns
-            if t.status == SubagentTurnStatus.RUNNING
-            and t.turn_id in self._tasks
-            and (turn_id is None or t.turn_id == turn_id)
-        ]
-        current = asyncio.current_task()
-        tasks = [task for task in tasks if task is not current]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.wait(tasks, timeout=_CANCEL_JOIN_SECONDS)
-
-    async def _close(self, record: Subagent, reason: str) -> bool:
-        """Close ``record``; False (and still open, so retryable) if its tab would not archive."""
-        if record.closed:
-            return True
-        if record.id in self._closing:
-            return False
-        # Claim first: a cancelled turn task must not start its own close. The
-        # record reports closed only after its tab is archived, so no reader
-        # sees a closed subagent whose Chat is still live. An interrupted close
-        # (shutdown) leaves the record open for the next start to reconcile.
-        self._closing.add(record.id)
-        try:
-            task = self._retain_tasks.pop(record.id, None)
-            if task is not None:
-                task.cancel()
-            record.retain_until = None
-            await self._cancel_running(record)
-            if record.tab_id:
-                tab = self.runtime.get_tab(record.tab_id)
-                # A tab the user unarchived was detached from this record: keep it.
-                if tab is not None and tab.subagent_id == record.id:
-                    if not await self._archive_tab(record.tab_id):
-                        # Not closed: its tab is live, and the retirement that
-                        # closes descendants has not happened. Retry later.
-                        return False
-            # Close children directly rather than relying on the tab retirement
-            # callback alone: an archive that failed after flagging the tab
-            # archived never emitted it, and a retry finds the tab archived.
-            if record.tab_id:
-                for child in [
-                    item
-                    for item in self._subagents.values()
-                    if item.parent_tab_id == record.tab_id and not item.closed
-                ]:
-                    if not await self._close_child(child):
-                        # The parent stays open, so a retry reaches the child.
-                        return False
-            record.closed = True
-            record.closed_at = utc_now()
-            record.close_reason = reason
-        finally:
-            self._closing.discard(record.id)
-        try:
-            await self._save()
-        except Exception:
-            logger.exception("Failed to persist closing subagent %s", record.id)
-        return True
-
-    async def _close_child(self, child: Subagent) -> bool:
-        """Close a child subagent, waiting out a close already in progress."""
-        if await self._close(child, "parent subagent closed"):
-            return True
-        deadline = asyncio.get_running_loop().time() + _CHILD_CLOSE_WAIT_SECONDS
-        while child.id in self._closing and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.05)
-        return child.closed
-
-    async def _archive_tab(self, tab_id: str) -> bool:
-        """Archive a subagent tab; True when it is archived or already gone."""
-        tab = self.runtime.get_tab(tab_id)
-        if tab is None or tab.archived:
-            return True
-        try:
-            await self.runtime.archive_tab(tab_id)
-        except Exception:
-            logger.exception("Failed to archive subagent tab %s", tab_id)
-            return False
-        return True
-
-    def _on_tab_retired(self, tab_id: str) -> None:
-        affected = [
-            s
-            for s in self._subagents.values()
-            if not s.closed
-            and s.id not in self._closing
-            and (s.parent_tab_id == tab_id or s.tab_id == tab_id)
-        ]
-        if not affected or self._shutting_down:
-            return
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        for record in affected:
-            reason = (
-                "parent tab archived or deleted"
-                if record.parent_tab_id == tab_id
-                else "subagent tab archived or deleted"
-            )
-            self._track(self._close(record, reason), f"subagent-close-{record.id}")
 
 
 def is_terminal(status: SubagentTurnStatus) -> bool:

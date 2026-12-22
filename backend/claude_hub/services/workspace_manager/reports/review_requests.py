@@ -137,6 +137,30 @@ class _ReportReviewRequestMixin(_SubagentTaskReviewMixin, _AutonomousReportMixin
             cause="review_request",
         )
         self._save_state()
+        updated = self.tasks.get(task.id)
+        if (
+            updated is not None
+            and not updated.subagent_id
+            and updated.source
+            and updated.source.tab_id
+        ):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                from claude_hub.services.subagent_task_lifecycle import on_task_review_converged
+
+                loop.create_task(
+                    on_task_review_converged(
+                        updated,
+                        verdict="skipped",
+                        summary=report.message,
+                        expected_review_cycle=updated.review_cycle,
+                        expected_execution_epoch=updated.execution_epoch,
+                    ),
+                    name=f"task-source-notify-{updated.id}",
+                )
 
     def _record_heterogeneous_reviewer_unavailable(
         self,
@@ -200,7 +224,28 @@ class _ReportReviewRequestMixin(_SubagentTaskReviewMixin, _AutonomousReportMixin
         self.reports[report.id] = report
         self.tasks[task.id] = apply_task_update(task, update, cause="review_verdict")
         self._save_workspace_state(workspace.id)
-        self._notify_dot_task_committed(self.tasks.get(task.id))
+        updated = self.tasks.get(task.id)
+        self._notify_dot_task_committed(updated)
+        if updated is not None and (
+            updated.subagent_id or (updated.source and updated.source.tab_id)
+        ):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None:
+                from claude_hub.services.subagent_task_lifecycle import on_task_review_converged
+
+                loop.create_task(
+                    on_task_review_converged(
+                        updated,
+                        verdict="blocked",
+                        summary=msg,
+                        expected_review_cycle=updated.review_cycle,
+                        expected_execution_epoch=updated.execution_epoch,
+                    ),
+                    name=f"task-review-unavailable-notify-{updated.id}",
+                )
 
     async def _request_task_review_workspace_report(
         self,

@@ -1,9 +1,13 @@
 """Reviewer selection and review-report handling."""
 
+import re
+
 from claude_hub.services.task_transitions import apply_task_update
 
 from ._base import _WorkspaceManagerBase
 from ._constants import *  # noqa: F401,F403
+
+_REVIEWED_GIT_VALIDATION_RE = re.compile(r"\bgit branch=([^\s]+)\s+head=([0-9a-fA-F]{7,40}|n/a)\b")
 
 
 class _ReviewMixin(_WorkspaceManagerBase):
@@ -753,21 +757,88 @@ class _ReviewMixin(_WorkspaceManagerBase):
             )
 
         if report.state != AgentReportState.REVIEW_FAILED:
-            if report.state == AgentReportState.REVIEW_PASSED:
-                await self._after_review_passed_effects(
-                    task.id,
-                    reviewer.id,
-                    report,
-                    expected_tab_id=reviewer.tab_id,
-                    expected_created_at=reviewer.created_at,
-                )
+            origin_cycle = report.review_cycle or task.review_cycle
+            origin_epoch = task.execution_epoch
+            from claude_hub.services.subagent_task_lifecycle import (
+                cancel_active_task_review,
+                on_task_closed,
+                on_task_review_converged,
+            )
+
+            try:
+                if report.state == AgentReportState.REVIEW_PASSED:
+                    await self._after_review_passed_effects(
+                        task.id,
+                        reviewer.id,
+                        report,
+                        expected_tab_id=reviewer.tab_id,
+                        expected_created_at=reviewer.created_at,
+                    )
+                converged_task = self.tasks.get(task.id)
+                if converged_task is not None:
+                    await on_task_review_converged(
+                        converged_task,
+                        verdict=(
+                            "passed"
+                            if report.state == AgentReportState.REVIEW_PASSED
+                            else "blocked"
+                        ),
+                        summary=report.message,
+                        expected_review_cycle=origin_cycle,
+                        expected_execution_epoch=origin_epoch,
+                    )
+            finally:
+                latest_task = self.tasks.get(task.id)
+                if (
+                    latest_task is not None
+                    and latest_task.status == WorkspaceTaskStatus.DONE
+                    and latest_task.review_cycle == origin_cycle
+                    and latest_task.execution_epoch == origin_epoch
+                ):
+                    cancel_active_task_review(self, latest_task.id)
+                    if latest_task.subagent_id:
+                        try:
+                            await asyncio.shield(
+                                on_task_closed(
+                                    latest_task,
+                                    reason=(
+                                        latest_task.closed_reason or "linked task auto-completed"
+                                    ),
+                                )
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to close linked subagent after auto-completed review "
+                                "task_id=%s",
+                                latest_task.id,
+                            )
             return
         updated_task = self.tasks[task.id]
+        origin_cycle = report.review_cycle or updated_task.review_cycle
+        origin_epoch = updated_task.execution_epoch
         failure_count = self._implementation_review_failure_count(updated_task.id)
         if failure_count >= 3:
+            from claude_hub.services.subagent_task_lifecycle import on_task_review_converged
+
+            await on_task_review_converged(
+                updated_task,
+                verdict="blocked",
+                summary=report.message,
+                expected_review_cycle=origin_cycle,
+                expected_execution_epoch=origin_epoch,
+            )
             return
         if updated_task.task_mode == WorkspaceTaskMode.AUTONOMOUS:
             if autonomous_next_phase != AutonomousRunPhase.REVISING:
+                from claude_hub.services.subagent_task_lifecycle import on_task_review_converged
+
+                await on_task_review_converged(
+                    updated_task,
+                    verdict="blocked",
+                    summary=report.message,
+                    expected_review_cycle=origin_cycle,
+                    expected_execution_epoch=origin_epoch,
+                )
                 return
         feedback = (
             "Autonomous evaluator requested changes.\n\n"
@@ -799,7 +870,19 @@ class _ReviewMixin(_WorkspaceManagerBase):
             )
             worker_session_id = updated_task.session_id
             if not worker_session_id or worker_session_id not in self.sessions:
-                # continue_task would have raised on missing session; nothing more to mark.
+                # Subagent-backed or sessionless task: notify parent of blocked rework.
+                from claude_hub.services.subagent_task_lifecycle import on_task_review_converged
+
+                latest_task = self.tasks.get(updated_task.id) or updated_task
+                if latest_task.review_cycle in {origin_cycle, origin_cycle + 1}:
+                    await on_task_review_converged(
+                        latest_task,
+                        verdict="blocked",
+                        summary=f"Rework dispatch failed ({exc}).\n{report.message}",
+                        expected_review_cycle=latest_task.review_cycle,
+                        expected_execution_epoch=origin_epoch,
+                        allow_dispatch_failure_fallback=True,
+                    )
                 return
             self._record_dispatch_failure(
                 task_id=updated_task.id,
@@ -1008,9 +1091,47 @@ class _ReviewMixin(_WorkspaceManagerBase):
         approved_cycle = int(report.review_cycle or task.review_cycle)
         if task.auto_push_remote:
             worker = self.sessions.get(task.session_id) if task.session_id else None
-            target_cwd = task.worktree_path or (
-                worker.workspace_path if worker and worker.workspace_path else workspace.path
+            target_cwd = (
+                task.worktree_path
+                or (worker.workspace_path if worker and worker.workspace_path else None)
+                or task.cwd
+                or workspace.path
             )
+            expected_branch: str | None = None
+            expected_head_sha: str | None = None
+            cycle_worker_reports = sorted(
+                (
+                    r
+                    for r in self.reports.values()
+                    if r.task_id == task.id
+                    and r.review_cycle == approved_cycle
+                    and r.state in {AgentReportState.COMPLETED, AgentReportState.READY_FOR_REVIEW}
+                ),
+                key=lambda r: r.created_at,
+                reverse=True,
+            )
+            validation_sources: list[str] = [
+                r.validation for r in cycle_worker_reports if r.validation
+            ]
+            if (
+                not validation_sources
+                and task.latest_progress is not None
+                and task.latest_progress.execution_epoch == task.execution_epoch
+                and task.review_cycle == approved_cycle
+                and task.latest_progress.validation
+            ):
+                validation_sources.append(task.latest_progress.validation)
+            for source_val in validation_sources:
+                m_git = _REVIEWED_GIT_VALIDATION_RE.search(source_val)
+                if m_git:
+                    cand_branch, cand_head = m_git.group(1), m_git.group(2)
+                    if cand_branch not in {"n/a", "HEAD"}:
+                        expected_branch = cand_branch
+                    if cand_head.lower() != "n/a":
+                        expected_head_sha = cand_head.lower()
+                    break
+            if expected_branch is None and task.worktree_branch and task.worktree_branch != "HEAD":
+                expected_branch = task.worktree_branch
 
             def _still_approved_for_cycle() -> bool:
                 cur = self.tasks.get(task_id)
@@ -1028,6 +1149,8 @@ class _ReviewMixin(_WorkspaceManagerBase):
                     task,
                     cwd=target_cwd,
                     before_push=_still_approved_for_cycle,
+                    expected_branch=expected_branch,
+                    expected_head_sha=expected_head_sha,
                 )
                 live_after_push = self.tasks.get(task_id)
                 if (

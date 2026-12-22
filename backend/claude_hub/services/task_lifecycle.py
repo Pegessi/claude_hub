@@ -56,6 +56,7 @@ class LifecycleFacts:
     chat_tab: Optional[ChatTabFacts] = None
     dependencies_blocked: bool = False
     blocked_by_task_id: Optional[str] = None
+    subagent_owner_state: Optional[TaskOwnerState] = None
     now: Optional[datetime] = None
 
 
@@ -257,6 +258,12 @@ def _derive_working(
     facts: LifecycleFacts,
 ) -> tuple[TaskPhase, str, TaskOwner, Optional[datetime]]:
     task = facts.task
+    if task.session_id is None and task.subagent_id:
+        sub_state = facts.subagent_owner_state or TaskOwnerState.UNKNOWN
+        sub_owner = TaskOwner(kind=TaskOwnerKind.CHAT, id=task.subagent_id, state=sub_state)
+        if sub_state == TaskOwnerState.GONE:
+            return TaskPhase.ORPHANED, "agent_gone", sub_owner, None
+        return TaskPhase.RUNNING, "agent_working", sub_owner, task.started_at
     owner = _session_owner(task.session_id, facts.worker_session)
     if owner.kind == TaskOwnerKind.NONE:
         return TaskPhase.ORPHANED, "working_without_agent", owner, None

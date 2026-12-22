@@ -56,6 +56,7 @@ from ..models import (
     WorkspaceTask,
     WorkspaceTaskCreate,
     WorkspaceTaskRecipe,
+    WorkspaceTaskStatus,
     WorkspaceTaskUpdate,
     WorkspaceUpdate,
     redact_workspace_board_for_public,
@@ -124,15 +125,63 @@ async def bulk_cleanup_review(
 
     if payload.workspace_id and payload.workspace_id not in workspace_manager.workspaces:
         raise HTTPException(status_code=404, detail="Workspace not found")
-    return await bulk_cleanup_review_tasks(
-        workspace_manager,
-        workspace_id=payload.workspace_id,
-        older_than_hours=payload.older_than_hours,
-        include_readonly=payload.include_readonly,
-        include_merged=payload.include_merged,
-        task_ids=payload.task_ids,
-        dry_run=payload.dry_run,
-    )
+    candidate_task_ids: set[str] = set()
+    if not payload.dry_run:
+        requested_ids = set(payload.task_ids) if payload.task_ids is not None else None
+        for tid, task in list(workspace_manager.tasks.items()):
+            if task.status == WorkspaceTaskStatus.DONE:
+                continue
+            if payload.workspace_id and task.workspace_id != payload.workspace_id:
+                continue
+            if requested_ids is not None and tid not in requested_ids:
+                continue
+            if task.subagent_id or workspace_manager._subagent_review_is_active(task):
+                candidate_task_ids.add(tid)
+    result: dict[str, Any] | None = None
+    try:
+        result = await bulk_cleanup_review_tasks(
+            workspace_manager,
+            workspace_id=payload.workspace_id,
+            older_than_hours=payload.older_than_hours,
+            include_readonly=payload.include_readonly,
+            include_merged=payload.include_merged,
+            task_ids=payload.task_ids,
+            dry_run=payload.dry_run,
+        )
+    finally:
+        if not payload.dry_run:
+            item_reasons: dict[str, str] = {}
+            if isinstance(result, dict):
+                for item in result.get("items") or []:
+                    if isinstance(item, dict) and item.get("id"):
+                        tid = str(item["id"])
+                        candidate_task_ids.add(tid)
+                        if item.get("reason"):
+                            item_reasons[tid] = str(item["reason"])
+            if candidate_task_ids:
+                from ..services.subagent_task_lifecycle import (
+                    cancel_active_task_review,
+                    on_task_closed,
+                )
+
+                for tid in sorted(candidate_task_ids):
+                    closed_task = workspace_manager.tasks.get(tid)
+                    if closed_task is not None and closed_task.status == WorkspaceTaskStatus.DONE:
+                        cancel_active_task_review(workspace_manager, closed_task.id)
+                        if closed_task.subagent_id:
+                            reason = closed_task.closed_reason or (
+                                f"bulk review cleanup ({item_reasons.get(tid) or 'accepted'})"
+                            )
+                            try:
+                                await asyncio.shield(on_task_closed(closed_task, reason=reason))
+                            except Exception:
+                                logger.exception(
+                                    "Failed to close linked subagent after bulk review cleanup "
+                                    "task_id=%s",
+                                    closed_task.id,
+                                )
+    assert result is not None
+    return result
 
 
 @router.get("/board-overview")

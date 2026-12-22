@@ -20,9 +20,9 @@ from claude_hub.services.workspace_manager import workspace_manager
 
 def test_shared_policy_separates_tracking_source_and_execution() -> None:
     assert "One Task per independent goal" in EXECUTION_POLICY
-    assert "execution_control=initiator" in EXECUTION_POLICY
+    assert "do not create local bookkeeping Tasks" in EXECUTION_POLICY
+    assert "execution_control=initiator" not in EXECUTION_POLICY
     assert "same Task ID" in EXECUTION_POLICY
-    assert "never infer it from Task source" in EXECUTION_POLICY
     assert "native subagents" in EXECUTION_POLICY
     assert "short local read-only lookups" in EXECUTION_POLICY
     assert (
@@ -30,7 +30,9 @@ def test_shared_policy_separates_tracking_source_and_execution() -> None:
         in EXECUTION_POLICY
     )
     assert "omit `--provider`/`--model`" in EXECUTION_POLICY
-    assert "does not transfer Task control" in EXECUTION_POLICY
+    assert "--create-task --worktree [--task-mode reviewed]" in EXECUTION_POLICY
+    assert "--task-id <id>" in EXECUTION_POLICY
+    assert "creates no Task" in EXECUTION_POLICY
     assert "never guess available quota" in EXECUTION_POLICY
     # Contract-first disjoint fan-out: the threshold and the ownership rule.
     assert "disjoint write scopes" in EXECUTION_POLICY
@@ -48,13 +50,13 @@ def test_shared_policy_separates_tracking_source_and_execution() -> None:
 def test_native_guidance_uses_task_cli_without_implied_dispatch() -> None:
     for command in (
         "task context",
-        "task register",
         "task handoff",
         "task start",
         "task run",
     ):
         assert command in HUB_RUNTIME_GUIDANCE
-    assert "records without dispatch" in HUB_RUNTIME_GUIDANCE
+    assert "task register" not in HUB_RUNTIME_GUIDANCE
+    assert "never local bookkeeping" in HUB_RUNTIME_GUIDANCE
     assert "keeps the Task ID" in HUB_RUNTIME_GUIDANCE
     assert "whole Task" in HUB_RUNTIME_GUIDANCE
     assert "substep" in HUB_RUNTIME_GUIDANCE
@@ -65,7 +67,8 @@ def test_native_guidance_uses_task_cli_without_implied_dispatch() -> None:
 def test_native_guidance_teaches_one_call_subagent_recipe() -> None:
     assert "Hub subagents (`claude-hub agent run --background`)" in HUB_RUNTIME_GUIDANCE
     assert "Subagent Priority" in HUB_RUNTIME_GUIDANCE
-    assert "Reserve Workspace Tasks for tracked, reviewed work" in HUB_RUNTIME_GUIDANCE
+    assert "--create-task --worktree [--task-mode reviewed]" in HUB_RUNTIME_GUIDANCE
+    assert "plain `agent run` for read-only/triage (no Task)" in HUB_RUNTIME_GUIDANCE
     assert "never wrap `agent run` in a background shell" in HUB_RUNTIME_GUIDANCE
 
 

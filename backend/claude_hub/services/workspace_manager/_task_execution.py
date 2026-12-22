@@ -376,6 +376,15 @@ class _TaskExecutionMixin(_WorkspaceManagerBase):
             or (task.review_requested_at and not task.review_completed_at)
         ):
             raise TaskExecutionConflict("workspace_task_execution_not_released")
+        from claude_hub.services.subagent_task_lifecycle import (
+            is_subagent_running_for_task,
+            is_task_reserved_by_subagent,
+        )
+
+        if is_task_reserved_by_subagent(task.id) or (
+            task.subagent_id and is_subagent_running_for_task(task)
+        ):
+            raise TaskExecutionConflict("workspace_task_execution_not_released")
         for session in self.sessions.values():
             if task.id in {session.task_id, session.current_task_id}:
                 raise TaskExecutionConflict("workspace_task_execution_not_released")
@@ -428,6 +437,7 @@ class _TaskExecutionMixin(_WorkspaceManagerBase):
                 "runtime_observation": None,
                 "status": WorkspaceTaskStatus.TODO,
                 "session_id": None,
+                "subagent_id": None,
                 "review_session_id": None,
                 "related_task_id": None,
                 "clear_context": None,
