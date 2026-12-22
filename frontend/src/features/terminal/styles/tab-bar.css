@@ -14,27 +14,6 @@
   transition: opacity var(--ch-motion-fast);
 }
 
-.tab-dormant-pill {
-  flex: 0 0 auto;
-  height: 26px;
-  padding: 0 9px;
-  border: 1px solid var(--ch-color-border-muted);
-  border-radius: 999px;
-  background: var(--ch-color-surface-control);
-  color: var(--ch-color-text-muted);
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background var(--ch-motion-fast), color var(--ch-motion-fast), border-color var(--ch-motion-fast);
-}
-
-.tab-dormant-pill:hover {
-  border-color: var(--ch-color-border-hover);
-  background: var(--ch-color-surface-control-hover);
-  color: var(--ch-color-text);
-}
-
 .mobile-app-menu {
   display: none;
 }

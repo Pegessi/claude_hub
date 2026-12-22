@@ -82,16 +82,6 @@
       </div>
     </div>
     <button
-      v-if="hiddenDormantCount > 0"
-      type="button"
-      class="tab-dormant-pill"
-      data-testid="tabbar-dormant-summary"
-      :title="`已自动折叠 ${dormantManualTabs.length} 个休眠窗口${topBarOverflowHotCount > 0 ? `，另有 ${topBarOverflowHotCount} 个热窗口在侧边栏` : ''}（Cmd+K 秒搜直达）`"
-      @click="openDormantOverview"
-    >
-      休眠 {{ dormantManualTabs.length }}{{ topBarOverflowHotCount > 0 ? ` · +${topBarOverflowHotCount}` : '' }}
-    </button>
-    <button
       class="add-tab"
       :disabled="isLoading"
       @click="openCreateModal"
@@ -203,7 +193,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import AgentAvatar from '@/components/AgentAvatar.vue'
 import CloseTabDialog from './CloseTabDialog.vue'
@@ -227,16 +217,11 @@ const { isPending, runPending } = usePendingActions()
 const {
   tabs,
   topBarHotTabs,
-  topBarOverflowHotCount,
-  dormantManualTabs,
   activeTabId,
   isLoading,
   agentStatuses,
   notifications,
 } = storeToRefs(store)
-const hiddenDormantCount = computed(
-  () => dormantManualTabs.value.length + topBarOverflowHotCount.value,
-)
 const { mode } = storeToRefs(appStore)
 const { dismissNotification } = store
 const { getTabStatus, getTabStatusLabel, isAwaitingAnswer } = useTabStatus(agentStatuses)
@@ -261,16 +246,6 @@ function tabActionKey(action: string, tabId: string | null | undefined) {
 
 function openCreateModal() {
   sessionCreatorRef.value?.openCreateModal()
-}
-
-function openDormantOverview() {
-  if (isMobile.value) {
-    store.openMobileDrawer()
-    return
-  }
-  if (store.sidebarCollapsed) {
-    store.toggleSidebar()
-  }
 }
 
 function handleTabClick(tabId: string) {

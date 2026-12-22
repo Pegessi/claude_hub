@@ -78,17 +78,6 @@
         <TabBar v-if="!isMobile && mode === 'terminal'" />
         <div class="app-mode-tools">
           <DotLauncher v-if="!isMobile" />
-          <button
-            type="button"
-            class="appearance-trigger"
-            data-testid="quick-search-trigger"
-            aria-label="全局快速搜索 (Cmd+K)"
-            title="全局搜索会话、任务、分支与 MR (Cmd+K / Ctrl+K)"
-            @click="appStore.openQuickSearch()"
-          >
-            <span aria-hidden="true">⌕</span>
-            <span>⌘K</span>
-          </button>
           <AppExtensionsMenu v-if="!isMobile" />
           <button
             type="button"

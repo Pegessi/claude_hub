@@ -217,3 +217,15 @@ test('new sessions default to solo mode after close and creation', () => {
   const soloResets = sessionCreator.match(/form\.solo_mode = true/g) || []
   assert.ok(soloResets.length >= 2, 'solo_mode reset to true after close and create')
 })
+
+test('top bar drops redundant dormant-count and Cmd+K pills in favor of sidebar and overflow menu', () => {
+  const extensionActions = readFileSync(
+    new URL('../src/components/AppExtensionActions.vue', import.meta.url),
+    'utf8',
+  )
+  assert.doesNotMatch(tabBar, /tab-dormant-pill|tabbar-dormant-summary/)
+  assert.doesNotMatch(app, /quick-search-trigger/)
+  assert.match(chatSidebar, /⌘K/)
+  assert.match(extensionActions, /data-testid="quick-search-trigger"/)
+  assert.match(extensionActions, /Quick search \(⌘K\)/)
+})

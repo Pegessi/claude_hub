@@ -7,6 +7,10 @@
 
 ## Released
 
+### style(topbar): remove redundant dormant-count and Cmd+K pills from top bar
+
+- Remove `.tab-dormant-pill` (`休眠 X · +Y`) from `TabBar.vue`/`tab-bar.css` and the standalone `⌕ ⌘K` pill from `App.vue` `.app-mode-tools` (the sidebar already surfaces dormant sessions and `⌘K` search), moving the click-accessible `Quick search (⌘K)` entry into `AppExtensionActions.vue` (`⋯` overflow menu).
+
 ### fix(efficiency): fix hydrated context inflation, provider usage normalization, step TTFT outliers, and model-aware 4-state banner
 
 - Replace `read_conversation_tail(compact=True)` hydration in `GET /api/tabs/{tab_id}/efficiency` (`api/tabs.py`, `services/agent_stream/store.py`, `services/agent_stream/efficiency_projection.py`, `services/efficiency_hydration.py`) with `AgentStreamStore.read_efficiency_projection()`: uses `stream_kind(name, kind, sequence)` `UNION ALL` queries for the last 10 `turn_started`/`turn_completed` boundaries and compaction/wait `status` rows, bounds tail tool/approval reads to only the latest turn with bulky result payloads stripped (skipping tool bodies entirely once `recent_step_ttft_ms` and `effective_compaction_count` are persisted), and falls back to pure-index `count(*)` on `tool_call_started` when legacy turns lack `last_call_input_tokens` so multi-step cumulative inputs never inflate past 1M and multi-tool turn durations never freeze as single-step latency.
