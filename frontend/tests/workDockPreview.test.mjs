@@ -182,11 +182,54 @@ test('Runtime: resolveTaskPendingApproval & resolveTaskNeedsAttention respect ba
   assert.equal(resolveTaskPendingApproval(needsUserTask, null, null), false)
   assert.equal(resolveTaskNeedsAttention(needsUserTask, null), true)
 
-  // review_failed report -> needsAttention=true even before lifecycle refreshes
+  // review_failed report -> needsAttention=true when no lifecycle.phase & review not skipped
   const reviewFailedTask = { id: 't-rf', status: 'review' }
   assert.equal(
     resolveTaskNeedsAttention(reviewFailedTask, { id: 'rev-1', state: 'review_failed' }),
     true,
+  )
+
+  // Skipped review / awaiting_acceptance with stale R1 review_failed -> pendingApproval=true, needsAttention=false!
+  const skippedReviewTask = {
+    id: 't-skip',
+    status: 'review',
+    review_skipped_at: '2026-12-22T12:00:00Z',
+    lifecycle: { phase: 'awaiting_acceptance', attention: true },
+  }
+  assert.equal(
+    resolveTaskPendingApproval(skippedReviewTask, null, { id: 'rev-1', state: 'review_failed' }),
+    true,
+  )
+  assert.equal(
+    resolveTaskNeedsAttention(skippedReviewTask, { id: 'rev-1', state: 'review_failed' }),
+    false,
+  )
+
+  // R2 rework (status=working, phase=running) with stale R1 review_failed -> needsAttention=false!
+  const r2ReworkTask = {
+    id: 't-r2',
+    status: 'working',
+    lifecycle: { phase: 'running', attention: false },
+  }
+  assert.equal(
+    resolveTaskNeedsAttention(r2ReworkTask, { id: 'rev-1', state: 'review_failed' }),
+    false,
+  )
+
+  // Done or aborted/todo task with historical review_failed / blocked progress -> needsAttention=false!
+  assert.equal(
+    resolveTaskNeedsAttention(
+      { id: 't-done', status: 'done', latest_progress: { state: 'blocked' } },
+      { id: 'rev-1', state: 'review_failed' },
+    ),
+    false,
+  )
+  assert.equal(
+    resolveTaskNeedsAttention(
+      { id: 't-todo', status: 'todo', latest_progress: { state: 'needs_input' } },
+      { id: 'rev-1', state: 'review_failed' },
+    ),
+    false,
   )
 })
 

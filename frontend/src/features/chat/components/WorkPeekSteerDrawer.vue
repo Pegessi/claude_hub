@@ -486,6 +486,7 @@ let fetchEpoch = 0
 let openerEl: HTMLElement | null = null
 let previousBodyOverflow = ''
 let feedbackTimer: ReturnType<typeof setTimeout> | null = null
+let actionSeq = 0
 
 const shortCode = computed(() =>
   target.value ? formatTaskShortCode(target.value.taskId, fullTask.value?.title || target.value.title) : '',
@@ -504,8 +505,15 @@ const workerSubagentId = computed(() => {
   return raw && !raw.startsWith('task-') ? raw : null
 })
 const workerSubagentTabId = computed(() => {
-  if (!workerSubagentId.value) return null
-  return workerSubagentMeta.value?.tab_id || target.value?.subagentTabId || null
+  const saId = workerSubagentId.value
+  if (!saId) return null
+  if (workerSubagentMeta.value?.id === saId && workerSubagentMeta.value.tab_id) {
+    return workerSubagentMeta.value.tab_id
+  }
+  if (target.value?.subagentId === saId && target.value.subagentTabId) {
+    return target.value.subagentTabId
+  }
+  return null
 })
 const hasWorkerSeat = computed(() =>
   Boolean(workerManagedSessionId.value || workerSubagentTabId.value || workerSubagentId.value),
@@ -910,6 +918,7 @@ async function handleApprove() {
   const cur = target.value
   if (!cur) return
   const epoch = fetchEpoch
+  const seq = ++actionSeq
   actionBusy.value = 'approve'
   try {
     const { approveTask, fetchPendingApprovals } = usePendingApprovals()
@@ -942,7 +951,7 @@ async function handleApprove() {
       flashFeedback('验收请求未通过，请查看盲审或风险提示', true)
     }
   } finally {
-    if (epoch === fetchEpoch) actionBusy.value = null
+    if (seq === actionSeq) actionBusy.value = null
   }
 }
 
@@ -950,6 +959,7 @@ async function handleStartOrRetry() {
   const cur = target.value
   if (!cur) return
   const epoch = fetchEpoch
+  const seq = ++actionSeq
   actionBusy.value = 'start'
   try {
     const res = await fetch(
@@ -974,7 +984,7 @@ async function handleStartOrRetry() {
   } catch {
     if (epoch === fetchEpoch) flashFeedback('网络异常，启动失败', true)
   } finally {
-    if (epoch === fetchEpoch) actionBusy.value = null
+    if (seq === actionSeq) actionBusy.value = null
   }
 }
 
@@ -984,6 +994,7 @@ async function stopCurrentTurn() {
   const saId = activeSubagentId.value
   if (!cur || (!managedSid && !saId)) return
   const epoch = fetchEpoch
+  const seq = ++actionSeq
   actionBusy.value = 'stop_turn'
   try {
     const url = managedSid
@@ -1005,7 +1016,7 @@ async function stopCurrentTurn() {
   } catch {
     if (epoch === fetchEpoch) flashFeedback('中断请求发送失败', true)
   } finally {
-    if (epoch === fetchEpoch) actionBusy.value = null
+    if (seq === actionSeq) actionBusy.value = null
   }
 }
 
@@ -1017,6 +1028,7 @@ async function confirmAbortTask() {
   const cur = target.value
   if (!cur) return
   const epoch = fetchEpoch
+  const seq = ++actionSeq
   actionBusy.value = 'abort'
   try {
     const res = await fetch(
@@ -1046,7 +1058,7 @@ async function confirmAbortTask() {
   } catch {
     if (epoch === fetchEpoch) flashFeedback('终止请求发送失败', true)
   } finally {
-    if (epoch === fetchEpoch) actionBusy.value = null
+    if (seq === actionSeq) actionBusy.value = null
   }
 }
 
@@ -1055,6 +1067,7 @@ async function submitSteer() {
   const message = steerText.value.trim()
   if (!cur || !message || !canSteerCurrentSeat.value) return
   const epoch = fetchEpoch
+  const seq = ++actionSeq
   actionBusy.value = 'steer'
   try {
     let url = ''
@@ -1086,7 +1099,7 @@ async function submitSteer() {
   } catch {
     if (epoch === fetchEpoch) flashFeedback('干预指令发送失败', true)
   } finally {
-    if (epoch === fetchEpoch) actionBusy.value = null
+    if (seq === actionSeq) actionBusy.value = null
   }
 }
 
@@ -1147,6 +1160,8 @@ watch(
   (taskId, prevTaskId) => {
     stopPolling()
     fetchEpoch += 1
+    actionSeq += 1
+    actionBusy.value = null
     fullTask.value = null
     taskReports.value = []
     latestReportPayload.value = null

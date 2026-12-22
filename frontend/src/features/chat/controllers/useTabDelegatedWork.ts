@@ -190,15 +190,22 @@ export function resolveTaskNeedsAttention(
 ): boolean {
   if (task.status === 'failed') return true
   const phase = task.lifecycle?.phase
-  if (phase === 'needs_user' || phase === 'orphaned') return true
+  if (phase) {
+    return phase === 'failed' || phase === 'needs_user' || phase === 'orphaned'
+  }
+  if (task.status === 'done' || task.status === 'todo') return false
   if (task.latest_progress?.state === 'needs_input' || task.latest_progress?.state === 'blocked') {
     return true
   }
-  if (latestReview?.state === 'review_failed' || latestReview?.state === 'review_needs_input') {
+  if (
+    task.status === 'review' &&
+    !task.review_skipped_at &&
+    !task.human_acceptance_requested_at &&
+    (latestReview?.state === 'review_failed' || latestReview?.state === 'review_needs_input')
+  ) {
     return true
   }
-  if (!phase && task.lifecycle?.attention) return true
-  return false
+  return Boolean(task.lifecycle?.attention)
 }
 
 async function hydrateLinkedTask(
@@ -469,6 +476,7 @@ export function useTabDelegatedWork(tabId: Ref<string>, active?: Ref<boolean>) {
     rev => {
       if (rev <= 0) return
       for (const c of cards.value) invalidateTaskHydration(c.taskId)
+      if (!shouldPoll.value) return
       void refresh()
     },
   )
