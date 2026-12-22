@@ -34,7 +34,7 @@ test('old bottom jump card is gone', () => {
 test('TerminalPane owns the single poller and shares it with the pill and Chat body', () => {
   assert.equal((terminalPane.match(/useParentSubagents\(/g) ?? []).length, 1)
   assert.match(terminalPane, /provide\(subagentDockKey, subagentDock\)/)
-  assert.match(terminalPane, /<ChatSubagentDockPill[\s\S]*?v-if="isChatSession"/)
+  assert.match(terminalPane, /<(?:ChatSubagentDockPill|ChatUnifiedWorkDock)[\s\S]*?v-if="isChatSession"/)
   assert.doesNotMatch(terminalPane, /isMobile/)
   assert.doesNotMatch(structuredPane, /useParentSubagents/)
 })
@@ -122,7 +122,7 @@ test('list shows Active first and a collapsible Earlier with unified View action
 
 test('native sub-agents join the same dock as Hub children', () => {
   // One control: the chrome merges both sources instead of adding a second pill.
-  assert.equal((terminalPane.match(/<ChatSubagentDockPill/g) ?? []).length, 1)
+  assert.equal((terminalPane.match(/<(?:ChatSubagentDockPill|ChatUnifiedWorkDock)/g) ?? []).length, 1)
   assert.match(terminalPane, /createNativeSubagentDock\(\)/)
   assert.match(terminalPane, /provide\(nativeSubagentDockKey, nativeSubagentDock\)/)
   assert.match(terminalPane, /:\s*chips="subagentRows"/)

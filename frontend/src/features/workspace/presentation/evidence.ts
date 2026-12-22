@@ -44,6 +44,29 @@ export interface TaskEvidence {
 
 const MAX_EVIDENCE_LINKS = 6
 
+/**
+ * Exclude superseded manual-abort audit reports from a previous attempt once a
+ * task has been restarted (`manual_aborted_at` cleared).
+ */
+export function filterActiveAttemptReports(
+  task: WorkspaceTask,
+  reports: readonly AgentReport[],
+): readonly AgentReport[] {
+  if (task.manual_aborted_at || reports.length === 0) return reports
+  const startedMs = task.started_at ? Date.parse(task.started_at) : Number.NaN
+  return reports.filter(report => {
+    if (report.risk_level !== 'manual_control') return true
+    if (task.status === 'working' || task.status === 'queued' || task.status === 'review') {
+      return false
+    }
+    const createdMs = Date.parse(report.created_at)
+    if (!Number.isNaN(startedMs) && !Number.isNaN(createdMs) && createdMs < startedMs) {
+      return false
+    }
+    return true
+  })
+}
+
 /** Newest report that carries evidence; falls back to the newest report. */
 export function evidenceReport(reports: readonly AgentReport[]): AgentReport | null {
   if (reports.length === 0) return null
@@ -194,7 +217,8 @@ export function taskEvidence(
   task: WorkspaceTask,
   reports: readonly AgentReport[],
 ): TaskEvidence {
-  const report = evidenceReport(reports)
+  const activeReports = filterActiveAttemptReports(task, reports)
+  const report = evidenceReport(activeReports)
   const progress = task.latest_progress ?? null
   const failureReason = evidenceLine(task.failure_reason)
   const progressSummary = evidenceLine(progress?.summary)

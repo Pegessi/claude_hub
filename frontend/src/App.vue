@@ -194,6 +194,7 @@
         @close="appStore.closeQuickSearch()"
       />
       <HubSubagentInspectorDrawer />
+      <WorkPeekSteerDrawer />
     </template>
   </div>
 </template>
@@ -220,6 +221,7 @@ import FeishuBotSettingsDialog from '@/components/FeishuBotSettingsDialog.vue'
 import SubagentSettingsDialog from '@/components/SubagentSettingsDialog.vue'
 import ScheduledTasksPanel from '@/components/ScheduledTasksPanel.vue'
 import HubSubagentInspectorDrawer from '@/features/chat/components/HubSubagentInspectorDrawer.vue'
+import WorkPeekSteerDrawer from '@/features/chat/components/WorkPeekSteerDrawer.vue'
 import LoginView from '@/views/LoginView.vue'
 import { useAppStore } from '@/stores/appStore'
 import { useTerminalStore } from '@/stores/terminalStore'

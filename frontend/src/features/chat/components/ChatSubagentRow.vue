@@ -21,7 +21,15 @@
       :class="{ 'span-aside': hasAside && !time }"
     >
       <span class="subagent-name">{{ displayName }}</span>
-      <span class="subagent-type">{{ chip.agentType }}</span>
+      <span
+        v-if="linkedTask"
+        class="subagent-task-chip"
+        :data-tone="linkedTask.tone"
+      >Task · {{ linkedTask.stageLabel }}</span>
+      <span
+        v-else
+        class="subagent-type"
+      >{{ chip.agentType }}</span>
     </span>
     <span
       v-if="time"
@@ -34,6 +42,7 @@
     <span
       v-if="showAction"
       class="subagent-action"
+      :class="{ 'is-always': props.chip.state === 'running' || Boolean(linkedTask && linkedTask.status !== 'done') }"
     >{{ actionLabel }}<span aria-hidden="true"> ›</span></span>
   </button>
 </template>
@@ -41,10 +50,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 
+import { useWorkInspector } from '../controllers/workInspector'
 import { relativeSubagentTime, subagentDisplayName, type SubagentDockRow, type SubagentJumpChip } from '../presentation/subagentJump'
 
-/** One dock row. Hub children jump to their own Chat tab; native children
- *  have no tab, so the row opens the pane's read-only detail window instead. */
+/** One unified Subagent row. When the Subagent has an attached Task deliverable,
+ *  clicking opens the in-place live stream + steer + Task lifecycle drawer. */
 const props = defineProps<{
   chip: SubagentDockRow
   nowMs: number
@@ -55,21 +65,35 @@ const emit = defineEmits<{
   (event: 'open', chip: SubagentDockRow, source: HTMLElement | null): void
 }>()
 
+const { openWorkspaceTask } = useWorkInspector()
+
+const linkedTask = computed(() => (props.chip.kind === 'hub' ? props.chip.linkedTask ?? null : null))
 const time = computed(() => relativeSubagentTime(props.chip.createdAt, props.nowMs))
-const showAction = computed(() => props.chip.canJump || props.chip.canOpen)
+const showAction = computed(() => Boolean(linkedTask.value || props.chip.canJump || props.chip.canOpen))
 const hasAside = computed(() => Boolean(time.value || showAction.value))
 const displayName = computed(() => subagentDisplayName(props.chip.name))
 const actionLabel = computed(() => {
+  if (linkedTask.value) {
+    if (linkedTask.value.pendingApproval) return '验收'
+    if (linkedTask.value.status !== 'done') return '操控'
+    return 'View'
+  }
+  if (props.chip.kind === 'hub' && props.chip.state === 'running') return '操控'
   if (props.chip.kind === 'native') return 'View'
   if (props.chip.canOpen) return 'View'
   return props.chip.archived ? 'Restore & open' : 'Open'
 })
 const unavailableTitle = computed(() => {
+  if (linkedTask.value) return `${props.chip.name}（关联 Task ${linkedTask.value.code}）`
   if (props.chip.kind === 'native' || props.chip.canOpen) return `View ${props.chip.name}`
   return props.chip.canJump ? `Open ${props.chip.name}` : 'The sub-agent Chat tab is unavailable'
 })
 
 function activate(event: MouseEvent) {
+  if (linkedTask.value) {
+    openWorkspaceTask(linkedTask.value)
+    return
+  }
   if (props.chip.canOpen) {
     emit('open', props.chip, event.currentTarget as HTMLElement | null)
     return
@@ -97,6 +121,7 @@ function activate(event: MouseEvent) {
   font: inherit;
   text-align: left;
   cursor: pointer;
+  outline: none;
   transition: background-color var(--ch-motion-fast);
 }
 
@@ -152,7 +177,7 @@ function activate(event: MouseEvent) {
   grid-column: 2;
   grid-row: 1;
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 6px;
   min-width: 0;
 }
@@ -170,6 +195,28 @@ function activate(event: MouseEvent) {
   line-height: 1.35;
   font-weight: 600;
   color: var(--ch-color-text-strong);
+}
+
+.subagent-task-chip {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ch-color-surface-control);
+  border: 1px solid var(--ch-color-border-muted);
+  font-size: 10px;
+  line-height: 1.45;
+  font-weight: 600;
+  color: var(--ch-color-text-secondary);
+  white-space: nowrap;
+}
+
+.subagent-task-chip[data-tone='review'] {
+  color: var(--ch-color-accent);
+  border-color: var(--ch-color-accent-ring);
+}
+
+.subagent-task-chip[data-tone='attention'] {
+  color: var(--ch-color-danger-strong);
 }
 
 .subagent-type,
@@ -220,26 +267,13 @@ function activate(event: MouseEvent) {
   transition: color var(--ch-motion-fast);
 }
 
-.subagent-row:hover:not(:disabled) .subagent-action,
-.subagent-row:focus-visible .subagent-action {
+.subagent-action.is-always {
+  opacity: 1 !important;
+  color: var(--ch-color-text-secondary);
+  font-weight: 500;
+}
+
+.subagent-row:hover:not(:disabled) .subagent-action {
   color: var(--ch-color-accent);
-}
-
-@media (max-width: 768px), (pointer: coarse) {
-  .subagent-row {
-    min-height: 44px;
-    padding: 8px 10px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .subagent-row,
-  .subagent-action {
-    transition: none;
-  }
-
-  .subagent-dot.is-running {
-    animation: none;
-  }
 }
 </style>

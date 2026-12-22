@@ -107,12 +107,6 @@
       @recovered="reconnectStreamIfFailed"
     />
 
-    <ChatBackgroundTasksBar
-      v-if="!isManagedChat && currentTab && !currentTab.archived"
-      :tab-id="props.tabId"
-      :active="isPaneActivated"
-    />
-
     <ChatEfficiencyBanner
       v-if="!isManagedChat && currentTab && !currentTab.archived && !currentTab.subagent_id"
       :tab-id="props.tabId"
@@ -149,7 +143,6 @@ import type { PendingMessageReceipt } from './presentation/chatMessageInbox'
 import ChatTimeline from './components/ChatTimeline.vue'
 import ChatNativeSubagentOverlay from './components/ChatNativeSubagentOverlay.vue'
 import ChatMessageInbox from './components/ChatMessageInbox.vue'
-import ChatBackgroundTasksBar from './components/ChatBackgroundTasksBar.vue'
 import ChatEfficiencyBanner from './components/ChatEfficiencyBanner.vue'
 import ChatComposer from './components/ChatComposer.vue'
 import ChatGoalSetup from './components/ChatGoalSetup.vue'

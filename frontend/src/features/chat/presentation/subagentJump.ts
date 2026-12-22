@@ -1,4 +1,5 @@
 import type { TerminalAgentStatus, TerminalTab } from '@/types'
+import type { DelegatedWorkspaceTaskCard } from '../controllers/useTabDelegatedWork'
 import type { NativeSubagentRow } from './nativeSubagentRows'
 
 /** `GET /api/subagents` row (fields this card consumes). */
@@ -23,6 +24,12 @@ export interface SubagentSummary {
   parent_notify_message_id?: string | null
   parent_notify_error?: string | null
   parent_notified_at?: string | null
+  task_id?: string | null
+  workspace_id?: string | null
+  workspace_name?: string | null
+  worktree_branch?: string | null
+  task_status?: string | null
+  pending_approval?: boolean
 }
 
 export interface SubagentJumpChip {
@@ -52,6 +59,9 @@ export interface SubagentJumpChip {
   canDeliverToParent: boolean
   /** Both Hub and native children open in the unified detail window. */
   canOpen: boolean
+  /** Optional attached Task lifecycle metadata when this Subagent tracks a deliverable. */
+  taskId?: string | null
+  linkedTask?: DelegatedWorkspaceTaskCard
 }
 
 /** One dock row: a Hub child Chat that jumps, or a native child that opens a
@@ -151,7 +161,75 @@ export function toSubagentJumpChip(
     parentNotifyError: summary.parent_notify_error ?? null,
     lastStatus: summary.last_status,
     canDeliverToParent: state !== 'running' && ['completed', 'failed', 'timeout'].includes(summary.last_status ?? '') && !['pending', 'queued'].includes(summary.parent_notify_status ?? ''),
+    taskId: summary.task_id ?? null,
   }
+}
+
+export function mergeTaskCardsIntoSubagentChips(
+  chips: readonly SubagentDockRow[],
+  taskCards: readonly DelegatedWorkspaceTaskCard[],
+): SubagentDockRow[] {
+  if (taskCards.length === 0) return [...chips]
+
+  const taskById = new Map<string, DelegatedWorkspaceTaskCard>()
+  for (const t of taskCards) taskById.set(t.taskId, t)
+
+  const matchedTaskIds = new Set<string>()
+  const merged: SubagentDockRow[] = chips.map(chip => {
+    if (chip.kind !== 'hub' || !chip.taskId) return chip
+    const linked = taskById.get(chip.taskId)
+    if (!linked) return chip
+    matchedTaskIds.add(linked.taskId)
+    const isTaskActive = linked.status !== 'done'
+    return {
+      ...chip,
+      linkedTask: linked,
+      group: isTaskActive ? 'active' : 'earlier',
+      state: linked.status === 'failed' ? 'failed' : isTaskActive ? 'running' : 'completed',
+      canOpen: true,
+    }
+  })
+
+  const syntheticChips: SubagentJumpChip[] = []
+  for (const task of taskCards) {
+    if (matchedTaskIds.has(task.taskId)) continue
+    const isTaskActive = task.status !== 'done'
+    const state: SubagentJumpChip['state'] =
+      task.status === 'failed' ? 'failed' : isTaskActive ? 'running' : 'completed'
+    const summaryParts: string[] = []
+    if (task.worktreeBranch) summaryParts.push(task.worktreeBranch)
+    if (task.summary) summaryParts.push(task.summary)
+    else summaryParts.push(task.actorLabel)
+
+    syntheticChips.push({
+      kind: 'hub',
+      key: 'task-' + task.taskId,
+      subagentId: 'task-' + task.taskId,
+      tabId: null,
+      name: task.title,
+      shortId: task.code,
+      agentType: task.agentType || 'agent',
+      state,
+      stateLabel: task.statusLabel,
+      summary: summaryParts.join(' · '),
+      archived: !isTaskActive,
+      canJump: false,
+      canOpen: true,
+      group: isTaskActive ? 'active' : 'earlier',
+      createdAt: task.updatedAt,
+      lastTurnId: null,
+      lastCallerCollected: !isTaskActive,
+      notifyParent: 'auto',
+      parentNotifyStatus: null,
+      parentNotifyError: null,
+      lastStatus: isTaskActive ? 'running' : 'completed',
+      canDeliverToParent: false,
+      taskId: task.taskId,
+      linkedTask: task,
+    })
+  }
+
+  return [...syntheticChips, ...merged]
 }
 
 export function buildSubagentJumpChips(
