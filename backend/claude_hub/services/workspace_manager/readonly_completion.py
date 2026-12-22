@@ -162,6 +162,16 @@ async def git_checkout_has_no_code_changes(
 
 _GIT_CONCURRENCY_LIMIT = 8
 
+# The value each Workspace pointer holds once ``_clear_retired_session_pointers`` cleared it. A
+# failed batch commit restores a pointer only while it still holds that value, so a concurrent
+# change of the same field is never overwritten with the batch's stale pre-image.
+_RETIRED_POINTER_SENTINEL: dict[str, Any] = {
+    "dispatcher_session_id": None,
+    "resident_agent_session_id": None,
+    "resident_agent_last_run_at": None,
+    "resident_agent_enabled": False,
+}
+
 
 async def git_branch_is_merged(repo_path: str | None, branch: str | None) -> bool:
     """True when ``branch`` has no unmerged commits relative to ``main``/``master``."""
@@ -267,45 +277,44 @@ async def _transition_review_tasks_batch_to_done(
         snapshot = manager._snapshot_report_intake_workspace(workspace_id)
         now = manager._runtime_now()
         staged: list[tuple[WorkspaceTask, WorkspaceTask]] = []
-
-        for task_id, closed_reason in task_specs:
-            live = manager.tasks.get(task_id)
-            if live is None or live.status != WorkspaceTaskStatus.REVIEW:
-                continue
-            if live.workspace_id != workspace_id:
-                continue
-            if expected_review_cycle is not None and (
-                live.review_cycle != expected_review_cycle
-                or live.reviewed_cycle < live.review_cycle
-            ):
-                continue
-            update: dict[str, Any] = {
-                "status": WorkspaceTaskStatus.DONE,
-                "closed_reason": closed_reason,
-                "completed_at": now,
-                "human_acceptance_requested_at": None,
-                "archive_closure": None,
-                "updated_at": now,
-            }
-            if human_accepted:
-                update["human_accepted_at"] = now
-            current = apply_task_update(live, update, cause=cause)
-            manager.tasks[task_id] = current
-            staged.append((live, current))
-            transitioned_ids.append(task_id)
-
-        if not staged:
-            return 0
-
-        active_worker_session_ids = {
-            other.session_id
-            for other in manager.tasks.values()
-            if other.session_id
-            and other.status != WorkspaceTaskStatus.DONE
-            and other.manual_aborted_at is None
-        }
-
         try:
+            for task_id, closed_reason in task_specs:
+                live = manager.tasks.get(task_id)
+                if live is None or live.status != WorkspaceTaskStatus.REVIEW:
+                    continue
+                if live.workspace_id != workspace_id:
+                    continue
+                if expected_review_cycle is not None and (
+                    live.review_cycle != expected_review_cycle
+                    or live.reviewed_cycle < live.review_cycle
+                ):
+                    continue
+                update: dict[str, Any] = {
+                    "status": WorkspaceTaskStatus.DONE,
+                    "closed_reason": closed_reason,
+                    "completed_at": now,
+                    "human_acceptance_requested_at": None,
+                    "archive_closure": None,
+                    "updated_at": now,
+                }
+                if human_accepted:
+                    update["human_accepted_at"] = now
+                current = apply_task_update(live, update, cause=cause)
+                manager.tasks[task_id] = current
+                staged.append((live, current))
+                transitioned_ids.append(task_id)
+
+            if not staged:
+                return 0
+
+            active_worker_session_ids = {
+                other.session_id
+                for other in manager.tasks.values()
+                if other.session_id
+                and other.status != WorkspaceTaskStatus.DONE
+                and other.manual_aborted_at is None
+            }
+
             for live, current in staged:
                 if not manager._workspace_owns_task(current):
                     continue
@@ -398,8 +407,21 @@ async def _transition_review_tasks_batch_to_done(
 
     if has_owned_tasks and (worker_incarnations or reviewer_incarnations):
         archived_chat_snapshots: list[tuple[str, Any, datetime | None]] = []
+        cleared_workspace_pointers: dict[str, Any] = {}
         workspace_row_changed = False
         archived_row_before = manager.workspaces.get(workspace_id)
+
+        def _record_archived_chat(previous: Any, archived: Any, cleared: dict[str, Any]) -> None:
+            """Capture a Chat archive at the transition, not after the awaiting call returns.
+
+            ``archive_session`` runs the change in a shielded task, so a caller cancelled while
+            waiting for it still lets memory reach ``archived=True``. Recording inside the lock at
+            that moment is what keeps ``tabs.json`` and ``state.json`` from splitting, and it also
+            means a concurrent no-op archive (already archived before our lock) records nothing.
+            """
+            archived_chat_snapshots.append((archived.id, previous, archived.archived_at))
+            for field, value in cleared.items():
+                cleared_workspace_pointers.setdefault(field, value)
 
         async def _commit_batch_archived_chat_sessions() -> None:
             """Persist archived Chat sessions, rolling memory back when the write fails."""
@@ -414,17 +436,30 @@ async def _transition_review_tasks_batch_to_done(
                 except BaseException as save_error:
                     # Restore every session before the first quarantine write, so a partial save can
                     # only ever observe the pre-archive image, then re-commit index and state once.
+                    restored_ids: list[str] = []
                     for sid, prev_sess, marker in archived_chat_snapshots:
                         current = manager.sessions.get(sid)
                         if current is not None and current.archived_at == marker:
                             manager.sessions[sid] = prev_sess
-                    if (
-                        workspace_row_changed
-                        and archived_row_before is not None
-                        and workspace_id in manager.workspaces
-                    ):
-                        manager.workspaces[workspace_id] = archived_row_before
-                    for sid, _prev_sess, _marker in archived_chat_snapshots:
+                            restored_ids.append(sid)
+                    # Put back only the Workspace pointers this batch cleared, and only while they are
+                    # still cleared: the workspace lock was released between the two phases, so a
+                    # concurrent edit of an unrelated field must survive the rollback.
+                    current_workspace = manager.workspaces.get(workspace_id)
+                    if current_workspace is not None and cleared_workspace_pointers:
+                        pointer_update: dict[str, Any] = {}
+                        for field, previous in cleared_workspace_pointers.items():
+                            sentinel = _RETIRED_POINTER_SENTINEL.get(field)
+                            if (
+                                getattr(current_workspace, field, None) == sentinel
+                                and previous != sentinel
+                            ):
+                                pointer_update[field] = previous
+                        if pointer_update:
+                            manager.workspaces[workspace_id] = current_workspace.model_copy(
+                                update=pointer_update
+                            )
+                    for sid in restored_ids:
                         manager._quarantine_failed_session_deletion(sid, persist=False)
                     try:
                         manager._save_state()
@@ -470,44 +505,21 @@ async def _transition_review_tasks_batch_to_done(
 
                     cur_worker = manager.sessions.get(w_id)
                     if cur_worker is not None and cur_worker.session_kind == SessionKind.CHAT:
-                        was_archived = cur_worker.archived
                         try:
                             await manager.archive_session(
                                 workspace_id,
                                 w_id,
                                 before_archive=_worker_still_idle_for_retirement,
                                 persist_state=False,
+                                on_archived=_record_archived_chat,
                             )
-                            post_worker = manager.sessions.get(w_id)
-                            if (
-                                not was_archived
-                                and post_worker is not None
-                                and post_worker.archived
-                            ):
-                                archived_chat_snapshots.append(
-                                    (
-                                        w_id,
-                                        post_worker.model_copy(
-                                            update={
-                                                "archived": False,
-                                                "archive_provider_fenced": False,
-                                                "archived_at": None,
-                                                "chat_paused": cur_worker.chat_paused,
-                                                "status": cur_worker.status,
-                                                "runtime_status": cur_worker.runtime_status,
-                                                "updated_at": cur_worker.updated_at,
-                                            }
-                                        ),
-                                        post_worker.archived_at,
-                                    )
-                                )
-                            if manager.workspaces.get(workspace_id) != archived_row_before:
-                                workspace_row_changed = True
                         except Exception:
                             logger.exception(
                                 "Best-effort archive of completed task Chat session %s failed",
                                 w_id,
                             )
+                        if manager.workspaces.get(workspace_id) != archived_row_before:
+                            workspace_row_changed = True
                     else:
                         await manager._best_effort_delete_session(
                             w_id,
@@ -534,7 +546,13 @@ async def _transition_review_tasks_batch_to_done(
         finally:
             # Also runs when the batch is cancelled: the tab-state scope above already wrote
             # ``archived`` to ``tabs.json``, so the workspace/index commit must never be skipped.
-            await _commit_batch_archived_chat_sessions()
+            # The commit is shielded the same way session retirement shields its cleanup, so a
+            # cancellation arriving while the workspace lock is held still finishes the write.
+            commit_task = asyncio.create_task(
+                _commit_batch_archived_chat_sessions(),
+                name=f"workspace-batch-archive-commit-{workspace_id}",
+            )
+            await manager._await_lifecycle_cleanup(commit_task)
 
     for task_id in transitioned_ids:
         latest = manager.tasks.get(task_id)

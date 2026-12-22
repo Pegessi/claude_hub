@@ -280,6 +280,7 @@ class _WorkspaceManagerBase(_RuntimeHostContract):
         *,
         before_archive: Callable[[], bool] | None = None,
         persist_state: bool = True,
+        on_archived: Callable[[ManagedSession, ManagedSession, dict[str, Any]], None] | None = None,
     ) -> ManagedSession: ...
 
     @abstractmethod

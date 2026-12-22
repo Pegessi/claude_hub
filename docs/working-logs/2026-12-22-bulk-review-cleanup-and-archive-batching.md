@@ -52,18 +52,30 @@ subprocesses) before any staleness comparison, and nothing deduplicated repeated
    - takes `manager.workspace_mutation_lock(workspace_id)` **once**, captures one
      `_snapshot_report_intake_workspace(workspace_id)` rollback snapshot, stages every eligible task with
      `apply_task_update`, releases worker/reviewer sessions and reviewer tabs, then commits with a single
-     `_save_workspace_state(workspace_id)`. The snapshot now also covers the staging loop, not just the
-     commit: a failure half-way through can no longer leave earlier tasks `done` in memory while SQLite
-     still records them as `review`;
+     `_save_workspace_state(workspace_id)`. The `try` starts immediately after the snapshot so it covers
+     **both** staging loops as well as the commit: a failure half-way through can no longer leave earlier
+     tasks `done` in memory while SQLite still records them as `review`;
    - archives worker `CHAT` sessions with `persist_state=False` inside `ttyd_manager.defer_state_save()`
      and flushes them in one follow-up `_save_workspace_state` (or `_save_state` when a Workspace index
      row changed). So one workspace pays at most **two** saves — one for the task/session transitions and
      one for the archived Chat sessions — instead of two per task;
-   - performs that flush in a `finally` around the archive loop, so a cancellation mid-batch still commits
-     the `archived` flags that `tabs.json` has already received instead of leaving memory and disk split;
-   - restores every session (guarded by the `archived_at` marker it wrote, so a concurrent unarchive is
-     never clobbered) **before** quarantining any of them, then re-commits index and workspace state once;
-     quarantining with `persist=False` avoids N partial writes while the store is already failing;
+   - captures each rollback image **at the transition**: `_archive_session_locked` takes an optional
+     `on_archived(previous, archived, cleared)` hook and calls it synchronously right after
+     `self.sessions[id]` flips to `archived=True`, while the workspace and pump locks are still held. The
+     lifecycle task is shielded (`_await_lifecycle_cleanup`), so a caller cancelled while waiting for it
+     still reaches that transition; sampling before and after the `await` (the previous approach) could
+     therefore miss the only session that changed and let the deferred `tabs.json` flush land without any
+     `state.json` write. Recording inside the lock also means an archive that a concurrent actor had
+     already completed is a no-op and is never recorded;
+   - commits that flush in a `finally` around the archive loop, through a shielded task, so a cancellation
+     mid-batch (even one that arrives while the workspace lock is being re-acquired) still commits the
+     `archived` flags that `tabs.json` has already received instead of leaving memory and disk split;
+   - on a failed commit, restores only the sessions still carrying the `archived_at` marker this batch
+     wrote, quarantines **only those restored ids**, and puts back only the Workspace pointers this batch
+     cleared (`dispatcher_session_id`, `resident_agent_*`) while they still hold their cleared value. The
+     previous version quarantined every sampled id and reassigned the whole pre-loop row, so a session a
+     concurrent actor had just unarchived could be paused, and an unrelated concurrent field edit on the
+     Workspace row was overwritten;
    - writes task records, records lesson successes and emits Dot `task_committed` events only after the
      durable commit, and dispatches each touched workspace once.
 2. **Bounded candidate discovery.** `readonly_no_code_change` is decided purely in memory. Tasks that
@@ -149,8 +161,8 @@ subprocesses) before any staleness comparison, and nothing deduplicated repeated
   environment's `backend/.venv` does not have the optional `voice` extra installed (`numpy>=1.26` is
   declared in `backend/pyproject.toml`).
 - `pytest tests -q` with the six `numpy`-broken `test_voice_*` files ignored (the remaining voice tests
-  still run) reports `15 failed, 8868 passed, 28 skipped, 26 errors` in 561.57 s on an otherwise idle
-  machine. None of those come from this change:
+  still run) reports `15 failed, 8872 passed, 29 skipped, 26 errors` in 563 s on an otherwise idle machine,
+  with the same 15 failures as the pre-rework run. None of those come from this change:
   - the 26 errors are `tests/test_terminal_replay.py` setup failures
     (`playwright._impl._errors.Error: BrowserType.launch: Executable doesn't exist` — no browser binary is
     installed on this machine);
@@ -175,7 +187,7 @@ subprocesses) before any staleness comparison, and nothing deduplicated repeated
 - Targeted backend suites covering every touched module
   (`test_workspace_consolidation_and_search.py`, `test_tabs.py`, `test_workspace_sessions.py`,
   `test_cli_reuse_lifecycle.py`, `test_maso_session_archive.py`, `test_ttyd_manager.py`,
-  `test_demand_patrol_triage.py`) → 455 passed. That includes:
+  `test_demand_patrol_triage.py`, `test_workspaces.py`) → 580 passed. That includes:
   - `test_bulk_cleanup_review_batches_persistence_and_isolates_workspaces`: 32 review tasks (merged /
     read-only / stale mix, one worktree path that no longer exists) assert `full_save_calls == 0`,
     `ws_save_calls <= 2`, only the target workspace is saved and `tab_save_calls == 1`;
@@ -184,7 +196,19 @@ subprocesses) before any staleness comparison, and nothing deduplicated repeated
     scope and empty scopes;
   - `test_defer_state_save_survives_out_of_order_overlapping_scopes`, which interleaves two scopes across
     `await` so the *outer* one exits first and asserts the pending write still flushes and the next
-    request writes immediately.
+    request writes immediately;
+  - `test_archive_session_reports_the_transition_and_cleared_pointers`: the hook fires once, hands back the
+    pre-archive image and the cleared `dispatcher_session_id`, and does not fire for an already-archived
+    no-op;
+  - `test_bulk_cleanup_commits_archived_sessions_cancelled_after_transition`: the archive call is cancelled
+    after the in-memory transition and the workspace is still saved, so `tabs.json` cannot move alone;
+  - `test_bulk_cleanup_failure_quarantines_only_restored_sessions`: a session a concurrent actor
+    unarchived keeps its own state while only the restored session is quarantined, and an unrelated
+    concurrent rename of the Workspace row survives the rollback;
+  - `test_bulk_cleanup_failure_restores_the_cleared_pointer_it_owns`: the cleared
+    `dispatcher_session_id` comes back while the concurrent rename stays;
+  - `test_bulk_cleanup_staging_failure_rolls_back_already_staged_tasks`: a failure in the *first* staging
+    loop leaves every earlier task at `review`.
 - `./scripts/verify.sh frontend-types`, `frontend-lint`, `frontend-tests`, `frontend-build`, `docs` → PASS.
 - `node --test tests/pendingApprovals.test.mjs` → 3 passed (success / zero / timeout / HTTP failure
   mapping, concurrent-call coalescing versus a dry run, stale-TTL refresh and in-flight joining, and a
@@ -222,6 +246,32 @@ reported `VERDICT: fix-required`; the actionable findings were fixed and are cov
 - Working-log and `CHANGELOG.md` claims that did not match the code were corrected: the staleness check
   runs after the merge check, `_delete_session_locked` is the real method name, a workspace pays up to two
   saves, and the board is only reset when a run closed something or failed.
+
+### Rework after blind review (round 1)
+
+The independent blind reviewer (`sa-844b22fb30cb`) approved the batching, token coalescing, save narrowing
+and frontend work but returned two P1 persistence findings and one P2 on the new deferred Chat-commit path.
+All three reproduced against the committed code and are fixed:
+
+- **P1: a cancellation could record nothing and then flush `tabs.json` alone.** `_await_lifecycle_cleanup`
+  shields the archive task and only re-raises the cancellation *after* the task finishes, so the session
+  does reach `archived=True` in memory; the previous code sampled the session with `await
+  archive_session(...)` and appended the rollback image afterwards, so the append never ran when the caller
+  was cancelled, and `_commit_batch_archived_chat_sessions()` returned early when that was the only
+  session. The archive now reports the transition through `on_archived` from inside `_archive_session_locked`
+  (synchronous, under the workspace and pump locks), which also makes a concurrent already-archived no-op
+  record nothing instead of being rolled back and quarantined.
+- **P1: the failure path quarantined unmarked sessions and replaced the whole Workspace row.** The loop
+  restored only entries whose `archived_at` still matched the marker, but quarantined *every* sampled id;
+  it also reassigned the pre-loop row image, discarding any concurrent edit made while the lock was
+  released. Restored ids are now collected and only those are quarantined, and the rollback reassigns only
+  the pointer fields `_clear_retired_session_pointers` reported as cleared, and only while they still hold
+  their cleared value.
+- **P2: the rollback `try` started after the first staging loop**, so a failure there left earlier tasks
+  `done` in memory. The `try` now starts immediately after the snapshot.
+
+The batch commit in the `finally` also runs as a shielded task (`_await_lifecycle_cleanup`), so a
+cancellation arriving while the workspace lock is being re-acquired cannot skip the write.
 
 Deliberately not changed, recorded as limits instead: the first `tabs.json` write of a `delete_tab` stays
 immediate (crash contract), terminal worker sessions still commit once per session, `stale_over_<N>h`

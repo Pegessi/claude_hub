@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from datetime import datetime
-    from typing import Any, Optional
+    from typing import Any, Callable, Optional
 
     import claude_hub.services.managed_chat as managed_chat
 
@@ -146,11 +146,15 @@ class _RuntimeHostContract(ABC):
 
     @abstractmethod
     async def _archive_session_locked(
-        self, session: ManagedSession, *, persist_state: bool = True
+        self,
+        session: ManagedSession,
+        *,
+        persist_state: bool = True,
+        on_archived: Callable[[ManagedSession, ManagedSession, dict[str, Any]], None] | None = None,
     ) -> None: ...
 
     @abstractmethod
     async def _unarchive_session_locked(self, session: ManagedSession) -> None: ...
 
     @abstractmethod
-    def _clear_retired_session_pointers(self, session: ManagedSession) -> bool: ...
+    def _clear_retired_session_pointers(self, session: ManagedSession) -> dict[str, Any]: ...

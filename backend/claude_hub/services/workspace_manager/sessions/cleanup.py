@@ -1,6 +1,6 @@
 """Session/task cleanup entry points and conversation-id updates."""
 
-from typing import Callable
+from typing import Any, Callable
 
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
 from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F403
@@ -59,6 +59,7 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
         *,
         before_archive: Callable[[], bool] | None = None,
         persist_state: bool = True,
+        on_archived: Callable[[ManagedSession, ManagedSession, dict[str, Any]], None] | None = None,
     ) -> ManagedSession:
         return await self._set_session_archived(
             workspace_id,
@@ -66,6 +67,7 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
             archived=True,
             before_change=before_archive,
             persist_state=persist_state,
+            on_archived=on_archived,
         )
 
     async def unarchive_session(self, workspace_id: str, session_id: str) -> ManagedSession:
@@ -79,6 +81,7 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
         archived: bool,
         before_change: Callable[[], bool] | None = None,
         persist_state: bool = True,
+        on_archived: Callable[[ManagedSession, ManagedSession, dict[str, Any]], None] | None = None,
     ) -> ManagedSession:
         async with self.workspace_mutation_lock(workspace_id):
             pump_lock = self._pump_locks.setdefault(session_id, asyncio.Lock())
@@ -102,7 +105,9 @@ class _SessionCleanupMixin(_WorkspaceManagerBase):
                     )
                 cleanup = asyncio.create_task(
                     (
-                        self._archive_session_locked(session, persist_state=persist_state)
+                        self._archive_session_locked(
+                            session, persist_state=persist_state, on_archived=on_archived
+                        )
                         if archived
                         else self._unarchive_session_locked(session)
                     ),
