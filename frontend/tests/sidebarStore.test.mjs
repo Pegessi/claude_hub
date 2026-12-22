@@ -874,3 +874,76 @@ test('hotWindowHours defaults to 48 when localStorage has no stored preference a
   assert.equal(store.hotWindowHours, 0)
   assert.equal(globalThis.localStorage.getItem('claude_hub_hot_window_hours'), '0')
 })
+
+test('fetchTabs persists compact manual tab summaries in localStorage and tracks initial load / error state', async t => {
+  const { store } = setup(t)
+  assert.equal(store.hasLoadedTabs, false)
+  assert.equal(store.isFetchingTabs, false)
+  assert.equal(store.tabsLoadError, null)
+
+  // 1) Initial fetch failure records tabsLoadError while keeping hasLoadedTabs false.
+  globalThis.fetch.mock.mockImplementation(async () => ({ ok: false, status: 503 }))
+  await store.fetchTabs({ force: true })
+  assert.equal(store.hasLoadedTabs, false)
+  assert.equal(store.isFetchingTabs, false)
+  assert.equal(store.tabsLoadError, 'Failed to fetch tabs')
+
+  // 2) Subsequent successful fetch sets hasLoadedTabs=true, clears tabsLoadError, and caches only manual tabs.
+  const serverTabs = [
+    {
+      id: 'chat-1',
+      name: 'Evo Server Fix',
+      port: 7681,
+      agent_type: 'claude',
+      session_kind: 'chat',
+      target: 'local',
+      cwd: '/home/tiger/evo_workspace',
+      created_at: '2026-10-18T10:00:00Z',
+      display_workspace_id: 'ws-evo',
+      display_workspace_name: 'evo_workspace',
+      env: { SECRET_TOKEN: 'do-not-cache' },
+    },
+    {
+      id: 'sub-1',
+      name: 'Subagent',
+      port: 7682,
+      agent_type: 'claude',
+      session_kind: 'chat',
+      target: 'local',
+      cwd: '/home/tiger/evo_workspace',
+      created_at: '2026-10-18T10:01:00Z',
+      subagent_id: 'sa-1',
+    },
+    {
+      id: 'managed-1',
+      name: 'Dispatcher',
+      port: 7683,
+      agent_type: 'claude',
+      session_kind: 'chat',
+      target: 'local',
+      cwd: '/home/tiger/evo_workspace',
+      created_at: '2026-10-18T10:02:00Z',
+      workspace_role: 'dispatcher',
+      managed_session_id: 'ms-1',
+    },
+  ]
+  globalThis.fetch.mock.mockImplementation(async url => {
+    if (url === '/api/tabs') return { ok: true, json: async () => serverTabs }
+    if (url === '/api/tabs/sidebar-preferences/migrate-browser-pins') {
+      return { ok: true, json: async () => ({ pinned_tab_ids: [] }) }
+    }
+    throw new Error(`unexpected request: ${url}`)
+  })
+  await store.fetchTabs({ force: true })
+  assert.equal(store.hasLoadedTabs, true)
+  assert.equal(store.isFetchingTabs, false)
+  assert.equal(store.tabsLoadError, null)
+  assert.equal(store.cachedChatTabs.length, 1)
+  assert.equal(store.cachedChatTabs[0].id, 'chat-1')
+
+  const rawCached = JSON.parse(globalThis.localStorage.getItem('claude_hub_cached_manual_tabs_v1'))
+  assert.equal(rawCached.length, 1)
+  assert.equal(rawCached[0].id, 'chat-1')
+  assert.equal(rawCached[0].display_workspace_name, 'evo_workspace')
+  assert.equal(rawCached[0].env, undefined, 'sensitive/bulky env must not be persisted in localStorage cache')
+})

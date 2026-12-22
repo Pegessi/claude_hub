@@ -7,6 +7,12 @@
 
 ## Released
 
+### perf(tabs,sidebar): eliminate `/api/tabs` cold-start git subprocess storm and sidebar blank flash on reload
+
+- Replace per-`cwd` `git rev-parse` subprocess storms in `services/workspace_identity.py` and `services/workspace_manager/workspaces/lifecycle.py` with a pure-filesystem `.git` directory / gitfile + `commondir` resolver (`_try_pure_fs_git_identity`, falling back to `git` subprocesses only for bare or non-standard layouts), thread-safe bounded LRU+TTL caches for `git_repo_identity` and `discover_workspace_member_paths` (`clear_workspace_identity_caches`), and a cached `_WorkspaceAttributionIndex` (`find_best_workspace_for_local_path`), cutting cold-cache workspace attribution on real host workspaces from `907 ms` (`412` `git` subprocesses) to `5.5 ms` (`0` subprocesses) for active `cwd`s and from `14.18 s` (`6,407` `git` subprocesses) to `15.5 ms` (`0` subprocesses) for archived `cwd`s.
+- Add per-`(fingerprint, cwd)` singleflight deduplication, stale-while-revalidate caching (`600s` fresh TTL / `24h` stale fallback), and bounded `probe_budget_seconds` (`0.25s`) with background cache warming to `_attach_display_workspaces` in `api/tabs.py` so concurrent `/api/tabs`, `/api/tabs/archived`, and `/api/search` requests never duplicate probes or block HTTP responses on slow paths.
+- Persist sanitized manual tab summaries (`claude_hub_cached_manual_tabs_v1`) and track `hasLoadedTabs`, `isFetchingTabs`, and `tabsLoadError` in `frontend/src/stores/terminal/` (`helpers.ts`, `index.ts`) and `ChatSidebar.vue`, rendering cached chat sessions with a sync/reconnect status banner (`正在连接后端并同步会话…` / `正在重连后端并恢复会话…`) instead of flashing `"No chat sessions yet"` while initial `/api/tabs` is loading or reconnecting.
+
 ### style(topbar): remove redundant dormant-count and Cmd+K pills from top bar
 
 - Remove `.tab-dormant-pill` (`休眠 X · +Y`) from `TabBar.vue`/`tab-bar.css` and the standalone `⌕ ⌘K` pill from `App.vue` `.app-mode-tools` (the sidebar already surfaces dormant sessions and `⌘K` search), moving the click-accessible `Quick search (⌘K)` entry into `AppExtensionActions.vue` (`⋯` overflow menu).

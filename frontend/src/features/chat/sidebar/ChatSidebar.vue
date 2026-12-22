@@ -157,6 +157,23 @@
 
       <div class="chat-sidebar__body">
         <div
+          v-if="syncBannerMessage && filteredGroups.length > 0"
+          class="chat-sidebar__sync-banner"
+          data-testid="chat-sidebar-sync-banner"
+          role="status"
+          aria-live="polite"
+        >
+          <span>{{ syncBannerMessage }}</span>
+          <button
+            v-if="tabsLoadError"
+            type="button"
+            class="chat-sidebar__sync-retry"
+            @click="store.fetchTabs?.({ force: true })"
+          >
+            重试
+          </button>
+        </div>
+        <div
           v-if="draggedTabId && !filteredGroups.some(group => group.pinned)"
           class="chat-sidebar__pin-drop"
           data-pointer-drop="pin"
@@ -270,8 +287,22 @@
         <div
           v-if="filteredGroups.length === 0"
           class="chat-sidebar__empty"
+          :data-testid="!hasLoadedOnce ? 'chat-sidebar-loading-empty' : 'chat-sidebar-empty'"
         >
-          {{ filterText ? 'No matching chats' : 'No chat sessions yet' }}
+          <template v-if="!hasLoadedOnce">
+            <span>{{ tabsLoadError ? '正在重连后端并恢复会话…' : '正在连接后端并同步会话…' }}</span>
+            <button
+              v-if="tabsLoadError"
+              type="button"
+              class="chat-sidebar__sync-retry"
+              @click="store.fetchTabs?.({ force: true })"
+            >
+              重试
+            </button>
+          </template>
+          <template v-else>
+            {{ filterText ? 'No matching chats' : 'No chat sessions yet' }}
+          </template>
         </div>
       </div>
     </template>
@@ -423,7 +454,11 @@ const { isMobile } = useViewport()
 const { mode } = storeToRefs(appStore)
 const isTerminalMode = computed(() => mode.value === 'terminal')
 const {
-  chatTabs,
+  chatTabs: liveChatTabs,
+  cachedChatTabs,
+  hasLoadedTabs,
+  isFetchingTabs,
+  tabsLoadError,
   pinnedChatIds,
   activeTabId,
   sidebarCollapsed,
@@ -433,6 +468,19 @@ const {
   mobileDrawerOpen,
   hotWindowHours,
 } = storeToRefs(store)
+const hasLoadedOnce = computed(() => (hasLoadedTabs ? Boolean(hasLoadedTabs.value) : true))
+const isUsingCachedTabs = computed(
+  () => !hasLoadedOnce.value && liveChatTabs.value.length === 0 && (cachedChatTabs?.value?.length ?? 0) > 0,
+)
+const chatTabs = computed(() =>
+  isUsingCachedTabs.value ? (cachedChatTabs?.value ?? []) : liveChatTabs.value,
+)
+const syncBannerMessage = computed(() => {
+  if (hasLoadedOnce.value) return null
+  if (tabsLoadError?.value) return '正在重连后端并恢复会话…'
+  if (isFetchingTabs?.value || isUsingCachedTabs.value) return '正在连接后端并同步会话…'
+  return null
+})
 const archivedCount = computed(() => (archivedManualTabs?.value ?? archivedTabs.value).length)
 const effectiveHotWindowHours = computed(() => hotWindowHours?.value ?? DEFAULT_HOT_WINDOW_HOURS)
 const {
@@ -1109,7 +1157,41 @@ watch(mobileDrawerOpen, isOpen => {
   font-size: var(--ch-font-size-xs);
 }
 
+.chat-sidebar__sync-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-md);
+  background: var(--ch-color-surface-sunken, var(--ch-color-surface-control));
+  color: var(--ch-color-text-muted);
+  font-size: 11px;
+}
+
+.chat-sidebar__sync-retry {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-sm);
+  background: var(--ch-color-surface);
+  color: var(--ch-color-text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.chat-sidebar__sync-retry:hover {
+  border-color: var(--ch-color-border-strong);
+  background: var(--ch-color-surface-control-hover);
+}
+
 .chat-sidebar__empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
   padding: 16px 8px;
   text-align: center;
   font-size: var(--ch-font-size-sm);

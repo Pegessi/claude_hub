@@ -115,7 +115,9 @@ def test_normalize_remote_cwd_posix() -> None:
     assert normalize_remote_cwd("~alice/../other") == "~alice/../other"
 
 
-def test_effective_local_agent_cwd_distinguishes_linked_worktree(tmp_path: Path) -> None:
+def test_effective_local_agent_cwd_distinguishes_linked_worktree(
+    tmp_path: Path,
+) -> None:
     from claude_hub.services.workspace_identity import effective_local_agent_cwd
 
     repo = tmp_path / "repo"
@@ -252,7 +254,11 @@ def test_find_workspace_for_local_path_matches_repo_and_worktree(
     (repo / "README.md").write_text("hi\n")
     subprocess.run(["git", "add", "README.md"], cwd=repo, check=True, capture_output=True)
     subprocess.run(
-        ["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True, env=_git_env()
+        ["git", "commit", "-m", "init"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
     )
     linked = tmp_path / "linked"
     subprocess.run(
@@ -284,3 +290,117 @@ def test_find_workspace_for_local_path_matches_repo_and_worktree(
     finally:
         workspace_manager.workspaces.clear()
         workspace_manager.workspaces.update(saved)
+
+
+def test_pure_fs_git_identity_and_attribution_index_zero_subprocesses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from claude_hub.models import Workspace
+    from claude_hub.services import workspace_identity as wi
+
+    # 1) Create a non-git parent workspace with repos/* member git repo + linked worktree
+    #    plus an unrelated nested git repo (rank 4) and a primary git workspace.
+    umbrella = tmp_path / "umbrella_ws"
+    (umbrella / "repos").mkdir(parents=True)
+    member_repo = umbrella / "repos" / "member_a"
+
+    def _init_repo(repo_dir: Path) -> None:
+        subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+        (repo_dir / "README.md").write_text("hi\n")
+        subprocess.run(["git", "add", "README.md"], cwd=repo_dir, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "init"],
+            cwd=repo_dir,
+            check=True,
+            capture_output=True,
+            env=_git_env(),
+        )
+
+    member_repo.mkdir()
+    _init_repo(member_repo)
+    member_wt = tmp_path / "member_a_wt"
+    subprocess.run(
+        ["git", "worktree", "add", str(member_wt), "-b", "feat/member-wt"],
+        cwd=member_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    nested_unrelated = umbrella / "scratch" / "nested_git"
+    nested_unrelated.mkdir(parents=True)
+    _init_repo(nested_unrelated)
+
+    primary_repo = tmp_path / "primary_ws"
+    primary_repo.mkdir()
+    _init_repo(primary_repo)
+    primary_wt = tmp_path / "primary_wt"
+    subprocess.run(
+        ["git", "worktree", "add", str(primary_wt), "-b", "feat/primary-wt"],
+        cwd=primary_repo,
+        check=True,
+        capture_output=True,
+    )
+
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    ws_umbrella = Workspace(
+        id="ws-umbrella",
+        name="Umbrella",
+        path=str(umbrella),
+        target=ExecutionTarget.LOCAL,
+        default_branch="main",
+        session_prefix="ws_umbrella",
+        created_at=now,
+        updated_at=now,
+    )
+    ws_primary = Workspace(
+        id="ws-primary",
+        name="Primary",
+        path=str(primary_repo),
+        target=ExecutionTarget.LOCAL,
+        default_branch="main",
+        session_prefix="ws_primary",
+        created_at=now,
+        updated_at=now,
+    )
+    workspaces = [ws_umbrella, ws_primary]
+
+    wi.clear_workspace_identity_caches()
+
+    def _forbid_git_subprocess(*args: object, **kwargs: object) -> object:
+        raise AssertionError(f"Unexpected git subprocess invocation: {args}")
+
+    monkeypatch.setattr(wi.subprocess, "run", _forbid_git_subprocess)
+
+    # Primary repo and its linked worktree resolve with 0 git subprocesses.
+    id_primary = wi.git_repo_identity(primary_repo)
+    id_primary_wt = wi.git_repo_identity(primary_wt)
+    assert id_primary.is_git is True
+    assert id_primary_wt.is_git is True
+    assert id_primary.common_dir == id_primary_wt.common_dir
+    assert Path(id_primary_wt.primary_worktree) == primary_repo.resolve()
+
+    # Deleted child directory inside a linked worktree still resolves to the worktree's repo.
+    deleted_child = primary_wt / "deleted_sub" / "deep"
+    assert wi.local_path_match_rank(primary_repo, deleted_child) == (
+        0,
+        -len(primary_repo.resolve().parts),
+    )
+
+    # Member repo and its linked worktree resolve to rank (2, -depth) on umbrella workspace.
+    assert wi.local_path_match_rank(umbrella, member_wt) == (
+        2,
+        -len(member_repo.resolve().parts),
+    )
+    # Unrelated nested git repo inside non-git umbrella workspace gets fallback rank (4, -depth).
+    assert wi.local_path_match_rank(umbrella, nested_unrelated) == (
+        4,
+        -len(umbrella.resolve().parts),
+    )
+
+    # Index-backed lookup across all paths spawns 0 git subprocesses and matches expected winners.
+    assert wi.find_best_workspace_for_local_path(workspaces, primary_wt) == ws_primary
+    assert wi.find_best_workspace_for_local_path(workspaces, member_wt) == ws_umbrella
+    assert wi.find_best_workspace_for_local_path(workspaces, nested_unrelated) == ws_umbrella
+    assert wi.find_best_workspace_for_local_path(workspaces, tmp_path) is None

@@ -898,6 +898,76 @@ async def test_workspace_filter_does_not_starve_stream_scan_or_archived_summary_
     assert ws_b.id != ws_a.id
 
 
+@pytest.mark.asyncio
+async def test_display_ws_singleflight_stale_while_revalidate_and_probe_budget_warming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _isolate_search_runtime(tmp_path, monkeypatch)
+    ws_dir = tmp_path / "ws_sf"
+    ws_dir.mkdir()
+    ws = workspace_manager.create_workspace(WorkspaceCreate(name="sf_ws", path=str(ws_dir)))
+    fp = tabs_api._workspaces_cache_fingerprint()
+
+    # 1) Singleflight: concurrent threads resolving the same (fingerprint, cwd) only call find once.
+    import asyncio
+    import threading
+
+    tabs_api._DISPLAY_WS_CACHE.clear()
+    call_count = 0
+    enter_barrier = threading.Barrier(4)
+
+    def slow_find(cwd: str | Path) -> Any:
+        nonlocal call_count
+        call_count += 1
+        time.sleep(0.05)
+        return ws if str(cwd) == "/sf/shared" else None
+
+    monkeypatch.setattr(workspace_manager, "find_workspace_for_local_path", slow_find)
+
+    def worker() -> dict[str, tuple[str, str] | None]:
+        enter_barrier.wait(timeout=2.0)
+        return tabs_api._resolve_display_workspaces_sync(["/sf/shared"], fp)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert call_count == 1
+    assert tabs_api._DISPLAY_WS_CACHE[(fp, "/sf/shared")][1] == (ws.id, ws.name)
+
+    # 2) Stale-while-revalidate + background warming when probe_budget_seconds expires.
+    stale_stamp = time.monotonic() - (tabs_api._DISPLAY_WS_CACHE_TTL_SECONDS + 10.0)
+    tabs_api._DISPLAY_WS_CACHE[(fp, "/sf/stale")] = (stale_stamp, (ws.id, "stale_name"))
+
+    warmed: list[str] = []
+
+    def fast_find(cwd: str | Path) -> Any:
+        warmed.append(str(cwd))
+        return ws
+
+    monkeypatch.setattr(workspace_manager, "find_workspace_for_local_path", fast_find)
+
+    dummy_tab = TTYDProcess(
+        tab_id="tab-stale",
+        name="stale chat",
+        port=7681,
+        cwd="/sf/stale",
+        created_at=datetime.now(timezone.utc),
+    ).to_schema()
+
+    # With probe_budget_seconds=0.0, synchronous probing is skipped, stale value is attached
+    # immediately, and background warming refreshes the cache to the current workspace name.
+    await tabs_api._attach_display_workspaces([dummy_tab], probe_budget_seconds=0.0)
+    assert dummy_tab.display_workspace_id == ws.id
+    assert dummy_tab.display_workspace_name == "stale_name"
+
+    if tabs_api._DISPLAY_WS_BG_TASKS:
+        await asyncio.gather(*list(tabs_api._DISPLAY_WS_BG_TASKS))
+    assert "/sf/stale" in warmed
+    assert tabs_api._DISPLAY_WS_CACHE[(fp, "/sf/stale")][1] == (ws.id, ws.name)
+
+
 def test_search_index_enforces_in_loop_memory_budget_with_immutable_snapshots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

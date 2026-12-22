@@ -247,3 +247,60 @@ test('collapsed Needs you auto-expands on new arrival and when switching back to
 
   app.unmount()
 })
+
+test('sidebar renders cached chat tabs and sync/reconnect status instead of blank No chat sessions yet during initial load', async t => {
+  installBrowser(t)
+  const store = fakeStore()
+  store.chatTabs = ref([])
+  store.cachedChatTabs = ref([])
+  store.hasLoadedTabs = ref(false)
+  store.isFetchingTabs = ref(true)
+  store.tabsLoadError = ref(null)
+  let retried = 0
+  store.fetchTabs = () => { retried += 1 }
+  setStore(store)
+
+  const root = { children: [] }
+  const app = makeRenderer().createApp({ setup: () => () => h(Sidebar) })
+  app.mount(root)
+
+  const textOf = node => (node?.text ?? (node?.children ?? []).map(textOf).join('')).trim()
+
+  // 1) Initial load with empty cache renders loading message instead of "No chat sessions yet".
+  let emptyEl = find(root, hasClass('chat-sidebar__empty'))
+  assert.ok(emptyEl)
+  assert.equal(emptyEl.attributes['data-testid'], 'chat-sidebar-loading-empty')
+  assert.match(textOf(emptyEl), /正在连接后端并同步会话/)
+
+  // 2) Initial load failure with empty cache renders reconnect message + retry button.
+  store.isFetchingTabs.value = false
+  store.tabsLoadError.value = 'Failed to fetch tabs'
+  await nextTick()
+  emptyEl = find(root, hasClass('chat-sidebar__empty'))
+  assert.match(textOf(emptyEl), /正在重连后端并恢复会话/)
+  const retryBtn = find(emptyEl, hasClass('chat-sidebar__sync-retry'))
+  assert.ok(retryBtn)
+  retryBtn.attributes.onClick()
+  assert.equal(retried, 1)
+
+  // 3) When cachedChatTabs has entries before live fetch finishes, sidebar renders cached rows + sync banner.
+  store.cachedChatTabs.value = [testTab]
+  await nextTick()
+  assert.equal(find(root, hasClass('chat-sidebar__empty')), null)
+  const banner = find(root, node => node.attributes?.['data-testid'] === 'chat-sidebar-sync-banner')
+  assert.ok(banner, 'expected sync banner while displaying cached tabs')
+  assert.match(textOf(banner), /正在重连后端并恢复会话/)
+  assert.ok(find(root, node => node.attributes?.['data-tab-id'] === 'a'), 'expected cached tab row')
+
+  // 4) Once live fetchTabs succeeds with genuinely empty tabs, sync banner clears and "No chat sessions yet" renders.
+  store.cachedChatTabs.value = []
+  store.hasLoadedTabs.value = true
+  store.tabsLoadError.value = null
+  await nextTick()
+  assert.equal(find(root, node => node.attributes?.['data-testid'] === 'chat-sidebar-sync-banner'), null)
+  emptyEl = find(root, hasClass('chat-sidebar__empty'))
+  assert.equal(emptyEl.attributes['data-testid'], 'chat-sidebar-empty')
+  assert.equal(textOf(emptyEl), 'No chat sessions yet')
+
+  app.unmount()
+})

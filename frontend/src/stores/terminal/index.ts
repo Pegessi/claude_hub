@@ -30,6 +30,8 @@ import {
   STORAGE_KEY_LAYOUT,
   STORAGE_KEY_SIDEBAR,
   generatePaneId,
+  loadCachedManualTabs,
+  saveCachedManualTabs,
   tabRequestError,
 } from './helpers'
 import { createAgentStatusPolling } from './agentStatusPolling'
@@ -42,6 +44,13 @@ import type { QueuedChatActivationRequest, QueuedChatState } from './types'
 
 export const useTerminalStore = defineStore('terminal', () => {
   const tabs = ref<TerminalTab[]>([])
+  const cachedManualTabs = ref<TerminalTab[]>(loadCachedManualTabs())
+  const cachedChatTabs = computed(() =>
+    cachedManualTabs.value.filter(tab => tab.session_kind === 'chat')
+  )
+  const hasLoadedTabs = ref(false)
+  const isFetchingTabs = ref(false)
+  const tabsLoadError = ref<string | null>(null)
   const agentStatuses = ref<TerminalAgentStatus[]>([])
   const activeTabId = ref<string | null>(null)
   const isLoading = ref(false)
@@ -359,6 +368,20 @@ export const useTerminalStore = defineStore('terminal', () => {
     return tabSnapshotGeneration
   }
 
+  function syncCachedManualTabs(sourceTabs: TerminalTab[] = tabs.value) {
+    cachedManualTabs.value = saveCachedManualTabs(sourceTabs)
+  }
+
+  watch(
+    tabs,
+    (nextTabs) => {
+      if (hasLoadedTabs.value) {
+        syncCachedManualTabs(nextTabs)
+      }
+    },
+    { deep: true },
+  )
+
   function fetchTabs(options: {
     force?: boolean
     activeTabReplacement?: { from: string, to: string }
@@ -368,6 +391,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     // coalescing — a poll-started fetch could have raced the server.
     if (tabsFetchPromise && !options.force && !options.activeTabReplacement) return tabsFetchPromise
     const generation = invalidateTabSnapshots()
+    isFetchingTabs.value = true
     const run = async () => {
       try {
         const response = await fetch(`${API_BASE}/tabs`)
@@ -379,6 +403,9 @@ export const useTerminalStore = defineStore('terminal', () => {
         // its pane assignment, or a protected queued draft.
         if (generation !== tabSnapshotGeneration) return
         const nextTabs = snapshot as TerminalTab[]
+        hasLoadedTabs.value = true
+        tabsLoadError.value = null
+        syncCachedManualTabs(nextTabs)
         const nextIds = new Set(nextTabs.map(tab => tab.id))
         const subagentIds = new Set(nextTabs.filter(tab => isSubagentTab(tab)).map(tab => tab.id))
         // Decide at snapshot application, not before the request: a later user
@@ -422,12 +449,17 @@ export const useTerminalStore = defineStore('terminal', () => {
         if (replacementId) setActiveTab(replacementId)
         await syncChatSidebarPreferences()
       } catch (e) {
-        notifyError(e instanceof Error ? e.message : 'Unknown error')
+        const message = e instanceof Error ? e.message : 'Unknown error'
+        tabsLoadError.value = message
+        notifyError(message)
       }
     }
     const promise = run()
     const tracked = promise.finally(() => {
-      if (tabsFetchPromise === tracked) tabsFetchPromise = null
+      if (tabsFetchPromise === tracked) {
+        tabsFetchPromise = null
+        isFetchingTabs.value = false
+      }
     })
     // A forced request supersedes an older coalesced request. Its identity
     // check in finally prevents the older request from clearing this promise.
@@ -1016,6 +1048,11 @@ export const useTerminalStore = defineStore('terminal', () => {
 
   return {
     tabs,
+    cachedManualTabs,
+    cachedChatTabs,
+    hasLoadedTabs,
+    isFetchingTabs,
+    tabsLoadError,
     manualTabs,
     hotManualTabs,
     topBarHotTabs,

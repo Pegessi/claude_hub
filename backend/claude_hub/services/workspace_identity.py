@@ -2,14 +2,40 @@
 
 from __future__ import annotations
 
+import os
 import posixpath
+import stat
 import subprocess
-from collections.abc import Sequence
+import threading
+import time
+from collections import OrderedDict, defaultdict
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from ..models import ExecutionTarget, Workspace
+
+_GIT_IDENTITY_CACHE_TTL_SECONDS = 60.0
+_GIT_IDENTITY_CACHE_MAX_ENTRIES = 4096
+_MEMBER_PATHS_CACHE_TTL_SECONDS = 60.0
+_MEMBER_PATHS_CACHE_MAX_ENTRIES = 512
+_ATTRIBUTION_INDEX_CACHE_TTL_SECONDS = 60.0
+_ATTRIBUTION_INDEX_CACHE_MAX_ENTRIES = 32
+_IDENTITY_CACHE_LOCK = threading.Lock()
+_GIT_IDENTITY_CACHE: OrderedDict[str, tuple[float, GitRepoIdentity]] = OrderedDict()
+_MEMBER_PATHS_CACHE: OrderedDict[
+    tuple[str, tuple[str, ...], Optional[int]], tuple[float, tuple[Path, ...]]
+] = OrderedDict()
+_ATTRIBUTION_INDEX_CACHE: OrderedDict[Any, tuple[float, _WorkspaceAttributionIndex]] = OrderedDict()
+
+
+def clear_workspace_identity_caches() -> None:
+    """Clear in-memory Git identity, member-discovery, and workspace attribution caches."""
+    with _IDENTITY_CACHE_LOCK:
+        _GIT_IDENTITY_CACHE.clear()
+        _MEMBER_PATHS_CACHE.clear()
+        _ATTRIBUTION_INDEX_CACHE.clear()
 
 
 @dataclass(frozen=True)
@@ -203,6 +229,122 @@ def effective_local_agent_cwd(path: str | Path) -> str:
     return str(resolve_path(path))
 
 
+def _dir_mtime_ns(path: Path) -> Optional[int]:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return st.st_mtime_ns if stat.S_ISDIR(st.st_mode) else None
+
+
+def _try_pure_fs_git_identity(resolved: Path) -> Optional[GitRepoIdentity]:
+    """Resolve standard .git dir / gitfile + commondir without spawning git subprocesses.
+
+    Returns ``None`` only for exotic/bare/broken layouts that require ``git rev-parse``.
+    """
+    if "GIT_DIR" in os.environ or "GIT_COMMON_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
+        return None
+
+    try:
+        start = resolved if resolved.is_dir() else resolved.parent
+    except OSError:
+        return None
+
+    for cur in (start, *start.parents):
+        dot_git = cur / ".git"
+        try:
+            st = dot_git.stat()
+        except OSError:
+            st = None
+
+        if st is not None:
+            try:
+                if stat.S_ISDIR(st.st_mode):
+                    gitdir_path = dot_git.resolve()
+                elif stat.S_ISREG(st.st_mode):
+                    raw_text = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                    first_line = raw_text.splitlines()[0].strip() if raw_text else ""
+                    if not first_line.startswith("gitdir:"):
+                        return None
+                    gitdir_str = first_line[len("gitdir:") :].strip()
+                    if not gitdir_str:
+                        return None
+                    gitdir_candidate = Path(gitdir_str)
+                    gitdir_path = (
+                        (cur / gitdir_candidate).resolve()
+                        if not gitdir_candidate.is_absolute()
+                        else gitdir_candidate.resolve()
+                    )
+                else:
+                    return None
+
+                if not (gitdir_path / "HEAD").is_file():
+                    return None
+
+                commondir_file = gitdir_path / "commondir"
+                if commondir_file.is_file():
+                    commondir_str = commondir_file.read_text(
+                        encoding="utf-8", errors="replace"
+                    ).strip()
+                    if not commondir_str:
+                        return None
+                    common_candidate = Path(commondir_str)
+                    common_path = (
+                        (gitdir_path / common_candidate).resolve()
+                        if not common_candidate.is_absolute()
+                        else common_candidate.resolve()
+                    )
+                else:
+                    common_path = gitdir_path
+
+                if not (common_path / "HEAD").is_file() or not (common_path / "objects").is_dir():
+                    return None
+
+                if gitdir_path == common_path:
+                    primary = str(cur.resolve())
+                    return GitRepoIdentity(
+                        common_dir=str(common_path),
+                        primary_worktree=primary,
+                        is_git=True,
+                    )
+
+                if common_path.name == ".git":
+                    parent_dir = common_path.parent
+                    parent_dot_git = parent_dir / ".git"
+                    if parent_dot_git.is_dir() and parent_dot_git.resolve() == common_path:
+                        primary = str(parent_dir.resolve())
+                        return GitRepoIdentity(
+                            common_dir=str(common_path),
+                            primary_worktree=primary,
+                            is_git=True,
+                        )
+            except OSError:
+                return None
+            return None
+
+        try:
+            if (cur / "HEAD").is_file() and (
+                (cur / "objects").is_dir()
+                or (cur / "refs").is_dir()
+                or (cur / "commondir").is_file()
+            ):
+                return None
+        except OSError:
+            return None
+
+    fallback = str(resolved)
+    return GitRepoIdentity(common_dir=fallback, primary_worktree=fallback, is_git=False)
+
+
+def _store_git_identity_cache(key: str, identity: GitRepoIdentity) -> None:
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        _GIT_IDENTITY_CACHE[key] = (now, identity)
+        _GIT_IDENTITY_CACHE.move_to_end(key)
+        while len(_GIT_IDENTITY_CACHE) > _GIT_IDENTITY_CACHE_MAX_ENTRIES:
+            _GIT_IDENTITY_CACHE.popitem(last=False)
+
+
 def _git_identity_for_path_or_ancestor(path: str | Path) -> Optional[GitRepoIdentity]:
     """Return git identity for ``path``, walking up through non-existent suffixes."""
     raw = Path(path).expanduser()
@@ -217,6 +359,9 @@ def _git_identity_for_path_or_ancestor(path: str | Path) -> Optional[GitRepoIden
         identity = git_repo_identity(candidate)
         if identity.is_git:
             return identity
+        # Once the deepest existing ancestor has been checked, git_repo_identity
+        # has already inspected it and its parent chain up to filesystem root.
+        return None
     return None
 
 
@@ -273,6 +418,17 @@ def discover_workspace_member_paths(
 ) -> list[Path]:
     """Return resolved member directories from explicit ``member_paths`` and ``<workspace>/repos/*``."""
     ws_path = resolve_path(workspace_path)
+    normalized_members = tuple(text for raw in member_paths if (text := str(raw or "").strip()))
+    repos_dir = ws_path / "repos"
+    repos_mtime_ns = _dir_mtime_ns(repos_dir)
+    cache_key = (str(ws_path), normalized_members, repos_mtime_ns)
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        cached = _MEMBER_PATHS_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) <= _MEMBER_PATHS_CACHE_TTL_SECONDS:
+            _MEMBER_PATHS_CACHE.move_to_end(cache_key)
+            return list(cached[1])
+
     discovered: list[Path] = []
     seen: set[Path] = {ws_path}
 
@@ -286,14 +442,10 @@ def discover_workspace_member_paths(
         seen.add(resolved)
         discovered.append(resolved)
 
-    for raw in member_paths:
-        text = str(raw or "").strip()
-        if not text:
-            continue
+    for text in normalized_members:
         _add(Path(text).expanduser())
 
-    repos_dir = ws_path / "repos"
-    if repos_dir.is_dir() and not is_broad_parent_workspace_path(ws_path):
+    if repos_mtime_ns is not None and not is_broad_parent_workspace_path(ws_path):
         try:
             entries = sorted(repos_dir.iterdir(), key=lambda entry: entry.name)
         except OSError:
@@ -302,6 +454,12 @@ def discover_workspace_member_paths(
             if entry.name.startswith("."):
                 continue
             _add(entry)
+
+    with _IDENTITY_CACHE_LOCK:
+        _MEMBER_PATHS_CACHE[cache_key] = (time.monotonic(), tuple(discovered))
+        _MEMBER_PATHS_CACHE.move_to_end(cache_key)
+        while len(_MEMBER_PATHS_CACHE) > _MEMBER_PATHS_CACHE_MAX_ENTRIES:
+            _MEMBER_PATHS_CACHE.popitem(last=False)
 
     return discovered
 
@@ -462,12 +620,193 @@ def workspace_local_path_match_rank(
     )
 
 
+@dataclass(frozen=True)
+class _WorkspaceAttributionIndex:
+    """Precomputed lookup index mapping Git common_dirs and directory roots to workspaces."""
+
+    by_common_dir: dict[str, tuple[tuple[tuple[int, int], int, Workspace], ...]]
+    non_git_primary_roots: tuple[tuple[Path, int, bool, int, Workspace], ...]
+    non_git_member_roots: tuple[tuple[Path, int, int, Workspace], ...]
+
+    def match_source_path(self, source_path: Path) -> Optional[Workspace]:
+        cwd_identity = _git_identity_for_path_or_ancestor(source_path)
+        best_by_ws_id: dict[str, tuple[tuple[int, int], int, Workspace]] = {}
+
+        def _record(rank: tuple[int, int], ws_order: int, ws: Workspace) -> None:
+            prev = best_by_ws_id.get(ws.id)
+            if prev is None or rank < prev[0]:
+                best_by_ws_id[ws.id] = (rank, ws_order, ws)
+
+        if cwd_identity is not None and cwd_identity.is_git:
+            for rank, ws_order, ws in self.by_common_dir.get(cwd_identity.common_dir, ()):
+                _record(rank, ws_order, ws)
+
+        if self.non_git_primary_roots or self.non_git_member_roots:
+            parents_set = set(source_path.parents)
+            for (
+                ws_path,
+                ws_depth,
+                ws_is_broad,
+                ws_order,
+                ws,
+            ) in self.non_git_primary_roots:
+                if source_path == ws_path:
+                    _record((1, -ws_depth), ws_order, ws)
+                elif not ws_is_broad and ws_path in parents_set:
+                    if cwd_identity is None or not cwd_identity.is_git:
+                        _record((1, -ws_depth), ws_order, ws)
+                    else:
+                        _record((4, -ws_depth), ws_order, ws)
+
+            for member_root, member_depth, ws_order, ws in self.non_git_member_roots:
+                if source_path == member_root or member_root in parents_set:
+                    _record((3, -member_depth), ws_order, ws)
+
+        if not best_by_ws_id:
+            return None
+
+        best_rank = min(item[0] for item in best_by_ws_id.values())
+        candidates = [
+            ws
+            for rank, _, ws in sorted(best_by_ws_id.values(), key=lambda item: item[1])
+            if rank == best_rank
+        ]
+        if len(candidates) == 1:
+            return candidates[0]
+        try:
+            return select_workspace_candidate(candidates, requested_path=str(source_path))
+        except AmbiguousWorkspaceError:
+            return None
+
+
+def _build_workspace_attribution_index(
+    ordered_local_workspaces: Sequence[Workspace],
+) -> _WorkspaceAttributionIndex:
+    by_common_dir_lists: dict[str, list[tuple[tuple[int, int], int, Workspace]]] = defaultdict(list)
+    non_git_primary: list[tuple[Path, int, bool, int, Workspace]] = []
+    non_git_members: list[tuple[Path, int, int, Workspace]] = []
+
+    for ws_order, ws in enumerate(ordered_local_workspaces):
+        ws_path = resolve_path(ws.path)
+        ws_depth = len(ws_path.parts)
+        ws_identity = git_repo_identity(ws_path)
+        if ws_identity.is_git:
+            by_common_dir_lists[ws_identity.common_dir].append(((0, -ws_depth), ws_order, ws))
+        else:
+            non_git_primary.append(
+                (
+                    ws_path,
+                    ws_depth,
+                    is_broad_parent_workspace_path(ws_path),
+                    ws_order,
+                    ws,
+                )
+            )
+
+        member_paths = tuple(getattr(ws, "member_paths", ()) or ())
+        for member_root in discover_workspace_member_paths(ws_path, member_paths):
+            member_depth = len(member_root.parts)
+            member_identity = git_repo_identity(member_root)
+            if member_identity.is_git:
+                by_common_dir_lists[member_identity.common_dir].append(
+                    ((2, -member_depth), ws_order, ws)
+                )
+            else:
+                non_git_members.append((member_root, member_depth, ws_order, ws))
+
+    return _WorkspaceAttributionIndex(
+        by_common_dir={k: tuple(v) for k, v in by_common_dir_lists.items()},
+        non_git_primary_roots=tuple(non_git_primary),
+        non_git_member_roots=tuple(non_git_members),
+    )
+
+
+def _get_workspace_attribution_index(
+    workspaces: Iterable[Workspace],
+) -> Optional[_WorkspaceAttributionIndex]:
+    ordered_local = sorted(
+        (ws for ws in workspaces if ws.target == ExecutionTarget.LOCAL),
+        key=lambda item: (item.created_at, item.id),
+    )
+    if not ordered_local:
+        return None
+
+    key_items = []
+    for ws in ordered_local:
+        raw_ws_path = Path(ws.path).expanduser()
+        key_items.append(
+            (
+                ws.id,
+                ws.name,
+                ws.path,
+                tuple(getattr(ws, "member_paths", ()) or ()),
+                ws.created_at,
+                _dir_mtime_ns(raw_ws_path / "repos"),
+                (raw_ws_path / ".git").exists(),
+            )
+        )
+    cache_key = tuple(key_items)
+    now = time.monotonic()
+    with _IDENTITY_CACHE_LOCK:
+        cached = _ATTRIBUTION_INDEX_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) <= _ATTRIBUTION_INDEX_CACHE_TTL_SECONDS:
+            _ATTRIBUTION_INDEX_CACHE.move_to_end(cache_key)
+            return cached[1]
+
+    built = _build_workspace_attribution_index(ordered_local)
+    with _IDENTITY_CACHE_LOCK:
+        _ATTRIBUTION_INDEX_CACHE[cache_key] = (time.monotonic(), built)
+        _ATTRIBUTION_INDEX_CACHE.move_to_end(cache_key)
+        while len(_ATTRIBUTION_INDEX_CACHE) > _ATTRIBUTION_INDEX_CACHE_MAX_ENTRIES:
+            _ATTRIBUTION_INDEX_CACHE.popitem(last=False)
+    return built
+
+
+def find_best_workspace_for_local_path(
+    workspaces: Iterable[Workspace],
+    path: str | Path,
+) -> Optional[Workspace]:
+    """Resolve ``path`` against ``workspaces`` using the cached attribution index."""
+    raw = Path(path).expanduser()
+    try:
+        source_path = raw.resolve()
+    except OSError:
+        return None
+    if not source_path.is_dir():
+        return None
+
+    index = _get_workspace_attribution_index(workspaces)
+    if index is None:
+        return None
+    return index.match_source_path(source_path)
+
+
 def git_repo_identity(path: str | Path) -> GitRepoIdentity:
     """Return canonical git common-dir identity for ``path``, or path-only fallback."""
     resolved = resolve_path(path)
+    key = str(resolved)
     if not resolved.exists():
-        fallback = str(resolved)
-        return GitRepoIdentity(common_dir=fallback, primary_worktree=fallback, is_git=False)
+        return GitRepoIdentity(common_dir=key, primary_worktree=key, is_git=False)
+
+    now = time.monotonic()
+    cached_identity: Optional[GitRepoIdentity] = None
+    with _IDENTITY_CACHE_LOCK:
+        cached = _GIT_IDENTITY_CACHE.get(key)
+        if cached is not None and (now - cached[0]) <= _GIT_IDENTITY_CACHE_TTL_SECONDS:
+            _GIT_IDENTITY_CACHE.move_to_end(key)
+            cached_identity = cached[1]
+
+    if cached_identity is not None:
+        if cached_identity.is_git:
+            if Path(cached_identity.common_dir).exists():
+                return cached_identity
+        elif not (resolved / ".git").exists():
+            return cached_identity
+
+    fast_identity = _try_pure_fs_git_identity(resolved)
+    if fast_identity is not None:
+        _store_git_identity_cache(key, fast_identity)
+        return fast_identity
 
     try:
         common_proc = subprocess.run(
@@ -488,14 +827,17 @@ def git_repo_identity(path: str | Path) -> GitRepoIdentity:
             common_path=common_path,
         )
 
-        return GitRepoIdentity(
+        identity = GitRepoIdentity(
             common_dir=str(common_path),
             primary_worktree=primary,
             is_git=True,
         )
+        _store_git_identity_cache(key, identity)
+        return identity
     except (subprocess.CalledProcessError, OSError):
-        fallback = str(resolved)
-        return GitRepoIdentity(common_dir=fallback, primary_worktree=fallback, is_git=False)
+        fallback_identity = GitRepoIdentity(common_dir=key, primary_worktree=key, is_git=False)
+        _store_git_identity_cache(key, fallback_identity)
+        return fallback_identity
 
 
 def local_repo_key(path: str | Path) -> str:

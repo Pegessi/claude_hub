@@ -1,7 +1,9 @@
 """Workspace identity reconciliation and CRUD operations."""
 
+from claude_hub.services import workspace_identity as _wi
 from claude_hub.services.workspace_identity import (
     AmbiguousWorkspaceError,
+    find_best_workspace_for_local_path,
     normalize_workspace_member_paths,
     select_workspace_candidate,
     workspace_local_path_match_rank,
@@ -22,6 +24,9 @@ class _WorkspaceLifecycleMixin(_WorkspaceManagerBase):
         lets broad parent roots (such as ``~`` or ``/``) absorb arbitrary child
         directories, and prefers primary path matches over ``member_paths``/``repos/*``.
         """
+        if workspace_local_path_match_rank is _wi.workspace_local_path_match_rank:
+            return find_best_workspace_for_local_path(self.workspaces.values(), path)
+
         raw = Path(path).expanduser()
         try:
             source_path = raw.resolve()
