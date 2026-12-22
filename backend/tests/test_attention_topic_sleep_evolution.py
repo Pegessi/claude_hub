@@ -1648,3 +1648,78 @@ async def test_sleep_evolution_card_handles_ansi_and_broken_fences_and_patch_fai
     assert lock_held_during_patch == [True]
     assert len(replies) == 1
     assert ("digest-ansi", "i1") not in coord._mutating_in_flight
+
+
+@pytest.mark.asyncio
+async def test_push_to_tab_promotes_sleep_evolution_digest_interactive_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from claude_hub.api import feishu_bot as fb
+
+    digest_id = "digest-20261222-040000-a1b2c3"
+    digest_dir = tmp_path / "digests"
+    digest_dir.mkdir(parents=True)
+    (digest_dir / f"{digest_id}.json").write_text(
+        json.dumps(
+            {
+                "digest_id": digest_id,
+                "items": [
+                    {
+                        "item_id": "item-1",
+                        "title": "Fix dry-run flag",
+                        "outlet": "skill_patch",
+                        "summary": "Align merlin-cli --dry-run=client",
+                        "mr_url": "https://code.byted.org/x/y/merge_requests/45",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_HUB_SLEEP_EVOLUTION_DIGESTS_DIR", str(digest_dir))
+
+    sent_calls: list[tuple[str, str, str]] = []
+
+    class DummyClient:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        async def get_tenant_token(self) -> str:
+            return "tok"
+
+        async def send_message(self, chat_id: str, msg_type: str, content: str) -> str:
+            sent_calls.append((chat_id, msg_type, content))
+            return "om_sent_1"
+
+    entry = SimpleNamespace(bot_id="b1")
+    effective = SimpleNamespace(bot_id="b1", config=SimpleNamespace(app_id="cli_test"))
+    binding = SimpleNamespace(tab_id="tab-dot", chat_id="oc_dot")
+
+    monkeypatch.setattr(fb, "_bot_bound_to_tab", lambda tid: entry if tid == "tab-dot" else None)
+    monkeypatch.setattr(
+        fb,
+        "_pool",
+        SimpleNamespace(
+            effective=lambda _bid: effective,
+            is_current_for_delivery=lambda _eff: True,
+        ),
+    )
+    monkeypatch.setattr(fb, "FeishuBotClient", DummyClient)
+    monkeypatch.setattr(fb, "_entry_bindings", lambda _e: [binding])
+    monkeypatch.setattr(fb, "_binding_still_routes", lambda _eff, _b: True)
+    monkeypatch.setattr(fb, "remember_text", lambda *_a, **_k: None)
+
+    ok = await fb.push_to_tab(
+        "tab-dot",
+        f"消化批次 `{digest_id}` 生成 1 项待审候选",
+        title="睡眠进化待审摘要 (1 项)",
+        tone="decision",
+    )
+    assert ok is True
+    assert len(sent_calls) == 1
+    _, msg_type, raw_card = sent_calls[0]
+    assert msg_type == "interactive"
+    parsed = json.loads(raw_card) if isinstance(raw_card, str) else raw_card
+    assert "sleep_evolution" in json.dumps(parsed)
+    assert digest_id in json.dumps(parsed)

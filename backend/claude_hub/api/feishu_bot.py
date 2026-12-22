@@ -720,6 +720,9 @@ async def push_shared_card_to_tab(
         return False, "", ""
 
 
+_SLEEP_DIGEST_MENTION_RE = re.compile(r"\b(digest-\d{8}-\d{6}-[0-9a-f]{6,12})\b")
+
+
 async def push_to_tab(
     tab_id: str, text: str, *, title: str | None = None, tone: str = "info"
 ) -> bool:
@@ -738,6 +741,16 @@ async def push_to_tab(
         card = build_feishu_card_payload(title, text, tone)
         if card.msg_type == "interactive":
             payloads.insert(0, card)
+    digest_match = _SLEEP_DIGEST_MENTION_RE.search(text)
+    if digest_match:
+        from ..services.sleep_evolution import build_sleep_evolution_digest_card_by_id
+
+        digest_card = build_sleep_evolution_digest_card_by_id(
+            digest_match.group(1),
+            title=(title.strip() if title and title.strip() else None),
+        )
+        if digest_card is not None and digest_card.msg_type == "interactive":
+            payloads.insert(0, digest_card)
     try:
         # Token acquisition can block on Feishu and must stay outside the gate.
         await client.get_tenant_token()
