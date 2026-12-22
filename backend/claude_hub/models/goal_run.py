@@ -199,6 +199,10 @@ class SubagentModelPreference(BaseModel):
     model: str | None = Field(default=None, max_length=120)
     effort: str | None = Field(default=None, max_length=32)
     fast: bool = False
+    # Optional launch env preset (id or saved name from /api/env-presets). The
+    # preset supplies credentials/endpoint/model env; an explicit request-level
+    # ``--env-preset`` always wins over this stored default.
+    env_preset: str | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
     def validate_effort(self) -> "SubagentModelPreference":
@@ -215,9 +219,11 @@ class SubagentModelPreference(BaseModel):
         data = dict(handler(self))
         if not self.fast:
             data.pop("fast", None)
+        if not self.env_preset:
+            data.pop("env_preset", None)
         return data
 
-    @field_validator("model", "effort", mode="before")
+    @field_validator("model", "effort", "env_preset", mode="before")
     @classmethod
     def strip_blank(cls, value: object) -> object:
         return (value.strip() or None) if isinstance(value, str) else value

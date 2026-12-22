@@ -1769,7 +1769,7 @@ async def test_lightweight_order_subagent_tier_fast_passthrough_and_dot_model_lo
 
     # 3. Fast passthrough in Workspace task creation and Dot delegate default target resolution.
     dot_target = await _resolve_default_delegate_target(readonly=False)
-    assert dot_target == ("codex", "gpt-5.4", "high", True)
+    assert dot_target[:4] == ("codex", "gpt-5.4", "high", True)
 
     wm = WorkspaceManager.__new__(WorkspaceManager)
     WorkspaceManager.__init__(wm)

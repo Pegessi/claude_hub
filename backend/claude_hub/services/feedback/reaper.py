@@ -220,6 +220,9 @@ async def _ephemeral_reaper_turn(workspace_id: str, prompt: str) -> str:
     from ..workspace_manager import workspace_manager
 
     agent_type, launch_env = await resolve_reaper_provider()
+    from ..env_preset_resolver import split_priority_env
+
+    launch_env, priority_preset = split_priority_env(launch_env)
     host_workspace_id = _resolve_ephemeral_host_workspace_id(workspace_id)
     request = EnsureWorkspaceAgentRequest(
         agent_type=agent_type,
@@ -232,6 +235,7 @@ async def _ephemeral_reaper_turn(workspace_id: str, prompt: str) -> str:
         ephemeral=True,
         caller_owned_ephemeral=True,
         env=launch_env,
+        env_preset=priority_preset,
     )
     session = await workspace_manager.ensure_workspace_agent(
         host_workspace_id,

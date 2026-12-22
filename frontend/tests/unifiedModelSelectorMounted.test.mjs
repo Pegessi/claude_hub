@@ -765,3 +765,111 @@ test('mounted SubagentSettingsDialog toggles Fast for supported models and saves
     { provider: 'codex', model: 'gpt-5.4', effort: null, fast: true },
   ])
 })
+
+test('mounted SubagentSettingsDialog retains distinct env preset routes through reorder, remove, save and reopen', async t => {
+  const { focusHistory, cleanupDom } = createDomMocks()
+  const previousFetch = globalThis.fetch
+  const presetId = 'custom-1a29d09a658'
+  const presetName = 'deepseek-v4.1-flash-1214'
+  const savedPayloads = []
+  let storedSettings = {
+    preferred_candidates: [],
+    lightweight_candidates: [],
+    quota_reserve_percent: 15,
+    push_remote_branch: false,
+    default_preset: 'cross_review_slim',
+  }
+  globalThis.fetch = async (url, init = {}) => {
+    const path = String(url)
+    if (path === `/api/env-presets/${presetId}`) {
+      return { ok: true, json: async () => ({ id: presetId, ...JSON.parse(init.body) }) }
+    }
+    if (path === '/api/subagents/settings') {
+      if (init.method === 'PUT') {
+        storedSettings = JSON.parse(init.body)
+        savedPayloads.push(storedSettings)
+      }
+      return {
+        ok: true,
+        json: async () => ({
+          settings: storedSettings,
+          providers: ['claude', 'codex', 'maso'].map(provider => ({
+            provider,
+            label: provider,
+            models: ['model-alpha'],
+            model_options: [{ id: 'model-alpha', label: 'Alpha', supported_reasoning_efforts: [] }],
+          })),
+        }),
+      }
+    }
+    throw new Error(`Unexpected fetch: ${init.method || 'GET'} ${path}`)
+  }
+  t.after(() => { globalThis.fetch = previousFetch })
+  await useLaunchEnvPresets().savePreset(presetName, 'MODEL=flash', presetId)
+
+  const open = vue.ref(true)
+  const { body, find, textOf } = mountVNode(
+    t,
+    () => () => open.value ? vue.h(SubagentSettingsDialog) : null,
+    focusHistory,
+    cleanupDom,
+  )
+  await new Promise(resolve => setTimeout(resolve, 15))
+  await vue.nextTick()
+  const providerSelect = () => find(node => node.props?.id === 'subagent-provider', body)
+  const presetSelect = () => find(node => node.props?.['data-testid'] === 'sa-env-preset', body)
+  const chip = index => find(node => node.props?.['data-testid'] === `sa-candidate-env-preset-${index}`, body)
+  assert.equal(presetSelect(), null, 'the initial Codex provider has no preset picker')
+  providerSelect().props['onUpdate:modelValue']('claude')
+  await vue.nextTick()
+  assert.ok(presetSelect(), 'supported provider exposes the preset picker')
+  assert.ok(presetSelect().options.some(option => option.props.value === presetId && textOf(option).trim() === presetName))
+  assert.equal(presetSelect().options.some(option => option.props.value === 'none'), false)
+
+  presetSelect().props['onUpdate:modelValue'](presetId)
+  providerSelect().props['onUpdate:modelValue']('maso')
+  await vue.nextTick()
+  assert.equal(presetSelect().value, '', 'changing between supported providers clears the preset')
+  presetSelect().props['onUpdate:modelValue'](presetId)
+  providerSelect().props['onUpdate:modelValue']('codex')
+  await vue.nextTick()
+  assert.equal(presetSelect(), null, 'unsupported providers hide the picker')
+  providerSelect().props['onUpdate:modelValue']('claude')
+  await vue.nextTick()
+  assert.equal(presetSelect().value, '', 'a hidden preset cannot leak into a later provider')
+
+  const addWithPreset = async id => {
+    find(node => node.props?.id === 'subagent-model', body).props['onUpdate:modelValue']('model-alpha')
+    presetSelect().props['onUpdate:modelValue'](id)
+    await vue.nextTick()
+    find(node => node.tag === 'button' && textOf(node).trim() === 'Add priority', body).props.onClick(eventStub())
+    await vue.nextTick()
+  }
+  await addWithPreset(presetId)
+  await addWithPreset('local-proxy-7890')
+  await addWithPreset('')
+  assert.equal(textOf(chip(0)).trim(), presetName)
+  assert.equal(textOf(chip(1)).trim(), 'Local proxy :7890')
+  assert.equal(chip(2), null, 'provider-default entries have no preset chip')
+  find(node => node.props?.['aria-label'] === 'Remove subagent 3', body).props.onClick(eventStub())
+  await vue.nextTick()
+  find(node => node.props?.['aria-label'] === 'Move subagent 2 up', body).props.onClick(eventStub())
+  await vue.nextTick()
+  assert.equal(textOf(chip(1)).trim(), presetName)
+  await find(node => node.tag === 'form', body).props.onSubmit(eventStub())
+  await vue.nextTick()
+  assert.deepEqual(savedPayloads[0].preferred_candidates, [
+    { provider: 'claude', model: 'model-alpha', effort: null, env_preset: 'local-proxy-7890' },
+    { provider: 'claude', model: 'model-alpha', effort: null, env_preset: presetId },
+  ])
+
+  open.value = false
+  await vue.nextTick()
+  open.value = true
+  await vue.nextTick()
+  await new Promise(resolve => setTimeout(resolve, 15))
+  assert.equal(textOf(chip(0)).trim(), 'Local proxy :7890')
+  assert.equal(textOf(chip(1)).trim(), presetName)
+  await find(node => node.tag === 'form', body).props.onSubmit(eventStub())
+  assert.deepEqual(savedPayloads[1], savedPayloads[0], 'reopening and saving preserves both distinct routes')
+})

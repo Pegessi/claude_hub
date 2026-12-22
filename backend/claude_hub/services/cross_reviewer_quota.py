@@ -114,12 +114,66 @@ def _cursor_governing_limits(
     return filtered or list(limits)
 
 
+def _normalized_endpoint(value: str) -> str:
+    return value.strip().rstrip("/").lower()
+
+
+def _provider_default_endpoints(provider: str) -> dict[str, str]:
+    """Default endpoint env values for a provider, as declared by its spec."""
+    try:
+        from claude_hub.models import AgentType
+
+        from .agent_stream.providers.spec import get_spec
+
+        spec = get_spec(AgentType(provider))
+    except Exception:
+        return {}
+    auth = getattr(spec, "auth", None)
+    keys = tuple(getattr(auth, "endpoint_env_names", ()) or ())
+    default = str(getattr(auth, "default_endpoint", "") or "")
+    defaults = {key: default for key in keys if default}
+    if provider == "claude":
+        from .terminal_runtime.defaults import DEFAULT_CLAUDE_LAUNCH_ENV
+
+        defaults.update(
+            {key: value for key, value in DEFAULT_CLAUDE_LAUNCH_ENV.items() if key in keys}
+        )
+    return defaults
+
+
+def candidate_uses_custom_endpoint(candidate: Any) -> bool:
+    """True when a priority env preset sends the provider to a non-default endpoint.
+
+    Provider quota readings describe this deployment's own account budget. A
+    saved preset that redirects a provider (typically Claude) to a third-party
+    gateway has its own budget, so those readings must not mark the candidate
+    exhausted or below reserve. Candidates without a preset never qualify: the
+    discovered MASO endpoint differs from its spec default by design.
+    """
+    provider = str(getattr(candidate, "provider", "") or "").strip().lower()
+    if not provider or not getattr(candidate, "env_preset", None):
+        return False
+    env = getattr(candidate, "env", None) or {}
+    defaults = _provider_default_endpoints(provider)
+    if not defaults:
+        return False
+    for key, expected in defaults.items():
+        value = str(env.get(key) or "").strip()
+        if not value:
+            continue
+        if _normalized_endpoint(value) != _normalized_endpoint(expected):
+            return True
+    return False
+
+
 def is_candidate_quota_exhausted(
     candidate: Any,
     quota_by_provider: Mapping[str, ProviderQuota] | None,
 ) -> bool:
     """Return True when an active, recent reading shows the candidate's quota window is exhausted."""
     if not quota_by_provider:
+        return False
+    if candidate_uses_custom_endpoint(candidate):
         return False
     now = time.time()
     provider = (candidate.provider or "").strip().lower()
@@ -248,6 +302,8 @@ def is_candidate_below_reserve(
     """Protect automatic headroom across active windows, releasing windows past resets_at."""
     if is_candidate_ineligible(candidate, quota_by_provider):
         return True
+    if candidate_uses_custom_endpoint(candidate):
+        return False
     now = time.time()
     provider = (candidate.provider or "").strip().lower()
     quota = (quota_by_provider or {}).get("codex" if provider == "traex" else provider)

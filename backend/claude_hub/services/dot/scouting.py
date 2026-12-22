@@ -141,9 +141,12 @@ async def _ephemeral_model_turn(
 
     agent_type = AgentType.MASO
     env: dict[str, str] = {}
+    env_preset: str | None = None
     if target is not None:
-        agent_type, _model, _effort, env = target
-        env = dict(env)
+        from ..env_preset_resolver import split_priority_env
+
+        agent_type, _model, _effort, routed_env = target
+        env, env_preset = split_priority_env(routed_env)
     else:
         maso_spec = all_specs().get(AgentType.MASO)
         if maso_spec is not None and maso_spec.model_env_key:
@@ -161,6 +164,7 @@ async def _ephemeral_model_turn(
         ephemeral=True,
         caller_owned_ephemeral=True,
         env=env,
+        env_preset=env_preset,
     )
     workspace = _resolve_scout_workspace()
     session = await workspace_manager.ensure_workspace_agent(workspace, request, bootstrap=False)

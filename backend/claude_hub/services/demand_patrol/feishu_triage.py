@@ -767,6 +767,9 @@ async def diagnose_message(
 ) -> TriageDiagnosis:
     """Run one read-only Workspace Chat session and auto-archive it when done."""
     agent_type, launch_env = await patrol_provider_env()
+    from ..env_preset_resolver import split_priority_env
+
+    launch_env, priority_preset = split_priority_env(launch_env)
     target_workspace_id = _resolve_patrol_workspace_id(workspace_id)
     session_title = f"Patrol triage: {candidate.message_id}"
     retained = _find_retained_patrol_session(target_workspace_id, session_title)
@@ -787,6 +790,7 @@ async def diagnose_message(
                 ephemeral=True,
                 caller_owned_ephemeral=True,
                 env=launch_env,
+                env_preset=priority_preset,
             ),
             bootstrap=False,
         )

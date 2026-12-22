@@ -205,6 +205,7 @@ class _ReviewMixin(_WorkspaceManagerBase):
                     provider=reviewer.agent_type.value,
                     model=ret_model,
                     env=ret_env or None,
+                    env_preset=reviewer.env_preset,
                 )
                 if not is_heterogeneous_reviewer(
                     worker_agent_type,
@@ -245,6 +246,7 @@ class _ReviewMixin(_WorkspaceManagerBase):
                                     fallback_maso_model=default_maso_model,
                                 ),
                                 env=dict(t.env) or None,
+                                env_preset=t.env_preset,
                             ),
                             quota_map,
                             prio_settings.quota_reserve_percent,
@@ -276,6 +278,7 @@ class _ReviewMixin(_WorkspaceManagerBase):
                         provider=target.agent_type.value,
                         model=model_val,
                         env=dict(target.env) or None,
+                        env_preset=target.env_preset,
                     ),
                     quota_map,
                     prio_settings.quota_reserve_percent,
@@ -296,6 +299,7 @@ class _ReviewMixin(_WorkspaceManagerBase):
                     if (
                         session.role != WorkspaceSessionRole.REVIEWER
                         or session.agent_type != candidate_target.agent_type
+                        or (session.env_preset or None) != (candidate_target.env_preset or None)
                         or session.archived
                         or session.chat_paused
                         or session.status == ManagedSessionStatus.STOPPED
@@ -320,6 +324,7 @@ class _ReviewMixin(_WorkspaceManagerBase):
                         provider=session.agent_type.value,
                         model=sess_model,
                         env=sess_env or None,
+                        env_preset=session.env_preset,
                     )
                     if not is_heterogeneous_reviewer(
                         worker_agent_type,
@@ -373,7 +378,7 @@ class _ReviewMixin(_WorkspaceManagerBase):
                                 remote_reconnect=None,
                                 ephemeral=True,
                                 caller_owned_ephemeral=False,
-                                env_preset=None,
+                                env_preset=candidate_target.env_preset,
                             ),
                         )
                     except Exception as exc:

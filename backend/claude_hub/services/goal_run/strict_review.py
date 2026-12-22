@@ -33,6 +33,7 @@ from ..cross_reviewer import (
     _ORIGINAL_DISCOVER_MASO_SERVICE,
     CrossReviewCandidate,
     StrictReviewerTarget,
+    candidate_identity,
     canonical_maso_base_model,
     is_candidate_ineligible,
     is_candidate_quota_exhausted,
@@ -646,6 +647,23 @@ async def run_subagent_strict_review(
         override_env = (
             {"MASO_BASE_URL": maso_url} if override_pref.provider == "maso" and maso_url else None
         )
+        override_preset = (getattr(override_pref, "env_preset", None) or "").strip() or None
+        if override_preset:
+            from ..env_preset_resolver import (
+                EnvPresetNotFoundError,
+                EnvPresetParseError,
+                merge_priority_env,
+            )
+
+            try:
+                override_env = {**(override_env or {}), **merge_priority_env(override_preset)}
+            except (EnvPresetNotFoundError, EnvPresetParseError) as exc:
+                logger.warning(
+                    "goal strict review: ignoring unavailable override env preset %s: %s",
+                    override_preset,
+                    exc,
+                )
+                override_preset = None
         if override_pref.provider != "maso" or maso_url:
             override_fast = bool(getattr(override_pref, "fast", False))
             resolved_override = resolve_candidate_variant(
@@ -655,6 +673,7 @@ async def run_subagent_strict_review(
                     effort=override_pref.effort,
                     env=override_env,
                     fast=override_fast,
+                    env_preset=override_preset,
                 ),
                 cursor_models if override_pref.provider == "cursor" else maso_model_options,
             )
@@ -666,6 +685,7 @@ async def run_subagent_strict_review(
                         resolved_override.effort,
                         resolved_override.env,
                         fast=True,
+                        env_preset=resolved_override.env_preset,
                     )
                 if (
                     resolved_override.provider == "maso"
@@ -673,13 +693,16 @@ async def run_subagent_strict_review(
                     and default_maso_model
                 ):
                     resolved_override = CrossReviewCandidate(
-                        "maso", default_maso_model, env=resolved_override.env
+                        "maso",
+                        default_maso_model,
+                        env=resolved_override.env,
+                        env_preset=resolved_override.env_preset,
                     )
                 if not is_candidate_ineligible(resolved_override, quota_map):
-                    override_key = (resolved_override.provider, resolved_override.model)
+                    override_key = candidate_identity(resolved_override)
                     candidates = [
                         resolved_override,
-                        *[c for c in candidates if (c.provider, c.model) != override_key],
+                        *[c for c in candidates if candidate_identity(c) != override_key],
                     ]
     if not candidates:
         raise RuntimeError(
@@ -757,6 +780,7 @@ async def run_subagent_strict_review(
                     effort=candidate.effort,
                     fast=True if candidate.fast else None,
                     env=dict(candidate.env or {}),
+                    env_preset=candidate.env_preset,
                     parent_tab_id=goal.tab_id,
                     caller_tab_id=goal.tab_id,
                     cwd=context.primary_cwd or tab.cwd,

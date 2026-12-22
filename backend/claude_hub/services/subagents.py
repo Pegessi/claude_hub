@@ -871,6 +871,10 @@ class SubagentService(_SubagentTurnOpsMixin):
         from .cross_reviewer import extract_resolved_fast
 
         agent_type, model, effort, base_env = await self._resolve_subagent_defaults(req)
+        from .env_preset_resolver import split_priority_env
+
+        base_env, priority_preset = split_priority_env(base_env, req.env_preset)
+        effective_env_preset = req.env_preset or priority_preset
         env = self._launch_env(
             req, agent_type=agent_type, model=model, effort=effort, base_env=base_env
         )
@@ -937,7 +941,7 @@ class SubagentService(_SubagentTurnOpsMixin):
                 effort=effort,
                 fast=effective_fast,
                 cwd=effective_cwd,
-                env_preset=req.env_preset,
+                env_preset=effective_env_preset,
                 name=name,
                 keep=req.keep,
                 notify_parent=req.notify_parent or "auto",

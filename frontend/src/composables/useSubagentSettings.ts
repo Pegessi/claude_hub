@@ -1,4 +1,5 @@
-import { readonly, ref } from 'vue'
+import { computed, readonly, ref } from 'vue'
+import { useLaunchEnvPresets } from '@/composables/useLaunchEnvPresets'
 import { hydrateModelCatalog } from '@/composables/useModelCatalog'
 import type { ProviderCatalogEntry, SubagentPrioritySettings } from '@/types'
 import {
@@ -362,6 +363,17 @@ export function resetSubagentSettingsCache(): void {
     window.removeEventListener(SUBAGENT_SETTINGS_UPDATED_EVENT, handleExternalSettingsUpdated)
     windowListenerBound = false
   }
+}
+
+export function useSubagentEnvPresetOptions() {
+  const { envPresets } = useLaunchEnvPresets()
+  const options = computed(() => envPresets.value.filter(preset => preset.id !== 'none'))
+
+  function labelFor(id: string): string {
+    return options.value.find(preset => preset.id === id)?.name || id
+  }
+
+  return { options, labelFor }
 }
 
 export function useSubagentSettings() {

@@ -40,6 +40,8 @@ class CrossReviewerTarget:
     session_kind: SessionKind
     env: dict[str, str]
     default_maso_model: str | None = None
+    # Saved priority env preset that produced ``env`` (None = provider default).
+    env_preset: str | None = None
 
 
 @dataclass(frozen=True)
@@ -51,9 +53,16 @@ class CrossReviewCandidate:
     effort: str | None = None
     env: dict[str, str] | None = None
     fast: bool = False
+    # Saved priority env preset id this candidate launches with (None = default).
+    env_preset: str | None = None
 
 
 StrictReviewerTarget = CrossReviewCandidate
+
+
+def candidate_identity(candidate: CrossReviewCandidate) -> tuple[str, str | None, str | None]:
+    """Dedupe key that keeps same-provider/model entries with different presets apart."""
+    return (candidate.provider, candidate.model, candidate.env_preset)
 
 
 _PROVIDER_MODEL_ENV_KEYS: Mapping[AgentType, tuple[str, ...]] = {
@@ -489,7 +498,12 @@ def resolve_candidate_variant(
                     effort.provider_model_id or (option.provider_model_id or option.id) + suffix
                 )
                 return CrossReviewCandidate(
-                    candidate.provider, variant, None, candidate.env, fast=candidate.fast
+                    candidate.provider,
+                    variant,
+                    None,
+                    candidate.env,
+                    fast=candidate.fast,
+                    env_preset=candidate.env_preset,
                 )
     advertised = _advertised_model_ids(models)
     if variant not in advertised and candidate.model in advertised:
@@ -501,6 +515,11 @@ def resolve_candidate_variant(
         variant = base + suffix
     if variant in advertised:
         return CrossReviewCandidate(
-            candidate.provider, variant, None, candidate.env, fast=candidate.fast
+            candidate.provider,
+            variant,
+            None,
+            candidate.env,
+            fast=candidate.fast,
+            env_preset=candidate.env_preset,
         )
     return None

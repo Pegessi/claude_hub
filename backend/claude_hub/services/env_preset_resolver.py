@@ -226,3 +226,51 @@ def validate_env_preset_text(text: str) -> Dict[str, str]:
 def resolved_env_preset_keys(env: Dict[str, str]) -> list[str]:
     """Return env keys only — safe for logs/JSON without leaking values."""
     return sorted(env.keys())
+
+
+# Internal marker carried by env dicts resolved from a Subagent Priority entry's
+# ``env_preset``. Consumers split it out (``split_priority_env``) so the marker
+# never reaches a launched session as a real environment variable, while the
+# resolved preset variables stay in the launch env.
+PRIORITY_ENV_PRESET_KEY = "CLAUDE_HUB_ENV_PRESET"
+
+
+def merge_priority_env(preset: Optional[str]) -> dict[str, str]:
+    """Resolve a priority entry's env preset into launch env plus its identity marker.
+
+    Raises the same errors as :func:`resolve_env_preset`; callers decide whether
+    an unreachable preset skips that routing entry or fails an explicit request.
+    """
+    cleaned = (preset or "").strip()
+    if not cleaned:
+        return {}
+    resolved_id, preset_env = resolve_env_preset(cleaned)
+    merged = dict(preset_env)
+    merged[PRIORITY_ENV_PRESET_KEY] = resolved_id
+    return merged
+
+
+def split_priority_env(
+    env: Optional[Dict[str, str]],
+    explicit_preset: Optional[str] = None,
+) -> tuple[Dict[str, str], Optional[str]]:
+    """Split a routed env into ``(launch_env, env_preset)`` without leaking the marker.
+
+    ``explicit_preset`` (a request/CLI ``--env-preset``) wins over the priority
+    entry's preset: when supplied, variables that the entry preset contributed are
+    dropped so the explicit preset's endpoint and credentials are not overridden.
+    """
+    cleaned = {key: value for key, value in (env or {}).items() if key != PRIORITY_ENV_PRESET_KEY}
+    entry_preset = (env or {}).get(PRIORITY_ENV_PRESET_KEY) or None
+    if not explicit_preset:
+        return cleaned, entry_preset
+    if entry_preset == explicit_preset:
+        # Routing consumers that re-assert the same preset id keep its variables.
+        return cleaned, explicit_preset
+    if entry_preset:
+        try:
+            _, entry_env = resolve_env_preset(entry_preset)
+        except (EnvPresetNotFoundError, EnvPresetParseError):
+            entry_env = {}
+        cleaned = {key: value for key, value in cleaned.items() if entry_env.get(key) != value}
+    return cleaned, explicit_preset

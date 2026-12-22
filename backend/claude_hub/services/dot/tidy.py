@@ -167,6 +167,9 @@ async def default_tidy_model_caller(prompt: str) -> str:
     if target is None:
         raise RuntimeError("No supported model provider available for isolated Dot tidy")
     agent_type, _model, _effort, launch_env = target
+    from ..env_preset_resolver import split_priority_env
+
+    launch_env, priority_preset = split_priority_env(launch_env)
     host_workspace_id = _resolve_tidy_host_workspace_id()
     request = EnsureWorkspaceAgentRequest(
         agent_type=agent_type,
@@ -178,6 +181,7 @@ async def default_tidy_model_caller(prompt: str) -> str:
         ephemeral=True,
         caller_owned_ephemeral=True,
         env=dict(launch_env),
+        env_preset=priority_preset,
     )
     session = await workspace_manager.ensure_workspace_agent(
         host_workspace_id,

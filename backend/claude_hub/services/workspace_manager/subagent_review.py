@@ -798,6 +798,7 @@ class _SubagentTaskReviewMixin:
                             effort=candidate.effort,
                             fast=True if candidate.fast else None,
                             env=dict(candidate.env or {}),
+                            env_preset=candidate.env_preset,
                             parent_tab_id=None,
                             caller_tab_id=None,
                             caller_subagent_id=None,

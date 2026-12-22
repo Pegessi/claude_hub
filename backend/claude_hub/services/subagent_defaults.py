@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, Callable, Dict, Optional, Tuple
 
 from ..models import AgentType, StreamModelOption
 from ..models.subagent import SubagentCreate
 from .agent_stream.providers.spec import all_specs
+
+logger = logging.getLogger(__name__)
 
 
 async def resolve_subagent_target_defaults(
@@ -28,6 +31,13 @@ async def resolve_subagent_target_defaults(
         read_cached_quota_map,
         resolve_candidate_variant,
         resolve_priority_target,
+    )
+    from .env_preset_resolver import (
+        PRIORITY_ENV_PRESET_KEY,
+        EnvPresetNotFoundError,
+        EnvPresetParseError,
+        merge_priority_env,
+        split_priority_env,
     )
 
     agent_type = req.agent_type
@@ -61,9 +71,20 @@ async def resolve_subagent_target_defaults(
         if target is None:
             raise error_cls(503, "No eligible subagent provider is available")
         agent_type, default_model, default_effort, target_env = target
+        if req.env_preset:
+            # An explicit request preset replaces the entry preset wholesale,
+            # including credentials and endpoint keys, instead of mixing them.
+            target_env, _ = split_priority_env(target_env, req.env_preset)
         spec = all_specs()[agent_type]
         model_keys = {spec.model_env_key, *spec.effort_env_keys}
-        env = {**{k: v for k, v in target_env.items() if k not in model_keys}, **env}
+        # A priority entry's env preset contributes the real model env (for
+        # example a third-party Claude gateway model); keep those keys so the
+        # recorded model and launch env match what the preset pins.
+        preset_pinned = PRIORITY_ENV_PRESET_KEY in target_env
+        env = {
+            **{k: v for k, v in target_env.items() if preset_pinned or k not in model_keys},
+            **env,
+        }
 
     spec = all_specs()[agent_type]
     env_model = (env.get(spec.model_env_key) or "").strip() if spec.model_env_key else ""
@@ -110,7 +131,18 @@ async def resolve_subagent_target_defaults(
             pref_model = pref.model or (
                 discovered_default if agent_type == AgentType.MASO else None
             )
-            cand = CrossReviewCandidate(pref.provider, pref_model, pref.effort, env)
+            preset = (getattr(pref, "env_preset", None) or "").strip() or None
+            pref_env = env
+            if preset and not req.env_preset:
+                try:
+                    pref_env = {**merge_priority_env(preset), **env}
+                except (EnvPresetNotFoundError, EnvPresetParseError):
+                    # A deleted preset must not break the whole settings list.
+                    pref_env = env
+                    preset = None
+            cand = CrossReviewCandidate(
+                pref.provider, pref_model, pref.effort, pref_env, env_preset=preset
+            )
             if agent_type == AgentType.MASO and pref.effort and catalog:
                 resolved_pref = resolve_candidate_variant(cand, catalog)
                 if resolved_pref is not None:
@@ -138,6 +170,25 @@ async def resolve_subagent_target_defaults(
         if chosen:
             model = model or chosen.model
             effort = effort or chosen.effort
+            preset = (getattr(chosen, "env_preset", None) or "").strip() or None
+            if preset and not req.env_preset:
+                try:
+                    preset_env = merge_priority_env(preset)
+                except (EnvPresetNotFoundError, EnvPresetParseError) as exc:
+                    # Explicit provider requests must stay usable even when a
+                    # saved global preset was deleted; fall back to provider env.
+                    logger.warning(
+                        "subagent: ignoring unavailable env preset %s for %s: %s",
+                        preset,
+                        chosen.provider,
+                        exc,
+                    )
+                    preset_env = {}
+                # An explicit request env/model still wins over the stored preset.
+                env = {**preset_env, **env}
+                model_key = spec.model_env_key
+                preset_model = (env.get(model_key) or "").strip() if model_key else ""
+                model = model or preset_model or None
         if agent_type == AgentType.MASO and not model:
             if tier == "lightweight" and base_url and catalog:
                 lw_pool = [

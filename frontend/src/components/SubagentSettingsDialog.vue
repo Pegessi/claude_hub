@@ -87,7 +87,7 @@
             >
               <div
                 v-for="(candidate, index) in activeCandidates"
-                :key="`${activeTier}-${index}-${candidate.provider}-${candidate.model || ''}-${candidate.effort || ''}`"
+                :key="`${activeTier}-${index}-${candidate.provider}-${candidate.model || ''}-${candidate.effort || ''}-${candidate.env_preset || ''}`"
                 :class="[
                   'candidate',
                   { 'candidate--skipped': candidateQuota(candidate).willAutoSkip },
@@ -106,6 +106,11 @@
                       v-if="candidateFastEnabled(candidate)"
                       class="sa-fast-chip"
                     >Fast</span>
+                    <span
+                      v-if="candidate.env_preset"
+                      class="sa-env-preset-chip"
+                      :data-testid="`sa-candidate-env-preset-${index}`"
+                    >{{ envPresetLabelFor(candidate.env_preset) }}</span>
                   </div>
                   <div class="sa-candidate-quota-row">
                     <span
@@ -165,7 +170,9 @@
             </p>
 
             <div class="sa-builder">
-              <div class="sa-builder-row">
+              <div
+                :class="['sa-builder-row', { 'sa-builder-row--with-env-preset': providerSupportsEnvPreset(provider) }]"
+              >
                 <div class="sa-field">
                   <div class="sa-field-head">
                     <label
@@ -241,6 +248,33 @@
                       :value="item.id"
                     >
                       {{ item.label || effortLabel(item.id) }}
+                    </option>
+                  </select>
+                </div>
+
+                <div
+                  v-if="providerSupportsEnvPreset(provider)"
+                  class="sa-field"
+                >
+                  <label
+                    class="sa-field-label"
+                    for="subagent-env-preset"
+                  >Env Preset</label>
+                  <select
+                    id="subagent-env-preset"
+                    v-model="envPreset"
+                    class="sa-control"
+                    data-testid="sa-env-preset"
+                  >
+                    <option value="">
+                      No env preset (provider default)
+                    </option>
+                    <option
+                      v-for="preset in envPresetOptions"
+                      :key="preset.id"
+                      :value="preset.id"
+                    >
+                      {{ preset.name }}
                     </option>
                   </select>
                 </div>
@@ -393,6 +427,7 @@ import {
   commitSubagentSettings,
   getCachedSubagentSettings,
   loadSubagentSettings,
+  useSubagentEnvPresetOptions,
 } from '@/composables/useSubagentSettings'
 import type {
   ModelCatalogProviderId,
@@ -414,6 +449,7 @@ import {
   normalizeQuotaReservePercent,
   normalizeSubagentPrioritySettings,
   providerLabel,
+  providerSupportsEnvPreset,
   resolveModelSelection,
   serializeCandidatePreference,
   type QuotaBadgeInfo,
@@ -437,6 +473,7 @@ const loadError = ref(false)
 const statusMessage = ref('')
 const statusError = ref(false)
 
+const { options: envPresetOptions, labelFor: envPresetLabelFor } = useSubagentEnvPresetOptions()
 const modelCatalog = useModelCatalog()
 const cachedProviders = modelCatalog.providers.value
 const activeTier = ref<PriorityTier>('primary')
@@ -450,6 +487,7 @@ const selectedModelChoice = ref('')
 const customModel = ref('')
 const effort = ref('')
 const fast = ref(false)
+const envPreset = ref('')
 
 let activeLoad: AbortController | null = null
 let activeSave: AbortController | null = null
@@ -514,6 +552,7 @@ const currentProviderQuota = computed(() =>
 )
 
 watch(provider, () => {
+  envPreset.value = ''
   selectedModelChoice.value = ''
   customModel.value = ''
   effort.value = ''
@@ -671,8 +710,10 @@ function add() {
     activeModelId.value,
     effortEnabled.value ? effort.value : '',
     fastSupported.value ? fast.value : false,
+    providerSupportsEnvPreset(provider.value) ? envPreset.value : '',
   )
   activeCandidates.value = [...activeCandidates.value, candidate]
+  envPreset.value = ''
   selectedModelChoice.value = ''
   customModel.value = ''
   effort.value = ''
@@ -808,6 +849,7 @@ onBeforeUnmount(() => {
 .sa-provider-badge { flex: 0 0 auto; font-size: 11px; font-weight: 650; padding: 1px 7px; border-radius: 999px; background: var(--ch-color-surface-sunken); border: 1px solid var(--ch-color-border); color: var(--ch-color-text); }
 .sa-candidate-label { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; font-weight: 550; color: var(--ch-color-text-strong); }
 .sa-effort-chip { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--ch-color-accent-soft); border: 1px solid var(--ch-color-accent-border); color: var(--ch-color-accent-text, var(--ch-color-accent)); }
+.sa-env-preset-chip { min-width: 0; max-width: 100%; overflow-wrap: anywhere; word-break: break-word; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--ch-color-surface-sunken); border: 1px solid var(--ch-color-border); color: var(--ch-color-text-muted); }
 .sa-fast-chip { flex: 0 0 auto; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--ch-color-warning-bg, rgba(210, 153, 34, 0.16)); border: 1px solid var(--ch-color-warning-border, rgba(210, 153, 34, 0.4)); color: var(--ch-color-warning-text, var(--ch-color-warning, #d29922)); }
 .sa-fast-row { display: flex; align-items: center; }
 .sa-fast-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--ch-color-text); cursor: pointer; }
@@ -825,6 +867,7 @@ onBeforeUnmount(() => {
 .sa-icon-btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .sa-builder { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 8px; border-top: 1px solid var(--ch-color-border-muted); min-width: 0; }
 .sa-builder-row { display: grid; grid-template-columns: minmax(120px, 1.05fr) minmax(150px, 1.35fr) minmax(115px, 1fr) auto; gap: 8px; align-items: end; min-width: 0; }
+.sa-builder-row--with-env-preset { grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 0.8fr) minmax(0, 1.3fr) auto; }
 .sa-field { display: grid; gap: 4px; min-width: 0; }
 .sa-field-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
 .sa-field-label { font-size: 11px; font-weight: 600; color: var(--ch-color-text-muted); }
@@ -854,7 +897,7 @@ onBeforeUnmount(() => {
   .sa-body { padding: 10px 16px; gap: 8px; }
   .sa-section { padding: 10px; gap: 8px; }
   .sa-builder { gap: 8px; padding-top: 6px; }
-  .sa-builder-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .sa-builder-row, .sa-builder-row--with-env-preset { grid-template-columns: minmax(0, 1fr); gap: 6px; }
   .candidate { grid-template-columns: auto minmax(0, 1fr); padding: 6px 8px; gap: 6px; }
   .sa-candidate-controls { grid-column: 1 / -1; justify-content: flex-end; }
   .sa-reserve-controls { width: 100%; justify-content: space-between; }

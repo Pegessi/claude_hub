@@ -188,6 +188,7 @@ class _ReviewResourcesMixin(_WorkspaceManagerBase):
                 provider=session.agent_type.value,
                 model=model,
                 env=env or None,
+                env_preset=session.env_preset,
             )
 
         if quota_by_provider is not None:

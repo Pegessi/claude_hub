@@ -214,6 +214,7 @@ export interface SubagentModelPreference {
   model: string | null
   effort: string | null
   fast?: boolean
+  env_preset?: string | null
 }
 export type CrossReviewCandidate = SubagentModelPreference
 

@@ -24,6 +24,9 @@ async def recommend_daily_decisions(prompt: str, workspace_id: str) -> str:
     from claude_hub.api.agent_stream import get_managed_tailer_manager
 
     agent_type, env = await patrol_provider_env(require_read_only=True)
+    from ..env_preset_resolver import split_priority_env
+
+    env, priority_preset = split_priority_env(env)
     target = _resolve_patrol_workspace_id(workspace_id)
     title = "Patrol daily decision brief"
     retained = _find_retained_patrol_session(target, title)
@@ -41,6 +44,7 @@ async def recommend_daily_decisions(prompt: str, workspace_id: str) -> str:
             ephemeral=True,
             caller_owned_ephemeral=True,
             env=env,
+            env_preset=priority_preset,
         ),
         bootstrap=False,
     )

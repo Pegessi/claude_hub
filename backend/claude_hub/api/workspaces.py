@@ -508,7 +508,10 @@ async def create_task(
                     allowed_agent_types=allowed_agents,
                 )
                 if resolved is not None:
+                    from ..services.env_preset_resolver import split_priority_env
+
                     r_agent, r_model, r_effort, r_env = resolved
+                    _, r_env_preset = split_priority_env(r_env, payload.env_preset)
                     r_fast = extract_resolved_fast(r_agent, r_model, r_env)
                     if probe_env:
                         from ..services.agent_stream.providers.model_options import (
@@ -566,6 +569,7 @@ async def create_task(
                             "effort": r_effort,
                             "fast": effective_fast,
                             "session_kind": next_kind,
+                            "env_preset": payload.env_preset or r_env_preset,
                         }
                     )
                 elif is_candidate_ineligible(CrossReviewCandidate("codex"), quotas):

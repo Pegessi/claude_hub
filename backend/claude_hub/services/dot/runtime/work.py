@@ -45,215 +45,19 @@ from claude_hub.services.dot.runtime.obligations import (
     project_committed_task_transition,
     watch_own_created_task,
 )
+
+# Priority routing helpers live in a sibling module to keep this file within the
+# backend line budget; re-exported here because callers and tests patch these names.
+from claude_hub.services.dot.runtime.priority_target import (
+    _infer_delegate_agent_from_model,
+    _resolve_default_delegate_target,
+)
 from claude_hub.services.dot.runtime.session import DotSessionService
 from claude_hub.services.dot.tidy import (
     TidyModelCaller,
     build_isolated_tidy_prompt,
     default_tidy_model_caller,
 )
-
-
-async def _resolve_default_delegate_target(
-    *,
-    readonly: bool = False,
-    remote: bool = False,
-    maso_env: Optional[dict[str, str]] = None,
-) -> tuple[str, Optional[str], Optional[str], Optional[bool]]:
-    """Resolve default worker (agent_type, model, effort, fast) via two-tier priority routing, fallback ('codex', None, None, None)."""
-    from claude_hub.models import AgentType
-    from claude_hub.services.cross_review_settings import read_subagent_settings
-    from claude_hub.services.cross_reviewer import (
-        CrossReviewCandidate,
-        extract_resolved_fast,
-        is_candidate_below_reserve,
-        is_candidate_ineligible,
-        read_cached_quota_map,
-        resolve_priority_target,
-    )
-
-    try:
-        settings = await asyncio.to_thread(read_subagent_settings)
-        quotas = await read_cached_quota_map()
-    except Exception:
-        logger.debug(
-            "Priority routing unavailable for dot delegate; falling back to codex",
-            exc_info=True,
-        )
-        return "codex", None, None, None
-
-    has_configured_tier = bool(settings.lightweight_candidates or settings.preferred_candidates)
-    codex_below_reserve = is_candidate_below_reserve(
-        CrossReviewCandidate("codex"),
-        quotas,
-        settings.quota_reserve_percent,
-    )
-    if has_configured_tier or codex_below_reserve:
-        tier: Literal["primary", "lightweight"] = "lightweight" if readonly else "primary"
-        allowed = (
-            {AgentType.CLAUDE, AgentType.CODEX, AgentType.CURSOR}
-            if remote
-            else {
-                AgentType.CLAUDE,
-                AgentType.CODEX,
-                AgentType.CURSOR,
-                AgentType.MASO,
-                AgentType.ANTIGRAVITY,
-            }
-        )
-        resolved = await resolve_priority_target(
-            tier,
-            maso_env=maso_env,
-            quota_by_provider=quotas,
-            allowed_agent_types=allowed,
-        )
-        if resolved is not None:
-            agent_type, resolved_model, resolved_effort, r_env = resolved
-            r_fast = extract_resolved_fast(agent_type, resolved_model, r_env)
-            return (
-                str(agent_type.value),
-                resolved_model,
-                resolved_effort,
-                (True if r_fast else None),
-            )
-        if is_candidate_ineligible(CrossReviewCandidate("codex"), quotas):
-            raise ValueError(
-                "No eligible automatic provider available (all configured/installed providers are over quota or unconfigured)."
-            )
-    return "codex", None, None, None
-
-
-async def _infer_delegate_agent_from_model(
-    raw_model: str,
-    *,
-    readonly: bool = False,
-    remote: bool = False,
-    maso_env: Optional[dict[str, str]] = None,
-) -> str:
-    """Infer the provider for a model-only ``dot delegate --model`` call before falling back to codex."""
-    from claude_hub.models import AgentType
-    from claude_hub.services.agent_stream.native import (
-        cached_model_catalog_for,
-        native_provider_binary_available,
-    )
-    from claude_hub.services.cross_review_settings import read_subagent_settings
-    from claude_hub.services.cross_reviewer import (
-        _advertised_model_ids,
-        canonical_model_family,
-        discover_priority_maso,
-    )
-
-    cleaned = raw_model.strip()
-    if not cleaned:
-        return "codex"
-    lowered = cleaned.lower()
-    allowed = (
-        {AgentType.CLAUDE, AgentType.CODEX, AgentType.CURSOR}
-        if remote
-        else {
-            AgentType.CLAUDE,
-            AgentType.CODEX,
-            AgentType.CURSOR,
-            AgentType.MASO,
-            AgentType.ANTIGRAVITY,
-        }
-    )
-
-    for sep in (":", "/"):
-        if sep in lowered:
-            prefix, rest = lowered.split(sep, 1)
-            try:
-                prefixed_agent = AgentType(prefix.strip())
-            except ValueError:
-                prefixed_agent = None
-            if prefixed_agent is not None and prefixed_agent in allowed and rest.strip():
-                return str(prefixed_agent.value)
-
-    base_url: str | None = None
-    maso_models: list[Any] = []
-    if AgentType.MASO in allowed:
-        try:
-            base_url, maso_models, _ = await discover_priority_maso(env=maso_env)
-        except Exception:
-            base_url, maso_models = None, []
-
-    def _provider_usable(agent_type: AgentType) -> bool:
-        if agent_type not in allowed:
-            return False
-        if agent_type == AgentType.MASO:
-            return bool(base_url)
-        return native_provider_binary_available(agent_type)
-
-    preferences: list[Any] = []
-    try:
-        settings = await asyncio.to_thread(read_subagent_settings)
-        preferences = (
-            [*settings.lightweight_candidates, *settings.preferred_candidates]
-            if readonly
-            else [*settings.preferred_candidates, *settings.lightweight_candidates]
-        )
-    except Exception:
-        preferences = []
-
-    # 1. Exact or variant match against user's configured priority preferences.
-    for pref in preferences:
-        try:
-            p_type = AgentType(pref.provider)
-        except ValueError:
-            continue
-        if not pref.model or not _provider_usable(p_type):
-            continue
-        pref_model_low = pref.model.strip().lower()
-        variants = {pref_model_low}
-        if pref.effort:
-            eff = pref.effort.strip().lower()
-            if pref.provider == "maso":
-                variants.add(f"{pref_model_low}_reasoning_{eff}")
-            elif pref.provider == "cursor":
-                variants.add(f"{pref_model_low}-{eff}")
-                variants.add(f"{pref_model_low}-{eff}-fast")
-        if getattr(pref, "fast", False) and pref.provider == "cursor":
-            variants.add(f"{pref_model_low}-fast")
-        if lowered in variants:
-            return str(p_type.value)
-
-    # 2. Live/cached provider catalogs.
-    if AgentType.MASO in allowed and base_url and maso_models:
-        maso_ids = {item.lower() for item in _advertised_model_ids(maso_models)}
-        if lowered in maso_ids:
-            return str(AgentType.MASO.value)
-
-    for cli_type in (
-        AgentType.CLAUDE,
-        AgentType.CODEX,
-        AgentType.ANTIGRAVITY,
-        AgentType.CURSOR,
-    ):
-        if not _provider_usable(cli_type):
-            continue
-        cat_options = cached_model_catalog_for(str(cli_type.value), trigger_refresh=False).options
-        cat_ids = {item.lower() for item in _advertised_model_ids(cat_options)}
-        if lowered in cat_ids:
-            return str(cli_type.value)
-
-    # 3. Canonical base model family match against configured priority preferences.
-    target_family = canonical_model_family(cleaned)
-    if target_family:
-        for pref in preferences:
-            try:
-                p_type = AgentType(pref.provider)
-            except ValueError:
-                continue
-            if not pref.model or not _provider_usable(p_type):
-                continue
-            if canonical_model_family(pref.model) == target_family:
-                return str(p_type.value)
-
-    # 4. Unambiguous transport-specific naming conventions before legacy codex fallback.
-    if "_reasoning_" in lowered and _provider_usable(AgentType.MASO):
-        return str(AgentType.MASO.value)
-    if lowered.startswith("claude-") and _provider_usable(AgentType.CLAUDE):
-        return str(AgentType.CLAUDE.value)
-    return "codex"
 
 
 class DotWorkService(DotSessionService, ABC):
@@ -656,6 +460,7 @@ class DotWorkService(DotSessionService, ABC):
             resolved_effort: Optional[str] = effort
             resolved_fast: Optional[bool] = fast
             preset_probe_env: Optional[dict[str, str]] = None
+            priority_env: dict[str, str] = {}
             if env_preset:
                 from ...env_preset_resolver import (
                     EnvPresetNotFoundError,
@@ -698,6 +503,7 @@ class DotWorkService(DotSessionService, ABC):
                 resolved_tuple = await _resolve_default_delegate_target(**target_kwargs)
                 resolved_agent, priority_model, priority_effort = resolved_tuple[:3]
                 priority_fast = resolved_tuple[3] if len(resolved_tuple) > 3 else None
+                priority_env = resolved_tuple[4] if len(resolved_tuple) > 4 else {}
                 preset_dict = target_kwargs.get("maso_env")
                 if isinstance(preset_dict, dict):
                     from ...agent_stream.providers.model_options import (
@@ -742,6 +548,10 @@ class DotWorkService(DotSessionService, ABC):
                     resolved_effort = priority_effort
                 if resolved_fast is None and priority_fast is not None:
                     resolved_fast = priority_fast
+                if not env_preset:
+                    from ...env_preset_resolver import PRIORITY_ENV_PRESET_KEY
+
+                    env_preset = (priority_env.get(PRIORITY_ENV_PRESET_KEY) or "").strip() or None
 
             session_kind = None
             use_ephemeral: Optional[bool] = ephemeral

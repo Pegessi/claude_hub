@@ -20,6 +20,17 @@ export const CATALOG_PROVIDERS: readonly ModelCatalogProviderId[] = [
   'antigravity',
 ] as const
 
+export const ENV_PRESET_PROVIDERS: readonly ModelCatalogProviderId[] = [
+  'maso',
+  'claude',
+  'cursor',
+  'traex',
+] as const
+
+export function providerSupportsEnvPreset(provider: ModelCatalogProviderId): boolean {
+  return ENV_PRESET_PROVIDERS.includes(provider)
+}
+
 export const DEFAULT_QUOTA_RESERVE_PERCENT = 15
 export const MIN_QUOTA_RESERVE_PERCENT = 0
 export const MAX_QUOTA_RESERVE_PERCENT = 50
@@ -1061,15 +1072,19 @@ export function serializeCandidatePreference(
   rawModel: string | null | undefined,
   rawEffort: string | null | undefined,
   rawFast: boolean | string | null | undefined = false,
+  rawEnvPreset?: string | null,
 ): SubagentModelPreference {
   const resolved = resolveModelSelection(providerEntry, rawModel, rawEffort, rawFast)
   const fastField = resolved.fast ? { fast: true } : {}
+  const envPreset = rawEnvPreset?.trim()
+  const envPresetField = envPreset ? { env_preset: envPreset } : {}
   if (providerEntry.effort_mode === 'none') {
     return {
       provider: providerEntry.provider,
       model: resolved.baseModelId || null,
       effort: null,
       ...fastField,
+      ...envPresetField,
     }
   }
   if (providerEntry.effort_mode === 'env_key') {
@@ -1078,6 +1093,7 @@ export function serializeCandidatePreference(
       model: resolved.baseModelId || null,
       effort: resolved.effort || null,
       ...fastField,
+      ...envPresetField,
     }
   }
   // model_variants / model_id_suffix: effort requires a concrete model
@@ -1087,6 +1103,7 @@ export function serializeCandidatePreference(
       model: null,
       effort: null,
       ...fastField,
+      ...envPresetField,
     }
   }
   return {
@@ -1094,6 +1111,7 @@ export function serializeCandidatePreference(
     model: resolved.baseModelId,
     effort: resolved.effort || null,
     ...fastField,
+    ...envPresetField,
   }
 }
 
@@ -1387,11 +1405,13 @@ function normalizeCandidateList(raw: unknown): SubagentModelPreference[] {
     const model = typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : null
     const effort = typeof rec.effort === 'string' && rec.effort.trim() ? rec.effort.trim() : null
     const fast = isTruthyFastFlag(rec.fast)
+    const envPreset = typeof rec.env_preset === 'string' && rec.env_preset.trim() ? rec.env_preset.trim() : null
     result.push({
       provider,
       model,
       effort,
       ...(fast ? { fast: true } : {}),
+      ...('env_preset' in rec ? { env_preset: envPreset } : {}),
     })
     if (result.length >= MAX_TIER_CANDIDATES) break
   }

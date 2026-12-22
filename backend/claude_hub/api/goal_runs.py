@@ -24,7 +24,7 @@ from ..models import (
     User,
 )
 from ..models.chat_image import ChatImageAttachment
-from ..models.goal_run import GoalObjectiveUpdate
+from ..models.goal_run import GoalObjectiveUpdate, SubagentModelPreference
 from ..models.schema_domains.runtime import REASONING_EFFORTS
 from ..services.cross_review_settings import (
     CrossReviewSettings,
@@ -487,11 +487,39 @@ async def get_cross_review_settings(
     return await _cross_review_payload(await asyncio.to_thread(read_cross_review_settings))
 
 
+def _validate_priority_env_presets(
+    *groups: list[SubagentModelPreference] | None,
+) -> None:
+    """Reject saving an entry that references an unknown or unparsable env preset."""
+    from ..services.env_preset_resolver import (
+        EnvPresetNotFoundError,
+        EnvPresetParseError,
+        resolve_env_preset,
+    )
+
+    presets = {
+        preset
+        for group in groups
+        for pref in group or ()
+        if (preset := (getattr(pref, "env_preset", None) or "").strip())
+    }
+    for preset in sorted(presets):
+        try:
+            resolve_env_preset(preset)
+        except EnvPresetNotFoundError:
+            raise HTTPException(status_code=400, detail=f"Unknown env preset: {preset}") from None
+        except EnvPresetParseError as exc:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid env preset {preset}: {exc}"
+            ) from None
+
+
 @router.put("/api/subagents/settings")
 @router.put("/api/goals/cross-review-settings")
 async def put_cross_review_settings(
     settings: CrossReviewSettings, current_user: User = Depends(get_current_user)
 ) -> dict[str, object]:
+    _validate_priority_env_presets(settings.preferred_candidates, settings.lightweight_candidates)
     await asyncio.to_thread(write_cross_review_settings, settings)
     return await _cross_review_payload(settings)
 
@@ -501,6 +529,7 @@ async def put_cross_review_settings(
 async def patch_cross_review_settings_endpoint(
     patch: CrossReviewSettingsPatch, current_user: User = Depends(get_current_user)
 ) -> dict[str, object]:
+    _validate_priority_env_presets(patch.preferred_candidates, patch.lightweight_candidates)
     updated = await asyncio.to_thread(patch_cross_review_settings, patch)
     return await _cross_review_payload(updated)
 

@@ -37,6 +37,12 @@ from claude_hub.services.cross_reviewer_quota import (
     is_candidate_ineligible,
     is_candidate_quota_exhausted,
 )
+from claude_hub.services.env_preset_resolver import (
+    EnvPresetNotFoundError,
+    EnvPresetParseError,
+    merge_priority_env,
+    split_priority_env,
+)
 from claude_hub.services.local_runtime_settings import local_setting
 from claude_hub.services.maso_discovery import discover_maso_service
 
@@ -63,6 +69,7 @@ from claude_hub.services.cross_reviewer_models import (
     _explicit_agent_model,
     _model_vendor_architecture,
     _unpinned_default_matches_model,
+    candidate_identity,
     canonical_model_family,
     is_heterogeneous_reviewer,
     is_lightweight_review_model,
@@ -261,12 +268,31 @@ async def resolve_priority_target(
             elif not native_provider_binary_available(agent_type):
                 continue
             pref_fast = bool(getattr(pref, "fast", False))
+            preset = (getattr(pref, "env_preset", None) or "").strip() or None
+            base_env: dict[str, str] = (
+                {"MASO_BASE_URL": base_url} if base_url and pref.provider == "maso" else {}
+            )
+            if preset:
+                try:
+                    base_env.update(await asyncio.to_thread(merge_priority_env, preset))
+                except (EnvPresetNotFoundError, EnvPresetParseError) as exc:
+                    # A stale/deleted preset only drops this routing entry; the
+                    # remaining tiers stay usable and no preset text is logged.
+                    logger.warning(
+                        "subagent priority: skipping %s entry with unavailable env preset "
+                        "%s: %s",
+                        pref.provider,
+                        preset,
+                        exc,
+                    )
+                    continue
             candidate = CrossReviewCandidate(
                 pref.provider,
                 pref.model,
                 pref.effort,
-                {"MASO_BASE_URL": base_url} if base_url and pref.provider == "maso" else None,
+                base_env or None,
                 fast=pref_fast,
+                env_preset=preset,
             )
             catalog: Sequence[str | StreamModelOption] = models if pref.provider == "maso" else ()
             if pref.provider == "cursor" and (pref.effort or pref_fast):
@@ -283,11 +309,16 @@ async def resolve_priority_target(
                     resolved.effort,
                     resolved.env,
                     fast=True,
+                    env_preset=resolved.env_preset,
                 )
             if pref.provider == "maso":
                 if not resolved.model:
                     resolved = CrossReviewCandidate(
-                        "maso", default_model, env=resolved.env, fast=resolved.fast
+                        "maso",
+                        default_model,
+                        env=resolved.env,
+                        fast=resolved.fast,
+                        env_preset=resolved.env_preset,
                     )
                 if not resolved.model or (
                     models
@@ -608,6 +639,19 @@ def select_cross_reviewer_candidates(
         else:
             candidate_env = {}
         pref_fast = bool(getattr(preference, "fast", False))
+        preset = (getattr(preference, "env_preset", None) or "").strip() or None
+        if preset:
+            try:
+                candidate_env.update(merge_priority_env(preset))
+            except (EnvPresetNotFoundError, EnvPresetParseError) as exc:
+                logger.warning(
+                    "subagent priority: skipping %s candidate with unavailable env preset "
+                    "%s: %s",
+                    preference.provider,
+                    preset,
+                    exc,
+                )
+                continue
         candidate = resolve_candidate_variant(
             CrossReviewCandidate(
                 preference.provider,
@@ -615,6 +659,7 @@ def select_cross_reviewer_candidates(
                 preference.effort,
                 candidate_env or None,
                 fast=pref_fast,
+                env_preset=preset,
             ),
             (
                 cursor_models
@@ -631,10 +676,15 @@ def select_cross_reviewer_candidates(
                 candidate.effort,
                 candidate.env,
                 fast=True,
+                env_preset=candidate.env_preset,
             )
         if candidate.provider == "maso" and not candidate.model and default_maso_model:
             candidate = CrossReviewCandidate(
-                "maso", default_maso_model, env=candidate.env, fast=candidate.fast
+                "maso",
+                default_maso_model,
+                env=candidate.env,
+                fast=candidate.fast,
+                env_preset=candidate.env_preset,
             )
         if (
             candidate.provider == "maso"
@@ -714,13 +764,13 @@ def select_cross_reviewer_candidates(
 
     def _dedupe_and_rank_tier(
         items: Sequence[CrossReviewCandidate],
-        seen_keys: set[tuple[str, str | None]],
+        seen_keys: set[tuple[str, str | None, str | None]],
         *,
         prefer_cross_arch: bool = False,
     ) -> list[CrossReviewCandidate]:
         filtered: list[CrossReviewCandidate] = []
         for candidate in items:
-            key = (candidate.provider, candidate.model)
+            key = candidate_identity(candidate)
             if key not in seen_keys and not is_candidate_ineligible(candidate, quota_by_provider):
                 filtered.append(candidate)
                 seen_keys.add(key)
@@ -737,7 +787,7 @@ def select_cross_reviewer_candidates(
             key=lambda c: is_candidate_below_reserve(c, quota_by_provider, quota_reserve_percent),
         )
 
-    seen: set[tuple[str, str | None]] = set()
+    seen: set[tuple[str, str | None, str | None]] = set()
     ranked_preferred = _dedupe_and_rank_tier(preferred_heterogeneous, seen)
     ranked_unconfigured = _dedupe_and_rank_tier(
         [*builtin_heterogeneous, *discovered_heterogeneous],
@@ -922,7 +972,7 @@ async def resolve_cross_reviewer_targets(
         quota_reserve_percent=settings.quota_reserve_percent,
         cursor_models=cursor_models,
     )
-    unconfigured_keys = {(c.provider, c.model) for c in unconfigured_base}
+    unconfigured_keys = {candidate_identity(c) for c in unconfigured_base}
     preferred_providers = {pref.provider for pref in settings.preferred_candidates}
     # Candidates produced solely by user preferred_candidates (or matching configured preferences)
     # stay strictly in Tier 1 ahead of unconfigured MASO/CLI fallbacks.
@@ -943,15 +993,15 @@ async def resolve_cross_reviewer_targets(
             c.provider != "maso"
             or has_default_maso_pref
             or canonical_model_family(c.model) in configured_maso_families
-            or (c.provider, c.model) not in unconfigured_keys
+            or candidate_identity(c) not in unconfigured_keys
         )
         if is_configured_item:
             tier1_configured.append(c)
         else:
             tier2_unconfigured.append(c)
 
-    seen_targets: set[tuple[str, str | None]] = {
-        (c.provider, c.model) for c in [*tier1_configured, *tier2_unconfigured]
+    seen_targets: set[tuple[str, str | None, str | None]] = {
+        candidate_identity(c) for c in [*tier1_configured, *tier2_unconfigured]
     }
     for raw_cli in _available_cli_candidates(effective_quota):
         cli_cand = raw_cli
@@ -962,11 +1012,11 @@ async def resolve_cross_reviewer_targets(
             if not pinned:
                 continue
             cli_cand = CrossReviewCandidate(provider=cli_cand.provider, model=pinned)
-        if (cli_cand.provider, cli_cand.model) in seen_targets:
+        if candidate_identity(cli_cand) in seen_targets:
             continue
         if is_candidate_ineligible(cli_cand, effective_quota):
             continue
-        seen_targets.add((cli_cand.provider, cli_cand.model))
+        seen_targets.add(candidate_identity(cli_cand))
         tier2_unconfigured.append(cli_cand)
 
     tier2_unconfigured.sort(
@@ -992,13 +1042,13 @@ async def resolve_cross_reviewer_targets(
         spec = get_spec(cand_type)
         if not spec.runs_on(Surface.MANAGED_CHAT):
             continue
+        reviewer_env, env_preset = split_priority_env(sanitize_reviewer_env(cand.env))
+        env_preset = cand.env_preset or env_preset
         if cand_type == AgentType.MASO:
             if not base_url or not cand.model:
                 continue
-            reviewer_env = {
-                "MASO_BASE_URL": base_url,
-                "MASO_MODEL": cand.model,
-            }
+            reviewer_env.setdefault("MASO_BASE_URL", base_url)
+            reviewer_env["MASO_MODEL"] = cand.model
             if not is_heterogeneous_reviewer(
                 worker_agent_type,
                 env,
@@ -1014,13 +1064,13 @@ async def resolve_cross_reviewer_targets(
                     session_kind=SessionKind.CHAT,
                     env=reviewer_env,
                     default_maso_model=default_model,
+                    env_preset=env_preset,
                 )
             )
             continue
 
         if not native_provider_binary_available(cand_type):
             continue
-        reviewer_env = {}
         if cand.model and spec.model_env_key:
             reviewer_env[spec.model_env_key] = cand.model
         if cand.effort and spec.effort_env_keys:
@@ -1043,6 +1093,7 @@ async def resolve_cross_reviewer_targets(
                     session_kind=SessionKind.CHAT,
                     env=reviewer_env,
                     default_maso_model=default_model,
+                    env_preset=env_preset,
                 )
             )
 
