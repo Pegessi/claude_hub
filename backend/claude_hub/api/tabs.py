@@ -3,7 +3,10 @@ import hashlib
 import json
 import logging
 import os
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Iterable, Mapping
 from contextlib import asynccontextmanager, suppress
 from typing import Any, AsyncIterator, List, Literal, Optional
 
@@ -214,11 +217,18 @@ class ForkTabRequest(BaseModel):
     turn_id: Optional[str] = None
 
 
-_DISPLAY_WS_CACHE_TTL_SECONDS = 15.0
-_DISPLAY_WS_CACHE: dict[tuple[Any, str], tuple[float, tuple[str, str] | None]] = {}
+_DISPLAY_WS_CACHE_TTL_SECONDS = 60.0
+_DISPLAY_WS_CACHE_MAX_ENTRIES = 8192
+_DISPLAY_WS_CACHE_LOCK = threading.Lock()
+_DISPLAY_WS_CACHE: OrderedDict[tuple[Any, str], tuple[float, tuple[str, str] | None]] = (
+    OrderedDict()
+)
 
 
-def _workspaces_cache_fingerprint() -> tuple[tuple[str, str, str, tuple[str, ...], str], ...]:
+def _workspaces_cache_fingerprint(
+    workspaces: Mapping[str, Any] | None = None,
+) -> tuple[tuple[str, str, str, tuple[str, ...], str], ...]:
+    source = workspace_manager.workspaces if workspaces is None else workspaces
     return tuple(
         sorted(
             (
@@ -228,29 +238,59 @@ def _workspaces_cache_fingerprint() -> tuple[tuple[str, str, str, tuple[str, ...
                 tuple(ws.member_paths),
                 ws.target.value,
             )
-            for ws in workspace_manager.workspaces.values()
+            for ws in source.values()
         )
     )
 
 
-def _resolve_display_workspaces_sync(
-    cwds: set[str],
+def _lookup_cached_display_workspaces(
+    cwds: Iterable[str],
     fingerprint: tuple[tuple[str, str, str, tuple[str, ...], str], ...],
-) -> dict[str, tuple[str, str] | None]:
+) -> tuple[dict[str, tuple[str, str] | None], list[str]]:
     now = time.monotonic()
     resolved: dict[str, tuple[str, str] | None] = {}
-    for cwd in cwds:
-        key = (fingerprint, cwd)
-        cached = _DISPLAY_WS_CACHE.get(key)
-        if cached is not None and (now - cached[0]) <= _DISPLAY_WS_CACHE_TTL_SECONDS:
-            resolved[cwd] = cached[1]
-            continue
+    misses: list[str] = []
+    ordered_cwds = list(dict.fromkeys(cwds))
+    with _DISPLAY_WS_CACHE_LOCK:
+        for cwd in ordered_cwds:
+            key = (fingerprint, cwd)
+            cached = _DISPLAY_WS_CACHE.get(key)
+            if cached is not None and (now - cached[0]) <= _DISPLAY_WS_CACHE_TTL_SECONDS:
+                _DISPLAY_WS_CACHE.move_to_end(key)
+                resolved[cwd] = cached[1]
+            else:
+                misses.append(cwd)
+    return resolved, misses
+
+
+def _resolve_display_workspaces_sync(
+    cwds: Iterable[str],
+    fingerprint: tuple[tuple[str, str, str, tuple[str, ...], str], ...],
+    *,
+    probe_budget_seconds: float | None = None,
+) -> dict[str, tuple[str, str] | None]:
+    resolved, misses = _lookup_cached_display_workspaces(cwds, fingerprint)
+    if not misses:
+        return resolved
+
+    deadline = time.monotonic() + probe_budget_seconds if probe_budget_seconds is not None else None
+    fresh_entries: list[tuple[tuple[Any, str], float, tuple[str, str] | None]] = []
+    for cwd in misses:
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         match = workspace_manager.find_workspace_for_local_path(cwd)
         value = (match.id, match.name) if match is not None else None
-        if len(_DISPLAY_WS_CACHE) > 2048:
-            _DISPLAY_WS_CACHE.clear()
-        _DISPLAY_WS_CACHE[key] = (now, value)
+        now = time.monotonic()
+        fresh_entries.append(((fingerprint, cwd), now, value))
         resolved[cwd] = value
+
+    if fresh_entries:
+        with _DISPLAY_WS_CACHE_LOCK:
+            for key, stamp, value in fresh_entries:
+                _DISPLAY_WS_CACHE[key] = (stamp, value)
+                _DISPLAY_WS_CACHE.move_to_end(key)
+            while len(_DISPLAY_WS_CACHE) > _DISPLAY_WS_CACHE_MAX_ENTRIES:
+                _DISPLAY_WS_CACHE.popitem(last=False)
     return resolved
 
 

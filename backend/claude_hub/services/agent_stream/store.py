@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import threading
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -113,10 +115,39 @@ class StreamSummary:
 _REPLY_EXCERPT_SCAN_BYTES = 128 * 1024
 _REPLY_EXCERPT_MAX_CHARS = 160
 _REPLY_EXCERPT_MAX_COLLECTED = 4096
-_STREAM_SUMMARY_CACHE_MAX = 512
+_STREAM_SUMMARY_CACHE_MAX = 2048
 _MUTATION_TOOL_NAMES = frozenset({"Edit", "Write", "MultiEdit", "StrReplace", "NotebookEdit"})
 _DELIVERY_SHELL_MARKERS = ("git push", "mr create", "mr update", "git commit", "worktree add")
-_STREAM_SUMMARY_CACHE: Dict[Tuple[str, str], Tuple[str, int, int, StreamSummary]] = {}
+_STREAM_SUMMARY_CACHE_LOCK = threading.Lock()
+_STREAM_SUMMARY_CACHE: OrderedDict[Tuple[str, str], Tuple[str, int, int, StreamSummary]] = (
+    OrderedDict()
+)
+
+
+def _stream_summary_cache_get(
+    cache_key: Tuple[str, str],
+) -> Optional[Tuple[str, int, int, StreamSummary]]:
+    with _STREAM_SUMMARY_CACHE_LOCK:
+        cached = _STREAM_SUMMARY_CACHE.get(cache_key)
+        if cached is not None:
+            _STREAM_SUMMARY_CACHE.move_to_end(cache_key)
+        return cached
+
+
+def _stream_summary_cache_put(
+    cache_key: Tuple[str, str],
+    entry: Tuple[str, int, int, StreamSummary],
+) -> None:
+    with _STREAM_SUMMARY_CACHE_LOCK:
+        _STREAM_SUMMARY_CACHE[cache_key] = entry
+        _STREAM_SUMMARY_CACHE.move_to_end(cache_key)
+        while len(_STREAM_SUMMARY_CACHE) > _STREAM_SUMMARY_CACHE_MAX:
+            _STREAM_SUMMARY_CACHE.popitem(last=False)
+
+
+def _stream_summary_cache_pop(cache_key: Tuple[str, str]) -> None:
+    with _STREAM_SUMMARY_CACHE_LOCK:
+        _STREAM_SUMMARY_CACHE.pop(cache_key, None)
 
 
 def read_reply_excerpt(path: Path, max_chars: int, max_scan_bytes: int) -> Optional[ReplyExcerpt]:
@@ -351,19 +382,20 @@ def read_stream_summary_sync(
     if db_file.exists():
         try:
             with connection(path) as db:
+                db.execute("BEGIN")
                 row = db.execute(
-                    "SELECT id, generation, dictionary FROM streams WHERE name=?",
+                    "SELECT id, generation FROM streams WHERE name=?",
                     (logical_name,),
                 ).fetchone()
                 if row is not None:
-                    stream_id, generation, dictionary = int(row[0]), int(row[1]), bytes(row[2])
+                    stream_id, generation = int(row[0]), int(row[1])
                     max_seq = int(
                         db.execute(
                             "SELECT coalesce(max(sequence), -1) FROM stream_events WHERE name=?",
                             (stream_id,),
                         ).fetchone()[0]
                     )
-                    cached = _STREAM_SUMMARY_CACHE.get(cache_key)
+                    cached = _stream_summary_cache_get(cache_key)
                     if (
                         cached is not None
                         and cached[0] == "sqlite"
@@ -373,8 +405,13 @@ def read_stream_summary_sync(
                         return cached[3]
                     if max_seq < 0:
                         empty = StreamSummary(excerpt=None, last_activity_at=None, max_sequence=-1)
-                        _STREAM_SUMMARY_CACHE[cache_key] = ("sqlite", generation, max_seq, empty)
+                        _stream_summary_cache_put(cache_key, ("sqlite", generation, max_seq, empty))
                         return empty
+                    dict_row = db.execute(
+                        "SELECT dictionary FROM streams WHERE id=?",
+                        (stream_id,),
+                    ).fetchone()
+                    dictionary = bytes(dict_row[0]) if dict_row is not None else b""
                     tail_rows = db.execute(
                         "SELECT body FROM stream_events WHERE name=? ORDER BY sequence DESC LIMIT 200",
                         (stream_id,),
@@ -400,9 +437,7 @@ def read_stream_summary_sync(
                         generation=generation,
                         max_seq=max_seq,
                     )
-                    if len(_STREAM_SUMMARY_CACHE) >= _STREAM_SUMMARY_CACHE_MAX:
-                        _STREAM_SUMMARY_CACHE.pop(next(iter(_STREAM_SUMMARY_CACHE)), None)
-                    _STREAM_SUMMARY_CACHE[cache_key] = ("sqlite", generation, max_seq, summary)
+                    _stream_summary_cache_put(cache_key, ("sqlite", generation, max_seq, summary))
                     return summary
         except OSError:
             pass
@@ -410,9 +445,9 @@ def read_stream_summary_sync(
     try:
         stat_result = path.stat()
     except OSError:
-        _STREAM_SUMMARY_CACHE.pop(cache_key, None)
+        _stream_summary_cache_pop(cache_key)
         return None
-    cached = _STREAM_SUMMARY_CACHE.get(cache_key)
+    cached = _stream_summary_cache_get(cache_key)
     if (
         cached is not None
         and cached[0] == "jsonl"
@@ -426,13 +461,14 @@ def read_stream_summary_sync(
         last_activity_at=legacy_excerpt.written_at if legacy_excerpt is not None else None,
         max_sequence=-1,
     )
-    if len(_STREAM_SUMMARY_CACHE) >= _STREAM_SUMMARY_CACHE_MAX:
-        _STREAM_SUMMARY_CACHE.pop(next(iter(_STREAM_SUMMARY_CACHE)), None)
-    _STREAM_SUMMARY_CACHE[cache_key] = (
-        "jsonl",
-        stat_result.st_mtime_ns,
-        stat_result.st_size,
-        summary,
+    _stream_summary_cache_put(
+        cache_key,
+        (
+            "jsonl",
+            stat_result.st_mtime_ns,
+            stat_result.st_size,
+            summary,
+        ),
     )
     return summary if legacy_excerpt is not None else None
 
@@ -582,23 +618,24 @@ def read_stream_summaries_batch_sync(
             try:
                 with connection(entries[0][1]) as db:
                     db.execute("BEGIN")
-                    by_logical: Dict[str, Tuple[int, int, bytes]] = {}
+                    by_logical: Dict[str, Tuple[int, int]] = {}
                     logical_names = [logical_name for _, _, logical_name in entries]
                     for offset in range(0, len(logical_names), 500):
                         chunk = logical_names[offset : offset + 500]
                         placeholders = ",".join("?" for _ in chunk)
-                        for name_str, sid, gen, zdict in db.execute(
-                            f"SELECT name, id, generation, dictionary FROM streams WHERE name IN ({placeholders})",
+                        for name_str, sid, gen in db.execute(
+                            f"SELECT name, id, generation FROM streams WHERE name IN ({placeholders})",
                             chunk,
                         ):
-                            by_logical[str(name_str)] = (int(sid), int(gen), bytes(zdict))
+                            by_logical[str(name_str)] = (int(sid), int(gen))
 
+                    missed: List[Tuple[str, Tuple[str, str], int, int, int]] = []
                     for item_key, path, logical_name in entries:
                         stream_info = by_logical.get(logical_name)
                         if stream_info is None:
                             fallback_entries.append((item_key, path, logical_name))
                             continue
-                        stream_id, generation, dictionary = stream_info
+                        stream_id, generation = stream_info
                         # Point query on PRIMARY KEY(name, sequence) seeks directly to the right-most leaf.
                         max_seq = int(
                             db.execute(
@@ -607,7 +644,7 @@ def read_stream_summaries_batch_sync(
                             ).fetchone()[0]
                         )
                         cache_key = (db_key, logical_name)
-                        cached = _STREAM_SUMMARY_CACHE.get(cache_key)
+                        cached = _stream_summary_cache_get(cache_key)
                         if (
                             cached is not None
                             and cached[0] == "sqlite"
@@ -620,45 +657,56 @@ def read_stream_summaries_batch_sync(
                             empty = StreamSummary(
                                 excerpt=None, last_activity_at=None, max_sequence=-1
                             )
-                            if len(_STREAM_SUMMARY_CACHE) >= _STREAM_SUMMARY_CACHE_MAX:
-                                _STREAM_SUMMARY_CACHE.pop(next(iter(_STREAM_SUMMARY_CACHE)), None)
-                            _STREAM_SUMMARY_CACHE[cache_key] = (
-                                "sqlite",
-                                generation,
-                                max_seq,
-                                empty,
+                            _stream_summary_cache_put(
+                                cache_key, ("sqlite", generation, max_seq, empty)
                             )
                             results[item_key] = empty
                             continue
-                        tail_rows = db.execute(
-                            "SELECT body FROM stream_events WHERE name=? ORDER BY sequence DESC LIMIT 200",
-                            (stream_id,),
-                        ).fetchall()
-                        comp_rows = db.execute(
-                            "SELECT body FROM stream_events WHERE name=? AND kind='turn_completed' "
-                            "ORDER BY sequence DESC LIMIT 12",
-                            (stream_id,),
-                        ).fetchall()
-                        tool_rows = db.execute(
-                            "SELECT body FROM stream_events WHERE name=? AND kind='tool_call_started' "
-                            "ORDER BY sequence DESC LIMIT 120",
-                            (stream_id,),
-                        ).fetchall()
-                        tail_events = [unpack(r[0], dictionary) for r in reversed(tail_rows)]
-                        comp_events = [unpack(r[0], dictionary) for r in comp_rows]
-                        tool_events = [unpack(r[0], dictionary) for r in tool_rows]
-                        summary = _summarize_sqlite_events(
-                            tail_events,
-                            comp_events,
-                            tool_events,
-                            max_chars=max_chars,
-                            generation=generation,
-                            max_seq=max_seq,
-                        )
-                        if len(_STREAM_SUMMARY_CACHE) >= _STREAM_SUMMARY_CACHE_MAX:
-                            _STREAM_SUMMARY_CACHE.pop(next(iter(_STREAM_SUMMARY_CACHE)), None)
-                        _STREAM_SUMMARY_CACHE[cache_key] = ("sqlite", generation, max_seq, summary)
-                        results[item_key] = summary
+                        missed.append((item_key, cache_key, stream_id, generation, max_seq))
+
+                    if missed:
+                        dict_by_sid: Dict[int, bytes] = {}
+                        missed_sids = list({sid for _, _, sid, _, _ in missed})
+                        for offset in range(0, len(missed_sids), 500):
+                            sid_chunk = missed_sids[offset : offset + 500]
+                            placeholders = ",".join("?" for _ in sid_chunk)
+                            for sid_val, zdict in db.execute(
+                                f"SELECT id, dictionary FROM streams WHERE id IN ({placeholders})",
+                                sid_chunk,
+                            ):
+                                dict_by_sid[int(sid_val)] = bytes(zdict)
+
+                        for item_key, cache_key, stream_id, generation, max_seq in missed:
+                            dictionary = dict_by_sid.get(stream_id, b"")
+                            tail_rows = db.execute(
+                                "SELECT body FROM stream_events WHERE name=? ORDER BY sequence DESC LIMIT 200",
+                                (stream_id,),
+                            ).fetchall()
+                            comp_rows = db.execute(
+                                "SELECT body FROM stream_events WHERE name=? AND kind='turn_completed' "
+                                "ORDER BY sequence DESC LIMIT 12",
+                                (stream_id,),
+                            ).fetchall()
+                            tool_rows = db.execute(
+                                "SELECT body FROM stream_events WHERE name=? AND kind='tool_call_started' "
+                                "ORDER BY sequence DESC LIMIT 120",
+                                (stream_id,),
+                            ).fetchall()
+                            tail_events = [unpack(r[0], dictionary) for r in reversed(tail_rows)]
+                            comp_events = [unpack(r[0], dictionary) for r in comp_rows]
+                            tool_events = [unpack(r[0], dictionary) for r in tool_rows]
+                            summary = _summarize_sqlite_events(
+                                tail_events,
+                                comp_events,
+                                tool_events,
+                                max_chars=max_chars,
+                                generation=generation,
+                                max_seq=max_seq,
+                            )
+                            _stream_summary_cache_put(
+                                cache_key, ("sqlite", generation, max_seq, summary)
+                            )
+                            results[item_key] = summary
             except OSError:
                 fallback_entries = list(entries)
         else:
@@ -671,10 +719,10 @@ def read_stream_summaries_batch_sync(
             try:
                 stat_result = path.stat()
             except OSError:
-                _STREAM_SUMMARY_CACHE.pop(cache_key, None)
+                _stream_summary_cache_pop(cache_key)
                 results[item_key] = None
                 continue
-            cached = _STREAM_SUMMARY_CACHE.get(cache_key)
+            cached = _stream_summary_cache_get(cache_key)
             if (
                 cached is not None
                 and cached[0] == "jsonl"
@@ -691,13 +739,14 @@ def read_stream_summaries_batch_sync(
                 ),
                 max_sequence=-1,
             )
-            if len(_STREAM_SUMMARY_CACHE) >= _STREAM_SUMMARY_CACHE_MAX:
-                _STREAM_SUMMARY_CACHE.pop(next(iter(_STREAM_SUMMARY_CACHE)), None)
-            _STREAM_SUMMARY_CACHE[cache_key] = (
-                "jsonl",
-                stat_result.st_mtime_ns,
-                stat_result.st_size,
-                summary,
+            _stream_summary_cache_put(
+                cache_key,
+                (
+                    "jsonl",
+                    stat_result.st_mtime_ns,
+                    stat_result.st_size,
+                    summary,
+                ),
             )
             results[item_key] = summary if legacy_excerpt is not None else None
 

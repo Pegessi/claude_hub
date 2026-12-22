@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -107,6 +108,7 @@ class MRStatusCache:
         self._ttl_seconds = ttl_seconds
         self._error_backoff_seconds = error_backoff_seconds
         self._allow_in_tests = allow_in_tests
+        self._lock = threading.Lock()
         self._entries: dict[str, _CachedMREntry] = {}
         self._in_flight: set[str] = set()
         self._tasks: set[asyncio.Task[None]] = set()
@@ -126,23 +128,37 @@ class MRStatusCache:
         """Seed or update a cached MR snapshot directly (for tests or shared callers)."""
         now = time.monotonic()
         ttl = self._ttl_seconds if ttl_seconds is None else ttl_seconds
-        self._entries[snapshot.url] = _CachedMREntry(
-            snapshot=snapshot,
-            next_refresh_monotonic=now + ttl,
-            last_updated_monotonic=now,
-        )
-        self._trim()
+        with self._lock:
+            self._entries[snapshot.url] = _CachedMREntry(
+                snapshot=snapshot,
+                next_refresh_monotonic=now + ttl,
+                last_updated_monotonic=now,
+            )
+            self._trim_locked()
 
     def clear(self) -> None:
-        self._entries.clear()
+        with self._lock:
+            self._entries.clear()
 
-    def _trim(self) -> None:
+    def peek(self, url: str) -> MRStateSnapshot | None:
+        """Read-only non-blocking lookup of a cached MR snapshot without scheduling refreshes."""
+        if not url:
+            return None
+        with self._lock:
+            entry = self._entries.get(url)
+        return entry.snapshot if entry is not None else None
+
+    def _trim_locked(self) -> None:
         while len(self._entries) > _MAX_CACHE_ENTRIES:
             oldest_url = min(
                 self._entries,
                 key=lambda k: self._entries[k].last_updated_monotonic,
             )
             self._entries.pop(oldest_url, None)
+
+    def _trim(self) -> None:
+        with self._lock:
+            self._trim_locked()
 
     def observe(self, urls: Sequence[str]) -> dict[str, MRStateSnapshot]:
         """Return currently known snapshots for ``urls`` and schedule background refreshes."""
@@ -151,14 +167,16 @@ class MRStatusCache:
         now = time.monotonic()
         result: dict[str, MRStateSnapshot] = {}
         to_refresh: list[str] = []
-        for url in dict.fromkeys(urls):
-            if not url:
-                continue
-            entry = self._entries.get(url)
-            if entry is not None and entry.snapshot is not None:
-                result[url] = entry.snapshot
-            if entry is None or now >= entry.next_refresh_monotonic:
-                to_refresh.append(url)
+        deduped = list(dict.fromkeys(urls))
+        with self._lock:
+            for url in deduped:
+                if not url:
+                    continue
+                entry = self._entries.get(url)
+                if entry is not None and entry.snapshot is not None:
+                    result[url] = entry.snapshot
+                if entry is None or now >= entry.next_refresh_monotonic:
+                    to_refresh.append(url)
 
         if to_refresh and self._polling_enabled():
             try:
@@ -189,24 +207,26 @@ class MRStatusCache:
                 )
                 snapshot = _mr_snapshot(payload, url)
             now = time.monotonic()
-            self._entries[url] = _CachedMREntry(
-                snapshot=snapshot,
-                next_refresh_monotonic=now + self._ttl_seconds,
-                last_updated_monotonic=now,
-            )
-            self._trim()
+            with self._lock:
+                self._entries[url] = _CachedMREntry(
+                    snapshot=snapshot,
+                    next_refresh_monotonic=now + self._ttl_seconds,
+                    last_updated_monotonic=now,
+                )
+                self._trim_locked()
         except asyncio.CancelledError:
             raise
         except (CommandError, OSError, TimeoutError, ValueError) as exc:
             logger.debug("MR status refresh unavailable for %s (%s)", url, type(exc).__name__)
             now = time.monotonic()
-            previous = self._entries.get(url)
-            self._entries[url] = _CachedMREntry(
-                snapshot=previous.snapshot if previous else None,
-                next_refresh_monotonic=now + self._error_backoff_seconds,
-                last_updated_monotonic=now,
-            )
-            self._trim()
+            with self._lock:
+                previous = self._entries.get(url)
+                self._entries[url] = _CachedMREntry(
+                    snapshot=previous.snapshot if previous else None,
+                    next_refresh_monotonic=now + self._error_backoff_seconds,
+                    last_updated_monotonic=now,
+                )
+                self._trim_locked()
         finally:
             self._in_flight.discard(url)
 

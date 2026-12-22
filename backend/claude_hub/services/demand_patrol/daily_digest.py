@@ -143,12 +143,18 @@ def _mr_snapshot(payload: Any, url: str) -> MRStateSnapshot:
         ci_status = "failed"
     elif ci_status in {"passed", "succeeded", "successful"}:
         ci_status = "success"
+    source_branch = _text(row.get("SourceBranch") or row.get("source_branch"))
+    if not source_branch:
+        head = row.get("head")
+        if isinstance(head, dict):
+            source_branch = _text(head.get("ref"))
     return MRStateSnapshot(
         url=url,
         state=state,
         ci_status=ci_status or "unknown",
         updated_at=_text(row.get("UpdatedAt") or row.get("updated_at")),
         title=_text(row.get("Title") or row.get("title")),
+        source_branch=source_branch,
     )
 
 

@@ -82,6 +82,7 @@ class MRStateSnapshot(BaseModel):
     ci_status: str = "unknown"
     updated_at: str = ""
     title: str = ""
+    source_branch: str = ""
 
 
 class PatrolRunRecord(BaseModel):
