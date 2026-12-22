@@ -222,8 +222,11 @@ def register_execution_routes(
         current_user: User = Depends(get_current_user),
     ) -> None:
         """Delete a leaf workspace task and its durable reports/events."""
+        wm = bindings.workspace_manager()
+        existing = wm.tasks.get(task_id)
+        linked_subagent_id = existing.subagent_id if existing is not None else None
         try:
-            bindings.workspace_manager().delete_task(task_id)
+            wm.delete_task(task_id)
         except KeyError as e:
             raise HTTPException(status_code=404, detail="Task not found") from e
         except (
@@ -232,6 +235,15 @@ def register_execution_routes(
             TaskExecutionConflict,
         ) as e:
             raise HTTPException(status_code=409, detail=str(e)) from e
+        if linked_subagent_id:
+            from claude_hub.services.subagent_task_lifecycle import on_task_aborted
+
+            await on_task_aborted(
+                wm,
+                task_id,
+                subagent_id=linked_subagent_id,
+                reason="linked task deleted",
+            )
 
     @router.post("/tasks/{task_id}/cleanup", response_model=TaskCleanupResult)
     async def cleanup_task_session(
@@ -304,6 +316,8 @@ def register_execution_routes(
             return await bindings.workspace_manager().continue_task(task_id, payload)
         except KeyError as e:
             raise HTTPException(status_code=404, detail="Task not found") from e
+        except TaskExecutionConflict as e:
+            raise HTTPException(status_code=409, detail=str(e)) from e
         except (RuntimeError, ValueError) as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 

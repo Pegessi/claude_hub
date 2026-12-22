@@ -1,5 +1,10 @@
 """Dispatcher decisions, task continuation, and review requests."""
 
+from claude_hub.services.subagent_task_lifecycle import (
+    active_subagent_blocking_reason,
+    continue_subagent_task,
+    request_subagent_task_review,
+)
 from claude_hub.services.task_dependencies import require_task_dependencies
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
@@ -15,6 +20,9 @@ class _TaskContinuationMixin(_WorkspaceManagerBase):
         task = self.tasks.get(task_id)
         if not task:
             raise KeyError(task_id)
+        blocking_reason = active_subagent_blocking_reason(task, wm=self)
+        if blocking_reason:
+            raise RuntimeError(blocking_reason)
         require_task_dependencies(self.tasks, task)
         target = self.sessions.get(payload.target_session_id)
         if not target or target.workspace_id != task.workspace_id:
@@ -29,6 +37,7 @@ class _TaskContinuationMixin(_WorkspaceManagerBase):
             {
                 "status": WorkspaceTaskStatus.QUEUED,
                 "session_id": target.id,
+                "subagent_id": None,
                 # A user opt-in ("Clear context" checkbox -> task.clear_context)
                 # must not be overridden by the dispatcher agent's discretion:
                 # OR the stored flag so an explicit clear request always wins.
@@ -58,6 +67,21 @@ class _TaskContinuationMixin(_WorkspaceManagerBase):
             raise RuntimeError("Only review or failed tasks can continue")
 
         require_task_dependencies(self.tasks, task)
+
+        # Subagent-backed tasks continue in the same Subagent Chat conversation
+        # rather than requiring a Workspace ManagedSession.
+        if task.subagent_id and not task.session_id:
+            feedback_text = payload.message or (
+                f"Task continued after failure: {task.failure_reason}"
+                if task.status == WorkspaceTaskStatus.FAILED and task.failure_reason
+                else "Task continued from review"
+            )
+            return await continue_subagent_task(
+                self,
+                task,
+                feedback_text,
+                call_id=call_id,
+            )
 
         # For FAILED tasks whose original session is gone or stopped, reassign
         # to a new agent via start_task. The failure_reason stays on the task so
@@ -263,6 +287,13 @@ class _TaskContinuationMixin(_WorkspaceManagerBase):
                 task.review_session_id,
             )
             self._release_stale_reviewer_for_task(task, updated_at=self._runtime_now())
+        if task.subagent_id and not task.session_id:
+            message = (
+                payload.message.strip()
+                if payload.message and payload.message.strip()
+                else "Human requested reviewer checks."
+            )
+            return await request_subagent_task_review(self, task, message=message)
         if not task.session_id:
             raise RuntimeError("Task has no implementation agent")
 

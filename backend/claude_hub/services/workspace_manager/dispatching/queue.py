@@ -1,5 +1,6 @@
 """Workspace queue draining and stranded ownership recovery."""
 
+from claude_hub.services.subagent_task_lifecycle import active_subagent_blocking_reason
 from claude_hub.services.task_dependencies import task_dependency_blockers
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
@@ -297,8 +298,12 @@ class _DispatchQueueMixin(_WorkspaceManagerBase):
                 not task
                 or not self._workspace_owns_task(task)
                 or task.status != WorkspaceTaskStatus.QUEUED
+                or task.manual_aborted_at is not None
+                or task.subagent_id is not None
+                or active_subagent_blocking_reason(task, wm=self) is not None
             ):
                 continue
+            expected_epoch = task.execution_epoch
             if task_dependency_blockers(self.tasks, task):
                 continue
             logger.info(
@@ -349,28 +354,33 @@ class _DispatchQueueMixin(_WorkspaceManagerBase):
                     task_id,
                 )
                 continue
-            current = self.tasks.get(task.id)
-            if (
-                current is None
-                or current.status != WorkspaceTaskStatus.QUEUED
-                or current.session_id not in (None, session.id)
-            ):
-                continue
-            task = current
-            now = self._runtime_now()
-            matched_lesson_ids = self._record_inlined_lesson_hits(task, lesson_context, now=now)
-            merged_lesson_ids = list(
-                dict.fromkeys([*task.feedback_lesson_ids, *matched_lesson_ids])
-            )
-            self.tasks[task.id] = apply_task_update(
-                task,
-                {
-                    "status": WorkspaceTaskStatus.WORKING,
-                    "session_id": task.session_id or session.id,
-                    "feedback_lesson_ids": merged_lesson_ids,
-                    "started_at": task.started_at or now,
-                    "updated_at": now,
-                },
-                cause="dispatch",
-            )
-            self._save_state()
+            async with self.workspace_mutation_lock(workspace.id):
+                current = self.tasks.get(task.id)
+                if (
+                    current is None
+                    or current.status != WorkspaceTaskStatus.QUEUED
+                    or current.execution_epoch != expected_epoch
+                    or current.manual_aborted_at is not None
+                    or current.subagent_id is not None
+                    or current.session_id not in (None, session.id)
+                    or active_subagent_blocking_reason(current, wm=self) is not None
+                ):
+                    continue
+                task = current
+                now = self._runtime_now()
+                matched_lesson_ids = self._record_inlined_lesson_hits(task, lesson_context, now=now)
+                merged_lesson_ids = list(
+                    dict.fromkeys([*task.feedback_lesson_ids, *matched_lesson_ids])
+                )
+                self.tasks[task.id] = apply_task_update(
+                    task,
+                    {
+                        "status": WorkspaceTaskStatus.WORKING,
+                        "session_id": task.session_id or session.id,
+                        "feedback_lesson_ids": merged_lesson_ids,
+                        "started_at": task.started_at or now,
+                        "updated_at": now,
+                    },
+                    cause="dispatch",
+                )
+                self._save_state()

@@ -155,6 +155,7 @@ class _TaskAbortMixin(_TaskFollowupMixin):
                     WorkspaceTaskStatus.DONE if is_feedback_summary else WorkspaceTaskStatus.TODO
                 ),
                 "session_id": None,
+                "subagent_id": None,
                 "clear_context": None,
                 "dispatch_reason": f"Manually aborted: {reason}",
                 "dispatch_pending": False,
@@ -214,6 +215,7 @@ class _TaskAbortMixin(_TaskFollowupMixin):
             compat_author_run_id,
         )
 
+        aborted_subagent_id: Optional[str] = None
         async with self.workspace_mutation_lock(resolved_workspace_id):
             live = self.tasks.get(task_id)
             if live is None or live.workspace_id != resolved_workspace_id:
@@ -308,6 +310,7 @@ class _TaskAbortMixin(_TaskFollowupMixin):
                     persist=False,
                 )
                 self._stage_aborted_task(live, reason, now)
+                aborted_subagent_id = live.subagent_id
                 self._release_task_session(live)
                 ephemeral_tab_ids = await self._cleanup_reviewer_for_terminal_task(
                     live, updated_at=now, delete_tabs=False
@@ -380,6 +383,14 @@ class _TaskAbortMixin(_TaskFollowupMixin):
                         live.workspace_id,
                         live.id,
                     )
+        from claude_hub.services.subagent_task_lifecycle import on_task_aborted
+
+        await on_task_aborted(
+            self,
+            task_id,
+            subagent_id=aborted_subagent_id,
+            reason=reason,
+        )
         await self.dispatch_workspace(resolved_workspace_id)
         return self.tasks[task_id]
 

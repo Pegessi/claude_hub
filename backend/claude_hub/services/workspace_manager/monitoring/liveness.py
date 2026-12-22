@@ -19,6 +19,7 @@ from claude_hub.models.task_mailbox import TaskActorRole, TaskEvent, TaskEventTy
 from claude_hub.services.agent_stream.base import NativeInputNotSubmittedError
 from claude_hub.services.restart_continuation import resuming_worker
 from claude_hub.services.subagent_parent_notify import parent_has_outstanding_subagent_work
+from claude_hub.services.subagent_task_lifecycle import subagent_liveness_flags
 from claude_hub.services.task_graph import task_supervisor_consumer_key
 from claude_hub.services.task_lifecycle import (
     NOTIFY_PHASES,
@@ -281,8 +282,8 @@ class _TaskLivenessMixin(_WorkspaceManagerBase):
             or session.status == ManagedSessionStatus.STOPPED
         )
         active, blocked, pending, interruption, completion = False, "", False, "", False
-        if reviewing and getattr(self, "_subagent_review_is_active")(task):
-            active, dead = True, False
+        review_active = bool(reviewing and getattr(self, "_subagent_review_is_active")(task))
+        active, dead = subagent_liveness_flags(task, reviewing, review_active, active, dead)
         activity = [task.started_at or task.updated_at]
         if reviewing:
             activity = [

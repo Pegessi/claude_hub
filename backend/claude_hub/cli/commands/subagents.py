@@ -1,8 +1,9 @@
-"""``agent run`` and companions: one-call cross-provider subagents.
+"""``agent run`` and companions: unified cross-provider subagent execution.
 
-Unlike Workspace agents/Tasks there is no board, review or acceptance: the
-command starts a native Chat with the chosen provider, waits for its turn and
-prints the final answer.
+Plain ``agent run`` stays lightweight without creating a WorkspaceTask. When
+code/branch delivery, an isolated worktree, blind review, or human approval is
+required, attach ``--create-task --worktree [--task-mode reviewed]`` or bind an
+existing ``--task-id``.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ PROVIDERS = ["claude", "codex", "traex", "cursor", "maso", "antigravity"]
 
 @click.group()
 def agent() -> None:
-    """Run one-call cross-provider subagents (no Workspace Task, board, or review)."""
+    """Run cross-provider subagents (optionally linked to a delivery WorkspaceTask)."""
 
 
 EXIT_FAILED = 1
@@ -59,13 +60,25 @@ Default delegation (follows global Subagent Priority & quota headroom):
 uses the shared Subagent Priority tier configured in Settings (`primary` by default,
 or `--tier lightweight` for read-only/triage helpers; pass `--provider X --model Y --effort Z`
 only to override explicitly) and returns the subagent's final answer on stdout
-(progress goes to stderr). Use Workspace Tasks only for tracked, reviewed work.
+(progress goes to stderr). Plain read-only/triage calls create no WorkspaceTask.
+
+\b
+Delivery tasks (isolated worktree, blind review & Pending Approvals):
+  claude-hub agent run --background --create-task --worktree [--task-mode reviewed] \\
+    [--task-title "..."] --prompt-file - <<'EOF'
+  ...implementation contract...
+  EOF
+  claude-hub agent run --background --task-id <TASK_ID> [--worktree] --prompt-file -
+When linked to an active Task (`--create-task` or `--task-id`), the subagent
+survives parent Chat archive/deletion, runs blind review (in `reviewed` mode)
+before waking the parent Chat with Task/branch/review status, and closes
+automatically when the Task is accepted or aborted.
 
 \b
 The subagent is a native Hub Chat (visible in the UI) linked to the calling
-Chat ($CLAUDE_HUB_TAB_ID); archiving or deleting that Chat closes it. By
-default it runs in the current directory, blocks until done and is archived
-a few seconds afterwards. --keep leaves it open for `agent send`.
+Chat ($CLAUDE_HUB_TAB_ID); for plain (non-task) subagents, archiving or deleting
+that Chat closes it. By default it runs in the current directory, blocks until
+done and is archived a few seconds afterwards. --keep leaves it open for `agent send`.
 
 A turn starts with a 45m budget (--timeout) and renews itself in bounded steps
 while it keeps producing tool calls or model output, so pass a larger --timeout
@@ -423,6 +436,39 @@ def _common_turn_options(func: Any) -> Any:
     help="Run without/with approvals (default: inherit the parent Chat's setting, "
     "or solo without a parent).",
 )
+@click.option(
+    "--task-id",
+    default=None,
+    help="Bind this subagent to an existing WorkspaceTask ID.",
+)
+@click.option(
+    "--create-task",
+    is_flag=True,
+    default=False,
+    help="Create and bind a new delivery WorkspaceTask for this subagent.",
+)
+@click.option(
+    "--task-title",
+    default=None,
+    help="Title for the created WorkspaceTask (used with --create-task).",
+)
+@click.option(
+    "--task-goal",
+    default=None,
+    help="Goal statement for the created WorkspaceTask (used with --create-task).",
+)
+@click.option(
+    "--worktree/--no-worktree",
+    "task_worktree",
+    default=False,
+    help="Provision an isolated git worktree for the linked Task and run there.",
+)
+@click.option(
+    "--task-mode",
+    type=click.Choice(["direct", "reviewed"], case_sensitive=False),
+    default=None,
+    help="Delivery mode when --create-task is set (default: reviewed).",
+)
 @_common_turn_options
 @click.pass_context
 def agent_run(
@@ -439,6 +485,12 @@ def agent_run(
     parent_tab_id: Optional[str],
     no_parent: bool,
     solo: Optional[bool],
+    task_id: Optional[str],
+    create_task: bool,
+    task_title: Optional[str],
+    task_goal: Optional[str],
+    task_worktree: bool,
+    task_mode: Optional[str],
     prompt: Optional[str],
     prompt_file: Optional[str],
     timeout: str,
@@ -448,6 +500,10 @@ def agent_run(
     no_notify_parent: bool,
     json_flag: bool,
 ) -> None:
+    if task_id and create_task:
+        raise click.UsageError("Pass only one of --task-id and --create-task.")
+    if task_worktree and not create_task and not task_id:
+        raise click.UsageError("--worktree requires --create-task or --task-id.")
     notification = _resolve_notify_parent(notify_parent, no_notify_parent, background)
     timeout_seconds = _parse_duration(timeout)
     text = _read_prompt(prompt, prompt_file)
@@ -476,6 +532,12 @@ def agent_run(
         body["fast"] = fast
     if solo is not None:
         body["solo_mode"] = solo
+    if create_task:
+        body["create_task"] = True
+    if task_worktree:
+        body["task_worktree"] = True
+    if task_mode:
+        body["task_mode"] = task_mode.lower()
     # Caller identity always goes along, independent of --parent-tab-id and
     # --no-parent: the server counts nesting depth from the caller and links a
     # subagent caller's subagents to its own Chat.
@@ -484,6 +546,9 @@ def agent_run(
         ("effort", effort),
         ("env_preset", preset),
         ("name", name),
+        ("task_id", task_id),
+        ("task_title", task_title),
+        ("task_goal", task_goal),
         ("parent_tab_id", None if no_parent else (parent_tab_id or None)),
         ("caller_tab_id", os.environ.get("CLAUDE_HUB_TAB_ID", "").strip()),
         ("caller_subagent_id", os.environ.get(SUBAGENT_ID_ENV, "").strip()),
@@ -500,9 +565,14 @@ def agent_run(
                 json_output=json_output,
             )
             effective_provider = provider or started.get("agent_type") or "default"
+            task_suffix = ""
+            if started.get("task_id"):
+                task_suffix = f"; task {started['task_id']}"
+                if started.get("worktree_branch"):
+                    task_suffix += f" ({started['worktree_branch']})"
             _note(
                 f"subagent {started['subagent_id']} ({effective_provider}) started in tab "
-                f"{started.get('tab_id')}; turn {started['turn_id']}"
+                f"{started.get('tab_id')}; turn {started['turn_id']}{task_suffix}"
             )
             if background:
                 _print_started(started, json_output)

@@ -1,5 +1,6 @@
 """Assignment envelope delivery and public dispatch adapters."""
 
+from claude_hub.services.subagent_task_lifecycle import active_subagent_blocking_reason
 from claude_hub.services.task_dependencies import require_task_dependencies
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.workspace_manager._base import _WorkspaceManagerBase
@@ -52,6 +53,10 @@ class _DispatchDeliveryMixin(_WorkspaceManagerBase):
             raise KeyError(task.workspace_id)
 
         task = self.tasks[task.id]
+        expected_epoch = task.execution_epoch
+        expected_session_id = task.session_id
+        if task.subagent_id is not None or active_subagent_blocking_reason(task, wm=self):
+            return
         require_task_dependencies(self.tasks, task)
         if task.session_kind != session.session_kind:
             raise ValueError("The assigned agent does not match the Task execution surface")
@@ -79,6 +84,16 @@ class _DispatchDeliveryMixin(_WorkspaceManagerBase):
             task.related_task_id,
             task.dispatch_reason,
         )
+        lesson_context = self._lesson_context_payload(
+            workspace,
+            f"{task.title}\n{task.prompt}",
+        )
+        topic_snapshot = await asyncio.to_thread(
+            self._evo_topic_snapshot_block,
+            workspace,
+            task,
+            session,
+        )
         now = self._runtime_now()
 
         # ------------------------------------------------------------------
@@ -97,84 +112,97 @@ class _DispatchDeliveryMixin(_WorkspaceManagerBase):
         # the re-send. If it is still in pending_call_ids, the pump sends
         # it to the tmux inbox exactly once.
         # ------------------------------------------------------------------
-        task = self.tasks[task.id]
-        require_task_dependencies(self.tasks, task)
-        dispatch_call_id = f"dispatch:{task.id}:{task.dispatch_attempt}"
-        self.sessions[session.id] = session.model_copy(
-            update={
-                "task_id": task.id,
-                "current_task_id": task.id,
-                "status": ManagedSessionStatus.WORKING,
-                "runtime_status": AgentRuntimeStatus.WORKING,
-                "last_activity_at": now,
-                "updated_at": now,
-            }
-        )
-        # Establish the canonical task -> session binding in the SAME pre-send
-        # claim transaction as session.task_id. The normal start_task path
-        # already persists task.session_id before the dispatch pass, but direct
-        # callers (the scheduled hub_task fire path) reach this method without
-        # it. Without it a worker's first report is rejected by report intake
-        # ("Task has no assigned worker session") and abort/release/auto-DONE
-        # cleanup — all keyed on task.session_id — cannot find the session.
-        # Persisting before the send makes the binding crash-idempotent. For
-        # queued-continuation callers task.session_id already equals session.id,
-        # so this write is a no-op there (idempotent, never a re-bind).
-        if task.session_id != session.id:
-            logger.info(
-                "Binding workspace task id=%s to session_id=%s before dispatch",
-                task.id,
-                session.id,
+        async with self.workspace_mutation_lock(workspace.id):
+            live_task = self.tasks.get(task.id)
+            live_session = self.sessions.get(session.id)
+            if live_task is None or live_session is None:
+                return
+            status_ok = live_task.status in {
+                WorkspaceTaskStatus.TODO,
+                WorkspaceTaskStatus.QUEUED,
+            } or (
+                live_task.status == WorkspaceTaskStatus.WORKING
+                and live_task.session_id == live_session.id
             )
-        self.tasks[task.id] = task.model_copy(update={"session_id": session.id, "updated_at": now})
-        self._save_state()
-        session = self.sessions[session.id]
-        # Re-read so the post-send model_copy below starts from the persisted
-        # binding rather than the stale parameter object (whose session_id may
-        # still be None), which would otherwise clobber the binding.
-        task = self.tasks[task.id]
-
-        lesson_context = self._lesson_context_payload(
-            workspace,
-            f"{task.title}\n{task.prompt}",
-        )
-        topic_snapshot = await asyncio.to_thread(
-            self._evo_topic_snapshot_block,
-            workspace,
-            task,
-            session,
-        )
-        dispatch_call_id = f"dispatch:{task.id}:{task.dispatch_attempt}"
-        await self._send_dispatch_message(
-            session.id,
-            dispatch_call_id,
-            self._build_task_assignment_prompt(
+            if (
+                not status_ok
+                or live_task.manual_aborted_at is not None
+                or live_task.execution_epoch != expected_epoch
+                or live_task.subagent_id is not None
+                or active_subagent_blocking_reason(live_task, wm=self) is not None
+                or (expected_session_id is not None and live_task.session_id != expected_session_id)
+                or (live_task.session_id is not None and live_task.session_id != live_session.id)
+            ):
+                return
+            task = live_task
+            session = live_session
+            require_task_dependencies(self.tasks, task)
+            dispatch_call_id = f"dispatch:{task.id}:{task.dispatch_attempt}"
+            self.sessions[session.id] = session.model_copy(
+                update={
+                    "task_id": task.id,
+                    "current_task_id": task.id,
+                    "status": ManagedSessionStatus.WORKING,
+                    "runtime_status": AgentRuntimeStatus.WORKING,
+                    "last_activity_at": now,
+                    "updated_at": now,
+                }
+            )
+            if task.session_id != session.id:
+                logger.info(
+                    "Binding workspace task id=%s to session_id=%s before dispatch",
+                    task.id,
+                    session.id,
+                )
+            self.tasks[task.id] = task.model_copy(
+                update={"session_id": session.id, "updated_at": now}
+            )
+            self._save_state()
+            session = self.sessions[session.id]
+            task = self.tasks[task.id]
+            assignment_prompt = self._build_task_assignment_prompt(
                 workspace,
                 task,
                 session,
                 lesson_context=lesson_context,
                 topic_snapshot=topic_snapshot,
-            ),
+            )
+
+        await self._send_dispatch_message(
+            session.id,
+            dispatch_call_id,
+            assignment_prompt,
         )
 
-        current = self.tasks.get(task.id)
-        if current is None or current.status != task.status or current.session_id != session.id:
-            return
-        task = current
-        matched_lesson_ids = self._record_inlined_lesson_hits(task, lesson_context, now=now)
-        merged_lesson_ids = list(dict.fromkeys([*task.feedback_lesson_ids, *matched_lesson_ids]))
-        self.tasks[task.id] = apply_task_update(
-            task,
-            {
-                "status": WorkspaceTaskStatus.WORKING,
-                "session_id": session.id,
-                "feedback_lesson_ids": merged_lesson_ids,
-                "started_at": now,
-                "updated_at": now,
-            },
-            cause="dispatch",
-        )
-        self._save_state()
+        async with self.workspace_mutation_lock(workspace.id):
+            current = self.tasks.get(task.id)
+            if (
+                current is None
+                or current.status != task.status
+                or current.execution_epoch != expected_epoch
+                or current.manual_aborted_at is not None
+                or current.subagent_id is not None
+                or current.session_id != session.id
+                or active_subagent_blocking_reason(current, wm=self) is not None
+            ):
+                return
+            task = current
+            matched_lesson_ids = self._record_inlined_lesson_hits(task, lesson_context, now=now)
+            merged_lesson_ids = list(
+                dict.fromkeys([*task.feedback_lesson_ids, *matched_lesson_ids])
+            )
+            self.tasks[task.id] = apply_task_update(
+                task,
+                {
+                    "status": WorkspaceTaskStatus.WORKING,
+                    "session_id": session.id,
+                    "feedback_lesson_ids": merged_lesson_ids,
+                    "started_at": now,
+                    "updated_at": now,
+                },
+                cause="dispatch",
+            )
+            self._save_state()
         logger.info(
             "Workspace task id=%s dispatched to session_id=%s and marked working",
             task.id,

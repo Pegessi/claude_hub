@@ -1,15 +1,16 @@
 """Public contracts for Hub subagents (``claude-hub agent run``).
 
-A subagent is one native Chat tab started for another agent. It has no Task,
-board entry, Goal Packet, review or acceptance; each turn has a small result
-record that survives the request which started it.
+A subagent is one native Chat tab started for another agent. Plain subagents
+carry no Task or board entry; when delivery tracking, an isolated worktree,
+independent blind review, or human approval is required, a subagent may bind to
+or create a ``WorkspaceTask`` (``subagent.task_id`` <-> ``task.subagent_id``).
 """
 
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .schema_domains.runtime import AgentType
 
@@ -165,6 +166,39 @@ class SubagentCreate(SubagentTurnCreate):
             "true without a parent, because nobody is watching to approve."
         ),
     )
+    task_id: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=256,
+        description="Bind this subagent to an existing WorkspaceTask.",
+    )
+    create_task: bool = Field(
+        default=False,
+        description="Create and bind a new delivery WorkspaceTask for this subagent.",
+    )
+    task_title: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=300,
+        description="Title for the created WorkspaceTask (when create_task=True).",
+    )
+    task_goal: Optional[str] = Field(
+        default=None,
+        min_length=1,
+        max_length=4000,
+        description="Goal statement for the created WorkspaceTask (when create_task=True).",
+    )
+    task_worktree: bool = Field(
+        default=False,
+        description=(
+            "Provision an isolated git feature worktree for the linked WorkspaceTask "
+            "and run the subagent in that worktree."
+        ),
+    )
+    task_mode: Optional[Literal["direct", "reviewed"]] = Field(
+        default=None,
+        description="Delivery mode when create_task=True (default: reviewed).",
+    )
 
     _fields = field_validator(
         "model",
@@ -175,7 +209,18 @@ class SubagentCreate(SubagentTurnCreate):
         "caller_tab_id",
         "caller_subagent_id",
         "name",
+        "task_id",
+        "task_title",
+        "task_goal",
     )(_nonblank)
+
+    @model_validator(mode="after")
+    def _validate_task_options(self) -> "SubagentCreate":
+        if self.task_id is not None and self.create_task:
+            raise ValueError("Cannot combine task_id with create_task=True")
+        if self.task_worktree and not self.create_task and self.task_id is None:
+            raise ValueError("task_worktree=True requires create_task=True or task_id")
+        return self
 
 
 class SubagentSalvageToolStep(BaseModel):
@@ -252,6 +297,8 @@ class SubagentTurn(BaseModel):
     advisory_message_id: Optional[str] = None
     salvage: Optional[SubagentSalvageDigest] = None
     request_digest: str = ""
+    # Linked WorkspaceTask review cycle this turn belongs to (fencing & review routing).
+    task_review_cycle: Optional[int] = None
 
 
 class SubagentSteerRequest(BaseModel):
@@ -330,6 +377,13 @@ class Subagent(BaseModel):
     # A timed-out subagent keeps its Chat open until this moment so the caller
     # can add one follow-up turn in place. Cleared on resume or on close.
     retain_until: Optional[datetime] = None
+    # Optional delivery WorkspaceTask linkage and worktree provenance.
+    task_id: Optional[str] = None
+    task_execution_epoch: Optional[int] = None
+    workspace_id: Optional[str] = None
+    workspace_name: Optional[str] = None
+    worktree_path: Optional[str] = None
+    worktree_branch: Optional[str] = None
     turns: List[SubagentTurn] = Field(default_factory=list)
 
 
@@ -361,6 +415,11 @@ class SubagentTurnResult(BaseModel):
     resume_hint: Optional[str] = None
     keep: bool
     closed: bool
+    task_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    workspace_name: Optional[str] = None
+    worktree_path: Optional[str] = None
+    worktree_branch: Optional[str] = None
 
     @classmethod
     def of(cls, subagent: Subagent, turn: SubagentTurn) -> "SubagentTurnResult":
@@ -389,6 +448,11 @@ class SubagentTurnResult(BaseModel):
             resume_hint=subagent_resume_hint(subagent, turn),
             keep=subagent.keep,
             closed=subagent.closed,
+            task_id=subagent.task_id,
+            workspace_id=subagent.workspace_id,
+            workspace_name=subagent.workspace_name,
+            worktree_path=subagent.worktree_path,
+            worktree_branch=subagent.worktree_branch,
         )
 
 
@@ -416,6 +480,13 @@ class SubagentSummary(BaseModel):
     last_error: Optional[str] = None
     retain_until: Optional[datetime] = None
     resume_hint: Optional[str] = None
+    task_id: Optional[str] = None
+    workspace_id: Optional[str] = None
+    workspace_name: Optional[str] = None
+    worktree_path: Optional[str] = None
+    worktree_branch: Optional[str] = None
+    task_status: Optional[str] = None
+    pending_approval: bool = False
 
     @classmethod
     def of(cls, subagent: Subagent) -> "SubagentSummary":
@@ -444,4 +515,9 @@ class SubagentSummary(BaseModel):
             last_error=subagent_summary_text(last.error) if (last and last.error) else None,
             retain_until=subagent.retain_until,
             resume_hint=subagent_resume_hint(subagent, last) if last else None,
+            task_id=subagent.task_id,
+            workspace_id=subagent.workspace_id,
+            workspace_name=subagent.workspace_name,
+            worktree_path=subagent.worktree_path,
+            worktree_branch=subagent.worktree_branch,
         )

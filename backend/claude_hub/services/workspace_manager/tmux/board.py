@@ -11,6 +11,14 @@ from claude_hub.models.schemas import (
 )
 from claude_hub.services import mr_status_cache as mr_cache_mod
 from claude_hub.services.board_pagination import paginate_board_tasks
+from claude_hub.services.subagent_task_lifecycle import (
+    WorkspaceSavePostCommitError,
+    _save_workspace_or_restore,
+    _snapshot_workspace,
+    is_subagent_running_for_task,
+    on_task_closed_fire_and_forget,
+    subagent_owner_state_for_task,
+)
 from claude_hub.services.task_brief import build_task_brief_payload
 from claude_hub.services.task_dependencies import task_dependency_blockers
 from claude_hub.services.task_lifecycle import (
@@ -89,6 +97,7 @@ class _WorkspaceBoardMixin(_WorkspaceManagerBase):
                     task.depends_on_task_ids and task_dependency_blockers(self.tasks, task)
                 ),
                 blocked_by_task_id=blocked_by,
+                subagent_owner_state=subagent_owner_state_for_task(task),
                 now=now,
             )
             lifecycle = derive_task_lifecycle(facts)
@@ -142,6 +151,8 @@ class _WorkspaceBoardMixin(_WorkspaceManagerBase):
         if task.review_requested_at and task.review_completed_at is None:
             return True
         if task.execution_control == TaskExecutionControl.WORKSPACE:
+            if task.subagent_id and is_subagent_running_for_task(task):
+                return True
             worker = self.sessions.get(task.session_id) if task.session_id else None
             if worker is not None and (
                 worker.status == ManagedSessionStatus.SPAWNING
@@ -170,6 +181,8 @@ class _WorkspaceBoardMixin(_WorkspaceManagerBase):
     def _reconcile_natural_done_signals(self, workspace_id: str) -> bool:
         """Persist natural DONE transitions (archived originating Chat or confirmed merged MR)."""
         changed = False
+        ws_snapshot = None
+        merged_closures: list[WorkspaceTask] = []
         now = self._runtime_now()
         for task_id, task in list(self.tasks.items()):
             if task.workspace_id != workspace_id:
@@ -188,6 +201,8 @@ class _WorkspaceBoardMixin(_WorkspaceManagerBase):
             ):
                 facts = self._task_chat_tab_facts(task)
                 if facts is not None and facts.exists and facts.archived:
+                    if ws_snapshot is None:
+                        ws_snapshot = _snapshot_workspace(self, workspace_id)
                     obs_seq = (
                         task.runtime_observation.stream_sequence
                         if task.runtime_observation is not None
@@ -219,7 +234,9 @@ class _WorkspaceBoardMixin(_WorkspaceManagerBase):
                     continue
                 mr_state, _ = self._task_delivery_mr_projection(task)
                 if mr_state == "merged":
-                    self.tasks[task_id] = apply_task_update(
+                    if ws_snapshot is None:
+                        ws_snapshot = _snapshot_workspace(self, workspace_id)
+                    updated_merged = apply_task_update(
                         task,
                         {
                             "status": WorkspaceTaskStatus.DONE,
@@ -230,10 +247,26 @@ class _WorkspaceBoardMixin(_WorkspaceManagerBase):
                         },
                         cause="mr_merged",
                     )
+                    self.tasks[task_id] = updated_merged
+                    if updated_merged.subagent_id:
+                        merged_closures.append(updated_merged)
                     changed = True
 
         if changed:
-            self._save_workspace_state(workspace_id)
+            try:
+                _save_workspace_or_restore(self, workspace_id, ws_snapshot)
+            except WorkspaceSavePostCommitError:
+                for merged_task in merged_closures:
+                    on_task_closed_fire_and_forget(
+                        merged_task,
+                        reason="linked task mr_merged",
+                    )
+                raise
+            for merged_task in merged_closures:
+                on_task_closed_fire_and_forget(
+                    merged_task,
+                    reason="linked task mr_merged",
+                )
         return changed
 
     def _task_chat_tab_facts(self, task: WorkspaceTask) -> ChatTabFacts | None:

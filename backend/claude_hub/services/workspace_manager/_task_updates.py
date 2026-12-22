@@ -7,6 +7,11 @@ from typing import Literal
 from claude_hub.models import GoalPacket
 from claude_hub.models.schemas import validate_workspace_session_surface
 from claude_hub.services import workspace_identity
+from claude_hub.services.subagent_task_lifecycle import (
+    active_subagent_blocking_reason,
+    cancel_active_task_review,
+    on_task_closed,
+)
 from claude_hub.services.task_transitions import apply_task_update
 
 from ..local_storage import read_document
@@ -348,6 +353,14 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
             update["autonomous_run"] = payload.autonomous_run
         status = payload.status
         if status is not None:
+            if (
+                status != task.status
+                and status != WorkspaceTaskStatus.DONE
+                and self._workspace_owns_task(task)
+            ):
+                blocking_reason = active_subagent_blocking_reason(task, wm=self)
+                if blocking_reason:
+                    raise ValueError(blocking_reason)
             update["status"] = status
             if status == WorkspaceTaskStatus.QUEUED:
                 update["queued_at"] = task.queued_at or now
@@ -358,10 +371,31 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
                 update["closed_reason"] = None
                 update["archive_closure"] = None
             elif status == WorkspaceTaskStatus.REVIEW:
-                update["reviewed_at"] = now
-                update["human_acceptance_requested_at"] = task.human_acceptance_requested_at or now
-                update["closed_reason"] = None
-                update["archive_closure"] = None
+                if task.subagent_id and not task.session_id and self._workspace_owns_task(task):
+                    if task.status in {WorkspaceTaskStatus.WORKING, WorkspaceTaskStatus.QUEUED}:
+                        raise ValueError(
+                            "Cannot manually move an active subagent-backed task to review "
+                            "while execution is in progress; wait for completion or cancel "
+                            "the subagent first."
+                        )
+                    update["reviewed_at"] = task.reviewed_at or now
+                    if task.task_mode == WorkspaceTaskMode.REVIEWED:
+                        # Never grant new approval eligibility via manual PATCH (cross-status
+                        # or same-status) without genuine prior approval eligibility.
+                        update["human_acceptance_requested_at"] = task.human_acceptance_requested_at
+                    else:
+                        update["human_acceptance_requested_at"] = (
+                            task.human_acceptance_requested_at or now
+                        )
+                    update["closed_reason"] = None
+                    update["archive_closure"] = None
+                else:
+                    update["reviewed_at"] = now
+                    update["human_acceptance_requested_at"] = (
+                        task.human_acceptance_requested_at or now
+                    )
+                    update["closed_reason"] = None
+                    update["archive_closure"] = None
             elif status == WorkspaceTaskStatus.DONE:
                 # Saving a done task as done again is not a new completion.
                 already_done = task.status == WorkspaceTaskStatus.DONE
@@ -576,6 +610,18 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
                 raise
 
         try:
+            committed_done_task = (
+                self.tasks.get(task.id) if status == WorkspaceTaskStatus.DONE else None
+            )
+            if committed_done_task is not None:
+                cancel_active_task_review(self, committed_done_task.id)
+                if committed_done_task.subagent_id:
+                    close_reason = (
+                        "linked task accepted"
+                        if committed_done_task.closed_reason in {None, "accepted"}
+                        else f"linked task {committed_done_task.closed_reason}"
+                    )
+                    await asyncio.shield(on_task_closed(committed_done_task, reason=close_reason))
             if save_error is not None:
                 if not isinstance(save_error, Exception):
                     raise save_error

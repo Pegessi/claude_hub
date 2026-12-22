@@ -1,7 +1,9 @@
-"""Hub subagents: one-call cross-provider help (``claude-hub agent run``).
+"""Hub subagents: unified cross-provider async execution (``claude-hub agent run``).
 
-Not a Workspace Task: no board, Goal Packet, review or acceptance. See
-``docs/working-logs/2026-10-24-agent-run-subagents.md``.
+Plain subagents stay lightweight without creating a WorkspaceTask. When
+delivery tracking, isolated worktrees, blind review, or human approval is
+requested (``create_task=True`` or ``task_id``), the subagent links to a
+WorkspaceTask managed through ``subagent_task_lifecycle``.
 """
 
 from __future__ import annotations
@@ -158,6 +160,18 @@ async def close_subagent(
     """Cancel any running turn and archive the subagent's Chat tab (history kept)."""
     try:
         record = await get_subagent_service().close(subagent_id)
+    except SubagentError as exc:
+        raise _http(exc) from None
+    return project_summary(SubagentSummary.of(record))
+
+
+@router.post("/{subagent_id}/accept-task", response_model=SubagentSummary)
+async def accept_subagent_task(
+    subagent_id: str, current_user: User = Depends(get_current_user)
+) -> SubagentSummary:
+    """Accept the WorkspaceTask linked to this subagent (DONE) and close the subagent."""
+    try:
+        record = await get_subagent_service().accept_task(subagent_id)
     except SubagentError as exc:
         raise _http(exc) from None
     return project_summary(SubagentSummary.of(record))

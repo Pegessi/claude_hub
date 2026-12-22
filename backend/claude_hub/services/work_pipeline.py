@@ -113,6 +113,7 @@ async def _run_bounded_subprocess(
     stdin_bytes: bytes | None = None,
     timeout: float = 20.0,
     max_output_bytes: int = SUBPROCESS_STREAM_LIMIT,
+    strip_output: bool = True,
 ) -> tuple[int, str, str]:
     """Run a subprocess in its own process group with bounded output, timeout, and reaping."""
     proc = await asyncio.create_subprocess_exec(
@@ -135,10 +136,15 @@ async def _run_bounded_subprocess(
             ),
             timeout=timeout,
         )
+        stdout_text = stdout_bytes.decode("utf-8", errors="replace")
+        stderr_text = stderr_bytes.decode("utf-8", errors="replace")
+        if strip_output:
+            stdout_text = stdout_text.strip()
+            stderr_text = stderr_text.strip()
         return (
             proc.returncode if proc.returncode is not None else 1,
-            stdout_bytes.decode("utf-8", errors="replace").strip(),
-            stderr_bytes.decode("utf-8", errors="replace").strip(),
+            stdout_text,
+            stderr_text,
         )
     except _SubprocessOutputOverflow as exc:
         needs_pg_kill = True
@@ -175,6 +181,7 @@ async def _run_git(
     *,
     cwd: str,
     timeout: float = 15.0,
+    strip_output: bool = True,
 ) -> tuple[int, str, str]:
     env = {
         **os.environ,
@@ -186,6 +193,7 @@ async def _run_git(
             cwd=cwd,
             env=env,
             timeout=timeout,
+            strip_output=strip_output,
         )
     except OSError as exc:
         return 1, "", str(exc)
@@ -218,6 +226,130 @@ async def _resolve_canonical_git_repo_root(workspace_path: str) -> Path:
     if rc_top == 0 and top_out:
         return Path(top_out.splitlines()[0].strip()).resolve()
     return resolved
+
+
+async def verify_isolated_linked_worktree(
+    workspace_path: str,
+    candidate_path: str | Path,
+) -> tuple[str, str]:
+    """Verify ``candidate_path`` is a registered linked Git worktree of ``workspace_path``.
+
+    Rejects the primary checkout, subdirectories inside the primary checkout,
+    unrelated repositories, and unregistered directories. Returns
+    ``(resolved_worktree_path, current_branch)``.
+    """
+    candidate = Path(candidate_path).expanduser()
+    if not candidate.exists() or not candidate.is_dir():
+        raise RuntimeError(f"Worktree path '{candidate_path}' does not exist or is not a directory")
+    resolved_candidate = candidate.resolve()
+    repo_root = await _resolve_canonical_git_repo_root(workspace_path)
+    rc_common, repo_common_out, err_common = await _run_git(
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=str(repo_root),
+        timeout=10.0,
+    )
+    if rc_common != 0 or not repo_common_out:
+        raise RuntimeError(
+            f"Could not resolve canonical git common dir for '{workspace_path}': {err_common}"
+        )
+    repo_common_dir = Path(repo_common_out.splitlines()[0].strip()).resolve()
+
+    rc_cand, cand_out, err_cand = await _run_git(
+        [
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "--abbrev-ref",
+            "HEAD",
+        ],
+        cwd=str(resolved_candidate),
+        timeout=10.0,
+    )
+    if rc_cand != 0 or not cand_out:
+        raise RuntimeError(
+            f"Worktree path '{candidate_path}' is not a valid Git worktree ({err_cand})"
+        )
+    lines = [line.strip() for line in cand_out.splitlines() if line.strip()]
+    if len(lines) < 4:
+        raise RuntimeError(f"Incomplete git worktree metadata for '{candidate_path}'")
+    toplevel = Path(lines[0]).resolve()
+    git_dir = Path(lines[1]).resolve()
+    git_common_dir = Path(lines[2]).resolve()
+    branch = lines[3]
+
+    if toplevel != resolved_candidate:
+        raise RuntimeError(
+            f"Worktree path '{candidate_path}' is a subdirectory of '{toplevel}', not a worktree root"
+        )
+    if toplevel == repo_root or git_dir == git_common_dir:
+        raise RuntimeError(
+            f"Worktree path '{candidate_path}' points to the primary checkout, not an isolated linked worktree"
+        )
+    if git_common_dir != repo_common_dir:
+        raise RuntimeError(
+            f"Worktree path '{candidate_path}' belongs to a different Git repository"
+        )
+    raw_dot_git = resolved_candidate / ".git"
+    if raw_dot_git.is_symlink() or not raw_dot_git.is_file():
+        raise RuntimeError(f"Worktree path '{candidate_path}' does not contain a regular .git file")
+    gitdir_marker = git_dir / "gitdir"
+    if gitdir_marker.is_symlink() or not gitdir_marker.is_file():
+        raise RuntimeError(f"Worktree path '{candidate_path}' is not a registered linked worktree")
+    try:
+        raw_marker = gitdir_marker.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to read linked worktree registration for '{candidate_path}': {exc}"
+        ) from exc
+    if not raw_marker:
+        raise RuntimeError(f"Empty linked worktree registration for '{candidate_path}'")
+    marker_path = Path(raw_marker)
+    raw_recorded_gitfile = marker_path if marker_path.is_absolute() else (git_dir / marker_path)
+    if (
+        raw_recorded_gitfile.name != ".git"
+        or raw_recorded_gitfile.parent.resolve() != resolved_candidate
+    ):
+        raise RuntimeError(
+            f"Worktree registration mismatch for '{candidate_path}' "
+            f"(registered: '{raw_recorded_gitfile}')"
+        )
+    if raw_recorded_gitfile.is_symlink() or not raw_recorded_gitfile.is_file():
+        raise RuntimeError(
+            f"Worktree registration for '{candidate_path}' does not point to a regular .git file"
+        )
+    recorded_gitfile = raw_recorded_gitfile.resolve()
+    expected_gitfile = raw_dot_git.resolve()
+    if recorded_gitfile != expected_gitfile:
+        raise RuntimeError(
+            f"Worktree registration mismatch for '{candidate_path}' (registered: '{recorded_gitfile}')"
+        )
+    try:
+        gitfile_text = expected_gitfile.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise RuntimeError(
+            f"Failed to read worktree .git pointer for '{candidate_path}': {exc}"
+        ) from exc
+    if not gitfile_text.startswith("gitdir:"):
+        raise RuntimeError(
+            f"Worktree path '{candidate_path}' .git file does not contain a gitdir pointer"
+        )
+    raw_backptr = gitfile_text[len("gitdir:") :].strip()
+    if not raw_backptr:
+        raise RuntimeError(f"Worktree path '{candidate_path}' has an empty gitdir pointer")
+    backptr_path = Path(raw_backptr)
+    resolved_backptr = (
+        backptr_path.resolve()
+        if backptr_path.is_absolute()
+        else (resolved_candidate / backptr_path).resolve()
+    )
+    if resolved_backptr != git_dir:
+        raise RuntimeError(
+            f"Reciprocal worktree pointer mismatch for '{candidate_path}' "
+            f"(expected: '{git_dir}', got: '{resolved_backptr}')"
+        )
+    return str(resolved_candidate), branch
 
 
 async def _is_valid_git_worktree(path: Path) -> bool:
@@ -286,27 +418,30 @@ async def provision_task_worktree(
     slug = _task_worktree_slug(task)
     branch_name = task.worktree_branch or f"feat/{slug}"
 
-    if task.worktree_path:
-        existing = Path(task.worktree_path)
-        if await _is_valid_git_worktree(existing):
-            return str(existing.resolve()), branch_name
-
     repo_root = await _resolve_canonical_git_repo_root(workspace.path)
+    if task.worktree_path:
+        try:
+            verified_path, verified_branch = await verify_isolated_linked_worktree(
+                workspace.path, task.worktree_path
+            )
+            resolved_branch = (
+                verified_branch if verified_branch and verified_branch != "HEAD" else branch_name
+            )
+            return verified_path, resolved_branch
+        except RuntimeError:
+            pass
+
     worktree_root = repo_root.parent / f"{repo_root.name}_worktree"
     worktree_dir = worktree_root / slug
 
     if worktree_dir.exists():
-        if await _is_valid_git_worktree(worktree_dir):
-            rc, current_branch, _ = await _run_git(
-                ["rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=str(worktree_dir),
-                timeout=10.0,
-            )
-            resolved_branch = current_branch if rc == 0 and current_branch else branch_name
-            return str(worktree_dir.resolve()), resolved_branch
-        raise RuntimeError(
-            f"Worktree path '{worktree_dir}' already exists but is not a valid Git worktree"
+        verified_path, verified_branch = await verify_isolated_linked_worktree(
+            workspace.path, worktree_dir
         )
+        resolved_branch = (
+            verified_branch if verified_branch and verified_branch != "HEAD" else branch_name
+        )
+        return verified_path, resolved_branch
 
     try:
         worktree_root.mkdir(parents=True, exist_ok=True)
@@ -351,6 +486,8 @@ async def push_task_feature_branch(
     *,
     cwd: str | None = None,
     before_push: Callable[[], bool] | None = None,
+    expected_branch: str | None = None,
+    expected_head_sha: str | None = None,
 ) -> tuple[str | None, str | None]:
     """Push the task's reviewed commit on its feature branch to origin (never protected/default, never --force).
 
@@ -381,6 +518,11 @@ async def push_task_feature_branch(
         )
 
     branch = branch_out.strip()
+    if expected_branch and branch != expected_branch:
+        return (
+            task.remote_pushed_ref,
+            f"Refused to push branch '{branch}' (expected reviewed branch '{expected_branch}')",
+        )
     default_branch = (workspace.default_branch or "main").strip()
     if branch in PROTECTED_PUSH_BRANCHES or branch == default_branch:
         return (
@@ -402,6 +544,15 @@ async def push_task_feature_branch(
         return task.remote_pushed_ref, task.remote_push_error
 
     head_sha = sha_out.strip()
+    if expected_head_sha:
+        exp_sha = expected_head_sha.strip().lower()
+        head_lower = head_sha.lower()
+        if len(exp_sha) < 7 or not (head_lower == exp_sha or head_lower.startswith(exp_sha)):
+            return (
+                task.remote_pushed_ref,
+                f"Refused to push drifted HEAD '{head_sha[:12]}' "
+                f"(expected reviewed commit '{exp_sha[:12]}')",
+            )
     expected_ref = f"origin/{branch}@{head_sha[:7]}"
     if task.remote_pushed_ref == expected_ref:
         return expected_ref, None

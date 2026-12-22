@@ -63,8 +63,9 @@ _IMAGE_ATTACHMENT_GUIDANCE = (
 _AGENT_RUN_GUIDANCE = (
     "Hub subagents (`claude-hub agent run --background`) run async via Subagent Priority and "
     "coalesce compact structured handoffs back to this Chat (`agent result` only for full raw "
-    "output); never wrap `agent run` in a background shell and end the turn, and never block in "
-    "`agent result`. Reserve Workspace Tasks for tracked, reviewed work (`task run`).\n"
+    "output); never wrap `agent run` in a background shell or block in `agent result`. Use plain "
+    "`agent run` for read-only/triage (no Task); add `--create-task --worktree "
+    "[--task-mode reviewed]` (or `--task-id <id>`) only for tracked code/branch deliveries.\n"
 )
 
 
@@ -103,8 +104,9 @@ def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> 
         "subagents or Hub Tasks over monolithic sync `Task` calls; in MASO `exec` pass multiline or "
         "backtick/`${...}` text via `data: [{name, content}]` (`DATA[name]`).\n"
         "Task tools: start with `claude-hub task context`, then read only the selected command's "
-        "`--help`. `task register` records without dispatch, `task handoff` keeps the Task ID, and "
-        "`task start`/`task run` dispatch Workspace execution.\n"
+        "`--help`. Attach/create a Task only for tracked code/branch deliverables (never local "
+        "bookkeeping); `task handoff` keeps the Task ID, and `task start`/`task run` dispatch "
+        "Workspace work.\n"
         "Reporter keys permit progress, whole-Task completion and release, not other Task "
         "management; a tracking role does not narrow that permission. Keep keys in protected files "
         "— never chat, logs, reports or command output — and authorize subagent access explicitly. "

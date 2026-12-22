@@ -745,6 +745,9 @@ class HubClient:
     def close_subagent(self, subagent_id: str) -> Any:
         return self._request("POST", f"/api/subagents/{subagent_id}/close")
 
+    def accept_subagent_task(self, subagent_id: str) -> Any:
+        return self._request("POST", f"/api/subagents/{subagent_id}/accept-task")
+
     # -- Timing & Bottleneck Analytics (claude-hub timing) -------------------
 
     def get_timing_overview(self, params: Optional[Dict[str, Any]] = None) -> Any:
