@@ -170,6 +170,25 @@ paths:
   when `parsed.effective_env` raises, instead of falling back to `{}` and dropping
   the model, effort and provider defaults.
 
+### Round 4
+
+The fourth review confirmed rounds 1-3 and found two follow-on gaps on the reuse
+path:
+
+- A live tab stores proxy variables in both case spellings (`_clean_env` runs
+  `with_proxy_env_aliases`), but the reuse base stripped only the spellings the
+  channel record listed, so `local-proxy-7890 -> ''` or
+  `local-proxy-7890 -> socks-proxy-1080` resurrected the old proxy from the
+  lowercase alias. `_reuse_base_env` now strips both spellings of every proxy key
+  in play, and the "did anything change" comparison runs on
+  `with_proxy_env_aliases(...)` of both sides so an unchanged proxy preset no
+  longer respawns the session every turn.
+- Clearing `'' -> custom endpoint preset -> ''` on a reused Claude tab stripped
+  `ANTHROPIC_BASE_URL` but kept the model keys, which suppressed
+  `DEFAULT_CLAUDE_LAUNCH_ENV` in `resolve_ai_command_agent_env`; the reuse base now
+  restores the stock defaults a fresh tab would launch with (never overriding an
+  explicit non-preset value or a key the new preset sets).
+
 ## Known gaps
 
 `PUT /api/dot/execution`, the resident-agent `PATCH /api/workspaces/{id}`, and

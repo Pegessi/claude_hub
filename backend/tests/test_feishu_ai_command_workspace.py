@@ -25,6 +25,7 @@ from claude_hub.services.feishu_ai_command_models import (
     parse_ai_command,
 )
 from claude_hub.services.feishu_user_client import FeishuUserMessage
+from claude_hub.services.proxy_rules import with_proxy_env_aliases
 from claude_hub.services.terminal_runtime.defaults import DEFAULT_CLAUDE_LAUNCH_ENV
 
 
@@ -1845,6 +1846,31 @@ def _capture_env_switches(service: Any, manager: _FakeWorkspaceManager) -> list[
     return switched
 
 
+def _clean_session_env(manager: _FakeWorkspaceManager, session_id: str) -> None:
+    """Store a provisioned/switched env the way a live tab does.
+
+    ``TTYDProcess._clean_env`` runs ``with_proxy_env_aliases``, so a real tab holds
+    both ``HTTP_PROXY`` and ``http_proxy``. The fake tab must do the same or the
+    case-alias regressions below cannot be reproduced.
+    """
+    session = manager.sessions[session_id]
+    session.env = with_proxy_env_aliases(dict(session.env))
+
+
+def _capture_cleaned_env_switches(
+    service: Any, manager: _FakeWorkspaceManager
+) -> list[dict[str, str]]:
+    """Like ``_capture_env_switches`` but applies the tab's ``_clean_env`` aliases."""
+    switched: list[dict[str, str]] = []
+
+    async def fake_switch_managed_env(session_id: str, env: Mapping[str, str]) -> None:
+        switched.append(dict(env))
+        manager.sessions[session_id].env = with_proxy_env_aliases(dict(env))
+
+    service._switch_managed_env = fake_switch_managed_env  # type: ignore[method-assign, assignment]
+    return switched
+
+
 @pytest.mark.asyncio
 async def test_a_custom_claude_preset_replaces_the_stock_default_endpoint(
     tmp_path: Path, isolated_presets: EnvPresetManager
@@ -1944,6 +1970,142 @@ async def test_a_preset_deleted_after_parsing_keeps_the_model_and_defaults(
     assert env["ANTHROPIC_MODEL"] == "claude-sonnet-4-5", "the model must survive the degradation"
     assert env["ANTHROPIC_BASE_URL"] == DEFAULT_CLAUDE_LAUNCH_ENV["ANTHROPIC_BASE_URL"]
     assert "ANTHROPIC_AUTH_TOKEN" not in env, "a dead preset must contribute nothing"
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_proxy_preset_does_not_respawn_the_session(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """Proxy case aliases must not look like an env change on every turn."""
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+    parsed = _parsed_with("local-proxy-7890", provider=AgentType.CODEX, model="gpt-5.4")
+
+    tab_id = await service._ensure_execution_tab(message, parsed, cfg)
+    _clean_session_env(manager, "sess-1")
+    live = manager.sessions["sess-1"].env
+    assert live["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert live["http_proxy"] == "http://127.0.0.1:7890", "a live tab aliases proxy case"
+    switched = _capture_env_switches(service, manager)
+
+    assert await service._ensure_execution_tab(message, parsed, cfg) == tab_id
+    assert switched == [], "an unchanged proxy preset must not respawn the session"
+
+
+@pytest.mark.asyncio
+async def test_switching_a_proxy_preset_drops_the_previous_case_aliases(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """``local-proxy-7890`` -> ``socks-proxy-1080`` must not keep the old proxy."""
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+
+    tab_id = await service._ensure_execution_tab(
+        message, _parsed_with("local-proxy-7890", provider=AgentType.CODEX, model="gpt-5.4"), cfg
+    )
+    _clean_session_env(manager, "sess-1")
+    switched = _capture_cleaned_env_switches(service, manager)
+
+    assert (
+        await service._ensure_execution_tab(
+            message,
+            _parsed_with("socks-proxy-1080", provider=AgentType.CODEX, model="gpt-5.4"),
+            cfg,
+        )
+        == tab_id
+    )
+
+    assert len(switched) == 1, "a changed proxy preset must hot-switch the tab"
+    merged = switched[0]
+    assert merged["ALL_PROXY"] == "socks5://127.0.0.1:1080"
+    assert "HTTP_PROXY" not in merged and "http_proxy" not in merged
+    assert "HTTPS_PROXY" not in merged and "https_proxy" not in merged
+    live = manager.sessions["sess-1"].env
+    assert live["ALL_PROXY"] == live["all_proxy"] == "socks5://127.0.0.1:1080"
+    assert "HTTP_PROXY" not in live and "http_proxy" not in live
+
+
+@pytest.mark.asyncio
+async def test_clearing_a_proxy_preset_removes_every_case_alias(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """``local-proxy-7890`` -> ``''`` must remove both spellings, not resurrect them."""
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+
+    tab_id = await service._ensure_execution_tab(
+        message, _parsed_with("local-proxy-7890", provider=AgentType.CODEX, model="gpt-5.4"), cfg
+    )
+    _clean_session_env(manager, "sess-1")
+    switched = _capture_cleaned_env_switches(service, manager)
+
+    assert (
+        await service._ensure_execution_tab(
+            message, _parsed_with("", provider=AgentType.CODEX, model="gpt-5.4"), cfg
+        )
+        == tab_id
+    )
+
+    assert len(switched) == 1, "clearing the preset must reconcile the tab"
+    live = manager.sessions["sess-1"].env
+    for key in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+    ):
+        assert key not in live, f"{key} must not survive a cleared proxy preset"
+    assert live["CODEX_MODEL"] == "gpt-5.4"
+
+
+@pytest.mark.asyncio
+async def test_clearing_a_custom_endpoint_restores_the_default_claude_env(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """``''`` -> custom endpoint preset -> ``''`` must return to the default env."""
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+
+    tab_id = await service._ensure_execution_tab(message, _parsed_with(""), cfg)
+    assert (
+        manager.provision_calls[0]["env"]["ANTHROPIC_BASE_URL"]
+        == DEFAULT_CLAUDE_LAUNCH_ENV["ANTHROPIC_BASE_URL"]
+    )
+    switched = _capture_env_switches(service, manager)
+    isolated_presets.create_preset(
+        name="Custom endpoint",
+        text="ANTHROPIC_BASE_URL=https://custom.example/v1\nANTHROPIC_AUTH_TOKEN=sk-custom",
+        preset_id="custom-endpoint",
+    )
+
+    assert (
+        await service._ensure_execution_tab(message, _parsed_with("custom-endpoint"), cfg) == tab_id
+    )
+    assert switched[0]["ANTHROPIC_BASE_URL"] == "https://custom.example/v1"
+
+    assert await service._ensure_execution_tab(message, _parsed_with(""), cfg) == tab_id
+    restored = switched[1]
+    assert (
+        restored["ANTHROPIC_BASE_URL"] == DEFAULT_CLAUDE_LAUNCH_ENV["ANTHROPIC_BASE_URL"]
+    ), "clearing the preset must restore the default endpoint a fresh tab would get"
+    assert "ANTHROPIC_AUTH_TOKEN" not in restored
+    assert restored["ANTHROPIC_MODEL"] == "claude-sonnet-4-5"
 
 
 @pytest.mark.asyncio

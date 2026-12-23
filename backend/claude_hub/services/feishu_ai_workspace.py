@@ -31,6 +31,7 @@ from claude_hub.services.feishu_ai_command_models import (
     ParsedAiCommand,
 )
 from claude_hub.services.feishu_user_client import FeishuUserMessage
+from claude_hub.services.proxy_rules import PROXY_ENV_KEYS, with_proxy_env_aliases
 from claude_hub.services.terminal_runtime.defaults import DEFAULT_CLAUDE_LAUNCH_ENV
 
 logger = logging.getLogger(__name__)
@@ -216,12 +217,34 @@ def _reuse_base_env(
         # A preset that pins the routed endpoint replaces the runtime-pinned one;
         # an unrelated preset must keep it.
         stale |= {key for key in new_preset_env if key in runtime_pins}
+    # ``TTYDProcess._clean_env`` expands proxy keys into both case spellings, so a
+    # previously applied proxy preset also left ``http_proxy`` (and friends) behind
+    # although the record only lists ``HTTP_PROXY``. Strip both spellings of every
+    # proxy key in play, otherwise the surviving alias re-synthesizes the old proxy
+    # on the next ``switch_env`` - and a new proxy preset would have to win against
+    # a case-variant of the caller's base env, which outranks it.
+    stale |= {
+        spelling
+        for key in stale | set(new_preset_env)
+        if key.lower() in PROXY_ENV_KEYS
+        for spelling in (key.upper(), key.lower())
+    }
     base = {key: value for key, value in live_env.items() if key not in stale}
     defaults = DEFAULT_CLAUDE_LAUNCH_ENV if provider == AgentType.CLAUDE else {}
     for key in new_preset_env:
         if key in base and defaults.get(key) == base[key]:
             # An untouched stock default must yield to the preset that sets it.
             base.pop(key)
+    if defaults:
+        for key, value in defaults.items():
+            if key in new_preset_env or key in base or key not in stale:
+                continue
+            # A preset replaced this stock default and is gone now. Without restoring
+            # it the remaining model keys keep the resolved env non-empty, so
+            # ``resolve_ai_command_agent_env`` skips DEFAULT_CLAUDE_LAUNCH_ENV and the
+            # reused tab would launch against the bare provider endpoint while a
+            # fresh tab gets the default env.
+            base[key] = value
     return base
 
 
@@ -421,7 +444,10 @@ async def ensure_execution_tab(
                 env_preset=launch_preset,
             )
             try:
-                if merged_env != live_env:
+                # Compare with the same case aliases a live tab carries: the base env
+                # above is stripped of both spellings, so a raw comparison would see
+                # a difference for an unchanged proxy preset and respawn every turn.
+                if with_proxy_env_aliases(merged_env) != with_proxy_env_aliases(live_env):
                     if existing.get("session_id") and not service._uses_legacy_tabs():
                         await service._switch_managed_env(existing["session_id"], merged_env)
                     else:
