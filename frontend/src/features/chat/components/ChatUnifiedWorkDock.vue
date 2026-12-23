@@ -3,7 +3,7 @@
     v-if="counts.total > 0"
     ref="rootRef"
     class="subagent-dock unified-work-dock"
-    :class="{ 'is-rail': railMode }"
+    :class="{ 'is-rail': railMode, 'is-popover': showPopover }"
     data-testid="subagent-dock"
   >
     <button
@@ -40,9 +40,13 @@
       />
     </button>
 
-    <!-- Desktop / Tablet Popover -->
+    <!-- Desktop / Tablet Popover. While it is open the dock drops its own
+         positioning (`.is-popover`), so the panel anchors to .pane-chrome's
+         right edge — 8px inside the pane — instead of the dock's, which sits
+         left of the session-name pill and would push the panel past a narrow
+         pane's left edge. -->
     <div
-      v-if="open && !railFits && !isMobile"
+      v-if="showPopover"
       :id="popoverId"
       class="work-dock-popover"
       :style="popoverStyle"
@@ -203,11 +207,24 @@ const railStyle = computed(() => ({
   width: `${Math.min(RAIL_MAX_PX, Math.floor(gutter.value))}px`,
 }))
 
-/** The popover hangs ~36px below the pill; bound it to the pane so a short
- *  pane never clips rows behind `.terminal-pane`'s `overflow: hidden`. */
+/** The desktop popover renders only in this state; `.is-popover` hands its
+ *  containing block to `.pane-chrome` for exactly as long as it is on screen. */
+const showPopover = computed(() => open.value && !railFits.value && !isMobile.value)
+
 const popoverStyle = computed(() => {
-  if (paneHeight.value <= 0) return {}
-  return { maxHeight: `${Math.max(160, Math.min(440, paneHeight.value - 48))}px` }
+  const style: Record<string, string> = {}
+  // Anchored to the pane's right edge (see `.subagent-dock.is-popover`); keep
+  // the panel inside the pane so `overflow: hidden` never cuts its left column
+  // (status dots, row titles) on a narrow desktop pane or a split pane.
+  if (paneWidth.value > 0) {
+    style.maxWidth = `${Math.max(160, Math.min(376, paneWidth.value - 16))}px`
+  }
+  // The popover hangs ~36px below the pill; bound it to the pane so a short
+  // pane never clips rows either.
+  if (paneHeight.value > 0) {
+    style.maxHeight = `${Math.max(160, Math.min(440, paneHeight.value - 48))}px`
+  }
+  return style
 })
 
 let resizeObserver: ResizeObserver | null = null
@@ -366,6 +383,17 @@ onBeforeUnmount(() => {
 }
 
 .subagent-dock.is-rail {
+  position: static;
+}
+
+/* While the desktop popover is open the dock must not stay its containing
+   block. Anchored to the dock (the left-most .pane-chrome child, with the
+   session-name pill and Feishu trigger to its right) a 376px panel starts left
+   of a narrow pane's edge and .terminal-pane's overflow: hidden cuts its left
+   column. Static hands the anchor to .pane-chrome, whose right edge sits 8px
+   inside the pane; the panel stays a DOM child of the dock, so outside-pointer
+   dismissal keeps working. */
+.subagent-dock.is-popover {
   position: static;
 }
 

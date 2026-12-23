@@ -76,7 +76,11 @@ test('dock pill is an accessible popover with Esc and outside-click dismissal', 
 test('wide panes rest the list in the right gutter; narrow panes fold it', () => {
   assert.match(dockPill, /const gutter = computed\(\(\) => \(paneWidth\.value - CHAT_COLUMN_PX\) \/ 2/)
   assert.match(dockPill, /const railMode = computed\(\(\) => railFits\.value && !userCollapsed\.value\)/)
-  assert.match(dockPill, /v-if="open && !railFits && !isMobile"/)
+  assert.match(
+    dockPill,
+    /const showPopover = computed\(\(\) => open\.value && !railFits\.value && !isMobile\.value\)/,
+  )
+  assert.match(dockPill, /v-if="showPopover"/)
   assert.match(dockPill, /new ResizeObserver/)
   assert.match(dockPill, /\.subagent-dock \{\s+position: relative;\s+display: flex;/)
 })

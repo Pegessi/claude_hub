@@ -277,7 +277,41 @@ test('wide-screen rail anchors to the pane box, not the 24px pane chrome', () =>
   assert.match(dock, /:style="popoverStyle"/)
   assert.match(dock, /const paneHeight = ref\(0\)/)
   assert.match(dock, /paneHeight\.value = rect\?\.height \?\? pane\.clientHeight/)
-  assert.match(dock, /maxHeight: `\$\{Math\.max\(160, Math\.min\(440, paneHeight\.value - 48\)\)\}px`/)
+  assert.match(
+    dock,
+    /style\.maxHeight = `\$\{Math\.max\(160, Math\.min\(440, paneHeight\.value - 48\)\)\}px`/,
+  )
+})
+
+test('desktop popover stays inside a narrow pane instead of clipping at its left edge', () => {
+  const dock = readSrc('features/chat/components/ChatUnifiedWorkDock.vue')
+  const pane = readSrc('components/TerminalPane.vue')
+
+  // The dock is the left-most .pane-chrome child (session name and the Feishu
+  // trigger sit to its right), so with `right: 0` on the dock a 376px panel
+  // starts at paneWidth/2-ish and runs past x=0 on 519-620px panes
+  // (769-870px viewport with the 240px sidebar) or 2x1 splits, where
+  // .terminal-pane's overflow: hidden cuts the left column.
+  assert.match(pane, /\.pane-chrome \{[\s\S]*?position: absolute;[\s\S]*?right: 8px;[\s\S]*?max-width: 55%;/)
+  assert.match(pane, /\.terminal-pane \{[\s\S]*?overflow: hidden;/)
+
+  // While the popover is open the dock drops its positioning, so the panel's
+  // `right: 0` resolves against .pane-chrome (pane right edge - 8px).
+  assert.match(dock, /:class="\{ 'is-rail': railMode, 'is-popover': showPopover \}"/)
+  assert.match(
+    dock,
+    /const showPopover = computed\(\(\) => open\.value && !railFits\.value && !isMobile\.value\)/,
+  )
+  assert.match(dock, /v-if="showPopover"/)
+  assert.match(dock, /\.subagent-dock\.is-popover \{\s+position: static;\s+\}/)
+  assert.match(dock, /\.work-dock-popover \{[\s\S]*?right: 0;/)
+
+  // ...and the panel width follows the measured pane, so even a pane narrower
+  // than the 376px design width keeps the panel inside it.
+  assert.match(
+    dock,
+    /style\.maxWidth = `\$\{Math\.max\(160, Math\.min\(376, paneWidth\.value - 16\)\)\}px`/,
+  )
 })
 
 test('pill counter and row action label share one acceptance predicate', () => {

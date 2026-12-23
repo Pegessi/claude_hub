@@ -89,3 +89,32 @@ so the 0-height rail was verified by the CSS containing-block rule and the sourc
 contract test, not by a rendered screenshot. The pre-existing Playwright checks
 (`frontend/tests/browser_subagent_jump_card.py`, `browser_native_subagent_dock.py`)
 cover the popover layout and should be re-run where a browser is installed.
+
+## Rework after review round 1
+
+The independent reviewer found a second clipping path in the narrow desktop layout,
+and it is real. `.work-dock-popover` used `right: 0` with `.subagent-dock` as its
+containing block. The dock is the left-most child of `.pane-chrome`, whose
+`max-width: 55%` and `right: 8px` leave the dock's right edge well inside the pane:
+
+- 769-870px viewport with the default 240px sidebar -> pane width 519-620px. With
+  the chrome capped at `55%` (285-341px), the dock's right edge sits at roughly
+  x=322 on a 519px pane, so a 376px panel starts at x=-54 and `.terminal-pane`'s
+  `overflow: hidden` cuts the header, status dots and row titles.
+- 2x1 split panes on 1280-1440px desktops give the same 512-592px pane widths.
+
+Fix: the dock now carries `is-popover` (only while the desktop popover is open) which
+sets `position: static`, so the panel's `right: 0` resolves against `.pane-chrome`
+(pane right edge minus 8px) while it stays a DOM child of the dock, keeping
+outside-pointer dismissal (`rootRef.contains`) intact. `popoverStyle` also clamps
+`max-width` to `paneWidth - 16px`, so a pane narrower than the 376px design width
+still keeps the panel inside with an 8px margin. The vertical offset is unchanged:
+`top: calc(100% + 6px)` resolves against the chrome's 24px height instead of the
+dock's identical 24px height.
+
+Regression coverage: `frontend/tests/unifiedWorkDockPending.test.mjs` adds
+"desktop popover stays inside a narrow pane instead of clipping at its left edge",
+which asserts the chrome geometry (`position: absolute; right: 8px; max-width: 55%`),
+`.terminal-pane { overflow: hidden }`, the `is-popover` state and class, the
+`position: static` rule, the `right: 0` anchor and the `paneWidth - 16px` clamp.
+
