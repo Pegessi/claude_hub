@@ -1,8 +1,9 @@
 """Typed runtime bindings for Feishu Bot API features."""
 
 from contextlib import AbstractAsyncContextManager
-from typing import Any, List, Optional, Protocol
+from typing import Any, Awaitable, Callable, List, Optional, Protocol
 
+from claude_hub.api.routes.feishu_bot.queueing import TabDispatchReadiness
 from claude_hub.models import User
 from claude_hub.services.feishu_bot import FeishuBotClient, FeishuMessageDedupStore
 from claude_hub.services.feishu_bot_pool import (
@@ -61,6 +62,18 @@ class FeishuBotRouteBindings(FeishuPoolRouteBindings, Protocol):
     def promote_tab_dispatch(self, tab_id: str, queue: Any) -> None: ...
 
     async def dispatch_tab_chat_and_wait(self, *args: Any, **kwargs: Any) -> str: ...
+
+    async def wait_tab_dispatch_ready(
+        self,
+        tab_id: str,
+        timeout_seconds: float,
+        *,
+        on_wait: Optional[Callable[[], Awaitable[None]]] = None,
+    ) -> TabDispatchReadiness: ...
+
+    def chat_queue_wait_seconds(self) -> float: ...
+
+    def chat_queue_retry_pause_seconds(self) -> float: ...
 
     async def event_attachments(
         self, *args: Any, **kwargs: Any

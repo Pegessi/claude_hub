@@ -28,6 +28,7 @@ from claude_hub.api.agent_stream import (
     dispatch_tab_chat_and_wait,
 )
 from claude_hub.api.routes.feishu_bot import pool as pool_routes
+from claude_hub.api.routes.feishu_bot.chat_gate import ChatQueueGateBindings
 from claude_hub.api.routes.feishu_bot.message_dispatch import FeishuMessageDispatcher
 from claude_hub.api.routes.feishu_bot.queueing import TabDispatchItem as _TabDispatchItem
 from claude_hub.api.routes.feishu_bot.queueing import TabDispatchQueue as _TabDispatchQueue
@@ -548,7 +549,7 @@ removed_single_bot_get_binding = _pool_endpoints.removed_single_bot_get_binding
 removed_single_bot_delete_binding = _pool_endpoints.removed_single_bot_delete_binding
 
 
-class _FeishuMessageBindings(_FeishuPoolBindings):
+class _FeishuMessageBindings(_FeishuPoolBindings, ChatQueueGateBindings):
     def promote_tab_dispatch(self, tab_id: str, queue: _TabDispatchQueue) -> None:
         _promote_tab_dispatch(tab_id, queue)
 

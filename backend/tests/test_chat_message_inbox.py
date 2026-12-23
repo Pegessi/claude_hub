@@ -1512,3 +1512,93 @@ async def test_expiry_of_a_bare_receipt_is_persisted(tmp_path):
 
     clone = Harness(h.inbox.path)
     assert clone.inbox.messages[r.message_id].expired is True, "expiry was lost on restart"
+
+
+class _ChatTurnGate:
+    """A Chat owned by a turn this inbox does not send.
+
+    Feishu messages dispatch through their own per-tab queue, so while one runs
+    the inbox sees a busy Chat exactly like any other caller: a child result has
+    to park instead of being dropped, replaced or replayed.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.busy = True
+        self.delivered: list[str] = []
+        self.inbox = ChatMessageInbox(
+            path, lambda tab: InboxTarget("inc-1"), self.submit, self.evidence
+        )
+
+    async def submit(self, item, before_delivery):
+        if self.busy:
+            raise InboxError(409, "Waiting for the current Chat turn")
+        before_delivery()
+        self.delivered.append(item.call_id)
+
+    async def evidence(self, item):
+        return InboxEvidence("absent")
+
+
+async def _enqueue_child_result(chat: _ChatTurnGate, *, subagent_id: str, turn_id: str):
+    return await chat.inbox.enqueue_subagent_result(
+        "tab",
+        subagent_id=subagent_id,
+        subagent_name="reviewer",
+        turn_id=turn_id,
+        source_tab_id="child-tab",
+        call_id=f"subagent-result:{subagent_id}:{turn_id}",
+        message=f"[Sub-agent result] {subagent_id} finished",
+        label="Sub-agent result: reviewer",
+    )
+
+
+@pytest.mark.asyncio
+async def test_subagent_result_parks_behind_a_feishu_turn_and_runs_after_it(tmp_path):
+    """A Feishu turn owns the Chat: the finished child waits rather than vanishes."""
+
+    chat = _ChatTurnGate(tmp_path / "inbox.json")
+    receipt = await _enqueue_child_result(chat, subagent_id="sub-1", turn_id="sub-turn-1")
+    await chat.inbox.pump("tab")
+    item = chat.inbox.messages[receipt.message_id]
+    assert item.state == "waiting", "a busy Chat parks the result instead of failing it"
+    assert chat.delivered == []
+
+    # The Feishu turn ends and releases the Chat's turn guard.
+    chat.busy = False
+    chat.inbox.note_runtime_ready("tab")
+    await chat.inbox.pump("tab")
+    assert chat.delivered == ["subagent-result:sub-1:sub-turn-1"]
+    assert chat.inbox.messages[receipt.message_id].state == "accepted"
+
+    await chat.inbox.pump("tab")
+    assert chat.delivered == ["subagent-result:sub-1:sub-turn-1"], "never delivered twice"
+    await chat.inbox.stop()
+
+
+@pytest.mark.asyncio
+async def test_queued_message_and_child_result_both_survive_a_busy_chat(tmp_path):
+    """The two directions do not starve or duplicate each other.
+
+    A queued message and a finished child both wait for the Chat, then run in
+    FIFO order: each one reaches the main Agent exactly once.
+    """
+
+    chat = _ChatTurnGate(tmp_path / "inbox2.json")
+    first = await chat.inbox.enqueue(
+        "tab", "local", "Local", ChatMessageCreate(message="first", call_id="call-first")
+    )
+    result = await _enqueue_child_result(chat, subagent_id="sub-2", turn_id="sub-turn-2")
+    await chat.inbox.pump("tab")
+    assert chat.delivered == []
+    assert chat.inbox.messages[first.message_id].state == "waiting"
+    # The leader's failed submission ends this pump pass: the child is still
+    # queued behind it, which is a queue position rather than a failure.
+    assert chat.inbox.messages[result.message_id].state == "queued"
+
+    chat.busy = False
+    chat.inbox.note_runtime_ready("tab")
+    await chat.inbox.pump("tab")
+    await chat.inbox.pump("tab")
+    assert chat.delivered == ["call-first", "subagent-result:sub-2:sub-turn-2"]
+    assert chat.inbox.messages[result.message_id].state == "accepted"
+    await chat.inbox.stop()

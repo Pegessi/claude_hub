@@ -17,6 +17,7 @@ from claude_hub.api import agent_stream as stream_api
 from claude_hub.api import feishu_bot as bot_api
 from claude_hub.api.agent_stream import ExternalDispatchRetired
 from claude_hub.api.routes.agent_stream import messages as messages_api
+from claude_hub.api.routes.feishu_bot import chat_gate
 from claude_hub.api.routes.feishu_bot.message_dispatch import FeishuMessageTimeRejected
 from claude_hub.api.routes.feishu_bot.queueing import TabDispatchItem, TabDispatchQueue
 from claude_hub.services import dot
@@ -1193,3 +1194,131 @@ async def test_repeated_interrupts_preserve_all_source_ids(dispatch):
         provider_text_for_stored_turn(submitted["visible"], submitted["metadata"])
         == submitted["text"]
     )
+
+
+async def test_chat_gate_queues_behind_user_turns_but_not_background_wakes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a turn this Bot must not cancel makes a Feishu message queue.
+
+    A Sub-agent result handoff carries the main Agent's result: cancelling it
+    would lose that result, so the Feishu message waits for the turn guard. A
+    background wake or scheduled turn already yields to the user inside the send
+    path, so the gate must report free instead of re-introducing the delay.
+    """
+
+    from datetime import datetime
+
+    from claude_hub.models import AgentType, ChatMode, ExecutionTarget, SessionKind
+    from claude_hub.services import goal_run, ttyd_manager, workspace_manager
+    from claude_hub.services.agent_stream import tailer as tailer_module
+    from claude_hub.services.agent_stream.native import ProviderSession
+    from claude_hub.services.goal_run.controller import GoalRunController
+    from claude_hub.services.goal_run.store import GoalRunStore
+
+    class InMemoryTransport(ProviderSession):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.sent: list[str] = []
+
+        def _build_command(self) -> list[str]:
+            return []
+
+        async def _send_text(self, text: str) -> None:
+            pass
+
+        async def send_message(self, text: str, images: list[bytes]) -> None:
+            self.sent.append(text)
+            await super().send_message(text, images)
+
+    monkeypatch.setattr(stream_api, "_tab_tailer_manager", None)
+    monkeypatch.setattr(stream_api, "_native_input_shutting_down", False)
+    monkeypatch.setattr(workspace_manager, "sessions", {})
+    monkeypatch.setattr(workspace_manager, "scheduled_task_runs", {})
+    monkeypatch.setattr(
+        goal_run,
+        "goal_run_controller",
+        GoalRunController(GoalRunStore(tmp_path / "goals.json")),
+    )
+    monkeypatch.setattr(goal_run, "_tab_admission_locks", {})
+    tab = SimpleNamespace(
+        id="gate-tab",
+        name="Chat",
+        cwd=str(tmp_path),
+        env={},
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        chat_mode=ChatMode.DEFAULT,
+        target=ExecutionTarget.LOCAL,
+        remote_cwd=None,
+        remote_profile_id=None,
+        remote_reconnect=True,
+        solo_mode=True,
+        cursor_transport="native",
+        cursor_data_dir=None,
+        cursor_cli_version=None,
+        cursor_transcript_path=None,
+        cursor_transcript_schema=None,
+        agent_session_id="conv-gate",
+        agent_session_id_verified=True,
+        archived=False,
+        workspace_id=None,
+        workspace_role=None,
+        managed_session_id=None,
+        created_at=datetime.now(),
+    )
+    monkeypatch.setattr(ttyd_manager, "get_tab", lambda tid: tab if tid == tab.id else None)
+    transports: list[InMemoryTransport] = []
+
+    def make_transport(*args: Any, **kwargs: Any) -> InMemoryTransport:
+        transport = InMemoryTransport(*args, **kwargs)
+        transports.append(transport)
+        return transport
+
+    monkeypatch.setattr(tailer_module, "create_native_session", make_transport)
+    monkeypatch.setattr(chat_gate, "CHAT_QUEUE_POLL_SECONDS", 0.02)
+    session = stream_api._terminal_tab_session_or_404(tab.id)
+    manager = stream_api._get_tab_tailer_manager()
+    notices: list[str] = []
+
+    async def on_wait() -> None:
+        notices.append("queued")
+
+    try:
+        # A Sub-agent result handoff owns the Chat: the Feishu message queues.
+        await manager.send_message(
+            session,
+            "[Sub-agent result] reviewer finished",
+            [],
+            "hub-message-sub-1",
+            turn_metadata={
+                "origin": "hub_message",
+                "hub_message": {"message_id": "sub-1", "actor": "Sub-agent: reviewer"},
+            },
+        )
+        assert await manager.active_turn_id(session) == "hub-message-sub-1"
+        gate = asyncio.create_task(chat_gate.wait_tab_dispatch_ready(tab.id, 10.0, on_wait=on_wait))
+        await asyncio.sleep(0.1)
+        assert not gate.done(), "a result turn must not be reported as free"
+        assert notices == ["queued"], "the user is told the message is queued"
+        transports[0]._end_turn()
+        assert await asyncio.wait_for(gate, 2) is chat_gate.TabDispatchReadiness.IDLE
+
+        # A background wake is the send path's business: free, and no notice.
+        await manager.send_message(
+            session,
+            "[Dot wake] patrol",
+            [],
+            "scheduled-wake-1",
+            turn_metadata={"origin": "scheduled_task", "yields_to_user": True},
+        )
+        assert await manager.active_turn_id(session) == "scheduled-wake-1"
+        assert (
+            await chat_gate.wait_tab_dispatch_ready(tab.id, 10.0, on_wait=on_wait)
+            is chat_gate.TabDispatchReadiness.IDLE
+        )
+        assert notices == ["queued"]
+    finally:
+        await manager.stop_all()
+        stream_api._tab_tailer_manager = None

@@ -26,6 +26,7 @@ from claude_hub.api.routes.feishu_bot.bindings import FeishuBotRouteBindings
 from claude_hub.api.routes.feishu_bot.queueing import DispatchContextKey
 from claude_hub.api.routes.feishu_bot.queueing import TabDispatchItem as _TabDispatchItem
 from claude_hub.api.routes.feishu_bot.queueing import TabDispatchQueue as _TabDispatchQueue
+from claude_hub.api.routes.feishu_bot.queueing import TabDispatchReadiness
 from claude_hub.services.agent_stream.attachments import preview_within_cache_bounds
 from claude_hub.services.agent_stream.turn_source import (
     FEISHU_PROVIDER_TEXT_FORMAT_V3,
@@ -57,6 +58,28 @@ from claude_hub.services.feishu_message_format import build_feishu_message_paylo
 
 logger = logging.getLogger(__name__)
 _BIND_CODE_RE = re.compile(r"^(?:bind\s+)?(CH-[A-Z0-9]{10})$", re.IGNORECASE)
+
+# The Chat can be busy with a turn this Bot must neither cancel nor steer: a
+# Sub-agent result handoff, a Hub message, or the user's own Web turn. A Feishu
+# message then waits behind that turn instead of being refused and lost.
+_CHAT_QUEUE_REASON = "chat_busy"
+_CHAT_QUEUE_NOTICE = (
+    "Claude Hub Chat 正在处理上一条消息（例如 Sub-agent 结果回传），本条消息已排队，"
+    "将在该回合结束后自动执行。"
+)
+_CHAT_QUEUE_TIMEOUT_NOTICE = (
+    "Claude Hub Chat 仍在处理其他回合，本条消息已排队但尚未执行，请稍后重试。"
+)
+_CHAT_QUEUE_INTERACTION_NOTICE = (
+    "Claude Hub Chat 正在等待网页确认或回答，本条消息已排队但尚未执行。请在网页处理后重试。"
+)
+_CHAT_UNAVAILABLE_NOTICE = (
+    "Claude Hub Chat 当前不可用，本条消息尚未执行。请在网页检查 Chat 状态后重试。"
+)
+# A raced busy rejection means another turn won the free-Chat race between the
+# readiness probe and the send. Three attempts cover real interleavings while
+# keeping a Chat that never frees from an unbounded retry loop.
+_CHAT_QUEUE_MAX_ATTEMPTS = 3
 _BARE_FORWARD_TRIAGE_INTENT = (
     "用户向你合并转发了一段飞书聊天记录（未附额外说明，默认触发答疑/排障模式）："
     "请将转发记录视为待核查证据，只读排查其中提及的报错/链接/代码/MR/评测问题，"
@@ -95,6 +118,14 @@ class FeishuMessageTimeRejected(HTTPException):
             },
         )
         self.reason = reason
+
+
+class _ChatQueueRejected(Exception):
+    """The Chat never became free for this batch: answer the user, deliver nothing."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 #: A group's form (group vs topic) changes rarely; one read per window is enough.
@@ -826,6 +857,139 @@ class FeishuMessageDispatcher:
         queue.active = []
         self.bindings.promote_tab_dispatch(tab_id, queue)
 
+    @staticmethod
+    def _chat_busy(exc: HTTPException) -> bool:
+        """A busy Chat is a queue position, not a terminal failure."""
+        return (
+            exc.status_code == 409
+            and (exc.headers or {}).get(CHAT_ERROR_REASON_HEADER) == _CHAT_QUEUE_REASON
+        )
+
+    async def _notify_queued_batch(self, batch: list[_TabDispatchItem]) -> None:
+        """Tell the user once that this batch waits behind the Chat's current turn."""
+        if not batch or any(item.queue_notice_sent for item in batch):
+            return
+        for item in batch:
+            item.queue_notice_sent = True
+        target = batch[-1]
+        await self.bindings.reply_if_current(
+            target.client,
+            target.event,
+            target.effective,
+            _CHAT_QUEUE_NOTICE,
+            still_valid=lambda: self._binding_still_routes(target.effective, target.binding),
+        )
+
+    async def _enter_chat_queue(
+        self, tab_id: str, batch: list[_TabDispatchItem], deadline: float
+    ) -> None:
+        """Wait behind the Chat's current turn, or raise when sure it cannot take this.
+
+        Waiting is the only safe answer for a turn this Bot must not cancel: a
+        Sub-agent result handoff that is cancelled here would never reach the
+        main Agent. Waiting never holds the Bot gate, so other Bots and the
+        Chat's own queue keep running.
+        """
+        readiness = await self.bindings.wait_tab_dispatch_ready(
+            tab_id,
+            max(0.0, deadline - asyncio.get_running_loop().time()),
+            on_wait=lambda: self._notify_queued_batch(batch),
+        )
+        if readiness is TabDispatchReadiness.IDLE:
+            return
+        if readiness is TabDispatchReadiness.INTERACTION:
+            raise _ChatQueueRejected(_CHAT_QUEUE_INTERACTION_NOTICE)
+        raise _ChatQueueRejected(_CHAT_QUEUE_TIMEOUT_NOTICE)
+
+    async def _dispatch_batch_once(
+        self,
+        tab_id: str,
+        queue: _TabDispatchQueue,
+        batch: list[_TabDispatchItem],
+        *,
+        visible_text: str,
+        turn_metadata: dict[str, Any],
+        attachments: list[AgentStreamAttachment],
+        followup: bool,
+    ) -> str:
+        """One native handoff attempt for the claimed batch."""
+        leader = batch[0]
+        for item in batch:
+            item.native_bridge_started = True
+        return await self.bindings.dispatch_tab_chat_and_wait(
+            tab_id,
+            format_feishu_provider_text_v3(
+                visible_text,
+                app_id=leader.event.app_id,
+                chat_id=leader.event.chat_id,
+                message_id=leader.event.message_id,
+                sender_open_id=leader.event.sender_open_id,
+                chat_type=leader.event.chat_type,
+                chat_name=turn_metadata["feishu"]["chat_name"],
+                thread_id=leader.event.thread_id,
+                parent_id=leader.event.parent_id,
+                root_id=leader.event.root_id,
+                messages=turn_metadata["feishu"].get("messages"),
+                system_prompt=turn_metadata["feishu"].get("system_prompt"),
+            ),
+            turn_id_for(leader.bot_id, leader.event.message_id),
+            visible_text=visible_text,
+            turn_metadata={
+                **turn_metadata,
+                "feishu_message_ids": [item.event.message_id for item in batch],
+                "feishu_coalesced": len(batch) > 1,
+                "feishu_followup": followup,
+            },
+            attachments=attachments,
+            admission_guard=lambda: self._admit_batch_dispatch(queue, batch),
+        )
+
+    async def _dispatch_batch_when_chat_free(
+        self,
+        tab_id: str,
+        queue: _TabDispatchQueue,
+        batch: list[_TabDispatchItem],
+        deadline: float,
+        *,
+        visible_text: str,
+        turn_metadata: dict[str, Any],
+        attachments: list[AgentStreamAttachment],
+        followup: bool,
+    ) -> str:
+        """Deliver the batch once the Chat is free; a lost race queues it again.
+
+        The caller already waited behind the current turn before preparing this
+        batch, so the first attempt needs no probe of its own.
+        """
+        attempts = 0
+        while True:
+            attempts += 1
+            if attempts > 1:
+                if attempts > _CHAT_QUEUE_MAX_ATTEMPTS:
+                    raise _ChatQueueRejected(_CHAT_QUEUE_TIMEOUT_NOTICE)
+                if deadline - asyncio.get_running_loop().time() <= 0:
+                    raise _ChatQueueRejected(_CHAT_QUEUE_TIMEOUT_NOTICE)
+                await self._enter_chat_queue(tab_id, batch, deadline)
+            try:
+                return await self._dispatch_batch_once(
+                    tab_id,
+                    queue,
+                    batch,
+                    visible_text=visible_text,
+                    turn_metadata=turn_metadata,
+                    attachments=attachments,
+                    followup=followup,
+                )
+            except HTTPException as exc:
+                if not self._chat_busy(exc):
+                    raise
+                # Another turn claimed the Chat between the readiness probe and
+                # the send. Nothing reached the provider, so this batch keeps its
+                # queue position and tries again instead of dropping the message.
+                for item in batch:
+                    item.native_bridge_started = False
+                await asyncio.sleep(self.bindings.chat_queue_retry_pause_seconds())
+
     async def _dispatch_tab_batch(
         self, tab_id: str, queue: _TabDispatchQueue, leader: _TabDispatchItem
     ) -> str:
@@ -846,6 +1010,14 @@ class FeishuMessageDispatcher:
                         turn_id_for(leader.bot_id, leader.event.message_id)
                     )
                 batch[0].reaction_dispatch_started.set()
+                # Queue behind any turn this Bot must not cancel (a Sub-agent
+                # result handoff, a Hub message, or the user's Web turn) before
+                # spending work on this batch. The claim is kept, so the message
+                # is delivered later instead of refused.
+                queue_deadline = asyncio.get_running_loop().time() + (
+                    self.bindings.chat_queue_wait_seconds()
+                )
+                await self._enter_chat_queue(tab_id, batch, queue_deadline)
                 for item in batch:
                     item.event = await self._prepare_event(item.client, item.event)
                 visible_text = self._batch_visible_text(batch, followup=followup)
@@ -895,8 +1067,6 @@ class FeishuMessageDispatcher:
                     if images
                     else ""
                 )
-                for item in batch:
-                    item.native_bridge_started = True
                 turn_metadata = self._turn_metadata(leader.effective, leader.event, leader.binding)
                 sources = earlier_sources + [
                     {
@@ -909,32 +1079,15 @@ class FeishuMessageDispatcher:
                 queue.active_sources = sources
                 if len(sources) > 1:
                     turn_metadata["feishu"]["messages"] = sources
-                assistant_text = await self.bindings.dispatch_tab_chat_and_wait(
+                assistant_text = await self._dispatch_batch_when_chat_free(
                     tab_id,
-                    format_feishu_provider_text_v3(
-                        visible_text,
-                        app_id=leader.event.app_id,
-                        chat_id=leader.event.chat_id,
-                        message_id=leader.event.message_id,
-                        sender_open_id=leader.event.sender_open_id,
-                        chat_type=leader.event.chat_type,
-                        chat_name=turn_metadata["feishu"]["chat_name"],
-                        thread_id=leader.event.thread_id,
-                        parent_id=leader.event.parent_id,
-                        root_id=leader.event.root_id,
-                        messages=turn_metadata["feishu"].get("messages"),
-                        system_prompt=turn_metadata["feishu"].get("system_prompt"),
-                    ),
-                    turn_id_for(leader.bot_id, leader.event.message_id),
+                    queue,
+                    batch,
+                    queue_deadline,
                     visible_text=visible_text,
-                    turn_metadata={
-                        **turn_metadata,
-                        "feishu_message_ids": [item.event.message_id for item in batch],
-                        "feishu_coalesced": len(batch) > 1,
-                        "feishu_followup": followup,
-                    },
+                    turn_metadata=turn_metadata,
                     attachments=attachments,
-                    admission_guard=lambda: self._admit_batch_dispatch(queue, batch),
+                    followup=followup,
                 )
                 queue.clear_interrupted(leader.channel_key)
                 if await self._stopped_for_newer(batch) is not None:
@@ -985,6 +1138,20 @@ class FeishuMessageDispatcher:
             except ExternalQuestionPending:
                 queue.clear_interrupted(leader.channel_key)
                 status = "completed"  # the durable question, not this waiter, owns continuation
+            except _ChatQueueRejected as exc:
+                # The Chat stayed unusable for this batch: say exactly why, never
+                # claim the message ran.
+                target = batch[-1] if batch else leader
+                await self.bindings.reply_if_current(
+                    target.client,
+                    target.event,
+                    target.effective,
+                    exc.message,
+                    still_valid=lambda: self._binding_still_routes(
+                        target.effective, target.binding
+                    ),
+                )
+                status = "failed"
             except ExternalInteractionRequired:
                 target = batch[-1] if batch else leader
                 await self.bindings.reply_if_current(
@@ -1007,15 +1174,12 @@ class FeishuMessageDispatcher:
                 if reason == "message_outside_binding_period":
                     status = "failed"
                 else:
-                    if reason == "chat_busy":
-                        message = (
-                            "Claude Hub Chat 正在处理其他消息或等待网页回答，本条消息尚未执行。"
-                        )
+                    if reason == _CHAT_QUEUE_REASON:
+                        # A busy Chat is normally absorbed by the queue above; a
+                        # rejection that survives it means the wait was spent.
+                        message = _CHAT_QUEUE_TIMEOUT_NOTICE
                     elif exc.status_code == 409 and reason != "binding_target_missing":
-                        message = (
-                            "Claude Hub Chat 当前不可用，本条消息尚未执行。"
-                            "请在网页检查 Chat 状态后重试。"
-                        )
+                        message = _CHAT_UNAVAILABLE_NOTICE
                     else:
                         message = "Claude Hub 目标当前不可用，请在网页重新配对。"
                     target = batch[-1] if batch else leader

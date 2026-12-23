@@ -18,6 +18,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from claude_hub.api import feishu_bot as bot_api
+from claude_hub.api.routes.feishu_bot import chat_gate
 from claude_hub.auth import session as session_store
 from claude_hub.auth.dependencies import get_current_user_from_cookie
 from claude_hub.config import settings
@@ -1990,7 +1991,12 @@ def test_rejected_batch_does_not_mark_the_first_admitted_turn_as_followup(
         release_rejection.set()
         await asyncio.gather(first, second)
 
-        assert admitted == [("first admitted", False)]
+        # A busy rejection is a queue position, not a failure: the rejected
+        # message runs first, and the message that arrived behind it still runs
+        # as its follow-up instead of being reordered or dropped.
+        assert [followup for _text, followup in admitted] == [False, True]
+        assert admitted[0][0] == "rejected"
+        assert "first admitted" in admitted[1][0]
         assert bot_api._tab_dispatch_queues == {}
 
     asyncio.run(scenario())
@@ -2170,7 +2176,7 @@ def test_cancellation_during_error_reply_releases_the_active_batch(
             )
 
         async def blocked_reply(client, event, effective, text, **kwargs):
-            if "正在处理其他消息" in text:
+            if "本条消息已排队但尚未执行" in text:
                 error_reply_started.set()
                 await asyncio.Future()
             return await real_reply(client, event, effective, text, **kwargs)
@@ -2466,30 +2472,227 @@ def test_queued_message_rechecks_binding_before_dispatch(
     asyncio.run(scenario())
 
 
-def test_external_web_busy_remains_an_accurate_rejection(
+def test_external_web_busy_queues_the_message_until_the_chat_turn_ends(
     api, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A Chat busy with another turn queues this message instead of dropping it.
+
+    The turn may be a Sub-agent result handoff, which the Bot must never cancel:
+    a cancelled handoff would never reach the main Agent. The message keeps its
+    queue slot, the user is told it is queued, and it runs when the turn ends.
+    """
+
     bot_id = api.pool.create_bot(name="One", config=_config("app-1"), environ={})
     _pair(api.pool, bot_id, owner=LOCAL, environ={})
+    dispatched: list[str] = []
+    waits: list[float] = []
 
-    async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, **_kwargs):
+    async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, visible_text, **_kwargs):
         async with admission_guard():
-            pass
-        raise HTTPException(
-            status_code=409, headers={bot_api.CHAT_ERROR_REASON_HEADER: "chat_busy"}
-        )
+            dispatched.append(visible_text)
+        return "answer-1"
+
+    async def wait_ready(_tab_id, timeout, *, on_wait=None):
+        waits.append(timeout)
+        assert on_wait is not None, "a queued batch must tell the user it waits"
+        await on_wait()
+        return chat_gate.TabDispatchReadiness.IDLE
 
     monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", dispatch)
+    monkeypatch.setattr(chat_gate, "wait_tab_dispatch_ready", wait_ready)
     asyncio.run(
         bot_api._handle_sdk_event(
             bot_id, _message("app-1", "hello", clock.value, message_id="om-web-busy")
         )
     )
 
-    assert api.wire.reply_texts() == [
-        "Claude Hub Chat 正在处理其他消息或等待网页回答，本条消息尚未执行。"
-    ]
+    assert dispatched == ["hello"], "the queued message still reached the Chat"
+    notice, answer = api.wire.reply_texts()
+    assert "本条消息已排队" in notice
+    assert "尚未执行" not in notice, "the user is told it will run, not that it was refused"
+    assert answer == "answer-1"
+    assert waits and 0 < waits[0] <= chat_gate.CHAT_QUEUE_WAIT_SECONDS
     assert bot_api._tab_dispatch_queues == {}
+
+
+def test_a_lost_free_chat_race_requeues_the_same_batch(
+    api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Chat can be taken between the readiness probe and the send.
+
+    Nothing reached the provider in that window, so the batch keeps its queue
+    position, retries, and still answers once instead of reporting a failure.
+    """
+
+    bot_id = api.pool.create_bot(name="One", config=_config("app-1"), environ={})
+    _pair(api.pool, bot_id, owner=LOCAL, environ={})
+    attempts: list[str] = []
+
+    async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, visible_text, **_kwargs):
+        attempts.append(visible_text)
+        if len(attempts) == 1:
+            raise HTTPException(
+                status_code=409, headers={bot_api.CHAT_ERROR_REASON_HEADER: "chat_busy"}
+            )
+        async with admission_guard():
+            pass
+        return "answer-1"
+
+    async def wait_ready(_tab_id, _timeout, *, on_wait=None):
+        if on_wait is not None:
+            await on_wait()
+        return chat_gate.TabDispatchReadiness.IDLE
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", dispatch)
+    monkeypatch.setattr(chat_gate, "wait_tab_dispatch_ready", wait_ready)
+    monkeypatch.setattr(chat_gate, "CHAT_QUEUE_RETRY_PAUSE_SECONDS", 0)
+    asyncio.run(
+        bot_api._handle_sdk_event(
+            bot_id, _message("app-1", "hello", clock.value, message_id="om-raced")
+        )
+    )
+
+    assert attempts == ["hello", "hello"], "the rejected batch was retried, not dropped"
+    texts = api.wire.reply_texts()
+    assert sum("本条消息已排队" in text for text in texts) == 1, "one queue notice per batch"
+    assert texts[-1] == "answer-1"
+    assert bot_api._tab_dispatch_queues == {}
+
+
+def test_chat_queue_interaction_boundary_does_not_wait_or_dispatch(
+    api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A provider question on the Chat cannot be answered from Feishu.
+
+    Queuing would hold the per-Chat FIFO for nothing, so the Bot says it did not
+    run the message and keeps the binding intact.
+    """
+
+    bot_id = api.pool.create_bot(name="One", config=_config("app-1"), environ={})
+    _pair(api.pool, bot_id, owner=LOCAL, environ={})
+    dispatched: list[str] = []
+
+    async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, visible_text, **_kwargs):
+        dispatched.append(visible_text)
+        return "answer-1"
+
+    async def wait_ready(_tab_id, _timeout, *, on_wait=None):
+        return chat_gate.TabDispatchReadiness.INTERACTION
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", dispatch)
+    monkeypatch.setattr(chat_gate, "wait_tab_dispatch_ready", wait_ready)
+    asyncio.run(
+        bot_api._handle_sdk_event(
+            bot_id, _message("app-1", "hello", clock.value, message_id="om-question")
+        )
+    )
+
+    assert dispatched == []
+    texts = api.wire.reply_texts()
+    assert len(texts) == 1
+    assert "网页确认或回答" in texts[0] and "尚未执行" in texts[0]
+    assert "重新配对" not in texts[0]
+    assert bot_api._tab_dispatch_queues == {}
+
+
+def test_chat_queue_wait_exhaustion_reports_that_nothing_was_executed(
+    api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Chat that never frees still gets an honest answer instead of a silent drop."""
+
+    bot_id = api.pool.create_bot(name="One", config=_config("app-1"), environ={})
+    _pair(api.pool, bot_id, owner=LOCAL, environ={})
+    dispatched: list[str] = []
+
+    async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, visible_text, **_kwargs):
+        dispatched.append(visible_text)
+        return "answer-1"
+
+    async def wait_ready(_tab_id, _timeout, *, on_wait=None):
+        if on_wait is not None:
+            await on_wait()
+        return chat_gate.TabDispatchReadiness.TIMEOUT
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", dispatch)
+    monkeypatch.setattr(chat_gate, "wait_tab_dispatch_ready", wait_ready)
+    asyncio.run(
+        bot_api._handle_sdk_event(
+            bot_id, _message("app-1", "hello", clock.value, message_id="om-timeout")
+        )
+    )
+
+    assert dispatched == [], "an expired wait must never reach the Chat"
+    notice, expired = api.wire.reply_texts()
+    assert "本条消息已排队" in notice
+    assert "尚未执行" in expired and "请稍后重试" in expired
+    assert bot_api._tab_dispatch_queues == {}
+
+
+def test_wait_tab_dispatch_ready_waits_only_for_turns_it_may_not_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real probe: user work queues, background work stays preemptable.
+
+    Waiting for a background wake would re-introduce the user-first delay the
+    send path already removes, so only a turn the Bot must not cancel counts.
+    """
+
+    from types import SimpleNamespace
+
+    from claude_hub.api import agent_stream as stream_api
+    from claude_hub.api.routes.agent_stream import dispatch as dispatch_module
+
+    class Manager:
+        def __init__(self) -> None:
+            self.polls = 0
+            self.active: str | None = None
+            self.tailer = SimpleNamespace(has_pending_question=lambda: False)
+
+        def get_tailer(self, _session_id: str):
+            return self.tailer
+
+        async def active_turn_id(self, _session) -> str | None:
+            self.polls += 1
+            if self.active is None and self.polls <= 2:
+                # A user-owned turn owns the Chat for one poll interval.
+                return "hub-message-1"
+            return self.active
+
+    manager = Manager()
+    monkeypatch.setattr(
+        stream_api, "_terminal_tab_session_or_404", lambda tab_id: SimpleNamespace(id="s-1")
+    )
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(chat_gate, "CHAT_QUEUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(dispatch_module, "_is_background_turn", lambda *args: (False, False))
+    notices: list[str] = []
+
+    async def on_wait() -> None:
+        notices.append("queued")
+
+    gate = chat_gate.wait_tab_dispatch_ready
+
+    readiness = asyncio.run(gate("tab-1", 5.0, on_wait=on_wait))
+    assert readiness is chat_gate.TabDispatchReadiness.IDLE
+    assert notices == ["queued"], "the user is told once, before the wait"
+    assert manager.polls >= 3, "the probe waited for the turn guard"
+
+    # A background wake or scheduled turn is the send path's business, not ours.
+    manager.polls = 0
+    monkeypatch.setattr(dispatch_module, "_is_background_turn", lambda *args: (True, False))
+    assert asyncio.run(gate("tab-1", 5.0)) is chat_gate.TabDispatchReadiness.IDLE
+    assert manager.polls == 1
+
+    # A provider question no Feishu turn may answer.
+    manager.tailer = SimpleNamespace(has_pending_question=lambda: True)
+    assert asyncio.run(gate("tab-1", 5.0)) is chat_gate.TabDispatchReadiness.INTERACTION
+
+    # An unreadable Chat is the dispatch attempt's business: never invent a verdict.
+    def missing(_tab_id: str):
+        raise HTTPException(status_code=404, detail="Terminal tab not found")
+
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", missing)
+    assert asyncio.run(gate("tab-gone", 5.0)) is chat_gate.TabDispatchReadiness.IDLE
 
 
 def test_external_web_interaction_request_releases_fifo_with_specific_reply(

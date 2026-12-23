@@ -3,6 +3,7 @@
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from enum import Enum
 
 from claude_hub.services.feishu_bot import (
     FeishuBotClient,
@@ -17,6 +18,19 @@ DispatchChannelKey = tuple[str, str, str, str, str | None, int, int]
 
 class TabDispatchQueueFull(RuntimeError):
     """The bounded Feishu-only queue cannot retain another message."""
+
+
+class TabDispatchReadiness(str, Enum):
+    """Why a claimed batch may or may not enter the Chat now.
+
+    ``IDLE`` is the only value that lets the batch dispatch. ``INTERACTION`` is a
+    Chat whose provider question no Feishu turn may replace, so waiting cannot
+    help. ``TIMEOUT`` means another turn owned the Chat for the whole allowance.
+    """
+
+    IDLE = "idle"
+    INTERACTION = "interaction"
+    TIMEOUT = "timeout"
 
 
 @dataclass
@@ -40,6 +54,8 @@ class TabDispatchItem:
     native_handoff_done: asyncio.Event = field(default_factory=asyncio.Event)
     admission_time_rejection: FeishuMessageTimeStatus | None = None
     cancelled: bool = False
+    # Told this batch waits behind another Chat turn; never repeated per batch.
+    queue_notice_sent: bool = False
     # Stopped by a newer message (Dot Chat): answered together with it, no reply.
     superseded: bool = False
     # The stop asked for by that newer message; its result says whether it took.
