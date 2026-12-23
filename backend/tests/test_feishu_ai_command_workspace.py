@@ -1916,6 +1916,37 @@ async def test_a_preset_pinned_maso_endpoint_reprovisions_instead_of_switching(
 
 
 @pytest.mark.asyncio
+async def test_a_preset_deleted_after_parsing_keeps_the_model_and_defaults(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """A dead preset must not empty the launch env.
+
+    ``parsed.effective_env`` re-resolves the preset lazily, so a preset deleted
+    between parsing and launch used to fall back to ``{}`` and drop the model,
+    effort and provider defaults as well.
+    """
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+    isolated_presets.create_preset(
+        name="Ephemeral endpoint",
+        text="ANTHROPIC_BASE_URL=https://gone.example/v1\nANTHROPIC_AUTH_TOKEN=sk-gone",
+        preset_id="ephemeral-endpoint",
+    )
+    parsed = _parsed_with("ephemeral-endpoint")
+    assert isolated_presets.delete_preset("ephemeral-endpoint")
+
+    await service._ensure_execution_tab(message, parsed, cfg)
+
+    env = manager.provision_calls[0]["env"]
+    assert env["ANTHROPIC_MODEL"] == "claude-sonnet-4-5", "the model must survive the degradation"
+    assert env["ANTHROPIC_BASE_URL"] == DEFAULT_CLAUDE_LAUNCH_ENV["ANTHROPIC_BASE_URL"]
+    assert "ANTHROPIC_AUTH_TOKEN" not in env, "a dead preset must contribute nothing"
+
+
+@pytest.mark.asyncio
 async def test_editing_or_deleting_a_preset_replaces_its_applied_variables(
     tmp_path: Path, isolated_presets: EnvPresetManager
 ) -> None:

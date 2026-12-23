@@ -1087,7 +1087,14 @@ function applyAiCommandStatus(
   if (payload.capabilities) aiCapabilities.value = payload.capabilities
   if (!payload.config) return
 
-  const config = { ...payload.config, done_emoji: payload.config.done_emoji ?? 'DONE' }
+  // Normalize optional scalar fields here, once, so every consumer below (the
+  // draft, the server snapshot and a non-preserveDraft reload) sees a controlled
+  // value instead of undefined for a payload written before the field existed.
+  const config = {
+    ...payload.config,
+    done_emoji: payload.config.done_emoji ?? 'DONE',
+    env_preset: payload.config.env_preset ?? '',
+  }
 
   const nextWatchText = (config.watch_chats ?? []).join(', ')
   const prev = aiServerSnapshot.value
@@ -1141,10 +1148,7 @@ function applyAiCommandStatus(
       const prevVal = prev[key]
       const isIdentityKey = key === 'owner_open_id' || key === 'app_id'
       if (currentVal === prevVal || (isIdentityKey && !String(currentVal ?? '').trim())) {
-        // A legacy payload has no env_preset key; normalize it so the picker is
-        // controlled instead of holding undefined.
-        ;(aiEdit as Record<string, unknown>)[key] =
-          key === 'env_preset' ? String(config[key] ?? '') : config[key]
+        ;(aiEdit as Record<string, unknown>)[key] = config[key]
       }
     }
     if (aiWatchChatsText.value === aiServerWatchChatsText.value) {

@@ -33,6 +33,12 @@ class RealtimePatch(BaseModel):
 async def realtime_settings_payload() -> dict[str, Any]:
     config = await asyncio.to_thread(FeishuRealtimeEventConfig.from_runtime)
     values = {key: getattr(config, key) for key in RealtimePatch.model_fields}
+    # Echo the preset the resolver will actually use: a stored id whose preset was
+    # deleted degrades to "", so reloading the panel and saving an unrelated field
+    # never sends the dead id back (which would be rejected as unknown). The raw
+    # stored value stays in ``config`` for ``patch_settings`` so it can still clean
+    # the dangling reference up.
+    values["env_preset"] = normalize_env_preset_name(config.env_preset)
     resolution_error = None
     effective_agent = None
     try:
@@ -41,7 +47,7 @@ async def realtime_settings_payload() -> dict[str, Any]:
             "provider": agent.provider.value,
             "model": agent.model,
             "reasoning_effort": agent.reasoning_effort,
-            "env_preset": config.env_preset,
+            "env_preset": values["env_preset"],
         }
     except Exception:
         resolution_error = "Execution agent unavailable; check the provider and model settings."

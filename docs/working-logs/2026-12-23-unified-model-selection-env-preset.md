@@ -149,6 +149,27 @@ found the remaining gaps below.
   by task creation and by scheduled tasks; the scheduled draft resets synchronously
   so `startCreate()`/`startEdit()` hydration is never clobbered.
 
+### Round 3
+
+The third review confirmed the earlier fixes and asked for the last degradation
+paths:
+
+- `resolve_realtime_agent` degrades `config.env_preset` with
+  `normalize_env_preset_name` before any preset use. That resolver also serves the
+  read path and every inbound event (`diagnose_realtime_event`), so a preset deleted
+  after selection no longer raises `EnvPresetNotFoundError` mid-triage.
+- `realtime_settings_payload` echoes the degraded id in both `config.env_preset` and
+  `effective_agent.env_preset`, while `FeishuRealtimeEventConfig.from_runtime()`
+  keeps returning the raw stored value so `patch_settings` can still clean the
+  dangling reference up.
+- `FeishuBotSettingsDialog.applyAiCommandStatus` normalizes `env_preset` while
+  building the payload config, next to `done_emoji`, instead of special-casing it in
+  the scalar loop; the server snapshot therefore never holds `undefined`, and a
+  reload with a server-side preset now updates an untouched draft.
+- `ensure_execution_tab` resolves the same selection with the degraded preset id
+  when `parsed.effective_env` raises, instead of falling back to `{}` and dropping
+  the model, effort and provider defaults.
+
 ## Known gaps
 
 `PUT /api/dot/execution`, the resident-agent `PATCH /api/workspaces/{id}`, and

@@ -143,6 +143,30 @@ test('/ai panel keeps a provider-agnostic preset across a provider switch', asyn
   assert.equal(ui.aiEdit.env_preset, 'local-proxy-7890', 'a proxy preset applies to every provider')
 })
 
+test('/ai panel normalizes a legacy payload so a later server value wins', async t => {
+  const h = harness(t)
+  const legacy = aiStatus()
+  delete legacy.config.env_preset
+  const state = { status: legacy, patch: null }
+  presetTransport(h, state)
+  const ui = await mountSettings(t, h)
+  await ui.openAiCommand()
+  await settleUi()
+
+  // A payload written before the field existed must hydrate as a controlled empty
+  // string, not undefined.
+  assert.equal(ui.aiEdit.env_preset, '')
+
+  // The snapshot from that payload must be normalized too: a reload that carries a
+  // preset has to reach the untouched draft. With an undefined snapshot the
+  // comparison reported a change and silently kept the stale empty selection, so
+  // saving would have cleared a preset configured elsewhere.
+  state.status = aiStatus({ ...state.status.config, env_preset: 'volcengine-coding-plan' })
+  await ui.openAiCommand()
+  await settleUi()
+  assert.equal(ui.aiEdit.env_preset, 'volcengine-coding-plan')
+})
+
 test('background agent panel persists env_preset and validates it on provider switch', async t => {
   const h = harness(t)
   const state = {

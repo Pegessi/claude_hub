@@ -349,6 +349,72 @@ def test_unrelated_patch_tolerates_a_stored_preset_that_was_deleted(
 
 
 @pytest.mark.asyncio
+async def test_resolve_realtime_agent_degrades_a_preset_deleted_after_selection(
+    isolated_realtime_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Runtime resolution must not raise for a preset that disappeared.
+
+    ``resolve_realtime_agent`` also serves the inbound-event path
+    (``diagnose_realtime_event``), so a dangling id used to break triage rather than
+    fall back to the provider's own settings.
+    """
+    manager = EnvPresetManager(path=isolated_realtime_home / "env_presets.json")
+    assert manager.delete_preset(CUSTOM_PRESET_ID)
+    monkeypatch.setattr(resolver_module, "env_preset_manager", manager)
+
+    agent = await resolve_realtime_agent(
+        FeishuRealtimeEventConfig(
+            provider="claude",
+            model="claude-sonnet-4-5",
+            reasoning_effort="",
+            env_preset=CUSTOM_PRESET_ID,
+        )
+    )
+
+    assert agent.provider is AgentType.CLAUDE
+    assert agent.model == "claude-sonnet-4-5"
+    assert agent.env["ANTHROPIC_MODEL"] == "claude-sonnet-4-5"
+    assert "CUDA_LAUNCH_BLOCKING" not in agent.env, "a dead preset must contribute nothing"
+    assert "TRACE_LEVEL" not in agent.env
+
+
+def test_realtime_settings_read_degrades_a_deleted_stored_preset(
+    isolated_realtime_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The read path must echo the degraded id and still resolve the agent.
+
+    Reloading the panel with a dead id used to hand the picker a preset that no
+    longer exists, so the next unrelated save was rejected as an unknown value.
+    """
+    write_realtime_settings(
+        {
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+            "reasoning_effort": "",
+            "env_preset": CUSTOM_PRESET_ID,
+        }
+    )
+    manager = EnvPresetManager(path=isolated_realtime_home / "env_presets.json")
+    assert manager.delete_preset(CUSTOM_PRESET_ID), "the stored preset must exist before deletion"
+    monkeypatch.setattr(resolver_module, "env_preset_manager", manager)
+    client = _realtime_client(monkeypatch)
+
+    response = client.get(ROUTE)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["config"]["env_preset"] == "", "the read path must degrade the dead id"
+    assert body["resolution_error"] is None
+    assert body["effective_agent"] is not None
+    assert body["effective_agent"]["provider"] == "claude"
+    assert body["effective_agent"]["model"] == "claude-sonnet-4-5"
+    assert body["effective_agent"]["env_preset"] == ""
+    # The on-disk document keeps the raw value until a write cleans it up, so the
+    # unrelated PATCH path can still remove the dangling reference.
+    assert _read_settings(isolated_realtime_home)["env_preset"] == CUSTOM_PRESET_ID
+
+
+@pytest.mark.asyncio
 async def test_explicit_maso_preset_endpoint_is_not_overwritten_by_discovery(
     isolated_realtime_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

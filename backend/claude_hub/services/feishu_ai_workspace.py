@@ -344,8 +344,15 @@ async def ensure_execution_tab(
         target_env = parsed.effective_env
     except (EnvPresetNotFoundError, EnvPresetParseError):
         # ``effective_env`` re-resolves the preset lazily; a preset deleted after
-        # parsing must not turn into a failed turn.
-        target_env = {}
+        # parsing must not turn into a failed turn. Resolving the same selection
+        # without the dead preset keeps the model, effort and provider defaults
+        # instead of launching with an empty env.
+        target_env = resolve_ai_command_agent_env(
+            parsed.provider,
+            parsed.model,
+            parsed.reasoning_effort,
+            env_preset=launch_preset,
+        )
     if existing and existing.get("tab_id"):
         tab = service._get_tab(str(existing["tab_id"]))
         # A managed record is only reusable while its backing WORKER session is

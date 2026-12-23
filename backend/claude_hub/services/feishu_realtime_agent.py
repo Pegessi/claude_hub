@@ -23,7 +23,10 @@ from claude_hub.models import (
     WorkspaceSessionRole,
 )
 from claude_hub.services.cross_reviewer import resolve_priority_target
-from claude_hub.services.env_preset_resolver import merge_env_with_preset
+from claude_hub.services.env_preset_resolver import (
+    merge_env_with_preset,
+    normalize_env_preset_name,
+)
 from claude_hub.services.feishu_ai_command_models import (
     register_live_maso_model_variants,
     resolve_ai_command_agent_env,
@@ -62,6 +65,11 @@ def catalog_selection(
 
 async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeAgent:
     provider, model, effort = config.provider, config.model, config.reasoning_effort
+    # This resolver is also the read path (settings payload) and the inbound-event
+    # path (diagnose_realtime_event), not just launch. A preset deleted after it was
+    # selected must therefore degrade to "no preset" instead of raising
+    # EnvPresetNotFoundError and taking the whole triage turn down.
+    env_preset = normalize_env_preset_name(config.env_preset)
     base_env: dict[str, str] = {}
     if provider == "maso" and not model:
         # A local model pin remains explicit; otherwise the shared lightweight
@@ -103,7 +111,7 @@ async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeA
                 model,
                 effort,
                 merge_env_with_preset(
-                    preset=(config.env_preset or "").strip() or None,
+                    preset=env_preset or None,
                     explicit_env=priority_env,
                 ),
             )
@@ -111,7 +119,7 @@ async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeA
         # Discovery must see the preset env: a preset that pins MASO_BASE_URL is an
         # explicit operator choice and must not be replaced by the auto-discovered
         # local service (base_env would otherwise outrank the preset).
-        preset_env = merge_env_with_preset(preset=config.env_preset or None, explicit_env={})
+        preset_env = merge_env_with_preset(preset=env_preset or None, explicit_env={})
         base_url, options, default = await discover_maso_service(dict(preset_env))
         register_live_maso_model_variants(options, default)
         base_env["MASO_BASE_URL"] = preset_env.get("MASO_BASE_URL") or base_url
@@ -121,7 +129,7 @@ async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeA
         model, effort = selection
     resolved, _, _ = validate_ai_command_agent_config(provider, model, effort)
     env = resolve_ai_command_agent_env(
-        resolved, model, effort, base_env=base_env, env_preset=config.env_preset
+        resolved, model, effort, base_env=base_env, env_preset=env_preset
     )
     return RealtimeAgent(resolved, model, effort, env)
 
