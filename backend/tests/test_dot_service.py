@@ -494,6 +494,151 @@ async def test_delegate_registers_and_starts_task(
         await service.delegate(**audit, session_id="reviewer")
 
 
+@pytest.mark.asyncio
+async def test_delegate_auto_priority_env_preset_stays_out_of_creation_fingerprint(
+    service: DotService, monkeypatch: MonkeyPatch
+) -> None:
+    """A preset resolved from Subagent Priority launches the task but is not caller intent."""
+    from claude_hub.services.dot.runtime import work as dot_work
+    from claude_hub.services.env_preset_resolver import PRIORITY_ENV_PRESET_KEY
+
+    registrations: list[tuple[Any, Any]] = []
+
+    async def fake_register(
+        ws: str, payload: Any, actor_key: str, *, fingerprint_payload: Any = None
+    ) -> tuple[Any, bool]:
+        registrations.append((payload, fingerprint_payload))
+        return (
+            SimpleNamespace(
+                id=f"task-auto-{len(registrations)}",
+                title=payload.title,
+                status=SimpleNamespace(value="todo"),
+            ),
+            False,
+        )
+
+    async def fake_start(task_id: str, request: Any) -> Any:
+        return SimpleNamespace(id=task_id, status=SimpleNamespace(value="queued"))
+
+    async def fake_target(**_: Any) -> tuple[Any, ...]:
+        return (
+            "claude",
+            "claude-opus-4",
+            None,
+            True,
+            {
+                "ANTHROPIC_BASE_URL": "https://third-party.example/anthropic",
+                PRIORITY_ENV_PRESET_KEY: "preset-auto",
+            },
+        )
+
+    monkeypatch.setattr(dot_work, "_resolve_default_delegate_target", fake_target)
+    monkeypatch.setattr(workspace_manager, "register_task", fake_register)
+    monkeypatch.setattr(workspace_manager, "start_task", fake_start)
+    monkeypatch.setattr(workspace_manager, "workspaces", {}, raising=False)
+
+    await service.delegate(
+        workspace_id="ws",
+        title="Auto preset",
+        goal="Run the paper summary",
+        done_when=["5 bullets in notes/paper.md"],
+        output="notes/paper.md",
+        context="paper at /src/paper.pdf",
+        actor_key="actor",
+    )
+    payload, fingerprint = registrations[0]
+    assert payload.env_preset == "preset-auto", "the launched task keeps the routed preset"
+    assert (
+        "env_preset" not in fingerprint.model_fields_set
+    ), "an auto-resolved preset must not change the caller-intent fingerprint"
+
+    # An explicit caller preset is caller intent and must stay in the fingerprint.
+    await service.delegate(
+        workspace_id="ws",
+        title="Explicit preset",
+        goal="Run the paper summary",
+        done_when=["5 bullets in notes/paper.md"],
+        output="notes/paper.md",
+        context="paper at /src/paper.pdf",
+        env_preset="preset-explicit",
+        actor_key="actor",
+    )
+    payload, fingerprint = registrations[1]
+    assert payload.env_preset == "preset-explicit"
+    assert "env_preset" in fingerprint.model_fields_set
+
+
+@pytest.mark.asyncio
+async def test_delegate_request_key_replay_restores_task_env_preset(
+    service: DotService, monkeypatch: MonkeyPatch
+) -> None:
+    """A replayed request reuses the preset the original task resolved, not the default env."""
+    from claude_hub.services.dot.runtime import work as dot_work
+    from claude_hub.services.env_preset_resolver import PRIORITY_ENV_PRESET_KEY
+
+    tasks: dict[str, Any] = {}
+    registrations: list[tuple[Any, Any]] = []
+    starts: list[Any] = []
+
+    async def fake_register(
+        ws: str, payload: Any, actor_key: str, *, fingerprint_payload: Any = None
+    ) -> tuple[Any, bool]:
+        task = SimpleNamespace(
+            id="task-replay",
+            title=payload.title,
+            status=SimpleNamespace(value="todo"),
+            agent_type=AgentType.CLAUDE,
+            model=None,
+            effort=None,
+            fast=None,
+            env_preset=payload.env_preset,
+        )
+        tasks[task.id] = task
+        registrations.append((payload, fingerprint_payload))
+        return task, False
+
+    async def fake_start(task_id: str, request: Any) -> Any:
+        starts.append(request)
+        return SimpleNamespace(id=task_id, status=SimpleNamespace(value="queued"))
+
+    async def fake_target(**_: Any) -> tuple[Any, ...]:
+        return (
+            "claude",
+            "claude-opus-4",
+            None,
+            None,
+            {PRIORITY_ENV_PRESET_KEY: "preset-auto"},
+        )
+
+    monkeypatch.setattr(dot_work, "_resolve_default_delegate_target", fake_target)
+    monkeypatch.setattr(workspace_manager, "register_task", fake_register)
+    monkeypatch.setattr(workspace_manager, "start_task", fake_start)
+    monkeypatch.setattr(workspace_manager, "tasks", tasks, raising=False)
+
+    audit: dict[str, Any] = dict(
+        workspace_id="ws",
+        title="Replay preset",
+        goal="Run the paper summary",
+        done_when=["5 bullets in notes/paper.md"],
+        output="notes/paper.md",
+        context="paper at /src/paper.pdf",
+        actor_key="actor",
+        request_key="priority-preset-replay",
+    )
+    await service.delegate(**audit)
+    payload, fingerprint = registrations[0]
+    assert payload.env_preset == "preset-auto"
+    assert starts[-1].env_preset == "preset-auto"
+    assert "env_preset" not in fingerprint.model_fields_set
+
+    replayed = await service.delegate(**audit)
+    payload, fingerprint = registrations[1]
+    assert replayed["work"]["task_id"] == "task-replay"
+    assert payload.env_preset == "preset-auto", "replay must reuse the task's resolved preset"
+    assert starts[-1].env_preset == "preset-auto"
+    assert "env_preset" not in fingerprint.model_fields_set
+
+
 def test_health_flags_problems(service: DotService) -> None:
     report = service.health()
     by_name = {check["name"]: check for check in report["checks"]}

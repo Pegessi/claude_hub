@@ -457,6 +457,7 @@ class DotWorkService(DotSessionService, ABC):
                 ws_obj is None or getattr(ws_obj, "target", None) == ExecutionTarget.LOCAL
             )
             caller_fast = fast
+            caller_env_preset = env_preset
             resolved_effort: Optional[str] = effort
             resolved_fast: Optional[bool] = fast
             preset_probe_env: Optional[dict[str, str]] = None
@@ -494,6 +495,8 @@ class DotWorkService(DotSessionService, ABC):
                     resolved_effort = replay_task.effort
                 if resolved_fast is None and getattr(replay_task, "fast", None) is not None:
                     resolved_fast = replay_task.fast
+                if not env_preset and getattr(replay_task, "env_preset", None):
+                    env_preset = replay_task.env_preset
             else:
                 target_kwargs: dict[str, Any] = {"readonly": effective_readonly}
                 if not target_is_local:
@@ -710,6 +713,8 @@ class DotWorkService(DotSessionService, ABC):
                 else:
                     fp_fields.pop("model", None)
                 fp_fields.pop("effort", None)
+                if not caller_env_preset:
+                    fp_fields.pop("env_preset", None)
                 if caller_fast is None:
                     fp_fields.pop("fast", None)
                 if not caller_agent_type and not session_id:

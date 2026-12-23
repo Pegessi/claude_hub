@@ -2,7 +2,7 @@
 
 Date: 2026-12-23
 Branch: `feat/subagent-priority-env-preset-2e12f283`
-Base: `f8ce8d2ff` (`main`)
+Base: `833eb1767` (`main`, rebased)
 
 ## Goal
 
@@ -88,6 +88,20 @@ desktop grid and collapses to one column at the mobile breakpoint.
   `WorkspaceTaskCreate`, and preserves it on rebound tasks (falling back to the live
   task preset when the caller has none). Tests assert a created task, a rebound task,
   and the no-new-preset fallback all keep the preset.
+
+## Rework round 2
+
+- Blind review P2: `DotWorkService.delegate` overwrote `env_preset` with the
+  priority-routed value after capture, so the auto-resolved preset leaked into the
+  `request_key` idempotency fingerprint (a routing change could reject an otherwise
+  identical retry) and a replay did not restore the preset stored on the task.
+  `delegate` now records `caller_env_preset` before routing, drops `env_preset` from
+  the fingerprint payload unless the caller supplied one, and restores
+  `replay_task.env_preset` on the replay branch, so both the replayed task and its
+  start request keep the same endpoint. Regression tests:
+  `tests/test_dot_service.py::test_delegate_auto_priority_env_preset_stays_out_of_creation_fingerprint`
+  and `::test_delegate_request_key_replay_restores_task_env_preset` (both fail
+  without the fix).
 
 ## Risks
 
