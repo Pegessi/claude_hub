@@ -132,10 +132,12 @@ test('subagent preset options share the launch preset loader and retain deleted 
 
 test('dialog wires conditional preset selection, labels, unique keys and normalized saves with mobile wrapping', async () => {
   const source = await readFile(new URL('components/SubagentSettingsDialog.vue', sourceRoot), 'utf8')
-  assert.match(source, /v-if="providerSupportsEnvPreset\(provider\)"[\s\S]*?for="subagent-env-preset"/)
-  assert.match(source, /id="subagent-env-preset"[\s\S]*?v-model="envPreset"[\s\S]*?data-testid="sa-env-preset"/)
-  assert.match(source, /<option value="">\s*No env preset \(provider default\)/)
-  assert.match(source, /v-for="preset in envPresetOptions"/)
+  // The builder's preset picker is the shared EnvPresetSelect, so provider
+  // filtering, the empty option and the stale-value option have one owner.
+  assert.match(source, /<EnvPresetSelect[\s\S]*?v-if="providerSupportsEnvPreset\(provider\)"[\s\S]*?test-id="sa-env-preset"/)
+  assert.match(source, /<EnvPresetSelect[\s\S]*?:provider="provider"[\s\S]*?empty-label="No env preset \(provider default\)"/)
+  assert.match(source, /@update:model-value="envPreset = \$event"/)
+  assert.doesNotMatch(source, /v-for="preset in envPresetOptions"/)
   assert.match(source, /useSubagentEnvPresetOptions\(\)/)
   assert.match(source, /watch\(provider, \(\) => \{\s*envPreset.value = ''/)
   assert.match(source, /serializeCandidatePreference\([\s\S]*?providerSupportsEnvPreset\(provider.value\) \? envPreset.value : ''/)

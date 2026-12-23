@@ -61,44 +61,21 @@
         </select>
       </label>
 
-      <div class="dot-execution__field">
-        <span>Environment preset</span>
-        <div class="dot-execution__preset-row">
-          <select
-            class="ch-select"
-            :value="draftPreset"
-            :disabled="saving || refreshingTabs || props.disabled"
-            aria-label="Dot environment preset"
-            @change="selectPreset(($event.target as HTMLSelectElement).value)"
-          >
-            <option
-              v-if="draftPreset === 'custom'"
-              value="custom"
-            >
-              Custom (current values)
-            </option>
-            <option
-              v-for="preset in envPresets"
-              :key="preset.id"
-              :value="preset.id"
-            >
-              {{ preset.name }}
-            </option>
-          </select>
-          <button
-            type="button"
-            class="ch-btn ch-btn--sm"
-            :disabled="saving || refreshingTabs || props.disabled"
-            @click="showEnvManager = true"
-          >
-            Manage
-          </button>
-        </div>
-        <small>
-          A preset supplies this backend's endpoint, credentials, and default model.
-          Values are not printed in logs.
-        </small>
-      </div>
+      <EnvPresetSelect
+        :model-value="draftPreset"
+        :provider="draftAgentType"
+        :disabled="saving || refreshingTabs || props.disabled"
+        :manageable="true"
+        :allow-empty="false"
+        :manage-button-class="'ch-btn ch-btn--sm'"
+        :select-class="'ch-select'"
+        :field-class="'dot-execution__field'"
+        :unavailable-label="'Custom (current values)'"
+        label="Environment preset"
+        hint="A preset supplies this backend's endpoint, credentials, and default model. Values are not printed in logs."
+        test-id="dot-env-preset"
+        @update:model-value="selectPreset"
+      />
 
       <div
         v-if="draftAgentType && isCatalogProvider(draftAgentType)"
@@ -228,20 +205,12 @@
         </LoadingButton>
       </div>
     </form>
-
-    <EnvPresetManager
-      v-if="showEnvManager"
-      :model-value="draftPreset"
-      :visible="showEnvManager"
-      @update:model-value="selectPreset"
-      @close="closeEnvManager"
-    />
   </section>
 </template>
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import EnvPresetManager from '@/components/EnvPresetManager.vue'
+import EnvPresetSelect from '@/components/EnvPresetSelect.vue'
 import LoadingButton from '@/components/LoadingButton.vue'
 import UnifiedModelSelector from '@/components/UnifiedModelSelector.vue'
 import {
@@ -297,7 +266,6 @@ const applyError = ref('')
 const applyErrorStatus = ref<number | null>(null)
 const refreshError = ref('')
 const successText = ref('')
-const showEnvManager = ref(false)
 const committedRefresh = ref<{
   oldTabId: string | null
   newTabId: string | null
@@ -436,11 +404,6 @@ function selectDotModel(payload: { model: string; effort: string; fast?: boolean
   applyError.value = ''
   applyErrorStatus.value = null
   successText.value = ''
-}
-
-function closeEnvManager() {
-  showEnvManager.value = false
-  if (draftPreset.value !== 'custom') selectPreset(draftPreset.value)
 }
 
 const isDirty = computed(() => {
@@ -586,12 +549,6 @@ onBeforeUnmount(() => { emit('busyChange', false) })
   color: var(--ch-color-text-muted);
   font-size: var(--ch-font-size-xs);
   font-weight: 600;
-}
-
-.dot-execution__preset-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px;
 }
 
 .dot-execution__state,

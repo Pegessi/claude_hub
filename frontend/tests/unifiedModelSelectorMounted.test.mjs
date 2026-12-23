@@ -818,6 +818,9 @@ test('mounted SubagentSettingsDialog retains distinct env preset routes through 
   await vue.nextTick()
   const providerSelect = () => find(node => node.props?.id === 'subagent-provider', body)
   const presetSelect = () => find(node => node.props?.['data-testid'] === 'sa-env-preset', body)
+  // The preset control is the shared EnvPresetSelect (a native select with a
+  // change handler), not a hand-written v-model select.
+  const selectPreset = id => presetSelect().props.onChange({ target: { value: id } })
   const chip = index => find(node => node.props?.['data-testid'] === `sa-candidate-env-preset-${index}`, body)
   assert.equal(presetSelect(), null, 'the initial Codex provider has no preset picker')
   providerSelect().props['onUpdate:modelValue']('claude')
@@ -826,11 +829,11 @@ test('mounted SubagentSettingsDialog retains distinct env preset routes through 
   assert.ok(presetSelect().options.some(option => option.props.value === presetId && textOf(option).trim() === presetName))
   assert.equal(presetSelect().options.some(option => option.props.value === 'none'), false)
 
-  presetSelect().props['onUpdate:modelValue'](presetId)
+  selectPreset(presetId)
   providerSelect().props['onUpdate:modelValue']('maso')
   await vue.nextTick()
   assert.equal(presetSelect().value, '', 'changing between supported providers clears the preset')
-  presetSelect().props['onUpdate:modelValue'](presetId)
+  selectPreset(presetId)
   providerSelect().props['onUpdate:modelValue']('codex')
   await vue.nextTick()
   assert.equal(presetSelect(), null, 'unsupported providers hide the picker')
@@ -840,7 +843,7 @@ test('mounted SubagentSettingsDialog retains distinct env preset routes through 
 
   const addWithPreset = async id => {
     find(node => node.props?.id === 'subagent-model', body).props['onUpdate:modelValue']('model-alpha')
-    presetSelect().props['onUpdate:modelValue'](id)
+    selectPreset(id)
     await vue.nextTick()
     find(node => node.tag === 'button' && textOf(node).trim() === 'Add priority', body).props.onClick(eventStub())
     await vue.nextTick()

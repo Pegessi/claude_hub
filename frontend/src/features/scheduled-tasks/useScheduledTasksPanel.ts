@@ -37,10 +37,6 @@ export function useScheduledTasksPanel(
     return preset.id === 'none' ? '' : preset.id
   }
 
-  const missingEnvPreset = computed(
-    () => !!draft.env_preset && !envPresetOptions.value.some(p => p.id === draft.env_preset),
-  )
-
   // Presets can finish loading after the edit modal opened (or the stored value
   // is a CLI-supplied name); re-map name -> id once the options arrive so a
   // valid preset is not stuck showing "(no longer available)".
@@ -474,8 +470,6 @@ export function useScheduledTasksPanel(
     return {
       store,
       workspaceStore,
-      envPresetOptions,
-      missingEnvPreset,
       mode,
       editingId,
       formError,

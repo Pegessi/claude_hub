@@ -28,9 +28,9 @@ generic keys (proxies, custom flags) is offered for every provider.
 | Feishu Background/Realtime agent | `features/feishu-bot/FeishuRealtimeAgentSettings.vue` | `ModelSelectionFields` | `ModelSelectionFields` | `ModelSelectionFields` | not supported by triage providers | `ModelSelectionFields` → `EnvPresetSelect` | `PATCH /api/feishu/bot/realtime-events` |
 | Task create | `components/TaskCreateDialog.vue` | native select | `UnifiedModelSelector` | via selector | via selector | `EnvPresetSelect` | `POST /api/workspaces/{id}/tasks` (`env_preset`) |
 | Chat composer | `features/chat/components/ChatModelPicker.vue` | tab `agent_type` | menu | Thinking effort | switch | — | `POST /api/tabs/{id}/switch-env` (env only) |
-| Subagent Priority | `components/SubagentSettingsDialog.vue` | native select | native select | native select | checkbox | native select (gated by `providerSupportsEnvPreset`) | `PUT/PATCH /api/subagents/settings` (`env_preset`) |
-| Scheduled tasks | `features/scheduled-tasks/ScheduledTasksPanel.vue` | native select | — | — | — | native select (stale-value option) | `POST /api/scheduled-tasks` (`env_preset`) |
-| Dot execution | `features/dot/DotExecutionEditor.vue` | native select | native select | native select | checkbox | native select (+ Manage) | `PUT /api/dot/execution` (env only) |
+| Subagent Priority | `components/SubagentSettingsDialog.vue` | native select | native select | native select | checkbox | `EnvPresetSelect` (shown only when `providerSupportsEnvPreset`, filtered by the selected provider) | `PUT/PATCH /api/subagents/settings` (`env_preset`) |
+| Scheduled tasks | `features/scheduled-tasks/ScheduledTasksPanel.vue` | native select | — | — | — | `EnvPresetSelect` (filtered by the draft provider, stale value shown as `(unavailable)`) | `POST /api/scheduled-tasks` (`env_preset`) |
+| Dot execution | `features/dot/DotExecutionEditor.vue` | native select | native select | native select | checkbox | `EnvPresetSelect` (+ Manage; `Custom (current values)` when the saved env matches no preset) | `PUT /api/dot/execution` (env only) |
 | Switch env / Tab actions | `features/terminal/components/TabActionsMenu.vue`, `features/workspace/components/SwitchEnvDialog.vue` | — | via `env_text` | — | — | native select (+ Manage) | `POST /api/tabs/{id}/switch-env` (env only) |
 | Codex model | `components/CodexModelSelector.vue` | — | native select | native select | checkbox | — | `env_text` keys (`CODEX_MODEL`, `CODEX_REASONING_EFFORT`, `CODEX_FAST`) |
 | Cross-review candidates | `components/CrossReviewDialog.vue` | native select | native select | native select | chip | — | `PATCH /api/goals/cross-review-settings` |
@@ -59,5 +59,7 @@ These surfaces accept a preset selection in the UI but persist only the resolved
 - `PATCH /api/workspaces/{id}` for the resident agent (`residentUpdatePayload` sends `resident_agent_env` only).
 - `POST /api/tabs/{id}/switch-env` (`SwitchEnvRequest` has `env` + `solo_mode`).
 
-Their pickers still work (the env a preset describes is applied correctly); only
-the remembered preset identity is missing.
+All of them now render the shared `EnvPresetSelect`, so selecting, provider
+filtering and the Manage entry point behave like every other surface; only the
+remembered preset identity is missing, which is a backend contract gap rather
+than a picker gap.

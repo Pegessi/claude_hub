@@ -23,6 +23,7 @@ from claude_hub.models import (
     WorkspaceSessionRole,
 )
 from claude_hub.services.cross_reviewer import resolve_priority_target
+from claude_hub.services.env_preset_resolver import merge_env_with_preset
 from claude_hub.services.feishu_ai_command_models import (
     register_live_maso_model_variants,
     resolve_ai_command_agent_env,
@@ -91,7 +92,7 @@ async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeA
                     launch_env = resolve_ai_command_agent_env(
                         resolved, model, effort, base_env=launch_env
                     )
-            from .env_preset_resolver import merge_env_with_preset, split_priority_env
+            from .env_preset_resolver import split_priority_env
 
             priority_env = split_priority_env(launch_env)[0]
             # A locally configured preset layers underneath the priority-resolved
@@ -107,9 +108,13 @@ async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeA
                 ),
             )
     if provider == "maso":
-        base_url, options, default = await discover_maso_service({})
+        # Discovery must see the preset env: a preset that pins MASO_BASE_URL is an
+        # explicit operator choice and must not be replaced by the auto-discovered
+        # local service (base_env would otherwise outrank the preset).
+        preset_env = merge_env_with_preset(preset=config.env_preset or None, explicit_env={})
+        base_url, options, default = await discover_maso_service(dict(preset_env))
         register_live_maso_model_variants(options, default)
-        base_env["MASO_BASE_URL"] = base_url
+        base_env["MASO_BASE_URL"] = preset_env.get("MASO_BASE_URL") or base_url
         selection = catalog_selection(options, model, effort)
         if selection is None:
             raise ValueError("Realtime model is not in the live provider catalog")

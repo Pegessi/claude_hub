@@ -266,9 +266,10 @@
             </div>
           </template>
           <EnvPresetSelect
-            class="modal-field"
             :model-value="form.env_preset"
+            :provider="form.agent_type"
             :disabled="!targetAvailable"
+            :field-class="'modal-field'"
             label="Environment preset (optional)"
             test-id="task-create-env-preset"
             @update:model-value="form.env_preset = $event"

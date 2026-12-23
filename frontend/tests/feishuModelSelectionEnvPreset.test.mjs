@@ -105,6 +105,11 @@ test('/ai panel offers provider-scoped env presets and persists the selection', 
   const claudeOptions = optionValues(findByTestId(ui.$root, 'feishu-ai-env-preset-select'))
   assert.ok(claudeOptions.includes('volcengine-coding-plan'), 'claude should offer the ANTHROPIC preset')
   assert.ok(claudeOptions.includes('local-proxy-7890'), 'proxy presets are provider-agnostic')
+  assert.ok(claudeOptions.includes(''), 'the empty option clears the preset')
+  assert.ok(
+    !claudeOptions.includes('none'),
+    'the built-in "none" must not duplicate the empty option',
+  )
 
   await changeSelect(findByTestId(ui.$root, 'feishu-ai-env-preset-select'), 'volcengine-coding-plan')
   assert.equal(ui.aiEdit.env_preset, 'volcengine-coding-plan')

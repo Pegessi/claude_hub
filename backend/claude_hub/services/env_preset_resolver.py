@@ -204,6 +204,20 @@ def resolve_env_preset(name_or_id: str) -> tuple[str, Dict[str, str]]:
     )
 
 
+def normalize_env_preset_name(value: Optional[str]) -> str:
+    """Best-effort validation for read paths: an unresolvable value degrades to ``""``.
+
+    Config files outlive presets: a preset deleted after it was saved must not
+    make every read, write or launch fail. Explicit writes use
+    :func:`validate_env_preset_name` so a caller-supplied unknown preset is still
+    rejected.
+    """
+    try:
+        return validate_env_preset_name(value)
+    except (EnvPresetNotFoundError, EnvPresetParseError):
+        return ""
+
+
 def merge_env_with_preset(
     *,
     preset: Optional[str],

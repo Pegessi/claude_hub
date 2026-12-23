@@ -95,11 +95,14 @@
     </div>
 
     <EnvPresetSelect
-      class="acf-field env-editor"
+      class="env-editor"
       :model-value="envPreset"
       :provider="agentType"
       :disabled="disabled"
       :manageable="true"
+      :allow-empty="false"
+      :field-class="`acf-field ${fieldClass}`"
+      :select-class="selectClass"
       :label-class="'acf-label'"
       :hint-class="['acf-hint', hintClass].filter(Boolean).join(' ')"
       :manage-button-class="manageButtonClass"
@@ -125,7 +128,6 @@
         Overrides apply to this launch without modifying the saved environment preset.
       </p>
     </div>
-
   </div>
 </template>
 
@@ -259,6 +261,13 @@ const manageButtonClass = computed(() =>
 )
 
 function applyEnvPreset(presetId: string) {
+  if (!presetId) {
+    // An empty selection means "no preset": clear the launch env so a
+    // previously applied preset's endpoint or credentials do not stay active
+    // while the picker displays the default.
+    emit('update:envText', '')
+    return
+  }
   const text = getPresetText(presetId)
   if (text === null) return
   emit('update:envText', text)
@@ -403,52 +412,5 @@ function onAgentTypeChange(value: string) {
   display: flex;
   flex-direction: column;
   gap: 8px;
-}
-
-.env-preset-row {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-
-.env-preset-row select {
-  flex: 1;
-  min-width: 0;
-}
-
-.env-manage-button {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-/* No stylesheet defines `.btn`, so the form variant styles itself. */
-.env-manage-button.btn {
-  align-self: stretch;
-  padding: 0 14px;
-  border: 1px solid var(--ch-color-border);
-  border-radius: var(--ch-radius-md);
-  background: var(--ch-color-surface-raised);
-  color: var(--ch-color-text);
-  font: inherit;
-  font-size: var(--ch-font-size-sm, 13px);
-  cursor: pointer;
-  transition:
-    background-color var(--ch-motion-fast),
-    border-color var(--ch-motion-fast);
-}
-
-.env-manage-button.btn:hover:not(:disabled) {
-  border-color: var(--ch-color-border-strong, var(--ch-color-border));
-  background: var(--ch-color-surface-hover, var(--ch-color-surface-raised));
-}
-
-.env-manage-button.btn:focus-visible {
-  outline: 2px solid var(--ch-color-accent-ring);
-  outline-offset: 1px;
-}
-
-.env-manage-button.btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 </style>

@@ -20,6 +20,11 @@ from typing import Any, Callable, Mapping
 
 from claude_hub.models import AgentType, SessionKind
 from claude_hub.models.chat_image import ChatImageAttachment
+from claude_hub.services.env_preset_resolver import (
+    EnvPresetNotFoundError,
+    EnvPresetParseError,
+    resolve_env_preset,
+)
 from claude_hub.services.feishu_ai_command_models import (
     DEFAULT_AI_COMMAND_WORKSPACE_NAME,
     FeishuAiCommandConfig,
@@ -310,15 +315,37 @@ async def ensure_execution_tab(
                     # Its transport cannot safely be rebound, so provision a fresh session.
                     tab = None
         if tab is not None and not getattr(tab, "archived", False) and managed_session_live:
-            current_env = dict(getattr(tab, "env", {}) or {})
+            # What the live session actually runs with. Kept separately because the
+            # preset variables are stripped out of the resolution base below: when
+            # a preset is cleared and nothing else changed, the merged env equals
+            # the stripped base but still differs from the live env, so the session
+            # must be reconciled down to the smaller env.
+            live_env = dict(getattr(tab, "env", {}) or {})
+            current_env = dict(live_env)
+            # Drop the variables the previously applied preset contributed so a
+            # changed, added or cleared env_preset actually takes effect on an
+            # already-mapped channel; otherwise the stale preset endpoint or
+            # credentials would outrank the newly resolved selection.
+            previous_preset = str(existing.get("env_preset") or "")
+            if previous_preset:
+                try:
+                    _, previous_env = resolve_env_preset(previous_preset)
+                except (EnvPresetNotFoundError, EnvPresetParseError):
+                    previous_env = {}
+                current_env = {
+                    key: value
+                    for key, value in current_env.items()
+                    if previous_env.get(key) != value
+                }
             merged_env = resolve_ai_command_agent_env(
                 parsed.provider,
                 parsed.model,
                 parsed.reasoning_effort,
                 base_env=current_env,
+                env_preset=parsed.env_preset,
             )
             try:
-                if merged_env != current_env:
+                if merged_env != live_env:
                     if existing.get("session_id") and not service._uses_legacy_tabs():
                         await service._switch_managed_env(existing["session_id"], merged_env)
                     else:
@@ -327,11 +354,16 @@ async def ensure_execution_tab(
                 if parsed.provider != AgentType.MASO or not is_maso_endpoint_error(exc):
                     raise
             else:
+                service._store_channel_record(
+                    channel_key, {**existing, "env_preset": parsed.env_preset}
+                )
                 return str(existing["tab_id"])
 
     if service._uses_legacy_tabs() or not provider_supports_managed_chat(parsed.provider):
         tab_id = str(await service._create_legacy_tab(message, parsed, cfg, target_env))
-        service._store_channel_record(channel_key, {"tab_id": tab_id})
+        service._store_channel_record(
+            channel_key, {"tab_id": tab_id, "env_preset": parsed.env_preset}
+        )
         return tab_id
 
     # Default path: provision the Chat tab inside an Agent Workspace so it
@@ -360,6 +392,7 @@ async def ensure_execution_tab(
             "tab_id": tab_id,
             "session_id": session_id,
             "workspace_id": str(workspace.id),
+            "env_preset": parsed.env_preset,
         },
     )
     return tab_id

@@ -7,7 +7,10 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from claude_hub.services.env_preset_resolver import validate_env_preset_name
+from claude_hub.services.env_preset_resolver import (
+    normalize_env_preset_name,
+    validate_env_preset_name,
+)
 from claude_hub.services.feishu_ai_command_models import validate_ai_command_agent_config
 from claude_hub.services.feishu_ai_poller import get_feishu_ai_poller
 from claude_hub.services.feishu_realtime_agent import resolve_realtime_agent
@@ -72,6 +75,17 @@ def register_realtime_routes(router: APIRouter, *, require_hub_user: Callable[..
             except ValueError as exc:
                 raise HTTPException(422, f"Invalid env_preset: {exc}") from exc
         config = replace(FeishuRealtimeEventConfig.from_runtime(), **changes)
+        if "env_preset" not in changes and config.env_preset:
+            # An unrelated patch (enabled, debounce, workspace, ...) must not fail
+            # because the stored preset was deleted after it was chosen. Degrade it
+            # exactly like the read path; an explicitly supplied value is still
+            # rejected above.
+            stored_preset = config.env_preset
+            config = replace(config, env_preset=normalize_env_preset_name(stored_preset))
+            if config.env_preset != stored_preset:
+                # Persist the cleanup so the next read does not resurrect the
+                # dangling reference.
+                changes["env_preset"] = config.env_preset
         try:
             validate_ai_command_agent_config(config.provider, "", config.reasoning_effort)
             if config.model:

@@ -17,7 +17,11 @@ from claude_hub.services.agent_stream.providers.spec import (
     get_spec,
 )
 from claude_hub.services.env_preset_resolver import (
+    EnvPresetNotFoundError,
+    EnvPresetParseError,
     merge_env_with_preset,
+    normalize_env_preset_name,
+    resolved_env_preset_keys,
     validate_env_preset_name,
 )
 from claude_hub.services.feishu_message_format import (
@@ -384,6 +388,9 @@ def resolve_ai_command_agent_env(
         preset=(env_preset or "").strip() or None,
         explicit_env=dict(base_env or {}),
     )
+    # The built-in "none" preset resolves to no variables, so an explicit "none"
+    # and an empty selection are the same thing: no preset. The Claude default
+    # launch env below is a provider default, not a preset, so it still applies.
     if resolved_provider == AgentType.CLAUDE and not env:
         env.update(DEFAULT_CLAUDE_LAUNCH_ENV)
 
@@ -514,12 +521,14 @@ class FeishuAiCommandConfig:
         # deleted *after* it was saved must not make every config read fail, so an
         # unresolvable stored value degrades to "no preset"; writes pass
         # ``strict_preset`` so a caller-supplied unknown value is rejected.
-        try:
-            env_preset = validate_env_preset_name(str(data.get("env_preset") or ""))
-        except ValueError as exc:
-            if strict_preset:
+        raw_preset = str(data.get("env_preset") or "")
+        if strict_preset:
+            try:
+                env_preset = validate_env_preset_name(raw_preset)
+            except ValueError as exc:
                 raise ValueError(f"Invalid env_preset: {exc}") from exc
-            env_preset = ""
+        else:
+            env_preset = normalize_env_preset_name(raw_preset)
         done_emoji = data.get("done_emoji")
         kw: dict[str, Any] = {
             "enabled": bool(data.get("enabled", False)),
@@ -590,6 +599,21 @@ class AiCommandContextRefs:
         }
 
 
+def _safe_effective_env_keys(parsed: "ParsedAiCommand | None") -> list[str]:
+    """Resolved env key names for diagnostics, never the values.
+
+    A preset can be deleted between parsing and serialization (a long turn), so
+    an unresolvable preset degrades to an empty key list instead of raising from
+    ``to_dict``/``_record_run``.
+    """
+    if parsed is None:
+        return []
+    try:
+        return resolved_env_preset_keys(parsed.effective_env)
+    except (EnvPresetNotFoundError, EnvPresetParseError):
+        return []
+
+
 @dataclass(frozen=True)
 class AiCommandExecutionResult:
     """Structured outcome of processing or dry-running one ``/ai`` command."""
@@ -621,7 +645,11 @@ class AiCommandExecutionResult:
         out["model"] = p.model if p else None
         out["reasoning_effort"] = p.reasoning_effort if p else None
         out["inline_overrides"] = dict(p.inline_overrides) if p else {}
-        out["effective_env"] = p.effective_env if p else {}
+        # Never serialize resolved env *values*: this dict is returned by the
+        # dry-run API and the CLI, and a custom env preset may carry credentials.
+        # Expose the preset id plus the resolved key names instead.
+        out["env_preset"] = p.env_preset if p else ""
+        out["effective_env_keys"] = _safe_effective_env_keys(p)
         out["refs"] = self.refs.to_dict()
         out["interim_post"] = dict(self.interim_post)
         out["final_post"] = dict(self.final_post)

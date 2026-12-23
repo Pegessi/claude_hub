@@ -252,32 +252,18 @@
                   </select>
                 </div>
 
-                <div
+                <EnvPresetSelect
                   v-if="providerSupportsEnvPreset(provider)"
-                  class="sa-field"
-                >
-                  <label
-                    class="sa-field-label"
-                    for="subagent-env-preset"
-                  >Env Preset</label>
-                  <select
-                    id="subagent-env-preset"
-                    v-model="envPreset"
-                    class="sa-control"
-                    data-testid="sa-env-preset"
-                  >
-                    <option value="">
-                      No env preset (provider default)
-                    </option>
-                    <option
-                      v-for="preset in envPresetOptions"
-                      :key="preset.id"
-                      :value="preset.id"
-                    >
-                      {{ preset.name }}
-                    </option>
-                  </select>
-                </div>
+                  :model-value="envPreset"
+                  :provider="provider"
+                  :field-class="'sa-field'"
+                  :select-class="'sa-control'"
+                  :label-class="'sa-field-label'"
+                  empty-label="No env preset (provider default)"
+                  label="Env Preset"
+                  test-id="sa-env-preset"
+                  @update:model-value="envPreset = $event"
+                />
 
                 <button
                   type="button"
@@ -422,6 +408,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import EnvPresetSelect from '@/components/EnvPresetSelect.vue'
 import { hydrateModelCatalog, useModelCatalog } from '@/composables/useModelCatalog'
 import {
   commitSubagentSettings,
@@ -473,7 +460,7 @@ const loadError = ref(false)
 const statusMessage = ref('')
 const statusError = ref(false)
 
-const { options: envPresetOptions, labelFor: envPresetLabelFor } = useSubagentEnvPresetOptions()
+const { labelFor: envPresetLabelFor } = useSubagentEnvPresetOptions()
 const modelCatalog = useModelCatalog()
 const cachedProviders = modelCatalog.providers.value
 const activeTier = ref<PriorityTier>('primary')

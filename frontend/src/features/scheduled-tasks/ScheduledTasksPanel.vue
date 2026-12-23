@@ -400,38 +400,18 @@
           </select>
         </div>
 
-        <div
+        <EnvPresetSelect
           v-if="draft.kind === 'new_session' || draft.kind === 'hub_task'"
-          class="form-group"
-        >
-          <label for="st-env-preset">Env preset</label>
-          <select
-            id="st-env-preset"
-            v-model="draft.env_preset"
-            class="ch-select"
-          >
-            <option value="">
-              Agent default
-            </option>
-            <option
-              v-for="preset in envPresetOptions"
-              :key="preset.id"
-              :value="preset.id"
-            >
-              {{ preset.name }}
-            </option>
-            <option
-              v-if="missingEnvPreset"
-              :value="draft.env_preset"
-              disabled
-            >
-              {{ draft.env_preset }} (no longer available)
-            </option>
-          </select>
-          <p class="form-hint">
-            Launch environment for the worker session created on each fire.
-          </p>
-        </div>
+          :model-value="draft.env_preset"
+          :provider="draft.agent_type"
+          :field-class="'form-group'"
+          :select-class="'ch-select'"
+          empty-label="Agent default"
+          label="Env preset"
+          hint="Launch environment for the worker session created on each fire."
+          test-id="st-env-preset"
+          @update:model-value="draft.env_preset = $event"
+        />
 
         <div
           v-if="draft.kind === 'hub_task'"
@@ -490,12 +470,13 @@
 </template>
 
 <script setup lang="ts">
+import EnvPresetSelect from '@/components/EnvPresetSelect.vue'
 import { useScheduledTasksPanel, type ScheduledTasksPanelProps } from './useScheduledTasksPanel'
 
 const props = defineProps<ScheduledTasksPanelProps>()
 const emit = defineEmits<{ close: [] }>()
 const {
-  store, workspaceStore, envPresetOptions, missingEnvPreset, mode, editingId, formError,
+  store, workspaceStore, mode, editingId, formError,
   draft, scheduleTypeOptions, intervalChips, targetTabOptions, emptyTargetLabel,
   selectTargetLabel, staleTab, targetTabHint, handleClose, kindLabel, kindHint,
   scheduleSummary, formatRelative, handleTaskEnabledChange, onRunNow, onDelete,

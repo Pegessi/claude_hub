@@ -16,6 +16,8 @@ from typing import Any, Mapping
 import pytest
 
 from claude_hub.models import AgentType
+from claude_hub.services import env_preset_resolver as resolver_module
+from claude_hub.services.env_presets import EnvPresetManager
 from claude_hub.services.feishu_ai_command import FeishuAiCommandService
 from claude_hub.services.feishu_ai_command_models import (
     DEFAULT_AI_COMMAND_WORKSPACE_NAME,
@@ -1744,3 +1746,71 @@ async def test_permanent_reaction_cleanup_does_not_block_polling(
     ]
     assert "Exhausted /ai reaction cleanup attempts for om_permanent" in caplog.text
     assert poller._schedule_durable_pending_queue() == ([], [])
+
+
+@pytest.fixture()
+def isolated_presets(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> EnvPresetManager:
+    """Keep the env-preset store inside ``tmp_path`` for the reuse-path tests."""
+    manager = EnvPresetManager(path=tmp_path / "env_presets.json")
+    monkeypatch.setattr(resolver_module, "env_preset_manager", manager)
+    return manager
+
+
+@pytest.mark.asyncio
+async def test_reuse_hot_switches_the_env_preset_and_drops_the_previous_variables(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """A changed or cleared ``env_preset`` must reach an already-mapped ``/ai`` tab."""
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+
+    def parsed_with_preset(preset_id: str) -> Any:
+        parsed = parse_ai_command(
+            "/ai do the thing",
+            default_provider=AgentType.CODEX,
+            default_model="gpt-5.4",
+            default_reasoning_effort="high",
+            default_env_preset=preset_id,
+        )
+        assert parsed is not None
+        return parsed
+
+    # First turn provisions the session with the selected preset applied.
+    tab_id = await service._ensure_execution_tab(
+        message, parsed_with_preset("local-proxy-7890"), cfg
+    )
+    provision_env = manager.provision_calls[0]["env"]
+    assert provision_env["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert service._channel_record_for_tab(tab_id)["env_preset"] == "local-proxy-7890"
+
+    switched: list[tuple[str, dict[str, str]]] = []
+
+    async def fake_switch_managed_env(session_id: str, env: Mapping[str, str]) -> None:
+        switched.append((session_id, dict(env)))
+        manager.sessions[session_id].env = dict(env)
+
+    service._switch_managed_env = fake_switch_managed_env  # type: ignore[method-assign, assignment]
+
+    # Switching the preset replaces the previous preset's variables on the live tab.
+    reused = await service._ensure_execution_tab(
+        message, parsed_with_preset("socks-proxy-1080"), cfg
+    )
+    assert reused == tab_id
+    assert len(manager.provision_calls) == 1, "a preset change must hot-switch, not re-provision"
+    socks_env = switched[0][1]
+    assert socks_env["ALL_PROXY"] == "socks5://127.0.0.1:1080"
+    assert "HTTP_PROXY" not in socks_env, "the previous preset's proxy must not survive the switch"
+    assert service._channel_record_for_tab(tab_id)["env_preset"] == "socks-proxy-1080"
+
+    # Clearing the preset removes its variables instead of leaving them active.
+    cleared = await service._ensure_execution_tab(message, parsed_with_preset(""), cfg)
+    assert cleared == tab_id
+    assert len(switched) == 2, "clearing a preset must reconcile the live session env"
+    cleared_env = switched[1][1]
+    assert "ALL_PROXY" not in cleared_env, "a cleared preset must not leave its proxy behind"
+    assert "HTTP_PROXY" not in cleared_env
+    assert cleared_env["CODEX_MODEL"] == "gpt-5.4"
+    assert "env_preset" not in service._channel_record_for_tab(tab_id)

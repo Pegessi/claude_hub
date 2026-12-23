@@ -2,11 +2,13 @@
   <!--
     Single shared implementation of the "Environment Preset" dropdown.
 
-    Every model/execution configuration surface (AgentConfigFields, UnifiedModelSelector,
-    TaskCreateDialog, DotExecutionEditor, the Feishu /ai dialog and the Feishu
-    Background Agent settings) renders THIS component instead of hand-writing
-    its own <select>, so the option list, provider filtering, stale-value
-    handling and the Manage entry point stay identical everywhere.
+    Every surface that offers a preset renders THIS component instead of
+    hand-writing its own <select>: AgentConfigFields, UnifiedModelSelector,
+    TaskCreateDialog, SubagentSettingsDialog, DotExecutionEditor,
+    ScheduledTasksPanel, and the Feishu /ai and Background Agent settings (the
+    last two through ModelSelectionFields). The option list, provider filtering,
+    stale-value handling and the Manage entry point therefore stay identical
+    everywhere.
 
     Public interface:
       v-model            preset id ('' clears the selection)
@@ -15,10 +17,14 @@
       label              field label; hidden when empty
       hint               helper text under the control
       manageable         show the "Manage" button (opens EnvPresetManager)
-      allowEmpty         offer a "no preset" option (default true)
+      allowEmpty         offer a "no preset" option (default true); when on, the
+                         built-in "none" preset is hidden so only one no-op
+                         option is shown
+      unavailableLabel   label for a saved value that is no longer offered
+                         (default "<id> (unavailable)")
   -->
   <div
-    :class="['env-preset-select', { 'env-preset-select--disabled': disabled }]"
+    :class="['env-preset-select', fieldClass, { 'env-preset-select--disabled': disabled }]"
     :data-testid="rootTestId"
   >
     <label
@@ -48,7 +54,7 @@
           v-if="unavailableValue"
           :value="unavailableValue"
         >
-          {{ unavailableValue }} (unavailable)
+          {{ unavailableLabel || `${unavailableValue} (unavailable)` }}
         </option>
         <option
           v-for="preset in visiblePresets"
@@ -103,7 +109,9 @@ const props = withDefaults(defineProps<{
   manageable?: boolean
   allowEmpty?: boolean
   emptyLabel?: string
+  unavailableLabel?: string
   selectClass?: string
+  fieldClass?: string
   labelClass?: string
   hintClass?: string
   manageButtonClass?: string
@@ -117,7 +125,9 @@ const props = withDefaults(defineProps<{
   manageable: false,
   allowEmpty: true,
   emptyLabel: 'Default environment',
+  unavailableLabel: '',
   selectClass: '',
+  fieldClass: '',
   labelClass: '',
   hintClass: '',
   manageButtonClass: '',
@@ -137,7 +147,14 @@ const selectId = `${uid}-select`
 const managerOpen = ref(false)
 
 const visiblePresets = computed(() =>
-  envPresets.value.filter(preset => presetSupportsProvider(preset, props.provider)),
+  envPresets.value.filter(
+    preset =>
+      presetSupportsProvider(preset, props.provider)
+      // The built-in "none" preset and the empty option both mean "no preset".
+      // When allowEmpty offers one, hide the other so the dropdown can never
+      // present two no-op choices that look different but behave the same.
+      && !(props.allowEmpty && preset.id === 'none'),
+  ),
 )
 
 /**
@@ -231,5 +248,43 @@ function closeManager() {
   color: var(--ch-color-text-muted);
   font-size: var(--ch-font-size-xs);
   line-height: 1.4;
+}
+
+/* The Manage button is rendered here, so its layout and form-variant styling
+   belong here too; parents only pass variant classes (manageButtonClass). */
+.env-manage-button {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* No stylesheet defines `.btn`, so the form variant styles itself. */
+.env-manage-button.btn {
+  align-self: stretch;
+  padding: 0 14px;
+  border: 1px solid var(--ch-color-border);
+  border-radius: var(--ch-radius-md);
+  background: var(--ch-color-surface-raised);
+  color: var(--ch-color-text);
+  font: inherit;
+  font-size: var(--ch-font-size-sm, 13px);
+  cursor: pointer;
+  transition:
+    background-color var(--ch-motion-fast),
+    border-color var(--ch-motion-fast);
+}
+
+.env-manage-button.btn:hover:not(:disabled) {
+  border-color: var(--ch-color-border-strong, var(--ch-color-border));
+  background: var(--ch-color-surface-hover, var(--ch-color-surface-raised));
+}
+
+.env-manage-button.btn:focus-visible {
+  outline: 2px solid var(--ch-color-accent-ring);
+  outline-offset: 1px;
+}
+
+.env-manage-button.btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 </style>

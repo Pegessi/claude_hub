@@ -337,3 +337,51 @@ def test_validate_env_preset_name_contract() -> None:
     ), "surrounding whitespace and a display name must still resolve to the stable id"
     with pytest.raises(ValueError):
         validate_env_preset_name(UNKNOWN_PRESET)
+
+
+def test_dry_run_never_exposes_preset_values_and_survives_a_deleted_preset(
+    tmp_path: Path, env_presets: EnvPresetManager
+) -> None:
+    """A dry run must name the preset and its keys, never print its values.
+
+    ``effective_env`` holds the resolved preset variables, which may be
+    credentials. Serializing it verbatim leaked them to the API caller, and
+    re-resolving the preset there crashed once the preset was deleted.
+    """
+    secret_value = "sk-dry-run-must-not-leak-this"
+    preset_id = "secret-endpoint-preset"
+    env_presets.create_preset(
+        name="Secret endpoint",
+        text=f"ANTHROPIC_AUTH_TOKEN={secret_value}\nANTHROPIC_BASE_URL=https://secret.example/v1",
+        preset_id=preset_id,
+    )
+    service = _service(tmp_path)
+    service.update_config({"enabled": True, "env_preset": preset_id})
+    poller = FeishuAiPoller(service)
+    app = FastAPI()
+    router = APIRouter(prefix="/api/feishu/bot")
+    register_ai_command_routes(
+        router,
+        require_hub_user=lambda: object(),
+        service_getter=lambda: service,
+        poller_getter=lambda: poller,
+    )
+    app.include_router(router)
+    client = TestClient(app)
+
+    response = client.post("/api/feishu/bot/ai-command/dry-run", json={"text": "/ai say hi"})
+    assert response.status_code == 200, response.text
+    assert secret_value not in response.text, "the dry run must not print preset values"
+    assert "secret.example" not in response.text, "the dry run must not print preset endpoints"
+    dry_run = response.json()["dry_run"]
+    assert dry_run["env_preset"] == preset_id
+    assert "ANTHROPIC_AUTH_TOKEN" in dry_run["effective_env_keys"]
+    assert "effective_env" not in dry_run, "only key names may be serialized"
+
+    # The preset disappears between the turn and its recorded result: serializing
+    # must still work instead of raising EnvPresetNotFoundError.
+    env_presets.delete_preset(preset_id)
+    assert env_presets.get_preset(preset_id) is None
+    second = client.post("/api/feishu/bot/ai-command/dry-run", json={"text": "/ai say hi"})
+    assert second.status_code == 200, second.text
+    assert secret_value not in second.text

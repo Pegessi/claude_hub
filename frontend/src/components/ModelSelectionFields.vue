@@ -62,10 +62,10 @@
           :value="extra.id"
         >{{ extra.label }}</option>
         <option
-          v-for="model in models"
-          :key="model.id"
-          :value="model.id"
-        >{{ model.label || model.id }}</option>
+          v-for="item in models"
+          :key="item.id"
+          :value="item.id"
+        >{{ item.label || item.id }}</option>
       </select>
     </label>
 

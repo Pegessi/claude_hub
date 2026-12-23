@@ -309,3 +309,76 @@ async def test_priority_routed_realtime_env_keeps_the_preset_underneath(
     assert agent.env["HTTPS_PROXY"] == "http://127.0.0.1:7890"
     assert agent.env["ALL_PROXY"] == "socks5://127.0.0.1:7890"
     assert agent.env["NO_PROXY"] == "localhost,127.0.0.1,::1"
+
+
+def test_unrelated_patch_tolerates_a_stored_preset_that_was_deleted(
+    isolated_realtime_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unrelated edit must not 422 because a stored preset disappeared.
+
+    The route resolves the live agent to validate the config, so it used to raise
+    ``EnvPresetNotFoundError`` for a preset the patch never mentioned.
+    """
+    write_realtime_settings(
+        {
+            "provider": "claude",
+            "model": "claude-sonnet-4-5",
+            "reasoning_effort": "",
+            "env_preset": CUSTOM_PRESET_ID,
+        }
+    )
+    manager = EnvPresetManager(path=isolated_realtime_home / "env_presets.json")
+    assert manager.delete_preset(CUSTOM_PRESET_ID), "the stored preset must exist before deletion"
+    monkeypatch.setattr(resolver_module, "env_preset_manager", manager)
+    client = _realtime_client(monkeypatch)
+
+    response = client.patch(ROUTE, json={"p2p_debounce_seconds": 30})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["config"]["env_preset"] == "", "the dead preset must degrade, not block the patch"
+    assert body["config"]["p2p_debounce_seconds"] == 30.0
+    saved = _read_settings(isolated_realtime_home)
+    assert saved["env_preset"] == "", "the dangling reference must be cleaned up on write"
+    assert saved["p2p_debounce_seconds"] == 30
+
+    # An explicitly supplied unknown preset is still rejected.
+    rejected = client.patch(ROUTE, json={"env_preset": UNKNOWN_PRESET})
+    assert rejected.status_code == 422
+    assert rejected.json()["detail"].startswith("Invalid env_preset:")
+
+
+@pytest.mark.asyncio
+async def test_explicit_maso_preset_endpoint_is_not_overwritten_by_discovery(
+    isolated_realtime_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A preset-pinned MASO endpoint wins over the auto-discovered local service."""
+    resolver_module.env_preset_manager.create_preset(
+        name="Pinned MASO",
+        text="MASO_BASE_URL=https://preset.example/v1",
+        preset_id="maso-pinned-preset",
+    )
+    discover = AsyncMock(return_value=("http://discovered.example:8000", [], "flash-model"))
+    monkeypatch.setattr(realtime_agent_module, "discover_maso_service", discover)
+    monkeypatch.setattr(
+        realtime_agent_module, "register_live_maso_model_variants", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        realtime_agent_module, "catalog_selection", lambda options, model, effort: (model, effort)
+    )
+
+    agent = await realtime_agent_module.resolve_realtime_agent(
+        FeishuRealtimeEventConfig(
+            provider="maso",
+            model="flash-model",
+            reasoning_effort="",
+            env_preset="maso-pinned-preset",
+        )
+    )
+
+    assert discover.await_args is not None
+    assert (
+        discover.await_args.args[0]["MASO_BASE_URL"] == "https://preset.example/v1"
+    ), "discovery must see the preset env instead of an empty mapping"
+    assert agent.env["MASO_BASE_URL"] == "https://preset.example/v1"
+    assert agent.env["MASO_MODEL"] == "flash-model"

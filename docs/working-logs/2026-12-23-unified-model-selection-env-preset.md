@@ -49,17 +49,21 @@ end-to-end (persist, validate, inject at launch) for both Feishu surfaces.
 
 ## Files
 
-Backend: `services/env_preset_resolver.py` (`validate_env_preset_name`),
-`services/feishu_ai_command_models.py`, `services/feishu_ai_command.py`,
-`services/feishu_ai_poller.py`, `services/feishu_ai_workspace.py` (unchanged call
-site, now inherits the preset), `services/feishu_realtime_matching.py`,
-`services/feishu_realtime_agent.py`, `api/routes/feishu_bot/ai_command.py`,
-`api/routes/feishu_bot/realtime.py`.
+Backend: `services/env_preset_resolver.py` (`validate_env_preset_name`,
+`normalize_env_preset_name`), `services/feishu_ai_command_models.py`,
+`services/feishu_ai_command.py`, `services/feishu_ai_poller.py`,
+`services/feishu_ai_workspace.py` (applies the preset on the tab-reuse path too),
+`services/feishu_realtime_matching.py`, `services/feishu_realtime_agent.py`,
+`api/routes/feishu_bot/ai_command.py`, `api/routes/feishu_bot/realtime.py`.
 
 Frontend: new `components/EnvPresetSelect.vue`, new `components/ModelSelectionFields.vue`,
 `components/UnifiedModelSelector.vue`, `components/AgentConfigFields.vue`,
-`components/TaskCreateDialog.vue`, `composables/useLaunchEnvPresets.ts`,
-`utils/feishuBotConfig.ts`, `features/feishu-bot/FeishuBotSettingsDialog.vue`,
+`components/TaskCreateDialog.vue`, `composables/useTaskCreateFlow.ts`,
+`components/SubagentSettingsDialog.vue`, `features/dot/DotExecutionEditor.vue`,
+`features/scheduled-tasks/ScheduledTasksPanel.vue`,
+`features/scheduled-tasks/useScheduledTasksPanel.ts`,
+`composables/useLaunchEnvPresets.ts`, `utils/feishuBotConfig.ts`,
+`features/feishu-bot/FeishuBotSettingsDialog.vue`,
 `features/feishu-bot/FeishuRealtimeAgentSettings.vue`.
 
 Docs: `docs/MODEL_SELECTION_SURFACES.md` (coverage matrix), `CHANGELOG.md`.
@@ -74,8 +78,52 @@ Docs: `docs/MODEL_SELECTION_SURFACES.md` (coverage matrix), `CHANGELOG.md`.
   legacy document, env override, PATCH echo/422, runtime injection, and the
   priority-routed branch keeping the preset underneath the routed env.
 - `frontend/tests/feishuModelSelectionEnvPreset.test.mjs` — provider-scoped preset
-  options, incompatible preset cleared on provider switch, provider-agnostic preset
-  preserved, and `env_preset` reaching the PATCH body on both panels.
+  options, a single no-op option, incompatible preset cleared on provider switch,
+  provider-agnostic preset preserved, and `env_preset` reaching the PATCH body on
+  both panels.
+- `frontend/tests/sharedEnvPresetPicker.test.mjs` — the shared picker's contract:
+  one no-op option, `AgentConfigFields` clearing the launch env on an empty pick,
+  `Manage` styling owned by the button, task creation filtering by provider and
+  resetting an incompatible pick, and every remaining picker delegating to
+  `EnvPresetSelect`.
+- `backend/tests/test_feishu_ai_command_workspace.py` — the tab-reuse path
+  hot-switches a changed preset, drops the previous preset's variables and
+  reconciles a cleared preset without re-provisioning.
+- Rework additions in the two env-preset suites: a dry run never prints preset
+  values (and still serializes after the preset is deleted), an unrelated realtime
+  PATCH survives a deleted stored preset, and a preset-pinned MASO endpoint is not
+  overwritten by discovery.
+
+## Rework after independent review
+
+The first review found one data-exposure defect and several functional gaps. All
+were reproduced against the code before fixing:
+
+- A dry run serialized the resolved preset **values** (`effective_env`), which can
+  hold credentials, and re-resolved a deleted preset mid-turn. `to_dict()` now
+  emits `env_preset` plus `effective_env_keys` (key names only, unresolvable ids
+  ignored).
+- Already-mapped `/ai` channels ignored `env_preset` changes: the reuse path
+  resolved the env without the preset. It now strips the previous preset's
+  variables (recorded as `env_preset` on the channel record), resolves with the
+  new preset, and compares against the session's *live* env so clearing a preset
+  still reconciles the session instead of leaving the old proxy active.
+- An unrelated realtime PATCH 422'd when a stored preset had been deleted, because
+  the route resolves the live agent. The stored value now degrades like the read
+  path and the dangling reference is cleaned up on write; an explicitly supplied
+  unknown value is still rejected.
+- The explicit MASO branch discovered a service with an empty env and then
+  overwrote `MASO_BASE_URL`, discarding a preset-pinned endpoint. Discovery now
+  receives the preset env and the preset endpoint wins.
+- The picker offered both "Default environment" (`""`) and the built-in "none",
+  and choosing the empty option left stale preset variables in
+  `AgentConfigFields`. The built-in is hidden whenever the empty option is shown,
+  and an empty pick clears the launch env.
+- Task creation, Subagent Priority, Dot execution and Scheduled tasks now use
+  `EnvPresetSelect` with provider filtering; switching provider in task creation
+  drops an incompatible preset.
+- The `Manage` button styling moved next to the button (the parent's scoped rules
+  could not reach it), and `fieldClass`/`selectClass` are forwarded.
 
 ## Known gaps
 
