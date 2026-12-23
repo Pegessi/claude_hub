@@ -259,28 +259,158 @@ test('dock pill count equals the acceptance rows the panel renders', async () =>
   assert.equal(counts.total, merged.length)
 })
 
-test('wide-screen rail anchors to the pane box, not the 24px pane chrome', () => {
+test('wide-screen rail restores compact frosted-glass floating card without full-height bottom stretch', () => {
   const dock = readSrc('features/chat/components/ChatUnifiedWorkDock.vue')
+  const treatments = readSrc('features/app-shell/styles/theme-treatments.css')
 
-  // Root cause guard: the rail must leave .pane-chrome's containing block.
-  // Rendered in place, `top: 40px; bottom: 84px` resolved against the 24px
-  // chrome row and clamped the rail to zero height (visible as an empty panel).
+  // Root cause guard: the rail still teleports into .terminal-pane so top/right
+  // never resolve against the 24px .pane-chrome flex row.
   assert.match(dock, /const paneEl = ref<HTMLElement \| null>\(null\)/)
   assert.match(dock, /closest<HTMLElement>\('\.terminal-pane'\)/)
   assert.match(dock, /paneEl\.value = pane/)
   assert.match(dock, /<Teleport[\s\S]*?v-if="railMode"[\s\S]*?:to="paneEl \?\? 'body'"[\s\S]*?:disabled="!paneEl"/)
   assert.match(dock, /<aside[\s\S]*?class="subagent-rail work-dock-rail"[\s\S]*?data-testid="subagent-rail"/)
-  assert.match(dock, /\.work-dock-rail \{[\s\S]*?position: absolute;[\s\S]*?top: 40px;[\s\S]*?right: 12px;[\s\S]*?bottom: 84px;[\s\S]*?z-index: 3;/)
 
-  // Narrow/short panes: the popover is bounded by the measured pane height so
-  // .terminal-pane's overflow: hidden can never clip its rows.
-  assert.match(dock, /:style="popoverStyle"/)
-  assert.match(dock, /const paneHeight = ref\(0\)/)
-  assert.match(dock, /paneHeight\.value = rect\?\.height \?\? pane\.clientHeight/)
-  assert.match(
-    dock,
-    /style\.maxHeight = `\$\{Math\.max\(160, Math\.min\(440, paneHeight\.value - 48\)\)\}px`/,
+  // Compact frosted-glass rounded card (restored from 6a82173fc~1): content-hugging
+  // height with border, radius, translucent blur, and shadow — never fixed
+  // `bottom: 84px` or a bare `border-left` line cutting across the bottom bar.
+  const railCssMatch = dock.match(/\.work-dock-rail\s*\{([\s\S]*?)\}/)
+  assert.ok(railCssMatch, '.work-dock-rail CSS rule exists')
+  const railCss = railCssMatch[1]
+  assert.match(railCss, /position:\s*absolute;/)
+  assert.match(railCss, /top:\s*38px;/)
+  assert.match(railCss, /right:\s*8px;/)
+  assert.match(railCss, /z-index:\s*3;/)
+  assert.match(railCss, /border:\s*1px solid var\(--ch-color-border-muted\);/)
+  assert.match(railCss, /border-radius:\s*var\(--ch-radius-lg\);/)
+  assert.match(railCss, /background:\s*color-mix\(in srgb,\s*var\(--ch-color-surface-raised\)\s*88%,\s*transparent\);/)
+  assert.match(railCss, /backdrop-filter:\s*blur\(8px\);/)
+  assert.match(railCss, /box-shadow:\s*0 4px 16px var\(--ch-shadow-color-soft\);/)
+  assert.match(railCss, /overflow-y:\s*auto;/)
+  assert.doesNotMatch(railCss, /\bbottom\s*:/, 'rail must hug content instead of stretching to a fixed bottom')
+  assert.doesNotMatch(railCss, /\bborder-left\s*:/, 'rail must not regress to a bare left-border vertical line')
+
+  // Collapse preference persists across reloads and bottom dock inset is tracked live.
+  assert.match(dock, /const COLLAPSED_KEY = 'claude-hub:subagent-rail-collapsed'/)
+  assert.match(dock, /pane\.querySelector<HTMLElement>\('\.structured-timeline'\)/)
+  assert.match(dock, /computeRailMaxHeight\(paneHeight\.value, bottomInset\.value\)/)
+  assert.match(dock, /computePopoverMaxHeight\(paneHeight\.value, bottomInset\.value\)/)
+  assert.match(dock, /new MutationObserver/)
+
+  // Game palettes must not lump .subagent-rail into the borderless footer main-bg rule.
+  assert.doesNotMatch(
+    treatments,
+    /:is\(\.structured-composer,\s*\.message-inbox,\s*\.subagent-rail\)/,
   )
+  assert.match(
+    treatments,
+    /\.subagent-rail\s*\{\s*background-color:\s*var\(--ch-color-surface-raised\);/,
+  )
+})
+
+test('Runtime: wide-screen rail and desktop popover geometry never overlaps the chat column or bottom dock', async () => {
+  const {
+    CHAT_COLUMN_PX,
+    RAIL_MIN_PX,
+    RAIL_MAX_PX,
+    RAIL_GUTTER_INSET_PX,
+    RAIL_TOP_PX,
+    RAIL_BOTTOM_GAP_PX,
+    RAIL_MAX_HEIGHT_PX,
+    POPOVER_TOP_PX,
+    POPOVER_BOTTOM_GAP_PX,
+    POPOVER_MAX_WIDTH_PX,
+    POPOVER_MAX_HEIGHT_PX,
+    POPOVER_MIN_HEIGHT_PX,
+    DEFAULT_BOTTOM_INSET_PX,
+    computeRailWidth,
+    computeRailMaxHeight,
+    computePopoverMaxWidth,
+    computePopoverMaxHeight,
+  } = await importTs('features/chat/presentation/workDockLayout.ts')
+
+  // Matches 6a82173fc~1 constants so the 860px chat/composer column always keeps clear air.
+  assert.equal(CHAT_COLUMN_PX, 900)
+  assert.equal(RAIL_MIN_PX, 230)
+  assert.equal(RAIL_MAX_PX, 300)
+  assert.equal(RAIL_GUTTER_INSET_PX, 24)
+
+  const ACTUAL_CHAT_COLUMN_PX = 860
+  const RAIL_RIGHT_INSET_PX = 8
+  for (let paneWidth = 1000; paneWidth <= 2560; paneWidth += 4) {
+    const gutter = (paneWidth - CHAT_COLUMN_PX) / 2 - RAIL_GUTTER_INSET_PX
+    const fits = gutter >= RAIL_MIN_PX
+    if (paneWidth < 1408) {
+      assert.equal(fits, false, `pane ${paneWidth}px must fold to popover`)
+      continue
+    }
+    assert.equal(fits, true, `pane ${paneWidth}px fits wide-screen rail`)
+    const width = computeRailWidth(gutter)
+    assert.ok(width >= RAIL_MIN_PX && width <= RAIL_MAX_PX)
+    const railLeft = paneWidth - RAIL_RIGHT_INSET_PX - width
+    const chatColumnRight = (paneWidth + ACTUAL_CHAT_COLUMN_PX) / 2
+    assert.ok(
+      railLeft - chatColumnRight >= 36,
+      `pane ${paneWidth}px: rail left (${railLeft}) must stay >=36px clear of 860px column right (${chatColumnRight})`,
+    )
+  }
+
+  // Vertical avoidance across normal, split, and tall-composer/banner layouts.
+  const paneHeights = [960, 760, 620, 500, 420, 340, 280, 220]
+  const bottomInsets = [108, 140, 210, 250, 320]
+  for (const paneHeight of paneHeights) {
+    for (const bottomInset of bottomInsets) {
+      const bottomDockTop = paneHeight - bottomInset
+      const railMax = computeRailMaxHeight(paneHeight, bottomInset)
+      assert.ok(railMax !== null && railMax >= 0)
+      assert.ok(railMax <= RAIL_MAX_HEIGHT_PX)
+      assert.ok(railMax <= Math.floor(paneHeight * 0.7))
+      if (railMax > 0) {
+        assert.ok(
+          RAIL_TOP_PX + railMax <= bottomDockTop - RAIL_BOTTOM_GAP_PX,
+          `rail (${RAIL_TOP_PX}+${railMax}) must clear bottom dock (${bottomDockTop}) on ${paneHeight}px pane / ${bottomInset}px inset`,
+        )
+      }
+
+      const popMax = computePopoverMaxHeight(paneHeight, bottomInset)
+      assert.ok(popMax !== null && popMax >= 0)
+      assert.ok(popMax <= POPOVER_MAX_HEIGHT_PX)
+      assert.ok(popMax <= paneHeight - POPOVER_TOP_PX - POPOVER_BOTTOM_GAP_PX)
+      const safePopoverSpace = bottomDockTop - POPOVER_TOP_PX - POPOVER_BOTTOM_GAP_PX
+      if (safePopoverSpace >= POPOVER_MIN_HEIGHT_PX) {
+        assert.ok(
+          POPOVER_TOP_PX + popMax <= bottomDockTop - POPOVER_BOTTOM_GAP_PX,
+          `popover (${POPOVER_TOP_PX}+${popMax}) must clear bottom dock (${bottomDockTop}) on ${paneHeight}px pane / ${bottomInset}px inset`,
+        )
+      }
+    }
+  }
+
+  // Monotonicity: shrinking paneHeight or growing bottomInset must never grow maxHeight.
+  for (let h = 300; h <= 700; h += 25) {
+    assert.ok(
+      computePopoverMaxHeight(h - 1, 140) <= computePopoverMaxHeight(h, 140),
+      `popover maxHeight must be monotonic at paneHeight=${h}`,
+    )
+    assert.ok(
+      computeRailMaxHeight(h - 1, 140) <= computeRailMaxHeight(h, 140),
+      `rail maxHeight must be monotonic at paneHeight=${h}`,
+    )
+  }
+
+  // Fallback when timeline has not yet reported a bottom inset.
+  assert.equal(computeRailMaxHeight(0, null), null)
+  assert.equal(computePopoverMaxHeight(0, null), null)
+  assert.equal(
+    computeRailMaxHeight(600, null),
+    Math.min(RAIL_MAX_HEIGHT_PX, Math.floor(600 * 0.7), 600 - RAIL_TOP_PX - DEFAULT_BOTTOM_INSET_PX - RAIL_BOTTOM_GAP_PX),
+  )
+
+  // Popover width stays inside narrow/split panes without left-edge clipping.
+  assert.equal(computePopoverMaxWidth(0), null)
+  assert.equal(computePopoverMaxWidth(600), POPOVER_MAX_WIDTH_PX)
+  assert.equal(computePopoverMaxWidth(350), 334)
+  assert.equal(computePopoverMaxWidth(170), 160)
 })
 
 test('desktop popover stays inside a narrow pane instead of clipping at its left edge', () => {
@@ -308,10 +438,8 @@ test('desktop popover stays inside a narrow pane instead of clipping at its left
 
   // ...and the panel width follows the measured pane, so even a pane narrower
   // than the 376px design width keeps the panel inside it.
-  assert.match(
-    dock,
-    /style\.maxWidth = `\$\{Math\.max\(160, Math\.min\(376, paneWidth\.value - 16\)\)\}px`/,
-  )
+  assert.match(dock, /const maxWidth = computePopoverMaxWidth\(paneWidth\.value\)/)
+  assert.match(dock, /style\.maxWidth = `\$\{maxWidth\}px`/)
 })
 
 test('pill counter and row action label share one acceptance predicate', () => {

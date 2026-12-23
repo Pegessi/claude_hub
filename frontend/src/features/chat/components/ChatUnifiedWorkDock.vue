@@ -69,10 +69,10 @@
       </div>
     </div>
 
-    <!-- Wide-screen Right Gutter Rail. It is teleported into the pane because
-         the rail's top/right/bottom offsets must resolve against the pane box;
-         rendered in place it would resolve against the 24px-high
-         absolutely-positioned .pane-chrome and collapse to zero height. -->
+    <!-- Wide-screen Right Gutter Rail. Teleported into .terminal-pane so
+         top/right resolve against the pane box (never the 24px .pane-chrome).
+         Height hugs content as a compact floating glass card and caps above
+         the bottom efficiency banner / composer stack. -->
     <Teleport
       v-if="railMode"
       :to="paneEl ?? 'body'"
@@ -85,10 +85,6 @@
         aria-label="Subagents"
         data-testid="subagent-rail"
       >
-        <div class="work-dock-rail-head">
-          <span>Subagents</span>
-          <span class="work-dock-rail-count">{{ unifiedChips.length }}</span>
-        </div>
         <ChatSubagentList
           :chips="unifiedChips"
           :now-ms="now"
@@ -125,12 +121,38 @@ import {
   type SubagentDockRow,
   type SubagentJumpChip,
 } from '../presentation/subagentJump'
+import {
+  CHAT_COLUMN_PX,
+  RAIL_GUTTER_INSET_PX,
+  RAIL_MIN_PX,
+  RAIL_MIN_VISIBLE_HEIGHT_PX,
+  computePopoverMaxHeight,
+  computePopoverMaxWidth,
+  computeRailMaxHeight,
+  computeRailWidth,
+} from '../presentation/workDockLayout'
 import ChatSubagentList from './ChatSubagentList.vue'
 import ChatSubagentSheet from './ChatSubagentSheet.vue'
 
-const CHAT_COLUMN_PX = 820
-const RAIL_MIN_PX = 250
-const RAIL_MAX_PX = 316
+const COLLAPSED_KEY = 'claude-hub:subagent-rail-collapsed'
+
+function readCollapsed(): boolean {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(COLLAPSED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+function writeCollapsed(value: boolean) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(COLLAPSED_KEY, value ? '1' : '0')
+    }
+  } catch {
+    // Storage is optional; the choice still holds for this page view.
+  }
+}
 
 const props = defineProps<{
   tabId: string
@@ -158,9 +180,10 @@ const triggerRef = ref<HTMLButtonElement | null>(null)
  *  to it, never to the 24px-high .pane-chrome flex row. */
 const paneEl = ref<HTMLElement | null>(null)
 const open = ref(false)
-const userCollapsed = ref(false)
+const userCollapsed = ref(readCollapsed())
 const paneWidth = ref(0)
 const paneHeight = ref(0)
+const bottomInset = ref<number | null>(null)
 const now = ref(Date.now())
 
 const uid = useId()
@@ -200,12 +223,25 @@ const pillTitle = computed(() => {
   return `Subagents：共 ${counts.value.total} 个（${runningCount.value} 运行中，${pendingCount.value} 待验收，${failCount.value} 需介入）`
 })
 
-const gutter = computed(() => (paneWidth.value - CHAT_COLUMN_PX) / 2 - 20)
+const gutter = computed(() => (paneWidth.value - CHAT_COLUMN_PX) / 2 - RAIL_GUTTER_INSET_PX)
 const railFits = computed(() => !isMobile.value && gutter.value >= RAIL_MIN_PX)
 const railMode = computed(() => railFits.value && !userCollapsed.value)
-const railStyle = computed(() => ({
-  width: `${Math.min(RAIL_MAX_PX, Math.floor(gutter.value))}px`,
-}))
+const railStyle = computed(() => {
+  const style: Record<string, string> = {
+    width: `${computeRailWidth(gutter.value)}px`,
+  }
+  const maxHeight = computeRailMaxHeight(paneHeight.value, bottomInset.value)
+  if (maxHeight !== null) {
+    style.maxHeight = `${maxHeight}px`
+    if (maxHeight < RAIL_MIN_VISIBLE_HEIGHT_PX) {
+      // Timeline is squeezed below a single row; suppress the passive rail's
+      // border/shadow so it never touches the bottom banner or composer.
+      style.visibility = 'hidden'
+      style.pointerEvents = 'none'
+    }
+  }
+  return style
+})
 
 /** The desktop popover renders only in this state; `.is-popover` hands its
  *  containing block to `.pane-chrome` for exactly as long as it is on screen. */
@@ -216,18 +252,26 @@ const popoverStyle = computed(() => {
   // Anchored to the pane's right edge (see `.subagent-dock.is-popover`); keep
   // the panel inside the pane so `overflow: hidden` never cuts its left column
   // (status dots, row titles) on a narrow desktop pane or a split pane.
-  if (paneWidth.value > 0) {
-    style.maxWidth = `${Math.max(160, Math.min(376, paneWidth.value - 16))}px`
+  const maxWidth = computePopoverMaxWidth(paneWidth.value)
+  if (maxWidth !== null) {
+    style.maxWidth = `${maxWidth}px`
   }
-  // The popover hangs ~36px below the pill; bound it to the pane so a short
-  // pane never clips rows either.
-  if (paneHeight.value > 0) {
-    style.maxHeight = `${Math.max(160, Math.min(440, paneHeight.value - 48))}px`
+  // Bound height above the bottom efficiency banner / Goal bar / inbox /
+  // composer stack (and always within the pane box) so scrolling rows never
+  // cover the input area or clip outside `.terminal-pane`.
+  const maxHeight = computePopoverMaxHeight(paneHeight.value, bottomInset.value)
+  if (maxHeight !== null) {
+    style.maxHeight = `${maxHeight}px`
   }
   return style
 })
 
 let resizeObserver: ResizeObserver | null = null
+let paneStructureObserver: MutationObserver | null = null
+let observedPane: HTMLElement | null = null
+let observedTimeline: HTMLElement | null = null
+let observedStructureHost: HTMLElement | null = null
+let observedStructuredPane: HTMLElement | null = null
 let clockTimer: ReturnType<typeof setInterval> | null = null
 
 function startClock() {
@@ -246,21 +290,102 @@ function stopClock() {
   }
 }
 
-onMounted(() => {
-  const pane = rootRef.value?.closest<HTMLElement>('.terminal-pane')
-  if (pane) {
-    paneEl.value = pane
+function measureBottomInset(pane: HTMLElement) {
+  const timeline = pane.querySelector<HTMLElement>('.structured-timeline')
+  if (!timeline) {
+    bottomInset.value = null
+    return
+  }
+  const paneRect = pane.getBoundingClientRect()
+  const timelineRect = timeline.getBoundingClientRect()
+  if (
+    paneRect.height <= 0 ||
+    (timelineRect.width <= 0 && timelineRect.height <= 0 && timelineRect.bottom <= 0)
+  ) {
+    bottomInset.value = null
+    return
+  }
+  const timelineBottom = Math.floor(timelineRect.bottom - (paneRect.top + pane.clientTop))
+  bottomInset.value = Math.max(0, pane.clientHeight - timelineBottom)
+}
+
+function syncTimelineObserver(pane: HTMLElement) {
+  const nextTimeline = pane.querySelector<HTMLElement>('.structured-timeline')
+  if (nextTimeline === observedTimeline) return
+  if (observedTimeline) {
+    resizeObserver?.unobserve(observedTimeline)
+  }
+  observedTimeline = nextTimeline
+  if (observedTimeline) {
+    resizeObserver?.observe(observedTimeline)
+  }
+}
+
+function syncStructureObserver(pane: HTMLElement) {
+  if (typeof MutationObserver === 'undefined') return
+  const nextHost = pane.querySelector<HTMLElement>('.pane-structured') ?? pane
+  const nextStructuredPane = pane.querySelector<HTMLElement>('.structured-pane')
+  if (
+    nextHost === observedStructureHost &&
+    nextStructuredPane === observedStructuredPane &&
+    paneStructureObserver
+  ) {
+    return
+  }
+  paneStructureObserver?.disconnect()
+  observedStructureHost = nextHost
+  observedStructuredPane = nextStructuredPane
+  paneStructureObserver = new MutationObserver(() => {
+    syncStructureObserver(pane)
+    syncTimelineObserver(pane)
+    measureBottomInset(pane)
+  })
+  paneStructureObserver.observe(nextHost, { childList: true })
+  if (nextStructuredPane && nextStructuredPane !== nextHost) {
+    paneStructureObserver.observe(nextStructuredPane, { childList: true })
+  }
+}
+
+function disconnectPaneObservers() {
+  resizeObserver?.disconnect()
+  resizeObserver = null
+  paneStructureObserver?.disconnect()
+  paneStructureObserver = null
+  observedPane = null
+  observedTimeline = null
+  observedStructureHost = null
+  observedStructuredPane = null
+}
+
+function attachPaneObservers() {
+  const pane = rootRef.value?.closest<HTMLElement>('.terminal-pane') ?? null
+  if (!pane) return
+  paneEl.value = pane
+  if (pane !== observedPane) {
+    disconnectPaneObservers()
+    observedPane = pane
     paneWidth.value = pane.clientWidth
     paneHeight.value = pane.clientHeight
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(entries => {
+        const paneEntry = entries.find(entry => entry.target === pane)
+        const rect = paneEntry?.contentRect
+        paneWidth.value = rect?.width ?? pane.clientWidth
+        paneHeight.value = rect?.height ?? pane.clientHeight
+        syncStructureObserver(pane)
+        syncTimelineObserver(pane)
+        measureBottomInset(pane)
+      })
+      resizeObserver.observe(pane)
+    }
   }
-  if (pane && typeof ResizeObserver !== 'undefined') {
-    resizeObserver = new ResizeObserver(entries => {
-      const rect = entries[0]?.contentRect
-      paneWidth.value = rect?.width ?? pane.clientWidth
-      paneHeight.value = rect?.height ?? pane.clientHeight
-    })
-    resizeObserver.observe(pane)
-  }
+  syncStructureObserver(pane)
+  syncTimelineObserver(pane)
+  measureBottomInset(pane)
+}
+
+onMounted(() => {
+  attachPaneObservers()
   if (counts.value.total > 0) startClock()
 })
 
@@ -273,19 +398,21 @@ watch(
       return
     }
     startClock()
-    if (resizeObserver || typeof ResizeObserver === 'undefined') return
+    void nextTick(attachPaneObservers)
+  },
+)
+
+watch(
+  () => props.tabId,
+  () => {
     void nextTick(() => {
-      const pane = rootRef.value?.closest<HTMLElement>('.terminal-pane')
-      if (!pane) return
-      paneEl.value = pane
-      paneWidth.value = pane.clientWidth
-      paneHeight.value = pane.clientHeight
-      resizeObserver = new ResizeObserver(entries => {
-        const rect = entries[0]?.contentRect
-        paneWidth.value = rect?.width ?? pane.clientWidth
-        paneHeight.value = rect?.height ?? pane.clientHeight
-      })
-      resizeObserver.observe(pane)
+      if (observedPane) {
+        syncStructureObserver(observedPane)
+        syncTimelineObserver(observedPane)
+        measureBottomInset(observedPane)
+      } else {
+        attachPaneObservers()
+      }
     })
   },
 )
@@ -303,11 +430,17 @@ watch(inspectedTask, target => {
 })
 
 function toggle() {
+  now.value = Date.now()
+  if (observedPane) {
+    syncTimelineObserver(observedPane)
+    measureBottomInset(observedPane)
+  }
   if (railFits.value) {
-    userCollapsed.value = !userCollapsed.value
+    const nextCollapsed = !userCollapsed.value
+    userCollapsed.value = nextCollapsed
+    writeCollapsed(nextCollapsed)
     return
   }
-  now.value = Date.now()
   open.value = !open.value
 }
 
@@ -365,7 +498,7 @@ watch(open, isOpen => {
 })
 
 onBeforeUnmount(() => {
-  resizeObserver?.disconnect()
+  disconnectPaneObservers()
   stopClock()
   if (typeof document !== 'undefined') {
     document.removeEventListener('keydown', onDismissKey, true)
@@ -512,22 +645,35 @@ onBeforeUnmount(() => {
 
 .work-dock-popover-body {
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 6px;
 }
 
-/* Teleported into .terminal-pane: top/right/bottom resolve against the pane
-   box, and z-index sits above .pane-structured (2) while staying below
-   .pane-chrome (5). */
+/* Teleported into .terminal-pane: top/right align with .pane-chrome
+   (top 6px + height 24px + 8px gap, right 8px), and z-index sits above
+   .pane-structured (2) while staying below .pane-chrome (5). Height hugs
+   content as a compact frosted-glass card, with dynamic inline max-height
+   keeping it strictly above the bottom efficiency banner and composer. */
 .work-dock-rail {
   position: absolute;
-  top: 40px;
-  right: 12px;
-  bottom: 84px;
+  top: 38px;
+  right: 8px;
   z-index: 3;
   box-sizing: border-box;
-  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: min(70vh, 560px);
   padding: 4px;
-  border-left: 1px solid var(--ch-color-border-muted);
+  border: 1px solid var(--ch-color-border-muted);
+  border-radius: var(--ch-radius-lg);
+  background: color-mix(in srgb, var(--ch-color-surface-raised) 88%, transparent);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px var(--ch-shadow-color-soft);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  animation: subagent-rail-in var(--ch-motion-standard, 160ms) ease-out;
 }
 
 .subagent-rail :deep(.subagent-action:not(.is-task-action)) {
@@ -540,21 +686,11 @@ onBeforeUnmount(() => {
   opacity: 1;
 }
 
-.work-dock-rail-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 4px 10px 6px;
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--ch-color-text-subtle);
-}
-
-.work-dock-rail-count {
-  font-size: 10px;
-  font-weight: 600;
+@keyframes subagent-rail-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
 }
 
 @keyframes dock-pulse {
@@ -586,7 +722,8 @@ onBeforeUnmount(() => {
     transition: none;
   }
 
-  .work-dock-dot.is-running {
+  .work-dock-dot.is-running,
+  .work-dock-rail {
     animation: none;
   }
 }

@@ -527,9 +527,13 @@
   border-bottom: 0;
 }
 :root:is([data-palette='zenless'], [data-palette='frontier'], [data-palette='los-santos'])
-  :is(.structured-composer, .message-inbox, .subagent-rail) {
+  :is(.structured-composer, .message-inbox) {
   background-color: var(--ch-color-main-bg);
   border-top-color: color-mix(in srgb, var(--ch-color-border-muted) 42%, transparent);
+}
+:root:is([data-palette='zenless'], [data-palette='frontier'], [data-palette='los-santos'])
+  .subagent-rail {
+  background-color: var(--ch-color-surface-raised);
 }
 :root:is([data-palette='zenless'], [data-palette='frontier'], [data-palette='los-santos'])
   .composer-row {

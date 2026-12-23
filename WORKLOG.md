@@ -269,6 +269,32 @@
 
 **Key Lesson**: A "prevent double submit" lock belongs where the request lives, not in the component that started it — a `KeepAlive` cache silently recreates component state while the request keeps running. And a client-side timeout does not tell the server to stop: a write that can finish after the client gave up needs a server-side idempotency key, or the documented retry creates a duplicate.
 
+## Bug #15: Wide-Screen Subagents Rail Stretched Full Height and Cut Through Bottom Efficiency Banner and Composer
+
+**Symptom**: On wide desktop panes, the right-side Subagents rail rendered as a full-height vertical strip with a bare left border line (and a dark background slab on illustrated palettes) that ran all the way down across the bottom session efficiency banner and composer input area, even when only two rows were active. On medium-wide panes (`1360px`–`1484px`), the rail also overlapped the right edge of the centered `860px` chat and composer column.
+
+**Root Cause**: Four compounding regressions introduced during the unified dock rewrite:
+1. `.work-dock-rail` used `position: absolute; top: 40px; right: 12px; bottom: 84px; border-left: 1px solid ...` with no card border, radius, glass backdrop, or shadow. Because `bottom: 84px` is shorter than the combined bottom stack (`.structured-composer` + `.chat-efficiency-banner` + optional `.goal-status` / `.message-inbox` = `136px`–`250px+`), the rail stretched straight over the bottom bars and composer.
+2. `CHAT_COLUMN_PX` was lowered from `900` to `820`, narrower than the actual `860px` `.structured-timeline-content` and `.composer-shell` max-width, causing up to `12px` horizontal overlap before the rail width capped.
+3. `theme-treatments.css` bundled `.subagent-rail` into the borderless footer rule (`:is(.structured-composer, .message-inbox, .subagent-rail)`), giving it `background-color: var(--ch-color-main-bg)` and a dimmed `border-top-color` on illustrated palettes.
+4. Neither `.work-dock-rail` nor `.work-dock-popover` tracked the live height of the bottom dock stack when computing `max-height`.
+
+**Fix**:
+- Restored `.work-dock-rail` in `ChatUnifiedWorkDock.vue` to a content-hugging frosted-glass floating card (`top: 38px; right: 8px`, `border`, `border-radius`, `backdrop-filter: blur(8px)`, `box-shadow`, `overflow-y: auto`), removing `bottom: 84px` and `border-left` while keeping `<Teleport>` to `.terminal-pane`.
+- Added `frontend/src/features/chat/presentation/workDockLayout.ts` restoring `CHAT_COLUMN_PX = 900`, `RAIL_MIN_PX = 230`, `RAIL_MAX_PX = 300`, `RAIL_GUTTER_INSET_PX = 24`, plus pure `computeRailMaxHeight`, `computePopoverMaxHeight`, and `computePopoverMaxWidth` helpers.
+- Observed `.structured-timeline` (via `ResizeObserver`) and `.pane-structured` / `.structured-pane` (via `MutationObserver`) to measure the exact live bottom dock inset and dynamically cap both rail and desktop popover `max-height` above the bottom banner/composer stack; restored `claude-hub:subagent-rail-collapsed` persistence.
+- Split `.subagent-rail` out of the borderless footer rule in `theme-treatments.css` to keep an opaque `--ch-color-surface-raised` card surface on illustrated palettes.
+
+**Files Changed**:
+- `frontend/src/features/chat/presentation/workDockLayout.ts`
+- `frontend/src/features/chat/components/ChatUnifiedWorkDock.vue`
+- `frontend/src/features/app-shell/styles/theme-treatments.css`
+- `frontend/tests/unifiedWorkDockPending.test.mjs`
+- `CHANGELOG.md`
+- `WORKLOG.md`
+
+**Key Lesson**: An ambient floating overlay anchored to `.terminal-pane` sits in a higher stacking context than `.pane-structured`. Its height must hug content and derive `max-height` dynamically from `.structured-timeline`'s bottom edge rather than hardcoding `bottom: 84px`, and its horizontal gutter threshold must stay wider than the actual `860px` chat/composer column.
+
 ## Environment Notes
 
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.
