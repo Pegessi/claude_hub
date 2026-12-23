@@ -94,37 +94,18 @@
       </p>
     </div>
 
-    <div :class="['acf-field', fieldClass, 'env-editor']">
-      <label class="acf-label">Environment Preset</label>
-      <div class="env-preset-row">
-        <select
-          :class="['acf-select', selectClass]"
-          :value="envPreset"
-          :disabled="disabled"
-          @change="onPresetChange(($event.target as HTMLSelectElement).value)"
-        >
-          <option
-            v-for="preset in envPresets"
-            :key="preset.id"
-            :value="preset.id"
-          >
-            {{ preset.name }}
-          </option>
-        </select>
-        <button
-          type="button"
-          :class="manageButtonClass"
-          :disabled="disabled"
-          @click="openEnvPresetManager"
-        >
-          Manage
-        </button>
-      </div>
-      <p :class="['acf-hint', hintClass]">
-        Pick a preset for this launch. Click "Manage" to create, edit, or delete
-        presets. Values are not printed in logs.
-      </p>
-    </div>
+    <EnvPresetSelect
+      class="acf-field env-editor"
+      :model-value="envPreset"
+      :provider="agentType"
+      :disabled="disabled"
+      :manageable="true"
+      :label-class="'acf-label'"
+      :hint-class="['acf-hint', hintClass].filter(Boolean).join(' ')"
+      :manage-button-class="manageButtonClass"
+      hint="Pick a preset for this launch. Click &quot;Manage&quot; to create, edit, or delete presets. Values are not printed in logs."
+      @update:model-value="onPresetChange"
+    />
 
     <div
       v-if="showModelPicker"
@@ -145,18 +126,12 @@
       </p>
     </div>
 
-    <EnvPresetManager
-      :model-value="envPreset"
-      :visible="showEnvManager"
-      @update:model-value="onPresetChange"
-      @close="closeEnvPresetManager"
-    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import EnvPresetManager from '@/components/EnvPresetManager.vue'
+import { computed, watch } from 'vue'
+import EnvPresetSelect from '@/components/EnvPresetSelect.vue'
 import UnifiedModelSelector from '@/components/UnifiedModelSelector.vue'
 import {
   defaultLaunchEnvPresetForAgent,
@@ -208,12 +183,10 @@ const emit = defineEmits<{
   (e: 'update:envText', value: string): void
 }>()
 
-const { envPresets, getPresetText, defaultPresetTextForAgent } =
-  useLaunchEnvPresets()
+const { getPresetText, defaultPresetTextForAgent } = useLaunchEnvPresets()
 const modelCatalog = useModelCatalog()
 
 const uid = `acf-${Math.random().toString(36).slice(2, 9)}`
-const showEnvManager = ref(false)
 
 const showModelPicker = computed(
   () => props.showModelSelector && isCatalogProvider(props.agentType),
@@ -295,18 +268,9 @@ function onPresetChange(presetId: string) {
   if (presetId !== props.envPreset) {
     emit('update:envPreset', presetId)
   }
+  // EnvPresetSelect also re-emits the current id after a Manage edit, which
+  // re-applies the edited preset text.
   applyEnvPreset(presetId)
-}
-
-function openEnvPresetManager() {
-  if (props.disabled) return
-  showEnvManager.value = true
-}
-
-function closeEnvPresetManager() {
-  showEnvManager.value = false
-  // Re-sync env_text in case the active preset was edited in the manager.
-  applyEnvPreset(props.envPreset)
 }
 
 function onAgentTypeChange(value: string) {

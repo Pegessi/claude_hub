@@ -223,6 +223,21 @@ def validate_env_preset_text(text: str) -> Dict[str, str]:
     return parse_env_text(text)
 
 
+def validate_env_preset_name(value: Optional[str]) -> str:
+    """Validate a persisted ``env_preset`` selection and return its resolved id.
+
+    Empty/blank input clears the selection and returns ``""``. Any other value
+    must resolve through :func:`resolve_env_preset`, so a settings write can
+    never persist a preset that would fail later at launch time. Errors raise
+    the same exception types as launch-time resolution.
+    """
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return ""
+    resolved_id, _ = resolve_env_preset(cleaned)
+    return resolved_id
+
+
 def resolved_env_preset_keys(env: Dict[str, str]) -> list[str]:
     """Return env keys only — safe for logs/JSON without leaking values."""
     return sorted(env.keys())

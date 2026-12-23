@@ -240,6 +240,86 @@ export function defaultLaunchEnvPresetForAgent(agentType: AgentType): string {
 }
 
 /**
+ * Environment-variable namespaces owned by one provider. A preset whose keys all
+ * belong to a single provider namespace only makes sense for that provider (e.g.
+ * `ANTHROPIC_BASE_URL` is meaningless to Codex); presets made of generic keys
+ * such as proxies are compatible with every provider.
+ */
+const PROVIDER_ENV_NAMESPACES: Readonly<Record<string, RegExp>> = {
+  claude: /^(?:ANTHROPIC_|CLAUDE_)/,
+  codex: /^(?:OPENAI_|CODEX_)/,
+  maso: /^MASO_/,
+  cursor: /^CURSOR_/,
+  traex: /^TRAEX_/,
+  antigravity: /^ANTIGRAVITY_/,
+}
+
+/**
+ * Provider a preset is restricted to, or `null` when the preset is
+ * provider-agnostic. Derived from the env keys the preset text sets, so custom
+ * presets are classified without maintaining a separate allowlist.
+ */
+export function presetProviderAffinity(text: string): string | null {
+  const env = parseLaunchEnv(text) ?? {}
+  const keys = Object.keys(env).filter(key =>
+    Object.values(PROVIDER_ENV_NAMESPACES).some(pattern => pattern.test(key)),
+  )
+  if (keys.length === 0) return null
+  const owners = new Set<string>()
+  for (const key of keys) {
+    for (const [provider, pattern] of Object.entries(PROVIDER_ENV_NAMESPACES)) {
+      if (pattern.test(key)) owners.add(provider)
+    }
+  }
+  // Mixed namespaces (or any ambiguity) fall back to provider-agnostic rather
+  // than hiding a preset a user deliberately built.
+  return owners.size === 1 ? [...owners][0] : null
+}
+
+/**
+ * True when `preset` may be applied to `provider`. An unknown provider
+ * (no filter) keeps every preset selectable.
+ */
+export function presetSupportsProvider(
+  preset: Pick<LaunchEnvPreset, 'text'>,
+  provider?: string | null,
+): boolean {
+  const cleaned = (provider ?? '').trim().toLowerCase()
+  if (!cleaned) return true
+  const affinity = presetProviderAffinity(preset.text ?? '')
+  return affinity === null || affinity === cleaned
+}
+
+/**
+ * Resolve a preset id against the same module-level catalogue the picker
+ * renders (hydrated built-ins first, then custom presets, then the static
+ * built-in text).
+ */
+export function resolveLaunchEnvPresetById(id: string): LaunchEnvPreset | undefined {
+  const clean = (id || '').trim()
+  if (!clean) return undefined
+  return (
+    hydratedBuiltins.value.find(item => item.id === clean)
+    ?? customPresets.value.find(item => item.id === clean)
+    ?? builtInPresets.find(item => item.id === clean)
+  )
+}
+
+/**
+ * Provider-compatibility check by preset id, for callers that only store the
+ * id (settings panels). An unresolvable id is treated as compatible so a
+ * deliberately-cleared or removed preset is never silently discarded.
+ */
+export function envPresetSupportsProvider(
+  presetId: string,
+  provider?: string | null,
+): boolean {
+  const preset = resolveLaunchEnvPresetById(presetId)
+  if (!preset) return true
+  return presetSupportsProvider(preset, provider)
+}
+
+/**
  * Serialize a launch-env dict back into the `KEY=VALUE` newline text format
  * used by the textarea / preset editors. Inverse of {@link parseLaunchEnv}.
  */

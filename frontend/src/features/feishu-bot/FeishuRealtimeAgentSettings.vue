@@ -12,62 +12,27 @@
       {{ error }}
     </div>
     <div class="realtime-agent__fields">
-      <label>
-        <span>Provider</span>
-        <select
-          :value="draft.provider"
-          class="ch-input"
-          :disabled="disabled"
-          aria-label="Provider"
-          data-testid="feishu-realtime-provider"
-          @change="changeProvider(($event.target as HTMLSelectElement).value as FeishuAiCommandProvider)"
-        >
-          <option
-            v-for="provider in providers"
-            :key="provider"
-            :value="provider"
-          >{{ providerLabel(provider) }}</option>
-        </select>
-      </label>
-      <label>
-        <span>Model</span>
-        <select
-          :value="selectedModel"
-          class="ch-input"
-          :disabled="disabled"
-          aria-label="Model"
-          data-testid="feishu-realtime-model"
-          @change="changeModel(($event.target as HTMLSelectElement).value)"
-        >
-          <option value="">Automatic (live catalog)</option>
-          <option
-            v-if="draft.model && !currentModel"
-            :value="draft.model"
-          >{{ draft.model }} (current)</option>
-          <option
-            v-for="model in models"
-            :key="model.id"
-            :value="model.id"
-          >{{ model.label || model.id }}</option>
-        </select>
-      </label>
-      <label>
-        <span>Thinking intensity</span>
-        <select
-          v-model="draft.reasoning_effort"
-          class="ch-input"
-          :disabled="disabled || !efforts.length"
-          aria-label="Thinking intensity"
-          data-testid="feishu-realtime-effort"
-        >
-          <option value="">Provider default</option>
-          <option
-            v-for="effort in efforts"
-            :key="effort"
-            :value="effort"
-          >{{ aiEffortLabel(effort) }}</option>
-        </select>
-      </label>
+      <ModelSelectionFields
+        class="realtime-agent__model-fields"
+        :provider="draft.provider"
+        :providers="providers"
+        :model="selectedModel"
+        :models="models"
+        :model-extra-options="modelExtraOptions"
+        :effort="draft.reasoning_effort"
+        :efforts="efforts"
+        :env-preset="draft.env_preset"
+        empty-model-label="Automatic (live catalog)"
+        :disabled="disabled"
+        provider-test-id="feishu-realtime-provider"
+        model-test-id="feishu-realtime-model"
+        effort-test-id="feishu-realtime-effort"
+        env-preset-test-id="feishu-realtime-env-preset"
+        @update:provider="changeProvider"
+        @update:model="changeModel"
+        @update:effort="changeEffort"
+        @update:env-preset="changeEnvPreset"
+      />
       <label>
         <span>Workspace</span>
         <select
@@ -117,16 +82,17 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import ModelSelectionFields from '@/components/ModelSelectionFields.vue'
+import { envPresetSupportsProvider } from '@/composables/useLaunchEnvPresets'
 import {
   loadFeishuRealtimeConfig, updateFeishuRealtimeConfig,
   type FeishuAiCommandCapabilities, type FeishuAiCommandProvider,
   type FeishuAiCommandReasoningEffort, type FeishuRealtimeEventConfig,
 } from '@/utils/feishuBotConfig'
-import { providerLabel } from '@/utils/modelCatalog'
-import { aiEffortLabel, matchesAiModelOption, resolveAiModelOptionsForProvider, resolveEffortsForModel } from './feishuModelOptions'
+import { matchesAiModelOption, resolveAiModelOptionsForProvider, resolveEffortsForModel } from './feishuModelOptions'
 
 const props = defineProps<{ capabilities: FeishuAiCommandCapabilities | null }>()
-const draft = reactive<FeishuRealtimeEventConfig>({ enabled: false, provider: 'maso', model: '', reasoning_effort: 'high', workspace_id: '' })
+const draft = reactive<FeishuRealtimeEventConfig>({ enabled: false, provider: 'maso', model: '', reasoning_effort: 'high', workspace_id: '', env_preset: '' })
 const workspaces = ref<Array<{ id: string; name: string }>>([])
 const loaded = ref(false), busy = ref(false), uncertain = ref(false), saved = ref(false), error = ref('')
 const controller = new AbortController()
@@ -135,6 +101,13 @@ const providers = computed(() => [...new Set([...(props.capabilities?.providers 
 const models = computed(() => resolveAiModelOptionsForProvider(props.capabilities, draft.provider))
 const currentModel = computed(() => models.value.find(model => matchesAiModelOption(model, draft.model)))
 const selectedModel = computed(() => currentModel.value?.id ?? draft.model)
+/**
+ * A persisted model that is not in the live catalog still has to stay visible,
+ * otherwise the dropdown would look empty while the config holds that model.
+ */
+const modelExtraOptions = computed(() =>
+  draft.model && !currentModel.value ? [{ id: draft.model, label: `${draft.model} (current)` }] : [],
+)
 const efforts = computed(() => {
   // Automatic realtime selection resolves a reasoning model on the server.
   if (!draft.model && draft.provider === 'maso') {
@@ -147,15 +120,28 @@ function normalizeEffort() {
     draft.reasoning_effort = (efforts.value.includes('high') ? 'high' : efforts.value[0] ?? '') as FeishuAiCommandReasoningEffort
   }
 }
-function changeProvider(provider: FeishuAiCommandProvider) {
+function changeProvider(nextProvider: string) {
+  const provider = nextProvider as FeishuAiCommandProvider
   draft.provider = provider
   draft.model = ''
+  // A preset scoped to the previous provider cannot follow the switch.
+  if (draft.env_preset && !envPresetSupportsProvider(draft.env_preset, provider)) {
+    draft.env_preset = ''
+  }
   normalizeEffort()
   saved.value = false
 }
 function changeModel(model: string) {
   draft.model = model
   normalizeEffort()
+  saved.value = false
+}
+function changeEffort(effort: string) {
+  draft.reasoning_effort = effort as FeishuAiCommandReasoningEffort
+  saved.value = false
+}
+function changeEnvPreset(preset: string) {
+  draft.env_preset = preset
   saved.value = false
 }
 async function load() {
@@ -191,6 +177,7 @@ async function save() {
       model: currentModel.value?.id ?? draft.model,
       reasoning_effort: draft.reasoning_effort,
       workspace_id: draft.workspace_id,
+      env_preset: draft.env_preset,
     }, controller.signal)
     Object.assign(draft, config, { workspace_id: config.workspace_id ?? '' })
     saved.value = true
@@ -213,6 +200,8 @@ onUnmounted(() => controller.abort())
 .realtime-agent h4 { margin: 0 0 0.4rem; }
 .realtime-agent p { margin: 0 0 0.8rem; color: var(--ch-color-text-muted); }
 .realtime-agent__fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.7rem; }
+/* The shared model/execution field group owns its own 2-column layout. */
+.realtime-agent__model-fields { grid-column: 1 / -1; }
 .realtime-agent__fields label { display: grid; gap: 0.3rem; min-width: 0; }
 .realtime-agent__fields select { min-width: 0; width: 100%; }
 .realtime-agent__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; margin-top: 0.8rem; }

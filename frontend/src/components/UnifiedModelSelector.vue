@@ -343,41 +343,27 @@
       </button>
     </div>
 
-    <!-- Optional integrated env-preset picker -->
-    <div
+    <!--
+      Optional integrated env-preset picker for callers that want model + effort
+      + preset from one control. Renders the shared EnvPresetSelect, so the
+      option list, provider filtering and stale-value handling are identical to
+      every other surface.
+    -->
+    <EnvPresetSelect
       v-if="showEnvPreset && mode === 'embedded'"
       class="ums__preset-field"
-    >
-      <label
-        class="ums__label"
-        :for="`${uid}-preset`"
-      >Environment Preset</label>
-      <select
-        :id="`${uid}-preset`"
-        class="ums__preset-select"
-        :value="envPreset"
-        :disabled="disabled"
-        :data-testid="testId('env-preset')"
-        @change="emit('update:envPreset', ($event.target as HTMLSelectElement).value)"
-      >
-        <option value="">
-          Default environment
-        </option>
-        <option
-          v-for="preset in envPresets"
-          :key="preset.id"
-          :value="preset.id"
-        >
-          {{ preset.name }}
-        </option>
-      </select>
-    </div>
+      :model-value="envPreset"
+      :provider="normalizedProvider"
+      :disabled="disabled"
+      :test-id="testId('env-preset')"
+      @update:model-value="emit('update:envPreset', $event)"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useLaunchEnvPresets } from '@/composables/useLaunchEnvPresets'
+import EnvPresetSelect from '@/components/EnvPresetSelect.vue'
 import { useModelCatalog } from '@/composables/useModelCatalog'
 import type {
   ModelCatalogProviderId,
@@ -449,7 +435,6 @@ const emit = defineEmits<{
 }>()
 
 const catalog = useModelCatalog()
-const { envPresets } = useLaunchEnvPresets()
 
 const uid = `ums-${Math.random().toString(36).slice(2, 9)}`
 const triggerId = `${uid}-trigger`
@@ -1299,33 +1284,11 @@ onBeforeUnmount(() => {
 }
 
 .ums__preset-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
   margin-top: 2px;
 }
 
-.ums__preset-select {
-  width: 100%;
-  min-height: 34px;
-  padding: 5px 8px;
-  border: 1px solid var(--ch-color-border-strong);
-  border-radius: var(--ch-radius-md);
-  background: var(--ch-color-surface-control);
-  color: var(--ch-color-text);
-  font-size: var(--ch-font-size-xs);
-  font-family: inherit;
-}
-
-.ums__preset-select:focus-visible {
-  outline: none;
-  border-color: var(--ch-color-accent);
-  box-shadow: 0 0 0 2px var(--ch-color-accent-ring);
-}
-
 @media (max-width: 768px) {
-  .ums__trigger,
-  .ums__preset-select {
+  .ums__trigger {
     min-height: 44px;
     font-size: 16px;
   }

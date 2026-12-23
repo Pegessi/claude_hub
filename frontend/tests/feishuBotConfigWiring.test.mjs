@@ -5,6 +5,7 @@ const read = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 const app = read('../src/App.vue')
 const actions = read('../src/components/AppExtensionActions.vue')
 const dialog = read('../src/features/feishu-bot/FeishuBotSettingsDialog.vue')
+const modelFields = read('../src/components/ModelSelectionFields.vue')
 
 test('global Extensions retains one app-level Bot pool dialog', () => {
   assert.ok(actions.includes('appStore.openFeishuBotSettings()'))
@@ -19,9 +20,17 @@ test('Bot pool dialog retains shared controls and explicit selection and secret 
   assert.ok(dialog.includes(':aria-pressed="bot.bot_id === selectedId"'))
   assert.ok(dialog.includes("? 'set' : 'missing'"))
   assert.ok(dialog.includes('data-testid="feishu-ai-command-panel"'))
-  assert.ok(dialog.includes('data-testid="feishu-ai-provider-select"'))
-  assert.ok(dialog.includes('data-testid="feishu-ai-model-input"'))
-  assert.match(dialog, /<select[\s\S]{0,240}data-testid="feishu-ai-model-input"/)
-  assert.doesNotMatch(dialog, /<input[\s\S]{0,240}data-testid="feishu-ai-model-input"/)
-  assert.ok(dialog.includes('data-testid="feishu-ai-effort-select"'))
+  // The provider/model/effort/env-preset controls live in the shared
+  // ModelSelectionFields component; the panel only supplies their test ids.
+  assert.ok(dialog.includes('ModelSelectionFields'))
+  for (const marker of [
+    'provider-test-id="feishu-ai-provider-select"',
+    'model-test-id="feishu-ai-model-input"',
+    'effort-test-id="feishu-ai-effort-select"',
+    'env-preset-test-id="feishu-ai-env-preset-select"',
+  ]) {
+    assert.ok(dialog.includes(marker), marker)
+  }
+  assert.match(modelFields, /<select[\s\S]{0,400}:data-testid="modelTestId"/)
+  assert.doesNotMatch(modelFields, /<input[\s\S]{0,400}:data-testid="modelTestId"/)
 })

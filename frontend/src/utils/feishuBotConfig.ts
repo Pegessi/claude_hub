@@ -176,6 +176,8 @@ export interface FeishuAiCommandConfig {
   provider: FeishuAiCommandProvider
   model: string
   reasoning_effort: FeishuAiCommandReasoningEffort
+  /** Optional launch env preset id applied below the provider model/effort env keys. */
+  env_preset: string
   cwd: string
   watch_chats: string[]
   poll_interval_seconds: number
@@ -451,6 +453,12 @@ export interface FeishuRealtimeEventConfig {
   model: string
   reasoning_effort: FeishuAiCommandReasoningEffort
   workspace_id: string
+  /**
+   * Optional launch env preset id for the background agent's launches. Validated
+   * server-side (unknown ids are rejected with 422) and injected at launch, below
+   * the provider model/effort env keys.
+   */
+  env_preset: string
 }
 
 export function loadFeishuRealtimeConfig(signal?: AbortSignal): Promise<{ config: FeishuRealtimeEventConfig }> {
@@ -458,7 +466,10 @@ export function loadFeishuRealtimeConfig(signal?: AbortSignal): Promise<{ config
 }
 
 export function updateFeishuRealtimeConfig(
-  input: Pick<FeishuRealtimeEventConfig, 'provider' | 'model' | 'reasoning_effort' | 'workspace_id'>,
+  input: Pick<
+    FeishuRealtimeEventConfig,
+    'provider' | 'model' | 'reasoning_effort' | 'workspace_id' | 'env_preset'
+  >,
   signal?: AbortSignal,
 ): Promise<{ config: FeishuRealtimeEventConfig }> {
   return requestJson('/api/feishu/bot/realtime-events', jsonRequest('PATCH', input, signal))

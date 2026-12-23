@@ -7,6 +7,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from claude_hub.services.env_preset_resolver import validate_env_preset_name
 from claude_hub.services.feishu_ai_command_models import validate_ai_command_agent_config
 from claude_hub.services.feishu_ai_poller import get_feishu_ai_poller
 from claude_hub.services.feishu_realtime_agent import resolve_realtime_agent
@@ -20,6 +21,7 @@ class RealtimePatch(BaseModel):
     provider: str | None = Field(default=None, max_length=32)
     model: str | None = Field(default=None, max_length=128)
     reasoning_effort: str | None = Field(default=None, max_length=32)
+    env_preset: str | None = Field(default=None, max_length=256)
     workspace_id: str | None = Field(default=None, max_length=128)
     p2p_debounce_seconds: float | None = Field(default=None, ge=0, le=86400, allow_inf_nan=False)
     p2p_active_seconds: float | None = Field(default=None, ge=0, le=86400, allow_inf_nan=False)
@@ -36,6 +38,7 @@ async def realtime_settings_payload() -> dict[str, Any]:
             "provider": agent.provider.value,
             "model": agent.model,
             "reasoning_effort": agent.reasoning_effort,
+            "env_preset": config.env_preset,
         }
     except Exception:
         resolution_error = "Execution agent unavailable; check the provider and model settings."
@@ -61,6 +64,13 @@ def register_realtime_routes(router: APIRouter, *, require_hub_user: Callable[..
             raise HTTPException(
                 422, "Settings cannot be null; use an empty string to clear a selection"
             )
+        if "env_preset" in changes:
+            try:
+                # Reject an unknown preset instead of persisting a selection that
+                # would fail later when the background agent launches.
+                changes["env_preset"] = validate_env_preset_name(str(changes["env_preset"]))
+            except ValueError as exc:
+                raise HTTPException(422, f"Invalid env_preset: {exc}") from exc
         config = replace(FeishuRealtimeEventConfig.from_runtime(), **changes)
         try:
             validate_ai_command_agent_config(config.provider, "", config.reasoning_effort)

@@ -424,7 +424,7 @@ class FeishuAiCommandService:
                 and new_provider in {"maso", "cursor", "claude", "antigravity"}
             ):
                 merged["reasoning_effort"] = ""
-            updated = FeishuAiCommandConfig.from_mapping(merged)
+            updated = FeishuAiCommandConfig.from_patch(merged, patch)
             state["config"] = updated.to_dict()
             self._save_state(state)
             return updated
@@ -1065,6 +1065,7 @@ class FeishuAiCommandService:
                 default_model=replay.get("model", cfg.model),
                 default_reasoning_effort=replay.get("reasoning_effort", cfg.reasoning_effort),
                 footer=cfg.footer,
+                default_env_preset=cfg.env_preset,
             )
         except ValueError as exc:
             return self._skip_result(

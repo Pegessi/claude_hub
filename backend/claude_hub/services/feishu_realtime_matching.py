@@ -252,6 +252,7 @@ class FeishuRealtimeEventConfig:
     model: str = ""
     reasoning_effort: str = "high"
     workspace_id: str = ""
+    env_preset: str = ""
     p2p_debounce_seconds: float = 75.0
     p2p_active_seconds: float = 900.0
 
@@ -323,6 +324,7 @@ class FeishuRealtimeEventConfig:
             scalar("model", ""),
             scalar("reasoning_effort", "high"),
             scalar("workspace_id", ""),
+            scalar("env_preset", ""),
             seconds("p2p_debounce_seconds", 75.0),
             seconds("p2p_active_seconds", 900.0),
         )

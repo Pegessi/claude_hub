@@ -16,6 +16,10 @@ from claude_hub.services.agent_stream.providers.spec import (
     ReasoningEffortKind,
     get_spec,
 )
+from claude_hub.services.env_preset_resolver import (
+    merge_env_with_preset,
+    validate_env_preset_name,
+)
 from claude_hub.services.feishu_message_format import (
     FEISHU_MESSAGE_MAX_CHARS,
     build_feishu_post_content,
@@ -365,12 +369,21 @@ def resolve_ai_command_agent_env(
     reasoning_effort: str | None = None,
     *,
     base_env: Mapping[str, str] | None = None,
+    env_preset: str | None = None,
 ) -> dict[str, str]:
-    """Build the provider launch/switch environment for ``(provider, model, reasoning_effort)``."""
+    """Build the provider launch/switch environment for ``(provider, model, reasoning_effort)``.
+
+    ``env_preset`` is an optional persisted preset name/id. Its variables form the
+    base layer, so ``base_env`` (an existing session env) and the explicit
+    provider model/effort keys always win over the preset.
+    """
     resolved_provider, effective_model, resolved_effort = validate_ai_command_agent_config(
         provider, model, reasoning_effort
     )
-    env: dict[str, str] = dict(base_env or {})
+    env: dict[str, str] = merge_env_with_preset(
+        preset=(env_preset or "").strip() or None,
+        explicit_env=dict(base_env or {}),
+    )
     if resolved_provider == AgentType.CLAUDE and not env:
         env.update(DEFAULT_CLAUDE_LAUNCH_ENV)
 
@@ -406,6 +419,9 @@ class FeishuAiCommandConfig:
     provider: AgentType = DEFAULT_AI_COMMAND_PROVIDER
     model: str = DEFAULT_AI_COMMAND_MODEL
     reasoning_effort: str = DEFAULT_AI_COMMAND_REASONING_EFFORT
+    # Optional launch env preset (built-in id or custom preset name/id) applied
+    # underneath the provider model/effort env keys. Empty means "no preset".
+    env_preset: str = ""
     cwd: str = ""
     # Optional pinned Agent Workspace id that owns spawned /ai Chat sessions.
     # Empty means "resolve the dedicated default workspace (reuse or create)".
@@ -429,7 +445,16 @@ class FeishuAiCommandConfig:
         return out
 
     @classmethod
-    def from_mapping(cls, data: Mapping[str, Any]) -> FeishuAiCommandConfig:
+    def from_patch(
+        cls, merged: Mapping[str, Any], patch: Mapping[str, Any]
+    ) -> FeishuAiCommandConfig:
+        """Apply a config patch strictly: a caller-supplied preset must resolve."""
+        return cls.from_mapping(merged, strict_preset="env_preset" in patch)
+
+    @classmethod
+    def from_mapping(
+        cls, data: Mapping[str, Any], *, strict_preset: bool = False
+    ) -> FeishuAiCommandConfig:
         raw_provider = data.get("provider", DEFAULT_AI_COMMAND_PROVIDER.value)
         raw_model = data.get("model", DEFAULT_AI_COMMAND_MODEL)
         raw_effort = data.get("reasoning_effort", DEFAULT_AI_COMMAND_REASONING_EFFORT)
@@ -485,6 +510,16 @@ class FeishuAiCommandConfig:
             for k, v in mappings.items()
         ):
             raise ValueError("web_bot_chat_ids must map numeric Web chat IDs to oc_ IDs")
+        # Normalize the stored preset to its stable id. Empty clears it. A preset
+        # deleted *after* it was saved must not make every config read fail, so an
+        # unresolvable stored value degrades to "no preset"; writes pass
+        # ``strict_preset`` so a caller-supplied unknown value is rejected.
+        try:
+            env_preset = validate_env_preset_name(str(data.get("env_preset") or ""))
+        except ValueError as exc:
+            if strict_preset:
+                raise ValueError(f"Invalid env_preset: {exc}") from exc
+            env_preset = ""
         done_emoji = data.get("done_emoji")
         kw: dict[str, Any] = {
             "enabled": bool(data.get("enabled", False)),
@@ -494,6 +529,7 @@ class FeishuAiCommandConfig:
             "provider": provider,
             "model": model,
             "reasoning_effort": effort,
+            "env_preset": env_preset,
             "cwd": s("cwd"),
             "workspace_id": s("workspace_id"),
             "watch_chats": tuple(dict.fromkeys(watch_chats)),
@@ -524,10 +560,18 @@ class ParsedAiCommand:
     model: str
     reasoning_effort: str
     inline_overrides: Mapping[str, str] = field(default_factory=dict)
+    # Persisted preset inherited from ``FeishuAiCommandConfig.env_preset``; inline
+    # per-message flags never change it.
+    env_preset: str = ""
 
     @property
     def effective_env(self) -> dict[str, str]:
-        return resolve_ai_command_agent_env(self.provider, self.model, self.reasoning_effort)
+        return resolve_ai_command_agent_env(
+            self.provider,
+            self.model,
+            self.reasoning_effort,
+            env_preset=self.env_preset,
+        )
 
 
 @dataclass(frozen=True)
@@ -624,6 +668,7 @@ def parse_ai_command(
     default_model: str = DEFAULT_AI_COMMAND_MODEL,
     default_reasoning_effort: str = DEFAULT_AI_COMMAND_REASONING_EFFORT,
     footer: str = DEFAULT_AI_COMMAND_FOOTER,
+    default_env_preset: str = "",
 ) -> ParsedAiCommand | None:
     """Parse an inbound message for the ``/ai`` prefix and optional inline flags."""
     if not isinstance(text, str):
@@ -699,7 +744,14 @@ def parse_ai_command(
         target_provider, model_in, effort_in
     )
     return ParsedAiCommand(
-        text, clean_prefix, remaining, resolved_provider, resolved_model, resolved_effort, overrides
+        text,
+        clean_prefix,
+        remaining,
+        resolved_provider,
+        resolved_model,
+        resolved_effort,
+        overrides,
+        validate_env_preset_name(default_env_preset),
     )
 
 

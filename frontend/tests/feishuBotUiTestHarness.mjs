@@ -68,6 +68,12 @@ imports['@/components/FeishuBrandMark.vue'] = compileSfcUrl('components/FeishuBr
 imports['@/components/FeishuIdentityMark.vue'] = compileSfcUrl('components/FeishuIdentityMark.vue', 'feishu-identity-mark')
 // The browser-mock scenario exercises the realtime control against its REST routes.
 imports['./FeishuRealtimeControl.vue'] = moduleUrl('export default { render: () => null }')
+// Shared model/execution field components used by both Feishu settings surfaces.
+imports['@/composables/useLaunchEnvPresets'] = moduleUrl(rewrite(source('composables/useLaunchEnvPresets.ts')))
+// The preset manager modal is not exercised here; the picker itself is real.
+imports['@/components/EnvPresetManager.vue'] = moduleUrl('export default { render: () => null }')
+imports['@/components/EnvPresetSelect.vue'] = compileSfcUrl('components/EnvPresetSelect.vue', 'env-preset-select')
+imports['@/components/ModelSelectionFields.vue'] = compileSfcUrl('components/ModelSelectionFields.vue', 'model-selection-fields')
 const RealtimeSettings = (await import(compileSfcUrl('features/feishu-bot/FeishuRealtimeAgentSettings.vue', 'realtime-settings-behavior'))).default
 const Settings = (await import(compileSfcUrl('features/feishu-bot/FeishuBotSettingsDialog.vue', 'bot-settings-behavior'))).default
 const BindingPanel = (await import(compileSfcUrl('components/FeishuBindingPanel.vue', 'feishu-binding-panel'))).default

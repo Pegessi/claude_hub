@@ -15,7 +15,7 @@ const capabilities = {
     claude: [{ id: 'text-model', label: 'Text model', provider_model_id: 'text-model', supported_reasoning_efforts: [] }],
   },
 }
-const initial = { enabled: true, provider: 'maso', model: '', reasoning_effort: 'high', workspace_id: '' }
+const initial = { enabled: true, provider: 'maso', model: '', reasoning_effort: 'high', workspace_id: '', env_preset: '' }
 function transport(h, getConfig, saveConfig = patch => ({ ...getConfig(), ...patch })) {
   h.setTransport(async (url, init = {}) => {
     if (url === '/api/workspaces') return response([{ id: 'workspace-a', name: 'Example workspace' }])
@@ -35,7 +35,7 @@ test('realtime selector saves logical model, effort and workspace without changi
   state.draft.reasoning_effort = 'low'
   state.draft.workspace_id = 'workspace-a'
   await state.save()
-  assert.deepEqual(patch, { provider: 'maso', model: 'flash-model', reasoning_effort: 'low', workspace_id: 'workspace-a' })
+  assert.deepEqual(patch, { provider: 'maso', model: 'flash-model', reasoning_effort: 'low', workspace_id: 'workspace-a', env_preset: '' })
   assert.equal(state.saved, true)
   await state.load()
   assert.equal(state.selectedModel, 'flash-model')

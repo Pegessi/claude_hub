@@ -303,62 +303,25 @@
             </div>
           </div>
 
-          <label class="field">
-            <span class="field-label">Provider</span>
-            <select
-              v-model="aiEdit.provider"
-              class="ch-input"
-              :disabled="busy || !aiCommandLoaded"
-              data-testid="feishu-ai-provider-select"
-              @change="onAiProviderChange(($event.target as HTMLSelectElement).value as FeishuAiCommandProvider)"
-            >
-              <option
-                v-for="prov in aiProviderOptions"
-                :key="prov"
-                :value="prov"
-              >{{ prov }}</option>
-            </select>
-          </label>
-
-          <label class="field">
-            <span class="field-label">Model</span>
-            <select
-              :value="aiEdit.model"
-              class="ch-input"
-              :disabled="busy || !aiCommandLoaded"
-              data-testid="feishu-ai-model-input"
-              @change="onAiModelChange(($event.target as HTMLSelectElement).value)"
-            >
-              <option value="">Provider default</option>
-              <option
-                v-if="aiCustomModelOption"
-                :value="aiCustomModelOption.value"
-              >{{ aiCustomModelOption.label }}</option>
-              <option
-                v-for="opt in aiModelSelectOptions"
-                :key="opt.key"
-                :value="opt.value"
-              >{{ opt.label }}</option>
-            </select>
-          </label>
-
-          <label class="field">
-            <span class="field-label">Thinking intensity (reasoning_effort)</span>
-            <select
-              :value="aiEdit.reasoning_effort"
-              class="ch-input"
-              :disabled="busy || !aiCommandLoaded || aiEffortOptions.length === 0"
-              data-testid="feishu-ai-effort-select"
-              @change="onAiEffortChange(($event.target as HTMLSelectElement).value as FeishuAiCommandReasoningEffort)"
-            >
-              <option value="">Provider default</option>
-              <option
-                v-for="eff in aiEffortOptions"
-                :key="eff"
-                :value="eff"
-              >{{ aiEffortLabel(eff) }}</option>
-            </select>
-          </label>
+          <ModelSelectionFields
+            :provider="aiEdit.provider"
+            :providers="aiProviderOptions"
+            :model="aiEdit.model"
+            :models="aiModelSelectOptions.map(item => ({ id: item.value, label: item.label }))"
+            :model-extra-options="aiModelExtraOptions"
+            :effort="aiEdit.reasoning_effort"
+            :efforts="aiEffortOptions"
+            :env-preset="aiEdit.env_preset"
+            :disabled="busy || !aiCommandLoaded"
+            provider-test-id="feishu-ai-provider-select"
+            model-test-id="feishu-ai-model-input"
+            effort-test-id="feishu-ai-effort-select"
+            env-preset-test-id="feishu-ai-env-preset-select"
+            @update:provider="onAiProviderChange"
+            @update:model="onAiModelChange"
+            @update:effort="onAiEffortChange($event as FeishuAiCommandReasoningEffort)"
+            @update:env-preset="onAiEnvPresetChange"
+          />
 
           <div class="create-grid">
             <label class="field">
@@ -843,7 +806,9 @@
 
 <script setup lang="ts">
 import FeishuRealtimeControl from './FeishuRealtimeControl.vue'
-import { aiEffortLabel, matchesAiModelOption, resolveVariantModelId, resolveAiModelOptionsForProvider as catalogModels, resolveEffortsForModel as catalogEfforts } from './feishuModelOptions'
+import ModelSelectionFields from '@/components/ModelSelectionFields.vue'
+import { envPresetSupportsProvider } from '@/composables/useLaunchEnvPresets'
+import { matchesAiModelOption, resolveVariantModelId, resolveAiModelOptionsForProvider as catalogModels, resolveEffortsForModel as catalogEfforts } from './feishuModelOptions'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useFeishuBotPoolStore } from '@/stores/feishuBotPoolStore'
 import {
@@ -890,6 +855,7 @@ const aiEdit = reactive<FeishuAiCommandConfig>({
   provider: 'codex',
   model: 'gpt-5.4',
   reasoning_effort: 'high',
+  env_preset: '',
   cwd: '',
   watch_chats: [],
   poll_interval_seconds: 15,
@@ -928,6 +894,11 @@ const aiCustomModelOption = computed<{ value: string; label: string } | null>(()
   const activeModel = aiEdit.model.trim()
   if (!activeModel || currentAiModelOption.value) return null
   return { value: activeModel, label: `${activeModel} (custom/current)` }
+})
+/** Shape expected by the shared ModelSelectionFields extra-option slot. */
+const aiModelExtraOptions = computed(() => {
+  const custom = aiCustomModelOption.value
+  return custom ? [{ id: custom.value, label: custom.label }] : []
 })
 const aiEffortOptions = computed<string[]>(() => (
   resolveEffortsForModel(aiEdit.provider, aiEdit.model, currentAiModelOption.value)
@@ -1163,6 +1134,7 @@ function applyAiCommandStatus(
       'footer',
       'reply_in_thread',
       'send_interim_reply',
+      'env_preset',
     ]
     for (const key of scalarKeys) {
       const currentVal = aiEdit[key]
@@ -1191,9 +1163,14 @@ function acceptServerAiTuple() {
   aiEdit.reasoning_effort = aiTupleConflict.value.reasoning_effort
   aiTupleConflict.value = null
 }
-function onAiProviderChange(nextProvider: FeishuAiCommandProvider) {
+function onAiProviderChange(nextValue: string) {
   if (busy.value || closed || aiCommandLoading.value || !aiCommandLoaded.value) return
+  const nextProvider = nextValue as FeishuAiCommandProvider
   aiEdit.provider = nextProvider
+  // A preset scoped to the previous provider cannot follow the switch.
+  if (aiEdit.env_preset && !envPresetSupportsProvider(aiEdit.env_preset, nextProvider)) {
+    aiEdit.env_preset = ''
+  }
   aiTupleConflict.value = null
   const catalog = resolveAiModelOptionsForProvider(nextProvider)
   const legacySuggestions = aiCapabilities.value?.provider_models?.[nextProvider]
@@ -1271,6 +1248,10 @@ function onAiEffortChange(nextEffort: FeishuAiCommandReasoningEffort) {
     aiEdit.model = resolveVariantModelId(aiEdit.provider, matched, nextEffort)
   }
 }
+function onAiEnvPresetChange(nextPreset: string) {
+  if (busy.value || closed || aiCommandLoading.value || !aiCommandLoaded.value) return
+  aiEdit.env_preset = nextPreset
+}
 async function openAiCommand() {
   if (busy.value || closed) return
   const current = ++viewEpoch
@@ -1323,6 +1304,7 @@ async function saveAiCommand() {
       provider: aiEdit.provider,
       model: aiEdit.model.trim(),
       reasoning_effort: aiEdit.reasoning_effort,
+      env_preset: aiEdit.env_preset,
       cwd: aiEdit.cwd.trim(),
       watch_chats: watchChats,
       poll_interval_seconds: Number(aiEdit.poll_interval_seconds) || 15,

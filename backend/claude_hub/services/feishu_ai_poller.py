@@ -1391,6 +1391,7 @@ class FeishuAiPoller:
                         default_model=cfg.model,
                         default_reasoning_effort=cfg.reasoning_effort,
                         footer=cfg.footer,
+                        default_env_preset=cfg.env_preset,
                     )
                 except ValueError:
                     parsed = None

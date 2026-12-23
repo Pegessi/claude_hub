@@ -1,0 +1,86 @@
+# Working Log: Unified Model Selection and Env Preset on Feishu `/ai` and the Background Agent
+
+Date: 2026-12-23
+Branch: `feat/env-preset-feishu-ai-background-455a8e3f`
+Base: `f5c2b2635` (`main`, after Subagent Priority env preset `2ad4b6ade..f5c2b2635`)
+
+## Goal
+
+Model selection was configured in scattered, mutually inconsistent ways. The Feishu
+`/ai` panel offered Provider / Model / Thinking intensity but no Env Preset, and the
+Background (Realtime) agent could not configure one at all, so a `/ai` assistant or a
+triage agent that needed a proxy or a custom provider endpoint had no way to get one.
+Several panels also hand-wrote their own Environment Preset `<select>`.
+
+This change converges the controls into shared components and carries `env_preset`
+end-to-end (persist, validate, inject at launch) for both Feishu surfaces.
+
+## Contract
+
+- Shared components, one implementation each:
+  - `EnvPresetSelect.vue` — the only Environment Preset dropdown (option list,
+    provider filtering, `Manage` entry, saved-but-unavailable value kept visible).
+  - `ModelSelectionFields.vue` — Provider + Model + Reasoning effort + Fast + Env
+    Preset for surfaces that store them as discrete scalar fields.
+  - `UnifiedModelSelector.vue` keeps Model + Effort + Fast for launch-env surfaces and
+    now renders the shared `EnvPresetSelect` when `showEnvPreset` is set.
+- Provider filtering is derived from the env keys a preset sets
+  (`presetProviderAffinity`), not from an allowlist: presets whose keys all belong to
+  one provider namespace (`ANTHROPIC_`/`CLAUDE_`, `OPENAI_`/`CODEX_`, `MASO_`,
+  `CURSOR_`, `TRAEX_`, `ANTIGRAVITY_`) are offered only for that provider, while
+  generic presets (proxies, custom flags) are offered everywhere. Custom presets are
+  therefore classified without maintaining a second list.
+- Switching provider clears an incompatible preset instead of silently persisting an
+  unusable pair (`envPresetSupportsProvider`).
+- Backend `env_preset` is optional and empty means "no preset":
+  - Feishu `/ai`: `FeishuAiCommandPatchInput.env_preset` (≤256), validated in
+    `update_config`; an unknown value is a 400 `invalid_ai_command_config`. A value
+    that becomes unresolvable *after* being stored degrades to `""` on read so an
+    unrelated PATCH never fails.
+  - Background agent: `RealtimePatch.env_preset` (≤256), validated in the route with
+    422 `Invalid env_preset: …`; echoed in `config` and `effective_agent`.
+- Layering is always preset first, then the caller's base env, then the provider's
+  model/effort env keys, so a preset can add variables but never override a resolved
+  model, effort or routed MASO endpoint.
+- `/ai` carries the preset on `ParsedAiCommand.env_preset` → `effective_env`, which is
+  the launch env every `/ai` path already uses. The Background agent passes
+  `config.env_preset` into `resolve_ai_command_agent_env`, and its MASO
+  priority-routing branch layers the preset underneath the routed env.
+
+## Files
+
+Backend: `services/env_preset_resolver.py` (`validate_env_preset_name`),
+`services/feishu_ai_command_models.py`, `services/feishu_ai_command.py`,
+`services/feishu_ai_poller.py`, `services/feishu_ai_workspace.py` (unchanged call
+site, now inherits the preset), `services/feishu_realtime_matching.py`,
+`services/feishu_realtime_agent.py`, `api/routes/feishu_bot/ai_command.py`,
+`api/routes/feishu_bot/realtime.py`.
+
+Frontend: new `components/EnvPresetSelect.vue`, new `components/ModelSelectionFields.vue`,
+`components/UnifiedModelSelector.vue`, `components/AgentConfigFields.vue`,
+`components/TaskCreateDialog.vue`, `composables/useLaunchEnvPresets.ts`,
+`utils/feishuBotConfig.ts`, `features/feishu-bot/FeishuBotSettingsDialog.vue`,
+`features/feishu-bot/FeishuRealtimeAgentSettings.vue`.
+
+Docs: `docs/MODEL_SELECTION_SURFACES.md` (coverage matrix), `CHANGELOG.md`.
+
+## Tests
+
+- `backend/tests/test_feishu_ai_env_preset.py` — persist/normalize, reject unknown,
+  legacy document without the key, unrelated partial PATCH, unresolvable stored value,
+  runtime injection and layering precedence, `parse_ai_command` propagation, and the
+  route's 200/400 behaviour.
+- `backend/tests/test_feishu_realtime_env_preset.py` — round-trip, unrelated write,
+  legacy document, env override, PATCH echo/422, runtime injection, and the
+  priority-routed branch keeping the preset underneath the routed env.
+- `frontend/tests/feishuModelSelectionEnvPreset.test.mjs` — provider-scoped preset
+  options, incompatible preset cleared on provider switch, provider-agnostic preset
+  preserved, and `env_preset` reaching the PATCH body on both panels.
+
+## Known gaps
+
+`PUT /api/dot/execution`, the resident-agent `PATCH /api/workspaces/{id}`, and
+`POST /api/tabs/{id}/switch-env` still persist a resolved `env` dict rather than a
+preset id, so those pickers apply the preset correctly but do not remember which one
+was chosen. They remain hand-written selects; see
+`docs/MODEL_SELECTION_SURFACES.md#known-gaps`.

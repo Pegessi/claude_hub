@@ -265,26 +265,14 @@
               />
             </div>
           </template>
-          <div class="modal-field">
-            <label for="task-create-env-preset">Environment preset (optional)</label>
-            <select
-              id="task-create-env-preset"
-              v-model="form.env_preset"
-              :disabled="!targetAvailable"
-              data-testid="task-create-env-preset"
-            >
-              <option value="">
-                Default environment
-              </option>
-              <option
-                v-for="preset in envPresets"
-                :key="preset.id"
-                :value="preset.id"
-              >
-                {{ preset.name }}
-              </option>
-            </select>
-          </div>
+          <EnvPresetSelect
+            class="modal-field"
+            :model-value="form.env_preset"
+            :disabled="!targetAvailable"
+            label="Environment preset (optional)"
+            test-id="task-create-env-preset"
+            @update:model-value="form.env_preset = $event"
+          />
           <div
             v-if="form.execution_control === 'workspace'"
             class="modal-field"
@@ -478,7 +466,7 @@
 import { nextTick, ref, watch } from 'vue'
 import LoadingButton from '@/components/LoadingButton.vue'
 import UnifiedModelSelector from '@/components/UnifiedModelSelector.vue'
-import { useLaunchEnvPresets } from '@/composables/useLaunchEnvPresets'
+import EnvPresetSelect from '@/components/EnvPresetSelect.vue'
 import { formatAttachmentSize } from '@/utils/draftAttachments'
 import { shouldAutoFocusTextInput } from '@/utils/mobileInputFocus'
 import { isCatalogProvider } from '@/utils/modelCatalog'
@@ -487,7 +475,6 @@ import type { TaskCreateFlow } from '@/composables/useTaskCreateFlow'
 const props = defineProps<{ flow: TaskCreateFlow }>()
 const modalRef = ref<HTMLDivElement | null>(null)
 const titleInputRef = ref<HTMLInputElement | null>(null)
-const { envPresets } = useLaunchEnvPresets()
 const {
   visible, form, pendingAttempt, reporterRecovery, revealReporterKey,
   capabilities, capabilitiesStatus, capabilitiesError, submitDisabled,

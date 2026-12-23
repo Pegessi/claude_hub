@@ -28,6 +28,9 @@ class FeishuAiCommandPatchInput(BaseModel):
     provider: Optional[str] = Field(default=None, max_length=32)
     model: Optional[str] = Field(default=None, max_length=128)
     reasoning_effort: Optional[str] = Field(default=None, max_length=32)
+    # Optional launch env preset id/name; validated server-side against
+    # /api/env-presets so an unknown value is rejected instead of persisted.
+    env_preset: Optional[str] = Field(default=None, max_length=256)
     cwd: Optional[str] = Field(default=None, max_length=1024)
     workspace_id: Optional[str] = Field(default=None, max_length=128)
     watch_chats: Optional[List[str]] = None

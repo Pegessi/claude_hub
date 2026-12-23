@@ -91,9 +91,21 @@ async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeA
                     launch_env = resolve_ai_command_agent_env(
                         resolved, model, effort, base_env=launch_env
                     )
-            from .env_preset_resolver import split_priority_env
+            from .env_preset_resolver import merge_env_with_preset, split_priority_env
 
-            return RealtimeAgent(resolved, model, effort, split_priority_env(launch_env)[0])
+            priority_env = split_priority_env(launch_env)[0]
+            # A locally configured preset layers underneath the priority-resolved
+            # endpoint/credentials so it can add unrelated variables but never
+            # override the routed MASO endpoint.
+            return RealtimeAgent(
+                resolved,
+                model,
+                effort,
+                merge_env_with_preset(
+                    preset=(config.env_preset or "").strip() or None,
+                    explicit_env=priority_env,
+                ),
+            )
     if provider == "maso":
         base_url, options, default = await discover_maso_service({})
         register_live_maso_model_variants(options, default)
@@ -103,7 +115,9 @@ async def resolve_realtime_agent(config: FeishuRealtimeEventConfig) -> RealtimeA
             raise ValueError("Realtime model is not in the live provider catalog")
         model, effort = selection
     resolved, _, _ = validate_ai_command_agent_config(provider, model, effort)
-    env = resolve_ai_command_agent_env(resolved, model, effort, base_env=base_env)
+    env = resolve_ai_command_agent_env(
+        resolved, model, effort, base_env=base_env, env_preset=config.env_preset
+    )
     return RealtimeAgent(resolved, model, effort, env)
 
 
