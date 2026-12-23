@@ -52,9 +52,20 @@ ingress, not the Chat runtime, owed the queueing behaviour.
   (`ExternalDispatchRetired`) instead of burning the at-most-once claim.
 - A send that loses the free-Chat race after the probe re-queues the same batch,
   bounded by `_CHAT_QUEUE_MAX_ATTEMPTS`.
+- Every handoff attempt owns its latch. `_admit_batch_dispatch` clears
+  `native_handoff_done` while it starts one, and the busy retry clears both
+  `native_bridge_started` and `native_handoff_pending`. `_stop_superseded_answer`
+  cancels the active turn only when `native_handoff_pending` is set and
+  `native_handoff_done` is clear; a retry that inherited the failed attempt's
+  already-set latch would cancel before its own handoff existed, so its turn
+  would never be stopped and its text would be lost instead of carried.
+- The queued state is never faked: `reaction_dispatch_started` fires only after
+  the gate lets the batch dispatch, so a waiting message keeps the `OneSecond`
+  (queued) reaction instead of the `Typing` (processing) one.
 - Every terminal boundary answers with its own accurate wording — queued, wait
-  exhausted, waiting for a Web answer, Chat unavailable — and never claims the
-  message ran.
+  exhausted (`排队等待超时`), waiting for a Web answer (no promise of a queue
+  slot), Chat unavailable — and never claims the message ran or is still
+  queued when it is not.
 
 ## Changes
 
@@ -65,7 +76,9 @@ ingress, not the Chat runtime, owed the queueing behaviour.
 - `api/routes/feishu_bot/message_dispatch.py`: `_enter_chat_queue`,
   `_dispatch_batch_when_chat_free`, `_dispatch_batch_once`, `_notify_queued_batch`
   and the `_ChatQueueRejected` boundary reply; the batch now enters the queue
-  before any quote/image work.
+  before any quote/image work and only then trades its queued reaction for the
+  processing one, and `_admit_batch_dispatch` re-arms the handoff latch per
+  attempt.
 - `api/routes/feishu_bot/chat_gate.py` (new): `tab_chat_gate`,
   `wait_tab_dispatch_ready` and the `ChatQueueGateBindings` mixin, with
   `CHAT_QUEUE_WAIT_SECONDS` (900 s), `CHAT_QUEUE_POLL_SECONDS` (0.5 s) and
@@ -76,18 +89,30 @@ ingress, not the Chat runtime, owed the queueing behaviour.
 ## Evidence
 
 - `backend/tests/test_feishu_bot_pool.py`: a busy Chat answers with the queue
-  notice and then the real answer; a lost free-Chat race retries the same batch;
-  the provider-question boundary and the exhausted-wait boundary answer without
-  dispatching; the real probe waits for a user turn, ignores a background turn,
-  reports `interaction`, and stays neutral for an unreadable Chat.
-  `test_rejected_batch_...` and `test_cancellation_during_error_reply_...` were
-  updated because a busy rejection is now a queue position rather than a
-  terminal failure.
+  notice (and keeps the queued reaction) and then the real answer; a lost
+  free-Chat race retries the same batch; a retried batch re-arms its handoff
+  latch for the superseding stop; the provider-question and exhausted-wait
+  boundaries answer without dispatching and without claiming a queue slot; the
+  real probe waits for a user turn, ignores a background turn, reports
+  `interaction`, and stays neutral for an unreadable Chat.
+  `test_rejected_batch_does_not_mark_the_first_admitted_turn_as_followup` keeps
+  its original job — a terminally rejected batch must not make the next message a
+  `feishu_followup` — while the busy case moved to its own
+  `test_busy_batch_keeps_its_queue_position_and_orders_the_followup`, and
+  `test_cancellation_during_error_reply_...` was updated to the exhausted-wait
+  wording.
 - `backend/tests/test_feishu_channel_dispatch.py`:
   `test_chat_gate_queues_behind_user_turns_but_not_background_wakes` runs the
   real probe against the real `TailerManager` + `ProviderSession`: a
   `hub_message` turn blocks the gate (one notice) until `_end_turn`, and a
-  `scheduled_task`/`yields_to_user` turn does not block it.
+  `scheduled_task`/`yields_to_user` turn does not block it;
+  `test_real_feishu_turn_parks_and_delivers_the_real_subagent_result` runs the
+  reverse direction on the same real components: a real `origin=feishu` turn
+  owns the guard while a finished child result goes through a real
+  `delivery="inject"` send, is refused as `NativeSteerUnavailable` (what
+  `messages._submit` maps to `InboxError(409)`) and parked as `waiting` by a real
+  `ChatMessageInbox`, then is delivered to the transport once after `_end_turn`
+  while the Feishu gate becomes eligible again.
 - `backend/tests/test_chat_message_inbox.py`: a child result parks as `waiting`
   behind a Feishu-owned turn and is delivered exactly once after the turn guard
   is released; a queued message and a child result both survive a busy Chat and
@@ -110,7 +135,13 @@ All commands ran in `~/claude_hub_worktree/subagent-628f70d1/backend`
   tests/test_feishu_channel_dispatch.py tests/test_chat_message_inbox.py
   tests/test_feishu_bot_admission_guard.py tests/test_feishu_batch_admission.py
   tests/test_feishu_message_redelivery.py tests/test_feishu_post_fallback.py
-  tests/test_check_ai_metrics.py` — PASS, 419 passed.
+  tests/test_check_ai_metrics.py` — PASS, 422 passed.
+- Each new regression was checked against the pre-fix code: with the latch clear
+  removed `test_a_retried_batch_owns_a_fresh_handoff_latch` fails on
+  「each attempt starts with its latch released」, and with
+  `reaction_dispatch_started` moved back before the gate
+  `test_external_web_busy_queues_the_message_until_the_chat_turn_ends` fails on
+  「the queued hint stays until the handoff」.
 - `bash scripts/verify.sh backend-tests` — 9539 tests in 8 shards; seven shards
   green. Two environment/baseline failures remain, both reproduced without this
   change: `tests/test_ci_health.py` (6 nested-pytest failures, identical at base
@@ -127,6 +158,11 @@ All commands ran in `~/claude_hub_worktree/subagent-628f70d1/backend`
   FIFO capacity response (`_MAX_TAB_QUEUE_WAITERS`) still bounds later messages.
 - The probe polls instead of subscribing: it cannot replace the transport's
   single `_turn_guard_release_listener`, which the Chat inbox already owns.
+- The reverse-direction integration test drives the real turn guard, transport
+  and inbox, and mirrors `messages._submit`'s delivery step (`delivery="inject"`
+  then `NativeSteerUnavailable` → `InboxError(409)`); `_submit`'s Goal, actor and
+  `ensure_chat_runtime` preconditions are covered by `test_chat_message_routes.py`
+  and are not re-run here.
 - Turn classification reuses `_is_background_turn`'s evidence (tailer metadata,
   scheduled runs, inbox entries). A turn it cannot classify counts as user work
   and queues the message — slower, never lossy.

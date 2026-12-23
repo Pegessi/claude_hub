@@ -68,10 +68,10 @@ _CHAT_QUEUE_NOTICE = (
     "将在该回合结束后自动执行。"
 )
 _CHAT_QUEUE_TIMEOUT_NOTICE = (
-    "Claude Hub Chat 仍在处理其他回合，本条消息已排队但尚未执行，请稍后重试。"
+    "Claude Hub Chat 长时间未结束上一个回合，本条消息排队等待超时、尚未执行，请稍后重试。"
 )
 _CHAT_QUEUE_INTERACTION_NOTICE = (
-    "Claude Hub Chat 正在等待网页确认或回答，本条消息已排队但尚未执行。请在网页处理后重试。"
+    "Claude Hub Chat 正在等待网页确认或回答，本条消息尚未执行。请在网页处理后重试。"
 )
 _CHAT_UNAVAILABLE_NOTICE = (
     "Claude Hub Chat 当前不可用，本条消息尚未执行。请在网页检查 Chat 状态后重试。"
@@ -499,6 +499,10 @@ class FeishuMessageDispatcher:
         leader = batch[0]
         for item in batch:
             item.native_handoff_pending = True
+            # A retried handoff must own a fresh latch: the previous attempt
+            # already released the old one, and a superseding stop that saw it
+            # set would cancel before this attempt reached the provider.
+            item.native_handoff_done.clear()
         # Coalesced items share a bot and pairing, but their timestamps differ.
         # Keep one gate through every check and the handoff; nested single-message
         # guards would reacquire the same non-reentrant lock.
@@ -988,6 +992,7 @@ class FeishuMessageDispatcher:
                 # queue position and tries again instead of dropping the message.
                 for item in batch:
                     item.native_bridge_started = False
+                    item.native_handoff_pending = False
                 await asyncio.sleep(self.bindings.chat_queue_retry_pause_seconds())
 
     async def _dispatch_tab_batch(
@@ -1009,7 +1014,6 @@ class FeishuMessageDispatcher:
                     raise ExternalDispatchRetired(
                         turn_id_for(leader.bot_id, leader.event.message_id)
                     )
-                batch[0].reaction_dispatch_started.set()
                 # Queue behind any turn this Bot must not cancel (a Sub-agent
                 # result handoff, a Hub message, or the user's Web turn) before
                 # spending work on this batch. The claim is kept, so the message
@@ -1018,6 +1022,9 @@ class FeishuMessageDispatcher:
                     self.bindings.chat_queue_wait_seconds()
                 )
                 await self._enter_chat_queue(tab_id, batch, queue_deadline)
+                # Only a batch that may actually dispatch trades the queued
+                # reaction for the processing one.
+                batch[0].reaction_dispatch_started.set()
                 for item in batch:
                     item.event = await self._prepare_event(item.client, item.event)
                 visible_text = self._batch_visible_text(batch, followup=followup)

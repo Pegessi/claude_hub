@@ -21,6 +21,8 @@ from claude_hub.api.routes.feishu_bot import chat_gate
 from claude_hub.api.routes.feishu_bot.message_dispatch import FeishuMessageTimeRejected
 from claude_hub.api.routes.feishu_bot.queueing import TabDispatchItem, TabDispatchQueue
 from claude_hub.services import dot
+from claude_hub.services.agent_stream.native import ProviderSession
+from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
 from claude_hub.services.agent_stream.turn_source import (
     FEISHU_PROVIDER_TEXT_FORMAT_V3,
     format_feishu_provider_text_v1,
@@ -1196,41 +1198,34 @@ async def test_repeated_interrupts_preserve_all_source_ids(dispatch):
     )
 
 
-async def test_chat_gate_queues_behind_user_turns_but_not_background_wakes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Only a turn this Bot must not cancel makes a Feishu message queue.
+class InMemoryTransport(ProviderSession):
+    """A provider turn guard with no provider I/O, so turns really start and end."""
 
-    A Sub-agent result handoff carries the main Agent's result: cancelling it
-    would lose that result, so the Feishu message waits for the turn guard. A
-    background wake or scheduled turn already yields to the user inside the send
-    path, so the gate must report free instead of re-introducing the delay.
-    """
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.sent: list[str] = []
+
+    def _build_command(self) -> list[str]:
+        return []
+
+    async def _send_text(self, text: str) -> None:
+        pass
+
+    async def send_message(self, text: str, images: list[bytes]) -> None:
+        self.sent.append(text)
+        await super().send_message(text, images)
+
+
+def _native_chat_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """One real Chat tab whose turns start and end through the real turn guard."""
 
     from datetime import datetime
 
     from claude_hub.models import AgentType, ChatMode, ExecutionTarget, SessionKind
     from claude_hub.services import goal_run, ttyd_manager, workspace_manager
     from claude_hub.services.agent_stream import tailer as tailer_module
-    from claude_hub.services.agent_stream.native import ProviderSession
     from claude_hub.services.goal_run.controller import GoalRunController
     from claude_hub.services.goal_run.store import GoalRunStore
-
-    class InMemoryTransport(ProviderSession):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            self.sent: list[str] = []
-
-        def _build_command(self) -> list[str]:
-            return []
-
-        async def _send_text(self, text: str) -> None:
-            pass
-
-        async def send_message(self, text: str, images: list[bytes]) -> None:
-            self.sent.append(text)
-            await super().send_message(text, images)
 
     monkeypatch.setattr(stream_api, "_tab_tailer_manager", None)
     monkeypatch.setattr(stream_api, "_native_input_shutting_down", False)
@@ -1277,9 +1272,29 @@ async def test_chat_gate_queues_behind_user_turns_but_not_background_wakes(
         return transport
 
     monkeypatch.setattr(tailer_module, "create_native_session", make_transport)
+    return SimpleNamespace(
+        tab=tab,
+        transports=transports,
+        session=stream_api._terminal_tab_session_or_404(tab.id),
+        manager=stream_api._get_tab_tailer_manager(),
+    )
+
+
+async def test_chat_gate_queues_behind_user_turns_but_not_background_wakes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a turn this Bot must not cancel makes a Feishu message queue.
+
+    A Sub-agent result handoff carries the main Agent's result: cancelling it
+    would lose that result, so the Feishu message waits for the turn guard. A
+    background wake or scheduled turn already yields to the user inside the send
+    path, so the gate must report free instead of re-introducing the delay.
+    """
+
+    env = _native_chat_env(tmp_path, monkeypatch)
+    session, manager, tab = env.session, env.manager, env.tab
     monkeypatch.setattr(chat_gate, "CHAT_QUEUE_POLL_SECONDS", 0.02)
-    session = stream_api._terminal_tab_session_or_404(tab.id)
-    manager = stream_api._get_tab_tailer_manager()
     notices: list[str] = []
 
     async def on_wait() -> None:
@@ -1302,7 +1317,7 @@ async def test_chat_gate_queues_behind_user_turns_but_not_background_wakes(
         await asyncio.sleep(0.1)
         assert not gate.done(), "a result turn must not be reported as free"
         assert notices == ["queued"], "the user is told the message is queued"
-        transports[0]._end_turn()
+        env.transports[0]._end_turn()
         assert await asyncio.wait_for(gate, 2) is chat_gate.TabDispatchReadiness.IDLE
 
         # A background wake is the send path's business: free, and no notice.
@@ -1320,5 +1335,113 @@ async def test_chat_gate_queues_behind_user_turns_but_not_background_wakes(
         )
         assert notices == ["queued"]
     finally:
+        await manager.stop_all()
+        stream_api._tab_tailer_manager = None
+
+
+async def test_real_feishu_turn_parks_and_delivers_the_real_subagent_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both directions on the real path, not on a boolean stand-in.
+
+    A real Feishu turn owns the Chat while a finished child result arrives. The
+    result goes through the real submission contract (a ``delivery="inject"``
+    send that the live user turn cannot accept), parks as ``waiting`` instead of
+    being dropped, and is delivered to the transport exactly once after the
+    Feishu turn ends. The Feishu side is queued by the same gate.
+    """
+
+    from claude_hub.services.chat_message_inbox import (
+        ChatMessageInbox,
+        InboxError,
+        InboxEvidence,
+        InboxTarget,
+    )
+
+    env = _native_chat_env(tmp_path, monkeypatch)
+    session, manager, tab = env.session, env.manager, env.tab
+    monkeypatch.setattr(chat_gate, "CHAT_QUEUE_POLL_SECONDS", 0.02)
+    delivered: list[str] = []
+
+    async def submit(item, before_delivery) -> None:
+        # The same contract ``api/routes/agent_stream/messages._submit`` uses for
+        # a background result: join the live turn in place or park, never cancel.
+        try:
+            await manager.send_message(
+                session,
+                item.message,
+                [],
+                item.turn_id,
+                turn_metadata={
+                    "origin": "hub_message",
+                    "hub_message": {"message_id": item.message_id, "actor": item.actor},
+                },
+                before_delivery=before_delivery,
+                allow_question_answer=False,
+                delivery="inject",
+            )
+        except NativeSteerUnavailable as exc:
+            raise InboxError(
+                409, "Waiting for the current Chat turn", unaccepted=exc.authoritative_unaccepted
+            ) from exc
+        except RuntimeError as exc:
+            if "turn is already in flight" in str(exc):
+                raise InboxError(409, "Waiting for the current Chat turn") from exc
+            raise
+        delivered.append(item.message)
+
+    async def evidence(_item) -> InboxEvidence:
+        return InboxEvidence("absent")
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json", lambda _tab: InboxTarget("inc-1"), submit, evidence
+    )
+    try:
+        # The Feishu message is executing: a real user-owned turn holds the guard.
+        await manager.send_message(
+            session,
+            "飞书消息：请总结",
+            [],
+            "feishu-turn-1",
+            turn_metadata={"origin": "feishu"},
+        )
+        transport = env.transports[0]
+        assert await manager.active_turn_id(session) == "feishu-turn-1"
+
+        # The Feishu ingress queues behind it instead of being refused.
+        gate = asyncio.create_task(chat_gate.wait_tab_dispatch_ready(tab.id, 10.0))
+        await asyncio.sleep(0.1)
+        assert not gate.done()
+
+        # A finished child result arrives mid-turn and must not be lost.
+        receipt = await inbox.enqueue_subagent_result(
+            tab.id,
+            subagent_id="sub-real-1",
+            subagent_name="reviewer",
+            turn_id="sub-turn-real-1",
+            source_tab_id="child-tab",
+            call_id="subagent-result:sub-real-1:sub-turn-real-1",
+            message="[Sub-agent result] reviewer finished",
+            label="Sub-agent result: reviewer",
+        )
+        await inbox.pump(tab.id)
+        assert inbox.messages[receipt.message_id].state == "waiting"
+        assert delivered == [], "a live user turn must not be interrupted"
+
+        # The Feishu turn ends: the child result is delivered once, and the
+        # queued Feishu message becomes eligible again.
+        transport._end_turn()
+        assert await asyncio.wait_for(gate, 2) is chat_gate.TabDispatchReadiness.IDLE
+        inbox.note_runtime_ready(tab.id)
+        await inbox.pump(tab.id)
+        assert delivered == ["[Sub-agent result] reviewer finished"]
+        assert inbox.messages[receipt.message_id].state == "accepted"
+        assert "[Sub-agent result] reviewer finished" in transport.sent
+
+        await inbox.pump(tab.id)
+        assert len(delivered) == 1, "never delivered twice: no duplicate turn"
+    finally:
+        await inbox.stop()
         await manager.stop_all()
         stream_api._tab_tailer_manager = None

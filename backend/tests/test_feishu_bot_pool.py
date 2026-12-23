@@ -1958,10 +1958,10 @@ def test_rejected_batch_does_not_mark_the_first_admitted_turn_as_followup(
             if attempts == 1:
                 first_attempted.set()
                 await release_rejection.wait()
-                raise HTTPException(
-                    status_code=409,
-                    headers={bot_api.CHAT_ERROR_REASON_HEADER: "chat_busy"},
-                )
+                # Unavailable, not busy: this batch is rejected for good, so the
+                # next message must open a turn instead of continuing one that
+                # never ran.
+                raise HTTPException(status_code=503, detail="transport died")
             async with admission_guard():
                 admitted.append((visible_text, kwargs["turn_metadata"]["feishu_followup"]))
             return "done"
@@ -1991,12 +1991,133 @@ def test_rejected_batch_does_not_mark_the_first_admitted_turn_as_followup(
         release_rejection.set()
         await asyncio.gather(first, second)
 
-        # A busy rejection is a queue position, not a failure: the rejected
-        # message runs first, and the message that arrived behind it still runs
-        # as its follow-up instead of being reordered or dropped.
+        assert admitted == [("first admitted", False)]
+        assert bot_api._tab_dispatch_queues == {}
+
+    asyncio.run(scenario())
+
+
+def test_busy_batch_keeps_its_queue_position_and_orders_the_followup(
+    api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A busy rejection is a queue position: the message runs and stays ordered."""
+
+    async def scenario() -> None:
+        monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_QUIET_SECONDS", 0.01)
+        monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_MAX_WAIT_SECONDS", 0.04)
+        bot_id = api.pool.create_bot(name="One", config=_config("app-1"), environ={})
+        _pair(api.pool, bot_id, owner=LOCAL, environ={})
+        first_attempted = asyncio.Event()
+        release_rejection = asyncio.Event()
+        admitted: list[tuple[str, bool]] = []
+        attempts = 0
+
+        async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, visible_text, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                first_attempted.set()
+                await release_rejection.wait()
+                raise HTTPException(
+                    status_code=409,
+                    headers={bot_api.CHAT_ERROR_REASON_HEADER: "chat_busy"},
+                )
+            async with admission_guard():
+                admitted.append((visible_text, kwargs["turn_metadata"]["feishu_followup"]))
+            return "done"
+
+        async def wait_ready(_tab_id, _timeout, *, on_wait=None):
+            if on_wait is not None:
+                await on_wait()
+            return chat_gate.TabDispatchReadiness.IDLE
+
+        monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", dispatch)
+        monkeypatch.setattr(chat_gate, "wait_tab_dispatch_ready", wait_ready)
+        first = asyncio.create_task(
+            bot_api._handle_sdk_event(
+                bot_id,
+                _message("app-1", "rejected", clock.value, message_id="om-rejected"),
+            )
+        )
+        await first_attempted.wait()
+        second = asyncio.create_task(
+            bot_api._handle_sdk_event(
+                bot_id,
+                _message("app-1", "first admitted", clock.value, message_id="om-admitted"),
+            )
+        )
+        for _ in range(100):
+            queue = bot_api._tab_dispatch_queues.get("tab-1")
+            if queue is not None and len(queue.waiters) == 1:
+                break
+            await asyncio.sleep(0)
+        else:
+            pytest.fail("second message never entered the existing queue")
+
+        release_rejection.set()
+        await asyncio.gather(first, second)
+
+        # The queued message runs first and the message behind it continues it.
         assert [followup for _text, followup in admitted] == [False, True]
         assert admitted[0][0] == "rejected"
         assert "first admitted" in admitted[1][0]
+        assert bot_api._tab_dispatch_queues == {}
+
+    asyncio.run(scenario())
+
+
+def test_a_retried_batch_owns_a_fresh_handoff_latch(
+    api, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A superseding stop must wait for the retried attempt, not the failed one.
+
+    ``_stop_superseded_answer`` cancels the active turn only after
+    ``native_handoff_done`` is set, because cancelling before the handoff would
+    stop nothing and lose the answer's text. A busy rejection releases that latch
+    for the failed attempt, so the retry has to arm a fresh one — otherwise a
+    newer Dot message arriving during the retry cancels before the turn exists.
+    """
+
+    async def scenario() -> None:
+        monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_QUIET_SECONDS", 0.01)
+        monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_MAX_WAIT_SECONDS", 0.04)
+        bot_id = api.pool.create_bot(name="One", config=_config("app-1"), environ={})
+        _pair(api.pool, bot_id, owner=LOCAL, environ={})
+        attempts: list[bool] = []
+        waiting: list[asyncio.Task[bool]] = []
+
+        async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, **_kwargs):
+            async with admission_guard():
+                item = bot_api._tab_dispatch_queues["tab-1"].active[0]
+                attempts.append(item.native_handoff_done.is_set())
+                if len(attempts) == 1:
+                    raise HTTPException(
+                        status_code=409,
+                        headers={bot_api.CHAT_ERROR_REASON_HEADER: "chat_busy"},
+                    )
+                # What the superseding stop does while this attempt is in flight.
+                assert item.native_handoff_pending is True
+                waiter = asyncio.create_task(item.native_handoff_done.wait())
+                waiting.append(waiter)
+                await asyncio.sleep(0)
+                assert not waiter.done(), "the stop must wait for this attempt's handoff"
+            return "answer-1"
+
+        async def wait_ready(_tab_id, _timeout, *, on_wait=None):
+            return chat_gate.TabDispatchReadiness.IDLE
+
+        monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", dispatch)
+        monkeypatch.setattr(chat_gate, "wait_tab_dispatch_ready", wait_ready)
+        monkeypatch.setattr(chat_gate, "CHAT_QUEUE_RETRY_PAUSE_SECONDS", 0)
+
+        await bot_api._handle_sdk_event(
+            bot_id, _message("app-1", "hello", clock.value, message_id="om-retried")
+        )
+
+        assert len(attempts) == 2, "the busy batch was retried once"
+        assert attempts == [False, False], "each attempt starts with its latch released"
+        assert all(waiter.done() for waiter in waiting), "the retry released its own latch"
+        assert api.wire.reply_texts() == ["answer-1"]
         assert bot_api._tab_dispatch_queues == {}
 
     asyncio.run(scenario())
@@ -2176,7 +2297,7 @@ def test_cancellation_during_error_reply_releases_the_active_batch(
             )
 
         async def blocked_reply(client, event, effective, text, **kwargs):
-            if "本条消息已排队但尚未执行" in text:
+            if "排队等待超时、尚未执行" in text:
                 error_reply_started.set()
                 await asyncio.Future()
             return await real_reply(client, event, effective, text, **kwargs)
@@ -2486,6 +2607,7 @@ def test_external_web_busy_queues_the_message_until_the_chat_turn_ends(
     _pair(api.pool, bot_id, owner=LOCAL, environ={})
     dispatched: list[str] = []
     waits: list[float] = []
+    processing_while_queued: list[bool] = []
 
     async def dispatch(_tab_id, _text, _turn_id, *, admission_guard, visible_text, **_kwargs):
         async with admission_guard():
@@ -2496,6 +2618,10 @@ def test_external_web_busy_queues_the_message_until_the_chat_turn_ends(
         waits.append(timeout)
         assert on_wait is not None, "a queued batch must tell the user it waits"
         await on_wait()
+        # The message has not been handed to the Chat yet, so the Bot keeps the
+        # queued reaction instead of claiming the turn is being processed.
+        await asyncio.sleep(0.05)
+        processing_while_queued.append(("om-web-busy", "Typing") in api.wire.reaction_types)
         return chat_gate.TabDispatchReadiness.IDLE
 
     monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", dispatch)
@@ -2512,6 +2638,7 @@ def test_external_web_busy_queues_the_message_until_the_chat_turn_ends(
     assert "尚未执行" not in notice, "the user is told it will run, not that it was refused"
     assert answer == "answer-1"
     assert waits and 0 < waits[0] <= chat_gate.CHAT_QUEUE_WAIT_SECONDS
+    assert processing_while_queued == [False], "the queued hint stays until the handoff"
     assert bot_api._tab_dispatch_queues == {}
 
 
@@ -2591,6 +2718,8 @@ def test_chat_queue_interaction_boundary_does_not_wait_or_dispatch(
     texts = api.wire.reply_texts()
     assert len(texts) == 1
     assert "网页确认或回答" in texts[0] and "尚未执行" in texts[0]
+    # It never queued, so it must not promise an automatic run after the wait.
+    assert "已排队" not in texts[0], "the message never entered the queue"
     assert "重新配对" not in texts[0]
     assert bot_api._tab_dispatch_queues == {}
 
@@ -2624,7 +2753,9 @@ def test_chat_queue_wait_exhaustion_reports_that_nothing_was_executed(
     assert dispatched == [], "an expired wait must never reach the Chat"
     notice, expired = api.wire.reply_texts()
     assert "本条消息已排队" in notice
-    assert "尚未执行" in expired and "请稍后重试" in expired
+    assert "排队等待超时" in expired and "请稍后重试" in expired
+    # The claim was spent: the text may not still promise an automatic run.
+    assert "尚未执行" in expired and "结束后自动执行" not in expired
     assert bot_api._tab_dispatch_queues == {}
 
 

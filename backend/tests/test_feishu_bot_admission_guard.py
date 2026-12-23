@@ -694,7 +694,7 @@ async def test_no_confirmation_word_is_sent_when_the_hub_owner_lost_authorizatio
     [
         # A busy Chat is queued; the Bot only reports it once the queue wait is
         # spent, and even then it must not suggest tearing the pairing down.
-        pytest.param("chat_busy", "本条消息已排队但尚未执行", id="busy"),
+        pytest.param("chat_busy", "排队等待超时、尚未执行", id="busy"),
         pytest.param(None, "请在网页检查 Chat 状态后重试", id="unknown-409"),
     ],
 )
