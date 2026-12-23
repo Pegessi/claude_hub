@@ -1,9 +1,16 @@
-import { type Ref, type ComputedRef, ref } from 'vue'
+import { type Ref, type ComputedRef, computed, ref } from 'vue'
 import { type TimelineTurn } from '../timeline/types'
 import { type DraftAttachment } from './types'
 import {
   canOfferEdit, editResendBody, editUnavailableReason, removedTurnsNotice,
 } from '@/utils/chatEditResend'
+import {
+  canStartFork,
+  forkButtonLabel as forkLabelText,
+  forkButtonTitle as forkTitleText,
+  forkInFlight,
+  type ForkGate,
+} from './forkGate'
 import { type ChatPaneProps, type QuestionIdentity } from './types'
 import { type QueuedChatDraft, type useTerminalStore } from '@/stores/terminalStore'
 import { type useAgentStream } from '@/composables/useAgentStream'
@@ -77,6 +84,21 @@ export function useChatActions(deps: Dependencies) {
   // ── Fork from turn ──────────────────────────────────────────────────────────
   // Preserve the full transcript ordinal when rendering a bounded history window.
   const forkingOrdinal = ref<number | null>(null)
+  /** One gate for the whole Chat: the pane's ordinal plus the store's durable
+   *  in-flight registry (which outlives a KeepAlive remount). ``forkBusy`` is
+   *  shared by every turn's button so the timeline memo invalidates them all,
+   *  not just the clicked one. */
+  const forkGate = computed<ForkGate>(() => ({
+    paneOrdinal: forkingOrdinal.value,
+    storeInFlight: deps.terminalStore.isForkInFlight(deps.props.tabId),
+    managedChat: deps.isManagedChat.value,
+  }))
+  const forkBusy = computed(() => forkInFlight(forkGate.value))
+  /** Per-turn label and the shared disabled title, derived from the same gate. */
+  const forkButtonTitle = computed(() => forkTitleText(forkGate.value))
+  function forkButtonLabel(ordinal: number): string {
+    return forkLabelText(ordinal, forkGate.value)
+  }
 
   const implementingPlanKey = ref<string | null>(null)
 
@@ -107,7 +129,10 @@ export function useChatActions(deps: Dependencies) {
   }
 
   async function forkFromTurn(ordinal: number, turnId?: string | null) {
-    if (deps.isManagedChat.value || forkingOrdinal.value !== null) return
+    // The store also refuses a duplicate of the same fork point, so this guard
+    // is the fast path (one click shows "Forking…" immediately) rather than the
+    // only protection: a remounted pane starts with ``forkingOrdinal = null``.
+    if (!canStartFork(forkGate.value)) return
     forkingOrdinal.value = ordinal
     try {
       await deps.terminalStore.forkTab(deps.props.tabId, ordinal, turnId)
@@ -314,6 +339,9 @@ export function useChatActions(deps: Dependencies) {
     resolvedFeishuSourceAvatarUrl,
     feishuSourceIdentityKey,
     forkingOrdinal,
+    forkBusy,
+    forkButtonLabel,
+    forkButtonTitle,
     implementingPlanKey,
     completedPlanText,
     implementPlan,

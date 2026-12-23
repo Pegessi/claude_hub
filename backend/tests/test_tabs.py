@@ -1051,3 +1051,85 @@ async def test_bulk_archive_tabs_coalesces_state_save_and_preserves_order(
     assert save_calls == 1
     for i in range(5):
         assert manager.processes[f"manual-{i}"].archived is True
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_route_forwards_request_id_for_idempotent_replay(
+    client: AsyncClient, monkeypatch: MonkeyPatch
+) -> None:
+    """The client's idempotency key must reach the manager that dedupes it."""
+    captured: list[tuple[str, int, str | None, str | None]] = []
+
+    async def fake_fork_tab(
+        tab_id: str,
+        ordinal: int,
+        turn_id: str | None = None,
+        request_id: str | None = None,
+    ) -> TerminalTab:
+        captured.append((tab_id, ordinal, turn_id, request_id))
+        return TerminalTab(
+            id="fork-id",
+            name="Source (fork)",
+            shell="/bin/zsh",
+            cwd="/tmp",
+            agent_type=AgentType.CLAUDE,
+            target=ExecutionTarget.LOCAL,
+            remote_profile_id=None,
+            remote_cwd=None,
+            remote_reconnect=True,
+            port=12346,
+            created_at=datetime.now(),
+            is_active=True,
+            session_kind=SessionKind.CHAT,
+            forked_from_tab_id=tab_id,
+            forked_from_ordinal=ordinal,
+        )
+
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.fork_tab", fake_fork_tab)
+
+    response = await client.post(
+        "/api/tabs/source-id/fork",
+        json={"ordinal": 3, "turn_id": "turn-x", "request_id": "req-abc"},
+    )
+
+    assert response.status_code == 201
+    assert captured == [("source-id", 3, "turn-x", "req-abc")]
+    assert response.json()["forked_from_ordinal"] == 3
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_route_accepts_a_body_without_request_id(
+    client: AsyncClient, monkeypatch: MonkeyPatch
+) -> None:
+    """A legacy client keeps forking; the key is optional, not required."""
+    captured: list[str | None] = []
+
+    async def fake_fork_tab(
+        tab_id: str,
+        ordinal: int,
+        turn_id: str | None = None,
+        request_id: str | None = None,
+    ) -> TerminalTab:
+        captured.append(request_id)
+        return TerminalTab(
+            id="fork-id",
+            name="Source (fork)",
+            shell="/bin/zsh",
+            cwd="/tmp",
+            agent_type=AgentType.CLAUDE,
+            target=ExecutionTarget.LOCAL,
+            remote_profile_id=None,
+            remote_cwd=None,
+            remote_reconnect=True,
+            port=12347,
+            created_at=datetime.now(),
+            is_active=True,
+            session_kind=SessionKind.CHAT,
+        )
+
+    monkeypatch.setattr("claude_hub.api.tabs.ttyd_manager.fork_tab", fake_fork_tab)
+
+    response = await client.post("/api/tabs/source-id/fork", json={"ordinal": 0})
+
+    assert response.status_code == 201
+    assert captured == [None]

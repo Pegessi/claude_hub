@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 import uuid
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, AsyncIterator, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Dict, List, Optional, Tuple
 
 from ....config import settings
 from ....models import (
@@ -390,8 +391,42 @@ class ManagerCreateMixin(ManagerHost):
             locks[source_tab_id] = lock
         return lock
 
+    def _fork_replay_state(self) -> Dict[str, Any]:
+        """Idempotency records behind ``POST /api/tabs/{tab_id}/fork``.
+
+        Lazily initialized for the same reason as ``_fork_lock``: managers built
+        via ``TTYDManager.__new__`` bypass ``__init__``. ``inflight`` maps a
+        ``(tab_id, request_id)`` key to the task creating that fork and
+        ``completed`` maps the same key to ``(fork_tab_id, expires_at)``.
+        """
+        state = self.__dict__.get("_fork_replay")
+        if isinstance(state, dict):
+            return state
+        fresh: Dict[str, Any] = {"inflight": {}, "completed": {}}
+        self._fork_replay = fresh
+        return fresh
+
+    @staticmethod
+    def _fork_replay_key(tab_id: str, request_id: Optional[str]) -> Optional[Tuple[str, str]]:
+        """Client idempotency key, or ``None`` when the caller sent none."""
+        token = (request_id or "").strip()
+        if not token:
+            return None
+        return (tab_id, token)
+
+    @staticmethod
+    def _prune_fork_replays(state: Dict[str, Any], now: float) -> None:
+        completed: Dict[Tuple[str, str], Tuple[str, float]] = state["completed"]
+        for key, record in list(completed.items()):
+            if record[1] <= now:
+                completed.pop(key, None)
+
     async def fork_tab(
-        self, tab_id: str, ordinal: int, turn_id: Optional[str] = None
+        self,
+        tab_id: str,
+        ordinal: int,
+        turn_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Optional[TerminalTab]:
         """Create a new tab by deep-copying the source tab's structured history
         up to and including turn ``ordinal`` (0-based).
@@ -399,6 +434,16 @@ class ManagerCreateMixin(ManagerHost):
         ``turn_id`` overrides ``ordinal`` when the caller knows which provider
         turn to keep but not its conversation-wide position, which is the case
         for a client that only hydrated the newest slice of a long transcript.
+
+        ``request_id`` is the client's idempotency key for this one user action.
+        A fork is slow (a fresh tab, a copied event store and a provider seed),
+        so the same action can reach the Hub twice — a click that slipped past
+        the UI lock, an automatic transport retry, or a retry after the client's
+        own timeout. Replaying the key returns the tab the first delivery
+        created instead of building a second physical session, and a duplicate
+        that arrives while the first attempt is still running joins it. Without
+        a key the call forks exactly as before, because intentionally forking
+        the same turn twice is legitimate.
 
         The forked tab carries the source's launch configuration but a fresh
         provider conversation; the structured pane shows the copied history so
@@ -409,6 +454,69 @@ class ManagerCreateMixin(ManagerHost):
         ``settings.max_forks_per_tab`` forks, and ``ValueError`` if the
         ordinal is out of range.
         """
+        replay_key = self._fork_replay_key(tab_id, request_id)
+        state: Optional[Dict[str, Any]] = None
+        if replay_key is not None:
+            state = self._fork_replay_state()
+            now = time.monotonic()
+            self._prune_fork_replays(state, now)
+            completed = state["completed"].get(replay_key)
+            if completed is not None:
+                existing = self.processes.get(completed[0])
+                if existing is not None and not existing.archived:
+                    logger.info(
+                        "Fork request %s already created tab %s; replaying it instead of forking again",
+                        request_id,
+                        existing.tab_id,
+                    )
+                    # Answer before the source check: the tab this one action
+                    # created still exists even if its source was deleted since.
+                    return existing.to_schema()
+                # The tab this key created is gone (deleted, archived): a fresh
+                # fork is honest, and the stale record must not answer the replay.
+                state["completed"].pop(replay_key, None)
+
+        if not self.processes.get(tab_id):
+            return None
+        if replay_key is None or state is None:
+            return await self._fork_tab_once(tab_id, ordinal, turn_id)
+        logger.info("Fork tab %s at ordinal %s for request %s", tab_id, ordinal, replay_key[1])
+
+        inflight = state["inflight"].get(replay_key)
+        if inflight is not None:
+            logger.info("Fork request %s is already in flight; joining it", request_id)
+            return await asyncio.shield(inflight)
+
+        task = asyncio.create_task(self._fork_tab_replayed(replay_key, tab_id, ordinal, turn_id))
+        # Register before the first suspension point so a duplicate delivered in
+        # the same event-loop turn joins this attempt instead of forking again.
+        state["inflight"][replay_key] = task
+        return await asyncio.shield(task)
+
+    async def _fork_tab_replayed(
+        self, replay_key: Tuple[str, str], tab_id: str, ordinal: int, turn_id: Optional[str]
+    ) -> Optional[TerminalTab]:
+        """Run one fork attempt and record the tab it created for replays.
+
+        Callers await this through ``asyncio.shield``: a client that gives up
+        (its own timeout, a dropped connection, a page reload) must not cancel
+        the fork halfway and strand a half-built tab, and the retry that follows
+        must find the completed record instead of creating a second session.
+        """
+        state = self._fork_replay_state()
+        try:
+            tab = await self._fork_tab_once(tab_id, ordinal, turn_id)
+            if tab is not None:
+                ttl = max(0, int(settings.fork_idempotency_ttl_seconds))
+                state["completed"][replay_key] = (tab.id, time.monotonic() + ttl)
+            return tab
+        finally:
+            state["inflight"].pop(replay_key, None)
+
+    async def _fork_tab_once(
+        self, tab_id: str, ordinal: int, turn_id: Optional[str] = None
+    ) -> Optional[TerminalTab]:
+        """One uncoordinated fork: the cap check and creation of a single tab."""
         source = self.processes.get(tab_id)
         if not source:
             return None

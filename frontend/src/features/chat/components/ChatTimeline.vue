@@ -40,7 +40,7 @@
       <ChatTurn
         v-for="{ turn, ordinal } in visibleTurns"
         :key="turn.key"
-        v-memo="[turn.renderRevision, ordinal, latestTurnKey === turn.key && turnInFlight, feishuBotPoolStore.pool?.pool_revision, erroredAttachments.size, erroredAgentImages.size, turnApprovalSignature(turn), turnFoldSignature(turn), expandedToolGroups.get(turn.key), forkingOrdinal === ordinal, implementingPlanKey === turn.key, isEditingTurn(turn), isEditingTurn(turn) ? editError : null, isEditingTurn(turn) ? isEditSending : false, copyFeedback?.turnKey === turn.key ? copyFeedback.state : null, goalPlanSignature(turn)]"
+        v-memo="[turn.renderRevision, ordinal, latestTurnKey === turn.key && turnInFlight, feishuBotPoolStore.pool?.pool_revision, erroredAttachments.size, erroredAgentImages.size, turnApprovalSignature(turn), turnFoldSignature(turn), expandedToolGroups.get(turn.key), forkingOrdinal === ordinal, forkBusy, implementingPlanKey === turn.key, isEditingTurn(turn), isEditingTurn(turn) ? editError : null, isEditingTurn(turn) ? isEditSending : false, copyFeedback?.turnKey === turn.key ? copyFeedback.state : null, goalPlanSignature(turn)]"
         :turn="turn"
         :ordinal="ordinal"
       />
@@ -72,7 +72,7 @@ const { latestTurnKey, timelineEl, timelinePhase, timelineLoadingMessage, handle
 const { pendingDirectTurns, pendingTurns, turnInFlight } = requireChatOwner(chatDeliveryKey)
 const { erroredAttachments, erroredAgentImages } = requireChatOwner(chatImagesKey)
 const { turnApprovalSignature } = requireChatOwner(chatComposerKey)
-const { forkingOrdinal, implementingPlanKey, isEditingTurn, editError, isEditSending, copyFeedback } = requireChatOwner(chatActionsKey)
+const { forkingOrdinal, forkBusy, implementingPlanKey, isEditingTurn, editError, isEditSending, copyFeedback } = requireChatOwner(chatActionsKey)
 const { isHistoryVisible, isManagedChat, feishuBotPoolStore } = requireChatOwner(chatIdentityKey)
 const { goal } = requireChatOwner(chatGoalKey)
 const hasCrossReviewCard = computed(() => isCrossReviewTimelineVisible(goal.value, isManagedChat.value))

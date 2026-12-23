@@ -213,8 +213,13 @@ class ManagerHost(ABC):
 
     @abstractmethod
     async def fork_tab(
-        self, tab_id: str, ordinal: int, turn_id: Optional[str] = None
+        self,
+        tab_id: str,
+        ordinal: int,
+        turn_id: Optional[str] = None,
+        request_id: Optional[str] = None,
     ) -> Optional[TerminalTab]:
+        """Fork a tab at a turn; ``request_id`` replays one action idempotently."""
         raise NotImplementedError()
 
     @abstractmethod

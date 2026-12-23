@@ -179,3 +179,146 @@ test('fork fetch that hangs times out, resets forkingOrdinal, and shows an error
     'no fork tab created on timeout',
   )
 })
+
+// ── Fix 3: one logical fork, one physical session ──────────────────────────
+// A fork is slow (fresh tab + copied store + provider seed), so one click can
+// be delivered twice: a double click, or a pane that lost its local lock to a
+// KeepAlive eviction and started a second request. The store now owns mutual
+// exclusion, and the Hub replays a repeated ``request_id``.
+
+function forkFetchRecorder(responses) {
+  const calls = []
+  globalThis.fetch = (url, opts) => {
+    assert.ok(url.includes('/fork'), 'only the fork endpoint is called')
+    calls.push({ url, body: JSON.parse(opts.body), signal: opts.signal })
+    const next = responses[calls.length - 1]
+    return Promise.resolve(next).then(() => ({ ok: true, json: async () => ({
+      ...makeTab(`fork-${calls.length}`, 'Fork of A'),
+      ...(typeof next?.tab === 'object' ? next.tab : {}),
+    }) }))
+  }
+  return calls
+}
+
+test('two deliveries of the same fork point send exactly one request', async () => {
+  const store = freshStore()
+  const tabA = makeTab('tab-a', 'A')
+  seedSinglePane(store, tabA)
+
+  const forkDeferred = deferred()
+  const calls = []
+  globalThis.fetch = (url, opts) => {
+    calls.push(JSON.parse(opts.body))
+    return forkDeferred.promise.then(() => ({
+      ok: true,
+      json: async () => makeTab('fork-1', 'Fork of A'),
+    }))
+  }
+
+  // Two calls in the same tick = a double click, or a remounted pane retrying.
+  const first = store.forkTab(tabA.id, 0)
+  const second = store.forkTab(tabA.id, 0)
+  assert.equal(calls.length, 1, 'the duplicate delivery joins the in-flight fork')
+  assert.equal(store.isForkInFlight(tabA.id), true, 'store reports the fork as in flight')
+
+  forkDeferred.resolve()
+  const [a, b] = await Promise.all([first, second])
+
+  assert.equal(calls.length, 1, 'still one POST after both callers settle')
+  assert.equal(a.id, 'fork-1')
+  assert.equal(b.id, 'fork-1', 'both callers share the same created tab')
+  assert.deepEqual(store.tabs.map(tab => tab.id), ['fork-1', 'tab-a'])
+  assert.equal(store.isForkInFlight(tabA.id), false, 'in-flight state released')
+})
+
+test('the fork request carries an idempotency key and the named turn', async () => {
+  const store = freshStore()
+  const tabA = makeTab('tab-a', 'A')
+  seedSinglePane(store, tabA)
+  const calls = forkFetchRecorder([{ tab: { id: 'fork-1' } }])
+
+  await store.forkTab(tabA.id, 7, 'turn-x')
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].body.ordinal, 7)
+  assert.equal(calls[0].body.turn_id, 'turn-x')
+  assert.match(calls[0].body.request_id, /^[A-Za-z0-9_-]{6,}$/, 'request_id is a stable token')
+})
+
+test('a retried fork replays its request id instead of creating a second tab', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+
+  const store = freshStore()
+  const tabA = makeTab('tab-a', 'A')
+  seedSinglePane(store, tabA)
+  const bodies = []
+  let attempt = 0
+  globalThis.fetch = (url, opts) => {
+    bodies.push(JSON.parse(opts.body))
+    attempt += 1
+    if (attempt === 1) {
+      // The first attempt hangs past the client's own 30s bound.
+      return new Promise((resolve, reject) => {
+        opts.signal.addEventListener('abort', () => {
+          const err = new Error('The operation was aborted')
+          err.name = 'AbortError'
+          reject(err)
+        })
+      })
+    }
+    return Promise.resolve({ ok: true, json: async () => makeTab('fork-1', 'Fork of A') })
+  }
+
+  const first = store.forkTab(tabA.id, 2, 'turn-c')
+  assert.equal(bodies.length, 1)
+  t.mock.timers.tick(30000)
+  await first
+  assert.equal(store.isForkInFlight(tabA.id), false, 'timeout releases the in-flight lock')
+
+  // The Hub may still have finished the fork the client stopped waiting for.
+  await store.forkTab(tabA.id, 2, 'turn-c')
+
+  assert.equal(bodies.length, 2, 'the retry is a second request, not a joined one')
+  assert.equal(
+    bodies[1].request_id,
+    bodies[0].request_id,
+    'the retry reuses the key so the Hub replays the tab it already built',
+  )
+})
+
+test('a fork confirmed by the Hub is not replayed by the next click', async () => {
+  const store = freshStore()
+  const tabA = makeTab('tab-a', 'A')
+  seedSinglePane(store, tabA)
+  const calls = forkFetchRecorder([{ tab: { id: 'fork-1' } }, { tab: { id: 'fork-2' } }])
+
+  await store.forkTab(tabA.id, 1)
+  await store.forkTab(tabA.id, 1)
+
+  assert.equal(calls.length, 2, 'an intentional second fork still creates a second tab')
+  assert.notEqual(
+    calls[1].body.request_id,
+    calls[0].body.request_id,
+    'a confirmed fork consumed its key, so the next fork is a new action',
+  )
+})
+
+test('a fork that a background tab refresh already listed keeps one row', async () => {
+  const store = freshStore()
+  const tabA = makeTab('tab-a', 'A')
+  seedSinglePane(store, tabA)
+
+  // A poll-started GET /api/tabs resolved first and already contains the
+  // session the Hub just created; the fork response lands right after it.
+  store.tabs.unshift(makeTab('fork-1', 'Fork of A'))
+  globalThis.fetch = async () => ({
+    ok: true,
+    json: async () => makeTab('fork-1', 'Fork of A'),
+  })
+
+  await store.forkTab(tabA.id, 0)
+
+  const rows = store.tabs.filter(tab => tab.id === 'fork-1')
+  assert.equal(rows.length, 1, 'the same tab id is listed once')
+  assert.equal(store.tabs.filter(tab => tab.id === 'tab-a').length, 1)
+})

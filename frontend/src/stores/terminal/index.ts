@@ -30,6 +30,7 @@ import {
   STORAGE_KEY_LAYOUT,
   STORAGE_KEY_SIDEBAR,
   generatePaneId,
+  generateRequestId,
   loadCachedManualTabs,
   saveCachedManualTabs,
   tabRequestError,
@@ -468,6 +469,22 @@ export const useTerminalStore = defineStore('terminal', () => {
     fetchTabs,
   })
 
+  // New sessions are prepended under a tab id, never appended blindly. A
+  // create/duplicate/fork response can land *after* a full ``GET /api/tabs``
+  // snapshot already contains that session (a poll-started refresh that
+  // resolved first), and prepending then listed the same session twice.
+  function upsertTabAtTop(tab: TerminalTab) {
+    const index = tabs.value.findIndex(existing => existing.id === tab.id)
+    if (index === -1) {
+      tabs.value.unshift(tab)
+      return
+    }
+    // Keep the snapshot's row and the user's order; only refresh its fields.
+    const next = tabs.value.slice()
+    next[index] = { ...next[index], ...tab }
+    tabs.value = next
+  }
+
   async function createTab(data: TerminalTabCreate) {
     isLoading.value = true
     try {
@@ -479,7 +496,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       if (!response.ok) throw await tabRequestError(response, 'Failed to create tab')
       const newTab = await response.json()
       invalidateTabSnapshots()
-      tabs.value.unshift(newTab)
+      upsertTabAtTop(newTab)
       syncCachedManualTabs()
       activeTabId.value = newTab.id
       // Auto-assign new tab to active pane
@@ -503,7 +520,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       if (!response.ok) throw await tabRequestError(response, 'Failed to duplicate tab')
       const newTab = await response.json()
       invalidateTabSnapshots()
-      tabs.value.unshift(newTab)
+      upsertTabAtTop(newTab)
       syncCachedManualTabs()
       activeTabId.value = newTab.id
       if (activePaneId.value) {
@@ -518,32 +535,104 @@ export const useTerminalStore = defineStore('terminal', () => {
   }
 
   const FORK_TIMEOUT_MS = 30000
+  // How long a fork idempotency key stays replayable after an attempt that
+  // ended without a confirmed tab. The Hub keeps its own record
+  // (``settings.fork_idempotency_ttl_seconds``) for the same window.
+  const FORK_RETRY_KEY_TTL_MS = 15 * 60 * 1000
 
-  async function forkTab(tabId: string, ordinal: number, turnId?: string | null) {
+  // In-flight forks, keyed by the fork point. The pane-local ordinal lock dies
+  // with the pane (KeepAlive eviction, layout change, a remount) while the
+  // request keeps running, so the store — not a component — owns mutual
+  // exclusion: a second delivery of the same fork point joins the running
+  // request instead of sending a second POST.
+  const forkPending = new Map<string, Promise<TerminalTab | undefined>>()
+  // Idempotency keys of forks that ended without a confirmed tab (timeout,
+  // dropped response). The retry reuses the key so the Hub replays the tab it
+  // may already have finished building instead of creating a second session.
+  const forkRetryKeys = new Map<string, { requestId: string; expiresAt: number }>()
+  // Reactive count per source tab: every pane — including one remounted from
+  // KeepAlive with a fresh local state — disables its Fork buttons while a fork
+  // for that Chat tab is running.
+  const forkInFlightCounts = ref<Record<string, number>>({})
+
+  function forkPointKey(tabId: string, ordinal: number, turnId?: string | null): string {
+    return `${tabId}\u0000${ordinal}\u0000${turnId ?? ''}`
+  }
+
+  /** Whether this Chat tab has a fork request running right now. */
+  function isForkInFlight(tabId: string): boolean {
+    return (forkInFlightCounts.value[tabId] ?? 0) > 0
+  }
+
+  function forkRequestIdFor(key: string): string {
+    const now = Date.now()
+    for (const [pendingKey, record] of forkRetryKeys) {
+      if (record.expiresAt <= now) forkRetryKeys.delete(pendingKey)
+    }
+    const retry = forkRetryKeys.get(key)
+    if (retry) {
+      forkRetryKeys.delete(key)
+      return retry.requestId
+    }
+    return generateRequestId()
+  }
+
+  function markForkNeedsRetry(key: string, requestId: string) {
+    forkRetryKeys.set(key, {
+      requestId,
+      expiresAt: Date.now() + FORK_RETRY_KEY_TTL_MS,
+    })
+  }
+
+  function countForkInFlight(sourceTabId: string, delta: number) {
+    const current = forkInFlightCounts.value[sourceTabId] ?? 0
+    const next = { ...forkInFlightCounts.value }
+    const remaining = current + delta
+    if (remaining > 0) next[sourceTabId] = remaining
+    else delete next[sourceTabId]
+    forkInFlightCounts.value = next
+  }
+
+  /** Run one fork. ``key`` identifies the logical action for retry bookkeeping. */
+  async function performFork(
+    key: string,
+    tabId: string,
+    ordinal: number,
+    turnId: string | null | undefined,
+    requestId: string,
+  ): Promise<TerminalTab | undefined> {
     isLoading.value = true
     // Capture the source tab BEFORE the await. The fork is a background job:
     // if the user switches to another tab/pane while it is in flight, we must
     // not yank them back to the fork when it resolves (their explicit switch
     // would be silently overridden).
     const sourceTabId = tabId
-    // Bound the request so a hung connection cannot leave forkingOrdinal (and
-    // the fork buttons) stuck forever.
+    // Bound the request so forkingOrdinal (and the fork buttons) cannot stay
+    // stuck forever on a hung connection.
     const controller = new AbortController()
     const timer = window.setTimeout(() => controller.abort(), FORK_TIMEOUT_MS)
+    countForkInFlight(sourceTabId, 1)
     try {
       const response = await fetch(`${API_BASE}/tabs/${tabId}/fork`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         // ``turn_id`` lets the Hub resolve the conversation-wide turn position.
         // A pane that hydrated only the newest slice of a long transcript knows
-        // the turn, not its absolute ordinal.
-        body: JSON.stringify(turnId ? { ordinal, turn_id: turnId } : { ordinal }),
+        // the turn, not its absolute ordinal. ``request_id`` makes the one user
+        // action idempotent: a replay returns the tab the first delivery made.
+        body: JSON.stringify(
+          turnId
+            ? { ordinal, turn_id: turnId, request_id: requestId }
+            : { ordinal, request_id: requestId },
+        ),
         signal: controller.signal,
       })
       if (!response.ok) throw await tabRequestError(response, 'Failed to fork tab')
       const newTab = await response.json()
       invalidateTabSnapshots()
-      tabs.value.unshift(newTab)
+      // A full snapshot that already contains this fork may have landed while
+      // the request was in flight; upsert keeps one row per tab id.
+      upsertTabAtTop(newTab)
       syncCachedManualTabs()
       // Is the user still looking at the source tab? The active pane's tab is
       // the ground truth for what is on screen right now. If yes → auto-switch
@@ -572,9 +661,31 @@ export const useTerminalStore = defineStore('terminal', () => {
       } else {
         notifyError(e instanceof Error ? e.message : 'Unknown error')
       }
+      // The Hub may still finish the fork this client stopped waiting for.
+      // Reusing the key on the retry replays that tab instead of creating a
+      // second session.
+      markForkNeedsRetry(key, requestId)
+      return undefined
     } finally {
       window.clearTimeout(timer)
+      countForkInFlight(sourceTabId, -1)
       isLoading.value = false
+    }
+  }
+
+  async function forkTab(tabId: string, ordinal: number, turnId?: string | null) {
+    const key = forkPointKey(tabId, ordinal, turnId)
+    const pending = forkPending.get(key)
+    // One logical fork, one POST: a duplicate delivery (a second pane that lost
+    // its local lock, a double click after a remount) joins the running one.
+    if (pending) return pending
+    const requestId = forkRequestIdFor(key)
+    const started = performFork(key, tabId, ordinal, turnId, requestId)
+    forkPending.set(key, started)
+    try {
+      return await started
+    } finally {
+      if (forkPending.get(key) === started) forkPending.delete(key)
     }
   }
 
@@ -626,7 +737,7 @@ export const useTerminalStore = defineStore('terminal', () => {
       }
       const newTab = result.tab
       invalidateTabSnapshots()
-      tabs.value.unshift(newTab)
+      upsertTabAtTop(newTab)
       syncCachedManualTabs()
       if (typeof result.draft_text === 'string' && result.draft_text.trim()) {
         setPendingTabDraft(newTab.id, result.draft_text)
@@ -1102,6 +1213,7 @@ export const useTerminalStore = defineStore('terminal', () => {
     createTab,
     duplicateTab,
     forkTab,
+    isForkInFlight,
     pendingTabDrafts,
     setPendingTabDraft,
     consumePendingTabDraft,

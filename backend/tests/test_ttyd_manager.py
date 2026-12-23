@@ -6682,3 +6682,211 @@ async def test_defer_state_save_survives_out_of_order_overlapping_scopes(
 
     manager._request_state_save()
     assert saves == ["save", "save"], "an out-of-order exit must not leave the guard stuck closed"
+
+
+# ── Fork idempotency ────────────────────────────────────────────────────────
+# One "Fork from here" click must create exactly one session. A fork is slow
+# (a fresh tab, a copied event store, a provider seed), so the same user action
+# can reach the Hub twice: a double delivery, a transport retry, or a retry
+# after the client's own timeout. A client ``request_id`` makes the replay
+# answer with the tab the first delivery created instead of forking again.
+
+
+async def _fork_test_source(manager: TTYDManager, tmp_path: Path) -> TerminalTab:
+    """A Chat tab with one durable turn, ready to be forked."""
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    source = await manager.create_tab(
+        name="Source",
+        shell="/bin/zsh",
+        cwd=str(tmp_path),
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+    )
+    await AgentStreamStore("terminal-tabs", f"terminal-tab-{source.id}").append(
+        _make_turn_event(source.id, "turn-a", 0)
+    )
+    return source
+
+
+def _fork_tabs(manager: TTYDManager, source_id: str) -> list[TTYDProcess]:
+    return [proc for proc in manager.processes.values() if proc.forked_from_tab_id == source_id]
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_replayed_request_id_returns_the_created_tab(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A repeated request id must answer with the existing fork, not a new one."""
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13400)
+    source = await _fork_test_source(manager, tmp_path)
+
+    first = await manager.fork_tab(source.id, 0, None, "req-1")
+    replayed = await manager.fork_tab(source.id, 0, None, "req-1")
+
+    assert first is not None and replayed is not None
+    assert replayed.id == first.id, "the replay answers with the tab already created"
+    assert replayed.forked_from_ordinal == 0
+    assert manager._count_forks(source.id) == 1, "no second physical session"
+    assert len(_fork_tabs(manager, source.id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_concurrent_duplicate_request_id_joins_the_same_attempt(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A duplicate that arrives mid-fork joins it instead of creating a tab."""
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13450)
+    source = await _fork_test_source(manager, tmp_path)
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    original_replace_all = AgentStreamStore.replace_all
+
+    async def slow_replace_all(self: AgentStreamStore, events) -> None:
+        entered.set()
+        await release.wait()
+        return await original_replace_all(self, events)
+
+    monkeypatch.setattr(AgentStreamStore, "replace_all", slow_replace_all)
+
+    first = asyncio.create_task(manager.fork_tab(source.id, 0, None, "req-dup"))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    # The user's second delivery lands while the first fork is still running.
+    second = asyncio.create_task(manager.fork_tab(source.id, 0, None, "req-dup"))
+    await asyncio.sleep(0)
+    release.set()
+    first_tab, second_tab = await asyncio.gather(first, second)
+
+    assert first_tab is not None and second_tab is not None
+    assert second_tab.id == first_tab.id, "both callers receive the same fork"
+    assert manager._count_forks(source.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_distinct_request_ids_still_fork_twice(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """Idempotency must not swallow an intentional second fork of the same turn."""
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13500)
+    source = await _fork_test_source(manager, tmp_path)
+
+    first = await manager.fork_tab(source.id, 0, None, "req-a")
+    second = await manager.fork_tab(source.id, 0, None, "req-b")
+
+    assert first is not None and second is not None
+    assert second.id != first.id
+    assert manager._count_forks(source.id) == 2
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_without_request_id_keeps_forking_each_call(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A client that sends no key keeps the legacy behavior (no accidental cap)."""
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13550)
+    source = await _fork_test_source(manager, tmp_path)
+
+    first = await manager.fork_tab(source.id, 0)
+    second = await manager.fork_tab(source.id, 0)
+
+    assert first is not None and second is not None
+    assert second.id != first.id
+    assert manager._count_forks(source.id) == 2
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_expired_request_id_record_forks_again(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A record past its TTL is pruned, so a later action is not replayed."""
+    import time
+
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13600)
+    source = await _fork_test_source(manager, tmp_path)
+
+    forked = await manager.fork_tab(source.id, 0, None, "req-ttl")
+    assert forked is not None
+    manager._fork_replay_state()["completed"][(source.id, "req-ttl")] = (
+        forked.id,
+        time.monotonic() - 1,
+    )
+
+    later = await manager.fork_tab(source.id, 0, None, "req-ttl")
+
+    assert later is not None
+    assert later.id != forked.id, "an expired record cannot answer a new action"
+    assert manager._count_forks(source.id) == 2
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_replay_after_the_fork_was_archived_forks_again(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A recorded fork that has since been archived must not be replayed."""
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13650)
+    source = await _fork_test_source(manager, tmp_path)
+
+    forked = await manager.fork_tab(source.id, 0, None, "req-arch")
+    assert forked is not None
+    manager.processes[forked.id].archived = True
+
+    replayed = await manager.fork_tab(source.id, 0, None, "req-arch")
+
+    assert replayed is not None
+    assert replayed.id != forked.id
+    assert replayed.archived is False
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_failed_attempt_is_retryable_with_the_same_request_id(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A failed attempt records nothing, so the retry can still fork."""
+    from claude_hub.services.agent_stream.store import AgentStreamStore
+
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13700)
+    source = await _fork_test_source(manager, tmp_path)
+
+    original_replace_all = AgentStreamStore.replace_all
+    attempts: list[int] = []
+
+    async def flaky_replace_all(self: AgentStreamStore, events) -> None:
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise RuntimeError("replace_all failed")
+        return await original_replace_all(self, events)
+
+    monkeypatch.setattr(AgentStreamStore, "replace_all", flaky_replace_all)
+
+    with pytest.raises(RuntimeError):
+        await manager.fork_tab(source.id, 0, None, "req-fail")
+    assert manager._count_forks(source.id) == 0, "the failed fork left no orphan tab"
+    assert not manager._fork_replay_state()["inflight"], "the failed attempt released its slot"
+
+    retried = await manager.fork_tab(source.id, 0, None, "req-fail")
+
+    assert retried is not None
+    assert manager._count_forks(source.id) == 1
+
+
+@pytest.mark.asyncio
+async def test_fork_tab_replay_answers_after_the_source_was_deleted(
+    monkeypatch: MonkeyPatch, tmp_path: Path
+) -> None:
+    """A replay answers with the fork even when the source has since been closed."""
+    manager = _make_fork_test_manager(monkeypatch, tmp_path, start_port=13750)
+    source = await _fork_test_source(manager, tmp_path)
+
+    forked = await manager.fork_tab(source.id, 0, None, "req-src-gone")
+    assert forked is not None
+    manager.processes.pop(source.id, None)
+    manager._tab_order = [tab_id for tab_id in manager._tab_order if tab_id != source.id]
+
+    replayed = await manager.fork_tab(source.id, 0, None, "req-src-gone")
+
+    assert replayed is not None
+    assert replayed.id == forked.id, "the created fork is still the answer to that action"
+    assert manager._count_forks(source.id) == 1

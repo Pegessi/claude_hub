@@ -135,11 +135,11 @@
         v-if="!isManagedChat && canForkFromTurn"
         type="button"
         class="turn-fork-button"
-        :disabled="forkingOrdinal !== null"
-        title="Fork a new chat from this turn"
+        :disabled="forkBusy"
+        :title="forkButtonTitle"
         @click="forkFromTurn(ordinal, turn.turnId)"
       >
-        {{ forkingOrdinal === ordinal ? 'Forking…' : 'Fork from here' }}
+        {{ forkButtonLabel(ordinal) }}
       </button>
       <span
         v-if="turn.usage"
@@ -170,7 +170,7 @@ import { canOfferEdit } from '@/utils/chatEditResend'
 import { formatTurnUsageCompact, formatTurnUsageTooltip } from '@/utils/tokenUsageDisplay'
 import { GOAL_PLAN_APPROVAL_MESSAGE, GOAL_PLAN_REVISE_PREFIX, goalPlanApprovalDisabledReason, goalPlanCardMode, goalPlanHeadingId, goalPlanReviseDisabledReason, type GoalPlanCardMode } from '../goal-plan/planCard'
 import type { TimelineTurn } from '../timeline/types'
-const { isEditingTurn, startEdit, editReason, turnCopyText, copyFeedbackLabel, copyTurnButtonLabel, copyTurn, copyFeedbackState, completedPlanText, implementingPlanKey, implementPlan, forkingOrdinal, forkFromTurn } = requireChatOwner(chatActionsKey)
+const { isEditingTurn, startEdit, editReason, turnCopyText, copyFeedbackLabel, copyTurnButtonLabel, copyTurn, copyFeedbackState, completedPlanText, implementingPlanKey, implementPlan, forkBusy, forkButtonLabel, forkButtonTitle, forkFromTurn } = requireChatOwner(chatActionsKey)
 const { turnInFlight, isSending, submit, draftMessage } = requireChatOwner(chatDeliveryKey)
 const { goalComposerLocked, goalComposerReason, goal } = requireChatOwner(chatGoalKey)
 const { turnPartsFor, latestTurnKey, hasOlderHistory } = requireChatOwner(chatTimelineKey)

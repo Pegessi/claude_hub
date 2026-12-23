@@ -138,7 +138,7 @@ function actionsController(overrides = {}) {
     streamSource: computed(() => 'terminal-tab'),
     streamSourceId: ref('tab-a'),
     async submit() { return true },
-    terminalStore: { async forkTab() {}, pushNotification() {} },
+    terminalStore: { async forkTab() {}, isForkInFlight: () => false, pushNotification() {} },
     turnInFlight: ref(false),
     turns: computed(() => []),
     supportsEditResend: ref(true),

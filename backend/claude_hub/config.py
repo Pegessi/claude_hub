@@ -211,10 +211,17 @@ class Settings(BaseSettings):
     # configurable via env vars.
     max_forks_per_tab: int = 12
     max_total_tabs: int = 200
+    # How long a client-supplied fork ``request_id`` stays replayable. A fork
+    # is slow enough that one click can reach the Hub twice (a double delivery,
+    # a transport retry, or a retry after the client's own timeout); within this
+    # window the replay answers with the tab the first delivery created instead
+    # of building a second session.
+    fork_idempotency_ttl_seconds: int = 900
 
     @field_validator(
         "max_forks_per_tab",
         "max_total_tabs",
+        "fork_idempotency_ttl_seconds",
         "backend_log_max_bytes",
         "backend_log_backup_count",
     )

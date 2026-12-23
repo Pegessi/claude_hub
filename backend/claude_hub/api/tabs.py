@@ -210,11 +210,13 @@ class ForkTabRequest(BaseModel):
     ``turn_id`` names the provider turn directly. A client that only holds the
     newest slice of a long transcript cannot compute a conversation-wide
     ordinal, so the Hub resolves it from the durable stream instead of slicing
-    at a tail-local index.
+    at a tail-local index. ``request_id`` is the client's idempotency key for
+    one user action: replaying it returns the tab the first delivery created.
     """
 
     ordinal: int
     turn_id: Optional[str] = None
+    request_id: Optional[str] = Field(default=None, max_length=128)
 
 
 _DISPLAY_WS_CACHE_TTL_SECONDS = 600.0
@@ -942,12 +944,12 @@ async def fork_tab(
     the given turn and starts a fresh provider conversation with the same
     launch configuration. Returns 404 if the source tab is missing, 400 if
     the ordinal is out of range, and 429 if the source tab's fork cap is
-    reached.
+    reached; a repeated ``request_id`` replays the tab the first delivery made.
     """
     logger.info(f"Forking tab {tab_id} at ordinal {req.ordinal}, user={current_user.email}")
     _reject_managed_chat_tab_mutation(tab_id)
     try:
-        tab = await ttyd_manager.fork_tab(tab_id, req.ordinal, req.turn_id)
+        tab = await ttyd_manager.fork_tab(tab_id, req.ordinal, req.turn_id, req.request_id)
     except TabLimitExceededError as exc:
         raise HTTPException(status_code=429, detail=str(exc))
     except ValueError as exc:

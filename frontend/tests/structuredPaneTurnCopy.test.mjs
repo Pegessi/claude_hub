@@ -26,7 +26,12 @@ test('each turn renders one whole-turn copy control beside the fork action', () 
   const row = structuredPane.slice(actionStart, actionEnd)
   assert.match(row, /class="turn-fork-button turn-copy-button"/)
   assert.match(row, /@click="copyTurn\(turn\)"/)
-  assert.match(structuredPane.slice(actionStart, actionStart + 2500), /Fork from here/)
+  // The fork action stays in the same row. Its label now comes from the fork
+  // gate (`forkButtonLabel(ordinal)`), so match the action, not the literal.
+  assert.match(
+    structuredPane.slice(actionStart, actionStart + 2500),
+    /@click="forkFromTurn\(ordinal, turn\.turnId\)"|Fork from here/,
+  )
   assert.match(structuredPane, /<ChatTurnParts/)
   assert.doesNotMatch(
     structuredPane.match(/<ChatTurnParts[\s\S]*?\/>/)?.[0] ?? '',

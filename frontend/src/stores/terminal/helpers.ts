@@ -9,6 +9,22 @@ export const STORAGE_KEY_CACHED_TABS = 'claude_hub_cached_manual_tabs_v1'
 export const MAX_CACHED_MANUAL_TABS = 120
 export const STATUS_POLL_INTERVAL_MS = 5000
 
+/** A fresh idempotency key for one user action on a write endpoint.
+ *
+ *  ``POST /api/tabs/{id}/fork`` accepts ``request_id``; replaying the same key
+ *  returns the tab the first delivery created. A fork is slow enough that the
+ *  same click can be delivered twice (a double delivery after a lock was lost
+ *  with the pane, a transport retry, or a retry after the client's own
+ *  timeout), so every logical fork carries a stable key instead of letting the
+ *  Hub build a second physical session. */
+export function generateRequestId(): string {
+  const maybeCrypto = globalThis.crypto as Crypto | undefined
+  if (maybeCrypto && typeof maybeCrypto.randomUUID === 'function') {
+    return maybeCrypto.randomUUID()
+  }
+  return `req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+}
+
 export function loadCachedManualTabs(): TerminalTab[] {
   try {
     if (typeof localStorage === 'undefined') return []

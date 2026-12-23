@@ -77,6 +77,9 @@ function runtime(t) {
     fetchAgentStatuses: async () => {},
     switchEnv: async () => {},
     forkTab: async () => {},
+    // The real store reports a running fork per source tab; the pane's Fork
+    // gate reads it, and the continue/reload simulation never forks.
+    isForkInFlight: () => false,
   })
   state.store = store
   global('__chatLifecycleTest', state)

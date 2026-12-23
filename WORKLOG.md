@@ -237,6 +237,38 @@
 
 **Key Lesson**: When one branch replaces an identity check with a set plus a "live id" variable, every later handoff point that mutates the original id must mutate all of them; a textual merge cannot see that. And any lease or timer a function clears before its atomic save has to be part of that save's rollback, or a retryable failure becomes a permanent one.
 
+## Bug #14: One "Fork from here" Click Sometimes Left Two or Three Sessions
+
+**Symptom**: Clicking "Fork from here" once occasionally produced two or three sessions named `… (fork)` in the sidebar, sometimes two rows for a single session.
+
+**Root Cause**: Four independent gaps in the same lane.
+
+1. The fork endpoint had no request identity: `POST /api/tabs/{id}/fork` created a tab per delivery, so any second delivery of one user action created a second real session.
+2. The only client guard was `forkingOrdinal`, a ref inside each pane's `useChatActions`. `TerminalPane.vue` caches one `StructuredPane` per tab with `KeepAlive :max="8"`; activating a ninth tab evicts the instance, so a pane remounted while its fork was running started again with `forkingOrdinal = null` and its Fork button was enabled even though the request was still in flight.
+3. `forkTab` aborts the request after `FORK_TIMEOUT_MS = 30000`, but the Hub keeps building the tab. The retry prompted by "Fork timed out — please try again" created a second session next to the one the first attempt eventually produced.
+4. `tabs.value.unshift(newTab)` was not idempotent. A poll-started `GET /api/tabs` can resolve while the fork request is in flight, already contain the new session, and be applied first; the fork response then prepended the same tab id, so the sidebar rendered two rows (and the cached tab summary persisted the duplicate). Additionally, the turn `v-memo` in `ChatTimeline.vue` watched only `forkingOrdinal === ordinal`, so turns other than the clicked one kept their pre-fork enabled button (`:disabled="forkingOrdinal !== null"` never re-rendered for them).
+
+**Fix**: The store now owns fork mutual exclusion (`forkPending` per fork point, `isForkInFlight(tabId)`) and sends one `request_id` per logical fork, reused by a retry after a timeout. The Hub keeps per `(source tab, request_id)` records and runs the attempt in its own shielded task: a replay returns the tab the first delivery created, a duplicate arriving mid-fork joins it, and a dead/archived/expired record never answers. New sessions are inserted with `upsertTabAtTop` (one row per tab id), and the Chat memo watches the shared `forkBusy` flag from `controllers/forkGate.ts`.
+
+**Files Changed**:
+- `backend/claude_hub/api/tabs.py`
+- `backend/claude_hub/config.py`
+- `backend/claude_hub/services/terminal_runtime/manager/create.py`
+- `backend/claude_hub/services/terminal_runtime/manager/host.py`
+- `frontend/src/stores/terminal/index.ts`
+- `frontend/src/stores/terminal/helpers.ts`
+- `frontend/src/features/chat/controllers/useChatActions.ts`
+- `frontend/src/features/chat/controllers/forkGate.ts`
+- `frontend/src/features/chat/components/ChatTurn.vue`
+- `frontend/src/features/chat/components/ChatTimeline.vue`
+- `backend/tests/test_ttyd_manager.py`
+- `backend/tests/test_tabs.py`
+- `frontend/tests/forkFromTurn.test.mjs`
+- `frontend/tests/chatForkGate.test.mjs`
+- `docs/working-logs/2026-12-23-fork-duplicate-sessions.md`
+
+**Key Lesson**: A "prevent double submit" lock belongs where the request lives, not in the component that started it — a `KeepAlive` cache silently recreates component state while the request keeps running. And a client-side timeout does not tell the server to stop: a write that can finish after the client gave up needs a server-side idempotency key, or the documented retry creates a duplicate.
+
 ## Environment Notes
 
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.
