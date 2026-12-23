@@ -45,6 +45,7 @@
       v-if="open && !railFits && !isMobile"
       :id="popoverId"
       class="work-dock-popover"
+      :style="popoverStyle"
       role="dialog"
       aria-label="Subagents"
       data-testid="subagent-popover"
@@ -64,26 +65,34 @@
       </div>
     </div>
 
-    <!-- Wide-screen Right Gutter Rail -->
-    <aside
+    <!-- Wide-screen Right Gutter Rail. It is teleported into the pane because
+         the rail's top/right/bottom offsets must resolve against the pane box;
+         rendered in place it would resolve against the 24px-high
+         absolutely-positioned .pane-chrome and collapse to zero height. -->
+    <Teleport
       v-if="railMode"
-      :id="railId"
-      class="subagent-rail work-dock-rail"
-      :style="railStyle"
-      aria-label="Subagents"
-      data-testid="subagent-rail"
+      :to="paneEl ?? 'body'"
+      :disabled="!paneEl"
     >
-      <div class="work-dock-rail-head">
-        <span>Subagents</span>
-        <span class="work-dock-rail-count">{{ unifiedChips.length }}</span>
-      </div>
-      <ChatSubagentList
-        :chips="unifiedChips"
-        :now-ms="now"
-        @jump="onSubagentJump"
-        @open="onNativeOpen"
-      />
-    </aside>
+      <aside
+        :id="railId"
+        class="subagent-rail work-dock-rail"
+        :style="railStyle"
+        aria-label="Subagents"
+        data-testid="subagent-rail"
+      >
+        <div class="work-dock-rail-head">
+          <span>Subagents</span>
+          <span class="work-dock-rail-count">{{ unifiedChips.length }}</span>
+        </div>
+        <ChatSubagentList
+          :chips="unifiedChips"
+          :now-ms="now"
+          @jump="onSubagentJump"
+          @open="onNativeOpen"
+        />
+      </aside>
+    </Teleport>
 
     <!-- Mobile Bottom Sheet -->
     <ChatSubagentSheet
@@ -141,9 +150,13 @@ const { cards: taskCards } = useTabDelegatedWork(tabIdRef, isActiveRef)
 
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
+/** The .terminal-pane box this dock belongs to; the wide-screen rail anchors
+ *  to it, never to the 24px-high .pane-chrome flex row. */
+const paneEl = ref<HTMLElement | null>(null)
 const open = ref(false)
 const userCollapsed = ref(false)
 const paneWidth = ref(0)
+const paneHeight = ref(0)
 const now = ref(Date.now())
 
 const uid = useId()
@@ -190,6 +203,13 @@ const railStyle = computed(() => ({
   width: `${Math.min(RAIL_MAX_PX, Math.floor(gutter.value))}px`,
 }))
 
+/** The popover hangs ~36px below the pill; bound it to the pane so a short
+ *  pane never clips rows behind `.terminal-pane`'s `overflow: hidden`. */
+const popoverStyle = computed(() => {
+  if (paneHeight.value <= 0) return {}
+  return { maxHeight: `${Math.max(160, Math.min(440, paneHeight.value - 48))}px` }
+})
+
 let resizeObserver: ResizeObserver | null = null
 let clockTimer: ReturnType<typeof setInterval> | null = null
 
@@ -210,11 +230,17 @@ function stopClock() {
 }
 
 onMounted(() => {
-  const pane = rootRef.value?.closest('.terminal-pane')
-  if (pane && typeof ResizeObserver !== 'undefined') {
+  const pane = rootRef.value?.closest<HTMLElement>('.terminal-pane')
+  if (pane) {
+    paneEl.value = pane
     paneWidth.value = pane.clientWidth
+    paneHeight.value = pane.clientHeight
+  }
+  if (pane && typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(entries => {
-      paneWidth.value = entries[0]?.contentRect.width ?? pane.clientWidth
+      const rect = entries[0]?.contentRect
+      paneWidth.value = rect?.width ?? pane.clientWidth
+      paneHeight.value = rect?.height ?? pane.clientHeight
     })
     resizeObserver.observe(pane)
   }
@@ -232,11 +258,15 @@ watch(
     startClock()
     if (resizeObserver || typeof ResizeObserver === 'undefined') return
     void nextTick(() => {
-      const pane = rootRef.value?.closest('.terminal-pane')
+      const pane = rootRef.value?.closest<HTMLElement>('.terminal-pane')
       if (!pane) return
+      paneEl.value = pane
       paneWidth.value = pane.clientWidth
+      paneHeight.value = pane.clientHeight
       resizeObserver = new ResizeObserver(entries => {
-        paneWidth.value = entries[0]?.contentRect.width ?? pane.clientWidth
+        const rect = entries[0]?.contentRect
+        paneWidth.value = rect?.width ?? pane.clientWidth
+        paneHeight.value = rect?.height ?? pane.clientHeight
       })
       resizeObserver.observe(pane)
     })
@@ -457,12 +487,16 @@ onBeforeUnmount(() => {
   padding: 6px;
 }
 
+/* Teleported into .terminal-pane: top/right/bottom resolve against the pane
+   box, and z-index sits above .pane-structured (2) while staying below
+   .pane-chrome (5). */
 .work-dock-rail {
   position: absolute;
   top: 40px;
   right: 12px;
   bottom: 84px;
-  z-index: 2;
+  z-index: 3;
+  box-sizing: border-box;
   overflow-y: auto;
   padding: 4px;
   border-left: 1px solid var(--ch-color-border-muted);

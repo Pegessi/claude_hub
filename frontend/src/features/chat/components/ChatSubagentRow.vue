@@ -51,6 +51,7 @@ import { computed, ref } from 'vue'
 import { useNativeSubagentDock } from '../controllers/nativeSubagentDock'
 import { openWorkspaceTaskInspector } from '../controllers/workInspector'
 import {
+  isAwaitingAcceptance,
   relativeSubagentTime,
   subagentDisplayName,
   type SubagentDockRow,
@@ -76,7 +77,7 @@ const age = computed(() => relativeSubagentTime(props.chip.createdAt, props.nowM
 
 const actionLabel = computed(() => {
   if (linkedTask.value) {
-    if (linkedTask.value.pendingApproval && !linkedTask.value.needsAttention) return '验收'
+    if (isAwaitingAcceptance(linkedTask.value)) return '验收'
     if (linkedTask.value.status === 'done') return 'View'
     return '操控'
   }

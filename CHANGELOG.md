@@ -7,6 +7,13 @@
 
 ## Released
 
+### fix(chat): render the expanded Subagents panel so "N 待验收" rows are actually visible
+
+- `ChatUnifiedWorkDock.vue`: the wide-screen Subagents rail is now teleported into the `.terminal-pane` box instead of rendering inside `.pane-chrome`. Rendered in place, its `top: 40px; bottom: 84px` offsets resolved against the 24px-high absolutely positioned chrome row, so the rail was clamped to zero height and expanding the "N 待验收" pill showed an empty panel. The rail keeps `box-sizing: border-box` and `z-index: 3` (above `.pane-structured`, below `.pane-chrome`).
+- Bound the desktop popover to the measured pane height (the `ResizeObserver` now tracks it as well as the width) so `.terminal-pane`'s `overflow: hidden` can no longer clip rows in short panes.
+- Define "waiting for acceptance" once (`isAwaitingAcceptance` in `presentation/subagentJump.ts`) and use it for the pill counter (`subagentWorkDockBreakdown`) and the row action label (`ChatSubagentRow.vue`), so the number on the pill and the acceptance rows the list renders cannot drift apart.
+- Cover the reported four-pending state (Task cards, Subagent fallback records, duplicate/archived children, native rows), the pane-anchoring contract and the shared predicate in `frontend/tests/unifiedWorkDockPending.test.mjs`.
+
 ### feat(subagents): support an optional Env Preset on Subagent Priority entries
 
 - Add optional `env_preset` to `SubagentModelPreference` (`models/goal_run.py`): stored in `subagent_settings.json` (legacy `cross_review_settings.json` stays readable), omitted from JSON when unset, trimmed, capped at 200 chars, round-tripped by `GET/PUT/PATCH /api/subagents/settings`, and rejected with HTTP 400 when the referenced preset does not exist or cannot be parsed (PATCH validates only the supplied lists, so a deleted preset never blocks unrelated edits).

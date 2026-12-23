@@ -402,6 +402,18 @@ export function subagentDockCounts(chips: readonly SubagentDockRow[]): SubagentD
   return { running, history: chips.length - running, total: chips.length }
 }
 
+/** One definition of "waiting for your acceptance". The pill counter, the row
+ *  action label and the list badge read this predicate, so the number on the
+ *  pill cannot drift from the rows the panel renders. */
+export function isAwaitingAcceptance(
+  task:
+    | Pick<DelegatedWorkspaceTaskCard, 'pendingApproval' | 'needsAttention'>
+    | null
+    | undefined,
+): boolean {
+  return Boolean(task?.pendingApproval && !task?.needsAttention)
+}
+
 export function subagentWorkDockBreakdown(
   chips: readonly SubagentDockRow[],
 ): SubagentWorkDockBreakdown {
@@ -411,7 +423,7 @@ export function subagentWorkDockBreakdown(
   for (const chip of chips) {
     const linked = chip.kind === 'hub' ? chip.linkedTask : undefined
     if (linked) {
-      if (linked.pendingApproval && !linked.needsAttention) pendingApproval += 1
+      if (isAwaitingAcceptance(linked)) pendingApproval += 1
       else if (linked.needsAttention || linked.status === 'failed') needsAttention += 1
       else if (chip.state === 'running') running += 1
     } else if (chip.group === 'active' && chip.state === 'running') {
