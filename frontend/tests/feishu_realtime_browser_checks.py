@@ -31,6 +31,7 @@ async def check_realtime_agent_settings(settings, api_calls: list[dict]) -> None
         "model": logical_model,
         "reasoning_effort": "high",
         "workspace_id": "workspace-a",
+        "env_preset": "",
     }
     await panel.get_by_role("button", name="Reload execution settings", exact=True).click()
     await expect(model).to_have_value(logical_model)

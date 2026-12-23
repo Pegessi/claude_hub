@@ -3,6 +3,7 @@ import { useScheduledTasksStore } from '@/stores/scheduledTasksStore'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { useTerminalStore } from '@/stores/terminalStore'
 import { useLaunchEnvPresets } from '@/composables/useLaunchEnvPresets'
+import { resetIncompatibleEnvPreset } from '@/utils/envPresetGuard'
 import type { AgentType, ScheduledTask, ScheduledTaskCreate, ScheduledTaskKind } from '@/types'
 
 export interface ScheduledTasksPanelProps {
@@ -69,6 +70,19 @@ export function useScheduledTasksPanel(
     task_title: '',
     env_preset: '',
   })
+
+  // A scheduled task stores provider + preset together. Switching the provider
+  // while an incompatible preset is selected must drop it instead of submitting
+  // an unusable pair; provider-agnostic presets survive. ``flush: 'sync'`` keeps
+  // the reset immediate, and startCreate()/startEdit() reset the preset before
+  // they hydrate the provider, so hydration is never clobbered.
+  watch(
+    () => draft.agent_type,
+    () => {
+      resetIncompatibleEnvPreset(draft)
+    },
+    { flush: 'sync' },
+  )
 
   const scheduleTypeOptions: { value: ScheduleType; label: string }[] = [
     { value: 'cron', label: 'Cron' },

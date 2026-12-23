@@ -1,7 +1,7 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { storeToRefs } from 'pinia'
 import { usePendingActions } from '@/composables/usePendingActions'
-import { envPresetSupportsProvider } from '@/composables/useLaunchEnvPresets'
+import { resetIncompatibleEnvPreset } from '@/utils/envPresetGuard'
 import { useWorkspaceStore } from '@/stores/workspaceStore'
 import { providerSupportsManagedSurface } from '@/utils/managedChatSurface'
 import { writeClipboard } from '@/utils/clipboard'
@@ -131,9 +131,7 @@ export function useTaskCreateFlow() {
     // A preset built for the previous provider (for example an ANTHROPIC
     // endpoint) cannot apply to the new one; drop it instead of submitting an
     // unusable pair. Provider-agnostic presets (proxies) survive.
-    if (taskForm.env_preset && !envPresetSupportsProvider(taskForm.env_preset, taskForm.agent_type)) {
-      taskForm.env_preset = ''
-    }
+    resetIncompatibleEnvPreset(taskForm)
   }, { flush: 'sync' })
 
   watch(() => taskForm.related_task_id, (relatedId) => {

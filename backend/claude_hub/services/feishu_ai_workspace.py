@@ -31,6 +31,7 @@ from claude_hub.services.feishu_ai_command_models import (
     ParsedAiCommand,
 )
 from claude_hub.services.feishu_user_client import FeishuUserMessage
+from claude_hub.services.terminal_runtime.defaults import DEFAULT_CLAUDE_LAUNCH_ENV
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +179,52 @@ def normalize_channel_record(raw: Any) -> dict[str, str]:
     return {}
 
 
+def _applied_preset_keys(record: Mapping[str, str]) -> set[str]:
+    """Env key names the recorded preset contributed to this tab (never values).
+
+    Values are deliberately not persisted: a preset may hold credentials. Key
+    names are enough to strip the previous selection from a live tab env.
+    """
+    raw = str(record.get("env_preset_keys") or "")
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _serialize_preset_keys(env: Mapping[str, str]) -> str:
+    """Comma-joined, sorted env key names for the channel record."""
+    return ",".join(sorted(key for key in env if key))
+
+
+def _reuse_base_env(
+    live_env: Mapping[str, str],
+    *,
+    provider: AgentType,
+    applied_keys: set[str],
+    previous_preset_env: Mapping[str, str],
+    new_preset_env: Mapping[str, str],
+    runtime_pins: set[str],
+) -> dict[str, str]:
+    """Strip launch residue so the newly selected preset outranks it.
+
+    A live tab env is the result of the previous launch, not a caller intent, yet
+    ``merge_env_with_preset`` ranks ``base_env`` above the preset. Keeping the
+    residue would let a stale endpoint or the stock provider default win while the
+    new preset still injects its credentials - the exact path that could send
+    custom tokens to the default endpoint. Stripping is by key name only.
+    """
+    stale = set(applied_keys) | set(previous_preset_env)
+    if runtime_pins:
+        # A preset that pins the routed endpoint replaces the runtime-pinned one;
+        # an unrelated preset must keep it.
+        stale |= {key for key in new_preset_env if key in runtime_pins}
+    base = {key: value for key, value in live_env.items() if key not in stale}
+    defaults = DEFAULT_CLAUDE_LAUNCH_ENV if provider == AgentType.CLAUDE else {}
+    for key in new_preset_env:
+        if key in base and defaults.get(key) == base[key]:
+            # An untouched stock default must yield to the preset that sets it.
+            base.pop(key)
+    return base
+
+
 def recover_completed_stream_answer(
     tab_id: str,
     turn_id: str,
@@ -281,7 +328,24 @@ async def ensure_execution_tab(
         existing_record = dict(service._load_state().get("channel_tabs") or {}).get(channel_key)
     existing = service._normalize_channel_record(existing_record)
 
-    target_env = parsed.effective_env
+    # Resolved once, for every path: the reuse path needs the variables the new
+    # selection contributes in order to replace the previous ones, and both
+    # provisioning paths record the applied key names. A preset deleted after the
+    # command was parsed degrades to "no preset" instead of failing the turn; the
+    # recorded key names still remove its stale variables.
+    launch_preset = str(parsed.env_preset or "")
+    new_preset_env: dict[str, str] = {}
+    if launch_preset:
+        try:
+            _, new_preset_env = resolve_env_preset(launch_preset)
+        except (EnvPresetNotFoundError, EnvPresetParseError):
+            launch_preset = ""
+    try:
+        target_env = parsed.effective_env
+    except (EnvPresetNotFoundError, EnvPresetParseError):
+        # ``effective_env`` re-resolves the preset lazily; a preset deleted after
+        # parsing must not turn into a failed turn.
+        target_env = {}
     if existing and existing.get("tab_id"):
         tab = service._get_tab(str(existing["tab_id"]))
         # A managed record is only reusable while its backing WORKER session is
@@ -307,7 +371,13 @@ async def ensure_execution_tab(
                     str(managed_session_id) if session is not None else None,
                     str(existing["tab_id"]),
                 )
-                if (
+                preset_base = str(new_preset_env.get("MASO_BASE_URL") or "").strip()
+                if preset_base and preset_base != maso_base_url(current_env):
+                    # A preset-pinned endpoint is an explicit operator choice, but a
+                    # live MASO transport cannot be rebound: provision a fresh
+                    # session so the preset endpoint really takes effect.
+                    tab = None
+                elif (
                     session is not None
                     and maso_base_url(dict(session.env or {})) != maso_base_url(current_env)
                 ) or (live_base is not None and live_base != maso_base_url(current_env)):
@@ -321,28 +391,27 @@ async def ensure_execution_tab(
             # the stripped base but still differs from the live env, so the session
             # must be reconciled down to the smaller env.
             live_env = dict(getattr(tab, "env", {}) or {})
-            current_env = dict(live_env)
-            # Drop the variables the previously applied preset contributed so a
-            # changed, added or cleared env_preset actually takes effect on an
-            # already-mapped channel; otherwise the stale preset endpoint or
-            # credentials would outrank the newly resolved selection.
             previous_preset = str(existing.get("env_preset") or "")
+            previous_preset_env: dict[str, str] = {}
             if previous_preset:
                 try:
-                    _, previous_env = resolve_env_preset(previous_preset)
+                    _, previous_preset_env = resolve_env_preset(previous_preset)
                 except (EnvPresetNotFoundError, EnvPresetParseError):
-                    previous_env = {}
-                current_env = {
-                    key: value
-                    for key, value in current_env.items()
-                    if previous_env.get(key) != value
-                }
+                    previous_preset_env = {}
+            current_env = _reuse_base_env(
+                live_env,
+                provider=parsed.provider,
+                applied_keys=_applied_preset_keys(existing),
+                previous_preset_env=previous_preset_env,
+                new_preset_env=new_preset_env,
+                runtime_pins={"MASO_BASE_URL"} if parsed.provider == AgentType.MASO else set(),
+            )
             merged_env = resolve_ai_command_agent_env(
                 parsed.provider,
                 parsed.model,
                 parsed.reasoning_effort,
                 base_env=current_env,
-                env_preset=parsed.env_preset,
+                env_preset=launch_preset,
             )
             try:
                 if merged_env != live_env:
@@ -355,14 +424,24 @@ async def ensure_execution_tab(
                     raise
             else:
                 service._store_channel_record(
-                    channel_key, {**existing, "env_preset": parsed.env_preset}
+                    channel_key,
+                    {
+                        **existing,
+                        "env_preset": launch_preset,
+                        "env_preset_keys": _serialize_preset_keys(new_preset_env),
+                    },
                 )
                 return str(existing["tab_id"])
 
     if service._uses_legacy_tabs() or not provider_supports_managed_chat(parsed.provider):
         tab_id = str(await service._create_legacy_tab(message, parsed, cfg, target_env))
         service._store_channel_record(
-            channel_key, {"tab_id": tab_id, "env_preset": parsed.env_preset}
+            channel_key,
+            {
+                "tab_id": tab_id,
+                "env_preset": launch_preset,
+                "env_preset_keys": _serialize_preset_keys(new_preset_env),
+            },
         )
         return tab_id
 
@@ -392,7 +471,8 @@ async def ensure_execution_tab(
             "tab_id": tab_id,
             "session_id": session_id,
             "workspace_id": str(workspace.id),
-            "env_preset": parsed.env_preset,
+            "env_preset": launch_preset,
+            "env_preset_keys": _serialize_preset_keys(new_preset_env),
         },
     )
     return tab_id

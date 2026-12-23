@@ -59,7 +59,10 @@ These surfaces accept a preset selection in the UI but persist only the resolved
 - `PATCH /api/workspaces/{id}` for the resident agent (`residentUpdatePayload` sends `resident_agent_env` only).
 - `POST /api/tabs/{id}/switch-env` (`SwitchEnvRequest` has `env` + `solo_mode`).
 
-All of them now render the shared `EnvPresetSelect`, so selecting, provider
-filtering and the Manage entry point behave like every other surface; only the
-remembered preset identity is missing, which is a backend contract gap rather
-than a picker gap.
+`PUT /api/dot/execution` and the resident-agent panel render the shared
+`EnvPresetSelect` (directly, and through `AgentConfigFields`), so selecting,
+provider filtering and the Manage entry point behave like every other surface;
+switch-env (`features/workspace/components/SwitchEnvDialog.vue`,
+`features/terminal/components/TabActionsMenu.vue`) still hand-writes its own
+`<select>`. In all three cases only the remembered preset identity is missing,
+which is a backend contract gap rather than a picker gap.

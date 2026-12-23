@@ -25,6 +25,7 @@ from claude_hub.services.feishu_ai_command_models import (
     parse_ai_command,
 )
 from claude_hub.services.feishu_user_client import FeishuUserMessage
+from claude_hub.services.terminal_runtime.defaults import DEFAULT_CLAUDE_LAUNCH_ENV
 
 
 def _message(message_id: str = "om_ws_1", thread_id: str | None = None) -> FeishuUserMessage:
@@ -1814,3 +1815,136 @@ async def test_reuse_hot_switches_the_env_preset_and_drops_the_previous_variable
     assert "HTTP_PROXY" not in cleared_env
     assert cleared_env["CODEX_MODEL"] == "gpt-5.4"
     assert "env_preset" not in service._channel_record_for_tab(tab_id)
+
+
+def _parsed_with(
+    preset_id: str,
+    *,
+    provider: AgentType = AgentType.CLAUDE,
+    model: str = "claude-sonnet-4-5",
+) -> Any:
+    parsed = parse_ai_command(
+        "/ai do the thing",
+        default_provider=provider,
+        default_model=model,
+        default_reasoning_effort="",
+        default_env_preset=preset_id,
+    )
+    assert parsed is not None
+    return parsed
+
+
+def _capture_env_switches(service: Any, manager: _FakeWorkspaceManager) -> list[dict[str, str]]:
+    switched: list[dict[str, str]] = []
+
+    async def fake_switch_managed_env(session_id: str, env: Mapping[str, str]) -> None:
+        switched.append(dict(env))
+        manager.sessions[session_id].env = dict(env)
+
+    service._switch_managed_env = fake_switch_managed_env  # type: ignore[method-assign, assignment]
+    return switched
+
+
+@pytest.mark.asyncio
+async def test_a_custom_claude_preset_replaces_the_stock_default_endpoint(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """A tab launched on the stock Claude env must not keep that endpoint.
+
+    The live tab env used to outrank the preset (``base_env`` wins by contract), so
+    adding a custom endpoint preset injected its auth token while requests still
+    went to the default endpoint.
+    """
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+
+    tab_id = await service._ensure_execution_tab(message, _parsed_with(""), cfg)
+    provision_env = manager.provision_calls[0]["env"]
+    assert provision_env["ANTHROPIC_BASE_URL"] == DEFAULT_CLAUDE_LAUNCH_ENV["ANTHROPIC_BASE_URL"]
+
+    isolated_presets.create_preset(
+        name="Custom endpoint",
+        text="ANTHROPIC_BASE_URL=https://custom.example/v1\nANTHROPIC_AUTH_TOKEN=sk-custom",
+        preset_id="custom-endpoint",
+    )
+    switched = _capture_env_switches(service, manager)
+
+    reused = await service._ensure_execution_tab(message, _parsed_with("custom-endpoint"), cfg)
+
+    assert reused == tab_id
+    assert switched, "the custom preset must hot-switch the existing tab"
+    env = switched[0]
+    assert (
+        env["ANTHROPIC_BASE_URL"] == "https://custom.example/v1"
+    ), "the stale default endpoint must not outrank the selected preset"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "sk-custom"
+    record = service._channel_record_for_tab(tab_id)
+    assert record["env_preset_keys"] == "ANTHROPIC_AUTH_TOKEN,ANTHROPIC_BASE_URL"
+
+
+@pytest.mark.asyncio
+async def test_a_preset_pinned_maso_endpoint_reprovisions_instead_of_switching(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """A live MASO transport cannot be rebound, so a pinned endpoint re-provisions."""
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+
+    first = _parsed_with("", provider=AgentType.MASO, model="flash-model")
+    tab_id = await service._ensure_execution_tab(message, first, cfg)
+    assert len(manager.provision_calls) == 1
+    assert "MASO_BASE_URL" not in manager.provision_calls[0]["env"]
+
+    isolated_presets.create_preset(
+        name="Pinned MASO",
+        text="MASO_BASE_URL=https://preset.example/v1",
+        preset_id="maso-pinned-endpoint",
+    )
+
+    second = _parsed_with("maso-pinned-endpoint", provider=AgentType.MASO, model="flash-model")
+    new_tab_id = await service._ensure_execution_tab(message, second, cfg)
+
+    assert len(manager.provision_calls) == 2, "a pinned preset endpoint must re-provision"
+    assert manager.provision_calls[1]["env"]["MASO_BASE_URL"] == "https://preset.example/v1"
+    assert new_tab_id != tab_id
+
+
+@pytest.mark.asyncio
+async def test_editing_or_deleting_a_preset_replaces_its_applied_variables(
+    tmp_path: Path, isolated_presets: EnvPresetManager
+) -> None:
+    """Recorded key names make in-place preset edits and deletions take effect."""
+    manager = _FakeWorkspaceManager()
+    service = _make_service(tmp_path, fake_manager=manager)
+    service.update_config({"enabled": True, "cwd": str(tmp_path)})
+    cfg = service.get_config()
+    message = _message()
+    isolated_presets.create_preset(
+        name="Editable proxy",
+        text="HTTP_PROXY=http://proxy-a:1",
+        preset_id="editable-proxy",
+    )
+    parsed = _parsed_with("editable-proxy", provider=AgentType.CODEX, model="gpt-5.4")
+
+    tab_id = await service._ensure_execution_tab(message, parsed, cfg)
+    assert manager.provision_calls[0]["env"]["HTTP_PROXY"] == "http://proxy-a:1"
+    switched = _capture_env_switches(service, manager)
+
+    # In-place edit: same id, same key, new value.
+    isolated_presets.update_preset("editable-proxy", text="HTTP_PROXY=http://proxy-b:2")
+    assert await service._ensure_execution_tab(message, parsed, cfg) == tab_id
+    assert (
+        switched[0]["HTTP_PROXY"] == "http://proxy-b:2"
+    ), "an edited preset must replace the value applied earlier"
+
+    # Deletion: the recorded key names still identify what to remove.
+    isolated_presets.delete_preset("editable-proxy")
+    assert await service._ensure_execution_tab(message, parsed, cfg) == tab_id
+    assert "HTTP_PROXY" not in switched[1], "a deleted preset must not leave its proxy behind"
+    assert "env_preset_keys" not in service._channel_record_for_tab(tab_id)

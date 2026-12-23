@@ -1141,7 +1141,10 @@ function applyAiCommandStatus(
       const prevVal = prev[key]
       const isIdentityKey = key === 'owner_open_id' || key === 'app_id'
       if (currentVal === prevVal || (isIdentityKey && !String(currentVal ?? '').trim())) {
-        ;(aiEdit as Record<string, unknown>)[key] = config[key]
+        // A legacy payload has no env_preset key; normalize it so the picker is
+        // controlled instead of holding undefined.
+        ;(aiEdit as Record<string, unknown>)[key] =
+          key === 'env_preset' ? String(config[key] ?? '') : config[key]
       }
     }
     if (aiWatchChatsText.value === aiServerWatchChatsText.value) {

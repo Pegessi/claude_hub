@@ -156,7 +156,10 @@ async function load() {
     ])
     if (!response.ok) throw new Error('Could not load workspaces.')
     const choices = await response.json() as Array<{ id: string; name: string }>
-    Object.assign(draft, result.config, { workspace_id: result.config.workspace_id ?? '' })
+    Object.assign(draft, result.config, {
+      workspace_id: result.config.workspace_id ?? '',
+      env_preset: result.config.env_preset ?? '',
+    })
     workspaces.value = choices
     loaded.value = true
     uncertain.value = false
@@ -179,7 +182,10 @@ async function save() {
       workspace_id: draft.workspace_id,
       env_preset: draft.env_preset,
     }, controller.signal)
-    Object.assign(draft, config, { workspace_id: config.workspace_id ?? '' })
+    Object.assign(draft, config, {
+      workspace_id: config.workspace_id ?? '',
+      env_preset: config.env_preset ?? '',
+    })
     saved.value = true
   } catch {
     if (!controller.signal.aborted) {

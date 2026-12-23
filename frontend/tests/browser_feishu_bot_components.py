@@ -115,6 +115,7 @@ async def main(browser_run: BrowserRun) -> None:
         "send_interim_reply": False,
         "footer": "> 🤖 AI 代答，仅供参考",
         "reply_in_thread": True,
+        "env_preset": "",
     }
     ai_token_status: dict = {
         "has_token": True,
@@ -455,6 +456,7 @@ async def main(browser_run: BrowserRun) -> None:
             "model": "",
             "reasoning_effort": "high",
             "workspace_id": "",
+            "env_preset": "",
         }
 
         async def route_all(route) -> None:
@@ -503,6 +505,12 @@ async def main(browser_run: BrowserRun) -> None:
             submitted = json.loads(raw_body) if raw_body else None
             api_calls.append({"method": method, "path": path, "body": submitted})
 
+            if method == "GET" and path == "/api/env-presets":
+                await fulfill_json(
+                    route,
+                    {"custom_presets": [], "builtin_presets": [], "hidden_builtin_ids": []},
+                )
+                return
             if method == "GET" and path == "/api/workspaces":
                 await fulfill_json(route, [{"id": "workspace-a", "name": "Example workspace"}])
                 return

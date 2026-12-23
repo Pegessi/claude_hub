@@ -83,9 +83,10 @@ Docs: `docs/MODEL_SELECTION_SURFACES.md` (coverage matrix), `CHANGELOG.md`.
   both panels.
 - `frontend/tests/sharedEnvPresetPicker.test.mjs` — the shared picker's contract:
   one no-op option, `AgentConfigFields` clearing the launch env on an empty pick,
-  `Manage` styling owned by the button, task creation filtering by provider and
-  resetting an incompatible pick, and every remaining picker delegating to
-  `EnvPresetSelect`.
+  `Manage` styling owned by the button, task creation and scheduled tasks filtering
+  by provider and resetting an incompatible pick (with the compiled
+  `resetIncompatibleEnvPreset` rule exercised directly), and every remaining picker
+  delegating to `EnvPresetSelect`.
 - `backend/tests/test_feishu_ai_command_workspace.py` — the tab-reuse path
   hot-switches a changed preset, drops the previous preset's variables and
   reconciles a cleared preset without re-provisioning.
@@ -125,10 +126,33 @@ were reproduced against the code before fixing:
 - The `Manage` button styling moved next to the button (the parent's scoped rules
   could not reach it), and `fieldClass`/`selectClass` are forwarded.
 
+### Round 2
+
+The second review re-ran against the branch and confirmed the fixes above, then
+found the remaining gaps below.
+
+- Reused `/ai` tabs now follow the preset in both directions. The channel record
+  stores the *names* of the keys the preset contributed (`env_preset_keys`), so
+  switching, editing or deleting an active preset strips exactly those keys from
+  the live tab env and re-applies the new preset. Provider default values that the
+  new preset sets (`DEFAULT_CLAUDE_LAUNCH_ENV`) are dropped first, because the
+  caller's base env outranks the preset; a runtime-pinned `MASO_BASE_URL` is kept
+  only when the new preset does not set one. A preset that becomes unresolvable
+  after parsing degrades to "no preset" instead of failing the turn.
+- `EnvPresetSelect` keeps a caller-supplied accessible name (`ariaLabel`), so the
+  Dot editor's `Dot environment preset` label survives the migration, and maps a
+  stored `none` to the empty option instead of leaving the control blank.
+- The Feishu `/ai` and Background-agent panels normalize `env_preset` to `""` when
+  hydrating a legacy payload, and the mocked browser checks gained the env-preset
+  catalogue route plus the new PATCH key.
+- The provider-switch reset lives in one place (`utils/envPresetGuard.ts`), used
+  by task creation and by scheduled tasks; the scheduled draft resets synchronously
+  so `startCreate()`/`startEdit()` hydration is never clobbered.
+
 ## Known gaps
 
 `PUT /api/dot/execution`, the resident-agent `PATCH /api/workspaces/{id}`, and
 `POST /api/tabs/{id}/switch-env` still persist a resolved `env` dict rather than a
 preset id, so those pickers apply the preset correctly but do not remember which one
-was chosen. They remain hand-written selects; see
-`docs/MODEL_SELECTION_SURFACES.md#known-gaps`.
+was chosen. Dot and the resident panel share `EnvPresetSelect`; switch-env still
+hand-writes its own select. See `docs/MODEL_SELECTION_SURFACES.md#known-gaps`.

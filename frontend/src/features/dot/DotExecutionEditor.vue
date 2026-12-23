@@ -71,6 +71,7 @@
         :select-class="'ch-select'"
         :field-class="'dot-execution__field'"
         :unavailable-label="'Custom (current values)'"
+        :aria-label="'Dot environment preset'"
         label="Environment preset"
         hint="A preset supplies this backend's endpoint, credentials, and default model. Values are not printed in logs."
         test-id="dot-env-preset"

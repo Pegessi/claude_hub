@@ -17,6 +17,7 @@
       label              field label; hidden when empty
       hint               helper text under the control
       manageable         show the "Manage" button (opens EnvPresetManager)
+      ariaLabel          accessible name; defaults to `label`
       allowEmpty         offer a "no preset" option (default true); when on, the
                          built-in "none" preset is hidden so only one no-op
                          option is shown
@@ -38,9 +39,9 @@
         :id="selectId"
         class="eps-select"
         :class="selectClass"
-        :value="modelValue"
+        :value="selectValue"
         :disabled="disabled"
-        :aria-label="label || 'Environment preset'"
+        :aria-label="ariaLabel || label || 'Environment preset'"
         :data-testid="testId"
         @change="onSelect(($event.target as HTMLSelectElement).value)"
       >
@@ -108,6 +109,7 @@ const props = withDefaults(defineProps<{
   disabled?: boolean
   manageable?: boolean
   allowEmpty?: boolean
+  ariaLabel?: string
   emptyLabel?: string
   unavailableLabel?: string
   selectClass?: string
@@ -124,6 +126,7 @@ const props = withDefaults(defineProps<{
   disabled: false,
   manageable: false,
   allowEmpty: true,
+  ariaLabel: '',
   emptyLabel: 'Default environment',
   unavailableLabel: '',
   selectClass: '',
@@ -145,6 +148,15 @@ const { envPresets } = useLaunchEnvPresets()
 const uid = `eps-${Math.random().toString(36).slice(2, 9)}`
 const selectId = `${uid}-select`
 const managerOpen = ref(false)
+
+/**
+ * The controlled value of the <select>. The built-in "none" preset means "no
+ * preset", so when the empty option is offered it is shown (and round-trips) as
+ * the empty value instead of leaving the control with no matching option.
+ */
+const selectValue = computed(() =>
+  props.allowEmpty && props.modelValue === 'none' ? '' : props.modelValue,
+)
 
 const visiblePresets = computed(() =>
   envPresets.value.filter(
