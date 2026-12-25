@@ -16,7 +16,8 @@ function moduleUrl(source) {
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 const envUrl = moduleUrl(read('composables/useLaunchEnvPresets.ts').replaceAll("from 'vue'", `from '${import.meta.resolve('vue')}'`))
-const modelCatalogUrl = moduleUrl(read('utils/modelCatalog.ts'))
+const quotaDisplayUrl = moduleUrl(read('utils/quotaDisplay.ts'))
+const modelCatalogUrl = moduleUrl(read('utils/modelCatalog.ts').replaceAll("from '@/utils/quotaDisplay'", `from '${quotaDisplayUrl}'`))
 const { parseLaunchEnv } = await import(envUrl)
 const descriptor = parse(read('components/CodexModelSelector.vue')).descriptor
 const script = compileScript(descriptor, { id: 'codex-model-selector-test' }).content

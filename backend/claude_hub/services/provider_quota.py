@@ -349,25 +349,33 @@ def _codex_latest_reading() -> Optional[Tuple[Optional[str], Dict[str, Any]]]:
 
 
 def _codex_exhaustion_reason(
-    rate_limits: Dict[str, Any], *, has_rolling_window: bool
+    rate_limits: Dict[str, Any], limits: List[QuotaLimit]
 ) -> Optional[str]:
-    if rate_limits.get("spend_control_reached") is True:
-        return "Spend control limit reached."
     reached = str(rate_limits.get("rate_limit_reached_type") or "").strip().lower()
-    if reached:
-        if "credits_depleted" in reached:
-            return "Workspace credits are depleted."
-        if "usage_limit_reached" in reached:
-            return "Workspace usage limit reached."
-        return "Codex rate limit reached."
+    if "credits_depleted" in reached:
+        return "Workspace credits are depleted."
+    rolling = [item for item in limits if item.scope != "individual"]
     credits = rate_limits.get("credits")
     if (
-        not has_rolling_window
+        not rolling
         and isinstance(credits, dict)
         and credits.get("has_credits") is False
         and credits.get("unlimited") is not True
     ):
         return "No remaining Codex credits on this account."
+    if limits and all(item.stale for item in limits):
+        return None
+    has_live_over = any(item.state == "over" and not item.stale for item in limits)
+    if rate_limits.get("spend_control_reached") is True:
+        if any(item.stale for item in limits if item.scope == "individual") and not has_live_over:
+            return None
+        return "Spend control limit reached."
+    if reached:
+        if rolling and any(item.stale for item in rolling) and not has_live_over:
+            return None
+        if "usage_limit_reached" in reached:
+            return "Workspace usage limit reached."
+        return "Codex rate limit reached."
     return None
 
 
@@ -411,8 +419,7 @@ def read_codex_quota() -> ProviderQuota:
         expired_flags.append(expired)
     if not limits and not _codex_has_usable_reading(rate_limits, now):
         return _codex_no_data(plan=active_plan)
-    has_rolling = any(item.scope != "individual" for item in limits)
-    reason = _codex_exhaustion_reason(rate_limits, has_rolling_window=has_rolling)
+    reason = _codex_exhaustion_reason(rate_limits, limits)
     if reason is not None:
         state, stale, message = "over", False, reason
     elif limits:

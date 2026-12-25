@@ -600,6 +600,107 @@ def test_codex_individual_limit_supports_rolling_and_spend_control_caps(codex_ho
     assert quota_unlimited.limits == []
 
 
+def test_codex_elapsed_windows_do_not_stay_over_from_window_bound_flags(codex_home) -> None:
+    """Elapsed rolling or spend-cap windows must release window-bound exhaustion flags."""
+    # 1. Expired individual_limit + spend_control_reached=True -> stale unknown, not over
+    _write_rollout(
+        codex_home,
+        "rollout-expired-ind-spend.jsonl",
+        [
+            _enterprise_token_count_line(
+                individual_limit={
+                    "unit": "usd",
+                    "limit": "100.00",
+                    "used": "100.00",
+                    "remaining_percent": 0.0,
+                    "resets_at": PAST_RESET,
+                },
+                spend_control_reached=True,
+            )
+        ],
+        mtime=1000.0,
+    )
+    expired_ind = pq.read_codex_quota()
+    assert expired_ind.available is True
+    assert expired_ind.state == "unknown"
+    assert expired_ind.stale is True
+    assert expired_ind.message == ""
+    assert expired_ind.limits[0].stale is True
+
+    # 2. Expired primary window + rate_limit_reached_type='rate_limit_reached' -> stale unknown
+    _write_rollout(
+        codex_home,
+        "rollout-expired-primary-rl.jsonl",
+        [
+            _enterprise_token_count_line(
+                plan_type="pro",
+                primary={
+                    "used_percent": 100.0,
+                    "window_minutes": 300,
+                    "resets_at": PAST_RESET,
+                },
+                rate_limit_reached_type="rate_limit_reached",
+            )
+        ],
+        mtime=2000.0,
+    )
+    expired_primary = pq.read_codex_quota()
+    assert expired_primary.available is True
+    assert expired_primary.state == "unknown"
+    assert expired_primary.stale is True
+    assert expired_primary.message == ""
+
+    # 3. Expired 5h window beside a live 'within' weekly window + rate_limit_reached -> 'within'
+    _write_rollout(
+        codex_home,
+        "rollout-expired-5h-live-weekly.jsonl",
+        [
+            _enterprise_token_count_line(
+                plan_type="pro",
+                primary={
+                    "used_percent": 100.0,
+                    "window_minutes": 300,
+                    "resets_at": PAST_RESET,
+                },
+                secondary={
+                    "used_percent": 35.0,
+                    "window_minutes": 10080,
+                    "resets_at": FUTURE_RESET,
+                },
+                rate_limit_reached_type="rate_limit_reached",
+            )
+        ],
+        mtime=3000.0,
+    )
+    mixed_rollover = pq.read_codex_quota()
+    assert mixed_rollover.available is True
+    assert mixed_rollover.state == "within"
+    assert mixed_rollover.stale is False
+    assert mixed_rollover.message == ""
+
+    # 4. Account-level workspace_owner_credits_depleted remains 'over' even if a window expired
+    _write_rollout(
+        codex_home,
+        "rollout-expired-window-credits-depleted.jsonl",
+        [
+            _enterprise_token_count_line(
+                primary={
+                    "used_percent": 100.0,
+                    "window_minutes": 300,
+                    "resets_at": PAST_RESET,
+                },
+                rate_limit_reached_type="workspace_owner_credits_depleted",
+            )
+        ],
+        mtime=4000.0,
+    )
+    credits_depleted = pq.read_codex_quota()
+    assert credits_depleted.available is True
+    assert credits_depleted.state == "over"
+    assert credits_depleted.stale is False
+    assert "credits are depleted" in credits_depleted.message
+
+
 def test_codex_auth_json_plan_switch_skips_stale_previous_plan_rollouts(codex_home) -> None:
     """When auth.json switches to ent26 before a new session finishes, old pro rollouts are skipped."""
     import base64

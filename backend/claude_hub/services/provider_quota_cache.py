@@ -195,6 +195,8 @@ def _release_expired_limits(reading: ProviderQuota, now: float) -> ProviderQuota
             # whatever the stored badge said before.
             updates["state"] = "unknown"
             updates["stale"] = True
+            if reading.state == "over" and reading.message:
+                updates["message"] = ""
         else:
             # Releasing a window may only ever relax the summary. A reader with
             # its own governing rules (Cursor ignores a team pool next to spend
@@ -204,6 +206,8 @@ def _release_expired_limits(reading: ProviderQuota, now: float) -> ProviderQuota
             stored_severity = STATE_SEVERITY.get(reading.state, 2)
             if STATE_SEVERITY.get(candidate, 2) <= stored_severity:
                 updates["state"] = candidate
+                if reading.state == "over" and candidate != "over" and reading.message:
+                    updates["message"] = ""
             # Deliberately no `stale` write here: a released window next to a
             # live one leaves this reading exactly as current as it was, so a
             # staleness already set by the cache TTL or a retained outage must

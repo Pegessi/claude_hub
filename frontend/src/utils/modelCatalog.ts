@@ -10,6 +10,7 @@ import type {
   SubagentModelPreference,
   SubagentPrioritySettings,
 } from '@/types'
+import { formatPlanName } from '@/utils/quotaDisplay'
 
 export const CATALOG_PROVIDERS: readonly ModelCatalogProviderId[] = [
   'maso',
@@ -1262,12 +1263,12 @@ export function computeProviderQuotaBadge(
 
   const roundedRem = minRemaining !== null ? Math.max(0, Math.min(100, Math.round(minRemaining))) : null
   const resetSuffix = constrainingLimit?.resets_at ? ` · resets ${constrainingLimit.resets_at}` : ''
-  const planSuffix = !constrainingLimit?.label && summary?.plan
-    ? ` (${/^ent\d+$/i.test(summary.plan) ? `Enterprise (${summary.plan})` : summary.plan})`
-    : ''
+  const formattedPlan = !constrainingLimit?.label && summary?.plan ? formatPlanName(summary.plan) : ''
   const limitContext = constrainingLimit?.label
     ? `${constrainingLimit.label}${resetSuffix}`
-    : `${providerEntry.label}${planSuffix}`
+    : formattedPlan
+      ? `${providerEntry.label} · ${formattedPlan}`
+      : providerEntry.label
   const quotaEnforced =
     summary?.enforcing !== false &&
     !(

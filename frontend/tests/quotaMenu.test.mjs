@@ -1390,6 +1390,12 @@ test('windowless enterprise Codex accounts format plan, emptyText and headline w
   assert.equal(overView.emptyText, '', 'explicit exhaustion reason replaces generic empty-limit copy')
   assert.deepEqual(overView.notes, ['Plan: Enterprise (ent26)'])
   assert.equal(display.summarizeQuota([overView]), 'Limit reached')
+  const [masoHealthy] = viewOf({ providers: [masoProvider] })
+  assert.equal(
+    display.summarizeQuota([overView, masoHealthy]),
+    'Lowest 86% left · Limit reached',
+    'a windowless exhausted provider is never hidden behind another provider percentage',
+  )
 })
 
 test('every quota string the user can read is English', () => {

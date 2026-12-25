@@ -19,7 +19,10 @@ function compileModule(source, replacements = {}) {
   return `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 }
 
-const modelCatalogUrl = compileModule(read('utils/modelCatalog.ts'))
+const quotaDisplayUrl = compileModule(read('utils/quotaDisplay.ts'))
+const modelCatalogUrl = compileModule(read('utils/modelCatalog.ts'), {
+  "from '@/utils/quotaDisplay'": `from '${quotaDisplayUrl}'`,
+})
 const catalog = await import(modelCatalogUrl)
 
 const useModelCatalogUrl = compileModule(read('composables/useModelCatalog.ts'), {
@@ -509,7 +512,8 @@ test('computes live quota badges and <15% reserve auto-skip flags accurately', (
   assert.equal(codexEntBadge.remainingPercent, null)
   assert.equal(codexEntBadge.willAutoSkip, false)
   assert.equal(codexEntBadge.tone, 'ok')
-  assert.match(codexEntBadge.tooltip, /Enterprise \(ent26\)/)
+  assert.match(codexEntBadge.tooltip, /Codex · Enterprise \(ent26\)/)
+  assert.doesNotMatch(codexEntBadge.tooltip, /\(Enterprise \(ent26\)\)/)
 
   const codexEnterpriseOver = catalog.normalizeProviderCatalogEntry({
     provider: 'codex',
@@ -520,7 +524,7 @@ test('computes live quota badges and <15% reserve auto-skip flags accurately', (
       state: 'over',
       available: true,
       stale: false,
-      plan: 'ent26',
+      plan: 'enterprise_cbp_usage_based',
       limits: [],
     },
   })
@@ -529,7 +533,7 @@ test('computes live quota badges and <15% reserve auto-skip flags accurately', (
   assert.equal(codexEntOverBadge.label, 'Exhausted')
   assert.equal(codexEntOverBadge.willAutoSkip, true)
   assert.equal(codexEntOverBadge.tone, 'danger')
-  assert.match(codexEntOverBadge.tooltip, /Enterprise \(ent26\)/)
+  assert.match(codexEntOverBadge.tooltip, /Codex · Enterprise \(enterprise_cbp_usage_based\)/)
 
   // Stale reading with state: 'over' / available: false must render Stale (willAutoSkip: false), matching backend
   const staleOver = catalog.normalizeProviderCatalogEntry({

@@ -444,10 +444,15 @@ export function summarizeQuota(views: QuotaProviderView[]): string {
   const hasWindowlessStatus = !remaining.length && settled.some(
     view => view.state === 'over' || view.state === 'near' || view.state === 'within' || view.state === 'no_limit',
   )
+  const hasWindowlessOver = settled.some(
+    view => view.state === 'over' && view.rows.every(row => row.remainingPercent === null),
+  )
 
   const parts: string[] = []
-  if (remaining.length) parts.push(`Lowest ${formatPercent(Math.min(...remaining))} left`)
-  else if (!configured.length) parts.push('Not configured')
+  if (remaining.length) {
+    parts.push(`Lowest ${formatPercent(Math.min(...remaining))} left`)
+    if (hasWindowlessOver) parts.push(STATE_LABELS.over)
+  } else if (!configured.length) parts.push('Not configured')
   else if (!settled.length) parts.push('Loading')
   else if (unavailable === settled.length) parts.push('Unavailable')
   else if (settled.some(view => view.state === 'over')) parts.push(STATE_LABELS.over)

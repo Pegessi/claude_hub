@@ -41,7 +41,8 @@ function compileSfcUrl(path, id) {
 }
 const configUrl = moduleUrl(source('utils/feishuBotConfig.ts'))
 imports['@/utils/feishuBotConfig'] = configUrl
-const modelCatalogUrl = moduleUrl(source('utils/modelCatalog.ts'))
+imports['@/utils/quotaDisplay'] = moduleUrl(source('utils/quotaDisplay.ts'))
+const modelCatalogUrl = moduleUrl(rewrite(source('utils/modelCatalog.ts')))
 imports['@/utils/modelCatalog'] = modelCatalogUrl
 imports['./feishuModelOptions'] = moduleUrl(rewrite(source('features/feishu-bot/feishuModelOptions.ts')))
 export const config = await import(configUrl)
