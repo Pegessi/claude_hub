@@ -2826,6 +2826,45 @@ def test_wait_tab_dispatch_ready_waits_only_for_turns_it_may_not_cancel(
     assert asyncio.run(gate("tab-gone", 5.0)) is chat_gate.TabDispatchReadiness.IDLE
 
 
+def test_wait_tab_dispatch_ready_does_not_announce_a_queue_it_cannot_wait_for(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A spent wait budget answers at once instead of announcing a queue.
+
+    The notice promises the message will run when the owning turn ends. With no
+    budget left there is no wait to announce, so a busy Chat must report
+    ``TIMEOUT`` before that notice and never post it.
+    """
+
+    async def busy(_tab_id: str) -> tuple[bool, None]:
+        return True, None
+
+    notices: list[str] = []
+
+    async def on_wait() -> None:
+        notices.append("queued")
+
+    monkeypatch.setattr(chat_gate, "tab_chat_gate", busy)
+    gate = chat_gate.wait_tab_dispatch_ready
+
+    assert (
+        asyncio.run(gate("tab-1", 0.0, on_wait=on_wait)) is chat_gate.TabDispatchReadiness.TIMEOUT
+    )
+    assert notices == [], "a wait that ends immediately must not announce a queue"
+
+    # An empty budget behaves the same as the exhausted one.
+    assert (
+        asyncio.run(gate("tab-1", -1.0, on_wait=on_wait)) is chat_gate.TabDispatchReadiness.TIMEOUT
+    )
+    assert notices == []
+
+    # A budget still open posts the one notice and only then times out.
+    assert (
+        asyncio.run(gate("tab-1", 0.05, on_wait=on_wait)) is chat_gate.TabDispatchReadiness.TIMEOUT
+    )
+    assert notices == ["queued"]
+
+
 def test_external_web_interaction_request_releases_fifo_with_specific_reply(
     api, clock: Clock, monkeypatch: pytest.MonkeyPatch
 ) -> None:

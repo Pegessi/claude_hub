@@ -34,8 +34,11 @@ ingress, not the Chat runtime, owed the queueing behaviour.
 - `FeishuBotRouteBindings.wait_tab_dispatch_ready(tab_id, timeout_seconds,
   on_wait=...)` reports that readiness for the bound Chat. It polls the Chat's
   turn guard (`TailerManager.active_turn_id`) with `CHAT_QUEUE_POLL_SECONDS`
-  and runs `on_wait` once, before the first wait, so the user learns the message
-  is queued while it is still queued.
+  and runs `on_wait` at most once, before the first wait that still has budget
+  left, so the user learns the message is queued while it is still queued. A
+  budget already spent when the Chat is busy answers `timeout` before that
+  notice: posting 「本条消息已排队」 and then closing the wait at once would
+  promise a queue the caller never gets.
 - The active turn is classified with the single existing `_is_background_turn`
   definition: a background wake, tidy or scheduled turn reports `idle` because
   the send path already yields it to the user (`preempt_background_turn` and the

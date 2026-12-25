@@ -76,8 +76,11 @@ async def wait_tab_dispatch_ready(
 ) -> TabDispatchReadiness:
     """Wait until ``tab_id`` can accept a new turn, or report why it never will.
 
-    ``on_wait`` runs once, before the first wait, so the user learns the message
-    is queued while it is still queued instead of after the turn ends.
+    ``on_wait`` runs at most once, before the first wait that still has budget
+    left, so the user learns the message is queued while it is still queued
+    instead of after the turn ends. A budget already spent when a busy turn is
+    observed returns ``TIMEOUT`` directly: announcing a queue that ends at once
+    would promise a wait the caller never gets.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.0, timeout_seconds)
@@ -88,6 +91,9 @@ async def wait_tab_dispatch_ready(
             return terminal
         if not busy:
             return TabDispatchReadiness.IDLE
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return TabDispatchReadiness.TIMEOUT
         if not notified:
             notified = True
             if on_wait is not None:
@@ -98,9 +104,6 @@ async def wait_tab_dispatch_ready(
                     logger.warning(
                         "Feishu queue notice was not posted for tab %s", tab_id, exc_info=True
                     )
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            return TabDispatchReadiness.TIMEOUT
         await asyncio.sleep(min(CHAT_QUEUE_POLL_SECONDS, remaining))
 
 
