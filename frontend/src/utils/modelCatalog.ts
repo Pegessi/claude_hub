@@ -694,7 +694,7 @@ export function mergeQuotaIntoProviders(
   }
   return providers.map(entry => {
     if (entry.quota_summary) return entry
-    const merged = byProvider.get(entry.provider)
+    const merged = byProvider.get(entry.provider === 'traex' ? 'codex' : entry.provider)
     if (!merged) return entry
     return {
       ...entry,
@@ -1262,7 +1262,12 @@ export function computeProviderQuotaBadge(
 
   const roundedRem = minRemaining !== null ? Math.max(0, Math.min(100, Math.round(minRemaining))) : null
   const resetSuffix = constrainingLimit?.resets_at ? ` · resets ${constrainingLimit.resets_at}` : ''
-  const limitContext = constrainingLimit?.label ? `${constrainingLimit.label}${resetSuffix}` : providerEntry.label
+  const planSuffix = !constrainingLimit?.label && summary?.plan
+    ? ` (${/^ent\d+$/i.test(summary.plan) ? `Enterprise (${summary.plan})` : summary.plan})`
+    : ''
+  const limitContext = constrainingLimit?.label
+    ? `${constrainingLimit.label}${resetSuffix}`
+    : `${providerEntry.label}${planSuffix}`
   const quotaEnforced =
     summary?.enforcing !== false &&
     !(

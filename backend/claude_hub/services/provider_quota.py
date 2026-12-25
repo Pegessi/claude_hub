@@ -1,26 +1,16 @@
 """Read-only remaining-quota readings for Codex, MASO, Cursor, and Antigravity.
 
-Four independent sources, one shared vocabulary. Codex publishes no API, so its
-reading is salvaged from the newest ``token_count`` record in the local rollout
-files it writes per turn; MASO owns its own quota accounting and is asked over
-HTTP; Cursor exposes period usage, spend limits, plan info, and credit grants
-over its ConnectRPC ``DashboardService`` using local CLI credentials; Antigravity
-is queried via its built-in ``agyx -p /usage`` command. None of these paths
-creates a chat session, mutates provider state, or decides anything: this module
-only reports what each provider last said, plus why a reading is missing. A
-provider that cannot be read degrades to an unavailable reading with an
-actionable message; it never raises at the caller.
-
-Readings are served stale-while-revalidate by ``provider_quota_cache``: each
-provider owns a memory slot and a snapshot on disk, so a panel paints from
-whichever is available and a probe that is still running only ever updates one
-card afterwards. The probes are independent by construction — four tasks, four
-single-flight slots, and no provider's latency on another's path.
+Codex reads the newest ``token_count`` record from local rollout files; MASO
+queries its HTTP quota endpoint; Cursor queries its ConnectRPC ``DashboardService``;
+and Antigravity runs ``agyx usage`` / ``-p /usage``. All probes are read-only,
+degrade to an actionable unavailable reading on error, and are served
+stale-while-revalidate by ``provider_quota_cache``.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import glob
 import heapq
 import json
@@ -50,45 +40,22 @@ from .proxy_rules import create_async_client
 
 logger = logging.getLogger(__name__)
 
-# Provider-neutral state vocabulary shared with the UI. Only MASO reports
-# "no_limit"/"no_data" per limit; "unavailable" and "not_configured" are
-# provider-level states Hub derives and never accepts from upstream.
 _LIMIT_STATES = frozenset({"within", "near", "over", "no_limit", "no_data", "unknown"})
-# Provider badge severity lives with the cache that also summarises released
-# and retained readings, so a served reading and a live one agree.
 _worst_state = _quota_cache.worst_state
 
-# Hub-defined thresholds. Codex reports a raw percentage and no state, so Hub
-# derives one. MASO computes its own near/over and is never re-thresholded
-# here, because its bands account for grants Hub cannot see.
 CODEX_NEAR_PERCENT = 80
 CODEX_OVER_PERCENT = 100
 
-# Bounds for the rollout scan. Rate-limit records are written at the end of
-# every turn, so the tail of a file is enough; roughly one file in five (an
-# aborted session) carries none at all, hence the small cross-file fallback.
 _CODEX_TAIL_BYTES = 64 * 1024
 _CODEX_MAX_FILES_READ = 8
-# Opening file tails is the expensive step and is already bounded above. Stat
-# is cheap, so the scan stats every rollout and retains only the newest
-# candidates by mtime; the scan budget is a runaway guard, never the rule that
-# decides which file is newest.
 _CODEX_MAX_CANDIDATES = 64
 _CODEX_MAX_FILES_VISITED = 20000
 
-# MASO already caches this reading for ~60s server-side; a 2-minute Hub-side
-# soft TTL prevents routing calls from constantly seeing soft-expired entries,
-# while hard-expired entries (>15 min) wait briefly for fast refreshes.
 _QUOTA_CACHE_TTL = 120.0
 _QUOTA_HARD_STALE_TTL = 900.0
 _MASO_TIMEOUT_S = 3.0
 _CURSOR_TIMEOUT_S = 5.0
 _CURSOR_DEFAULT_BASE_URL = "https://api2.cursor.sh"
-# The native ``usage`` subcommand measured 11.8-15.4s here and the older
-# ``-p /usage`` print mode 12.1-28.8s: the CLI re-checks eligibility against an
-# egress path whose fresh dial stalls ~10-15s, which no caller can remove. The
-# probe therefore never runs on a request's critical path, and this budget is a
-# runaway guard for a background task rather than a user-facing wait.
 _ANTIGRAVITY_TIMEOUT_S = 90.0
 
 _CODEX_NO_DATA_MESSAGE = (
@@ -100,8 +67,6 @@ _CODEX_UNREADABLE_MESSAGE = (
     "Check the permissions on the Codex home directory, then refresh."
 )
 _MASO_UNAVAILABLE_MESSAGE = "MASO quota is unavailable. Check the MASO service, then refresh."
-# Nothing is broken when MASO simply is not part of this deployment, so this
-# text states a fact and asks for no repair.
 _MASO_NOT_CONFIGURED_MESSAGE = (
     "No MASO service is configured for this Hub, so there is no MASO quota to report."
 )
@@ -118,8 +83,6 @@ _ANTIGRAVITY_NOT_CONFIGURED_MESSAGE = (
     "No Antigravity CLI is configured for this Hub, so there is no Antigravity quota to report."
 )
 
-# The reading vocabulary and the cache state live with the store; re-exported so
-# every existing caller and test keeps resolving them here.
 QuotaProviderName = _quota_cache.QuotaProviderName
 _QUOTA_PROVIDERS = _quota_cache._QUOTA_PROVIDERS
 _QUOTA_CACHE = _quota_cache._QUOTA_CACHE
@@ -171,27 +134,11 @@ def _limit_state(value: Any) -> str:
 def _codex_home_dir() -> Path:
     """Codex CLI home directory (respects $CODEX_HOME if set)."""
     override = os.environ.get("CODEX_HOME")
-    if override:
-        return Path(override).expanduser()
-    return Path.home() / ".codex"
+    return Path(override).expanduser() if override else Path.home() / ".codex"
 
 
 def _codex_rollout_files() -> List[str]:
-    """Return the newest rollout paths, newest-first by mtime.
-
-    Ordering must come from mtime, not the ``YYYY/MM/DD`` directory or the
-    timestamp in the filename: resuming an old session appends today's records
-    to a file filed under its original date.
-
-    Every rollout under both roots is stat'ed and only the newest
-    ``_CODEX_MAX_CANDIDATES`` are kept, so the first entry is the globally
-    newest file regardless of the order the filesystem enumerates in. Each
-    root gets its own ``_CODEX_MAX_FILES_VISITED`` allowance so a crowded
-    ``sessions/`` can never hide ``archived_sessions/``. That allowance is a
-    runaway guard for a pathological tree, not a correctness budget: if it
-    ever trips, the newest file can fall outside the visited set and the
-    reading degrades visibly to an older ``as_of`` instead of failing.
-    """
+    """Return the newest rollout paths by mtime across active and archived sessions."""
     home = _codex_home_dir()
     # Min-heap over (mtime_ns, path): the smallest is the first to be evicted.
     newest: List[Tuple[int, str]] = []
@@ -225,12 +172,139 @@ def _codex_tail(path: str) -> List[str]:
     return raw.decode("utf-8", "ignore").split("\n")
 
 
-def _codex_reading(path: str) -> Optional[Tuple[Optional[str], Dict[str, Any]]]:
-    """Return ``(record timestamp, rate_limits)`` from the newest record.
+def _codex_auth_plan_type() -> Optional[str]:
+    """Return the active account's ``plan_type`` from ``~/.codex/auth.json`` when present."""
+    try:
+        data = json.loads((_codex_home_dir() / "auth.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tokens = data.get("tokens")
+    token_map = tokens if isinstance(tokens, dict) else {}
+    for key in ("id_token", "access_token"):
+        tok = token_map.get(key)
+        parts = tok.split(".") if isinstance(tok, str) else []
+        if len(parts) >= 2 and parts[1]:
+            try:
+                raw = base64.urlsafe_b64decode(
+                    (parts[1] + "=" * (-len(parts[1]) % 4)).encode("ascii")
+                )
+                claims = json.loads(raw.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                continue
+            auth = claims.get("https://api.openai.com/auth") if isinstance(claims, dict) else None
+            for src in (auth, claims):
+                plan = src.get("chatgpt_plan_type") if isinstance(src, dict) else None
+                if isinstance(plan, str) and plan.strip():
+                    return plan.strip()
+    for key in ("chatgpt_plan_type", "plan_type"):
+        raw_plan = data.get(key)
+        if isinstance(raw_plan, str) and raw_plan.strip():
+            return raw_plan.strip()
+    return None
 
-    The quoted key is required: the bare word appears in ordinary conversation
-    text, and only a ``token_count`` event carries a real reading.
-    """
+
+def _codex_scope(window_minutes: int) -> Tuple[str, str]:
+    """Map a Codex rate-limit window to a stable scope id and display label."""
+    if window_minutes == 300:
+        return "5h", "5-hour limit"
+    if window_minutes == 10080:
+        return "weekly", "Weekly limit"
+    return f"{window_minutes}m", f"{window_minutes}-minute limit"
+
+
+def _codex_limit(
+    window: Any, now: float, *, allow_spend_cap: bool = False
+) -> Optional[Tuple[QuotaLimit, bool]]:
+    """Build one limit from a Codex rolling window or ``individual_limit`` spend cap."""
+    if not isinstance(window, dict):
+        return None
+    minutes = window.get("window_minutes")
+    if isinstance(minutes, int) and not isinstance(minutes, bool):
+        scope, label = _codex_scope(minutes)
+        raw_used, raw_rem = window.get("used_percent"), None
+    elif allow_spend_cap:
+        if str(window.get("limit") or "").strip().lower() == "unlimited":
+            return None
+        raw_used = window.get("used_percent", window.get("usedPercent"))
+        raw_rem = window.get("remaining_percent", window.get("remainingPercent"))
+        if raw_used is None and raw_rem is None:
+            return None
+        scope, label = "individual", "Individual limit"
+    else:
+        return None
+    resets_raw = window.get("resets_at", window.get("resetsAt"))
+    resets_epoch = (
+        float(resets_raw)
+        if isinstance(resets_raw, (int, float)) and not isinstance(resets_raw, bool)
+        else None
+    )
+    expired = resets_epoch is not None and now > resets_epoch
+    used = None if expired else _percent(raw_used)
+    rem = None if expired else _percent(raw_rem)
+    if used is None and rem is not None:
+        used = 100 - rem
+    elif rem is None and used is not None:
+        rem = 100 - used
+    state = (
+        "unknown"
+        if used is None
+        else (
+            "over"
+            if used >= CODEX_OVER_PERCENT
+            else "near" if used >= CODEX_NEAR_PERCENT else "within"
+        )
+    )
+    return (
+        QuotaLimit(
+            scope=scope,
+            label=label,
+            state=state,
+            used_percent=used,
+            remaining_percent=rem,
+            resets_at=_iso_utc(resets_epoch) if resets_epoch is not None else None,
+            stale=expired,
+        ),
+        expired,
+    )
+
+
+def _codex_has_usable_reading(rate_limits: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """Return True when ``rate_limits`` carries a valid window or enterprise status signal."""
+    ts = now if now is not None else time.time()
+    windows = [
+        (rate_limits.get("primary"), False),
+        (rate_limits.get("secondary"), False),
+        (rate_limits.get("individual_limit"), True),
+    ]
+    non_null = [(w, cap) for w, cap in windows if w is not None]
+    if any(
+        (cap and isinstance(w, dict) and str(w.get("limit") or "").strip().lower() == "unlimited")
+        or _codex_limit(w, ts, allow_spend_cap=cap) is not None
+        for w, cap in non_null
+    ):
+        return True
+    if non_null:
+        return False
+    credits = rate_limits.get("credits")
+    return (
+        bool(str(rate_limits.get("plan_type") or "").strip())
+        or isinstance(rate_limits.get("spend_control_reached"), bool)
+        or bool(str(rate_limits.get("rate_limit_reached_type") or "").strip())
+        or (
+            isinstance(credits, dict)
+            and (
+                isinstance(credits.get("has_credits"), bool)
+                or isinstance(credits.get("unlimited"), bool)
+                or bool(str(credits.get("balance") or "").strip())
+            )
+        )
+    )
+
+
+def _codex_reading(path: str) -> Optional[Tuple[Optional[str], Dict[str, Any]]]:
+    """Return ``(record timestamp, rate_limits)`` from the newest record."""
     for line in reversed(_codex_tail(path)):
         if '"rate_limits"' not in line:
             continue
@@ -244,13 +318,14 @@ def _codex_reading(path: str) -> Optional[Tuple[Optional[str], Dict[str, Any]]]:
         if not isinstance(payload, dict) or payload.get("type") != "token_count":
             continue
         rate_limits = payload.get("rate_limits")
-        if isinstance(rate_limits, dict):
+        if isinstance(rate_limits, dict) and _codex_has_usable_reading(rate_limits):
             return _valid_iso(record.get("timestamp")), rate_limits
     return None
 
 
 def _codex_latest_reading() -> Optional[Tuple[Optional[str], Dict[str, Any]]]:
     """Find the newest usable reading, falling back across recent sessions."""
+    active_plan = _codex_auth_plan_type()
     reads = 0
     for path in _codex_rollout_files():
         if reads >= _CODEX_MAX_FILES_READ:
@@ -259,76 +334,56 @@ def _codex_latest_reading() -> Optional[Tuple[Optional[str], Dict[str, Any]]]:
         try:
             reading = _codex_reading(path)
         except OSError:
-            # A rotated or unreadable file is not a failure of the reading.
             continue
         if reading is not None:
+            rl_plan = reading[1].get("plan_type")
+            if (
+                active_plan
+                and isinstance(rl_plan, str)
+                and rl_plan.strip()
+                and rl_plan.strip().lower() != active_plan.lower()
+            ):
+                continue
             return reading
     return None
 
 
-def _codex_scope(window_minutes: int) -> Tuple[str, str]:
-    """Map a Codex rate-limit window to a stable scope id and display label."""
-    if window_minutes == 300:
-        return "5h", "5-hour limit"
-    if window_minutes == 10080:
-        return "weekly", "Weekly limit"
-    return f"{window_minutes}m", f"{window_minutes}-minute limit"
+def _codex_exhaustion_reason(
+    rate_limits: Dict[str, Any], *, has_rolling_window: bool
+) -> Optional[str]:
+    if rate_limits.get("spend_control_reached") is True:
+        return "Spend control limit reached."
+    reached = str(rate_limits.get("rate_limit_reached_type") or "").strip().lower()
+    if reached:
+        if "credits_depleted" in reached:
+            return "Workspace credits are depleted."
+        if "usage_limit_reached" in reached:
+            return "Workspace usage limit reached."
+        return "Codex rate limit reached."
+    credits = rate_limits.get("credits")
+    if (
+        not has_rolling_window
+        and isinstance(credits, dict)
+        and credits.get("has_credits") is False
+        and credits.get("unlimited") is not True
+    ):
+        return "No remaining Codex credits on this account."
+    return None
 
 
-def _codex_limit(window: Any, now: float) -> Optional[Tuple[QuotaLimit, bool]]:
-    """Build one limit from a Codex window, flagging an elapsed reading.
-
-    ``resets_at`` closes a rolling window: once it has passed, ``used_percent``
-    describes a window that no longer exists (observed dropping from 50% to
-    38% at a rollover), so the figure is withheld instead of shown as current.
-    """
-    if not isinstance(window, dict):
-        return None
-    minutes = window.get("window_minutes")
-    if isinstance(minutes, bool) or not isinstance(minutes, int):
-        return None
-    scope, label = _codex_scope(minutes)
-    resets_raw = window.get("resets_at")
-    resets_epoch = (
-        float(resets_raw)
-        if isinstance(resets_raw, (int, float)) and not isinstance(resets_raw, bool)
-        else None
-    )
-    expired = resets_epoch is not None and now > resets_epoch
-    used = None if expired else _percent(window.get("used_percent"))
-    if used is None:
-        state = "unknown"
-    elif used >= CODEX_OVER_PERCENT:
-        state = "over"
-    elif used >= CODEX_NEAR_PERCENT:
-        state = "near"
-    else:
-        state = "within"
-    return (
-        QuotaLimit(
-            scope=scope,
-            label=label,
-            state=state,
-            used_percent=used,
-            remaining_percent=None if used is None else 100 - used,
-            resets_at=_iso_utc(resets_epoch) if resets_epoch is not None else None,
-            stale=expired,
-        ),
-        expired,
-    )
-
-
-def _codex_no_data() -> ProviderQuota:
+def _codex_no_data(plan: Optional[str] = None) -> ProviderQuota:
     return ProviderQuota(
         provider="codex",
         available=False,
         state="no_data",
         message=_CODEX_NO_DATA_MESSAGE,
+        plan=plan,
     )
 
 
 def read_codex_quota() -> ProviderQuota:
     """Read the newest Codex rate-limit record written to this host."""
+    active_plan = _codex_auth_plan_type()
     try:
         reading = _codex_latest_reading()
     except (OSError, RuntimeError):
@@ -340,38 +395,46 @@ def read_codex_quota() -> ProviderQuota:
             message=_CODEX_UNREADABLE_MESSAGE,
         )
     if reading is None:
-        return _codex_no_data()
+        return _codex_no_data(plan=active_plan)
     as_of, rate_limits = reading
     now = time.time()
     limits: List[QuotaLimit] = []
     expired_flags: List[bool] = []
-    for key in ("primary", "secondary"):
-        built = _codex_limit(rate_limits.get(key), now)
+    for key, allow_cap in (("primary", False), ("secondary", False), ("individual_limit", True)):
+        built = _codex_limit(rate_limits.get(key), now, allow_spend_cap=allow_cap)
         if built is None:
             continue
         limit, expired = built
+        if allow_cap and limit.scope in {item.scope for item in limits}:
+            limit = limit.model_copy(update={"scope": "individual", "label": "Individual limit"})
         limits.append(limit)
         expired_flags.append(expired)
-    if not limits:
-        # A record with no parseable window is no reading at all; keeping
-        # available=True here would promise the panel rows it cannot draw.
-        return _codex_no_data()
-    stale = all(expired_flags)
-    live_states = [limit.state for limit in limits if not limit.stale]
+    if not limits and not _codex_has_usable_reading(rate_limits, now):
+        return _codex_no_data(plan=active_plan)
+    has_rolling = any(item.scope != "individual" for item in limits)
+    reason = _codex_exhaustion_reason(rate_limits, has_rolling_window=has_rolling)
+    if reason is not None:
+        state, stale, message = "over", False, reason
+    elif limits:
+        stale = all(expired_flags)
+        live = [limit.state for limit in limits if not limit.stale]
+        state = _worst_state(live or [limit.state for limit in limits])
+        message = ""
+    else:
+        state, stale, message = "within", False, ""
     credits = rate_limits.get("credits")
     balance = credits.get("balance") if isinstance(credits, dict) else None
-    plan = rate_limits.get("plan_type")
+    raw_plan = rate_limits.get("plan_type")
+    plan = raw_plan.strip() if isinstance(raw_plan, str) and raw_plan.strip() else active_plan
     return ProviderQuota(
         provider="codex",
         available=True,
-        state=_worst_state(live_states or [limit.state for limit in limits]),
-        message="",
+        state=state,
+        message=message,
         as_of=as_of,
         stale=stale,
         limits=limits,
-        plan=plan if isinstance(plan, str) and plan else None,
-        # Unit and precision are undocumented and the formatting drifts, so the
-        # upstream string is forwarded verbatim rather than reinterpreted.
+        plan=plan,
         credit_balance=balance if isinstance(balance, str) and balance else None,
     )
 

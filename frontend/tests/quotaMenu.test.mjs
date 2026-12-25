@@ -1353,6 +1353,45 @@ test('the quota display maps antigravity provider title and opens as a modal dia
   assert.ok(!renderedClasses(tree).includes('quota-modal'), 'closing the modal removes the dialog from view')
 })
 
+test('windowless enterprise Codex accounts format plan, emptyText and headline without false No data', () => {
+  const [withinView] = viewOf({
+    providers: [
+      provider({
+        provider: 'codex',
+        available: true,
+        state: 'within',
+        plan: 'ent26',
+        limits: [],
+      }),
+      notConfigured('maso'),
+    ],
+  })
+  assert.equal(withinView.state, 'within')
+  assert.equal(withinView.statusText, 'Within limit')
+  assert.equal(withinView.emptyText, 'No fixed rolling-window limits reported for this account.')
+  assert.deepEqual(withinView.notes, ['Plan: Enterprise (ent26)'])
+  assert.equal(display.summarizeQuota([withinView, viewOf({ providers: [notConfigured('maso')] })[0]]), 'Within limit')
+
+  const [overView] = viewOf({
+    providers: [
+      provider({
+        provider: 'codex',
+        available: true,
+        state: 'over',
+        plan: 'ent26',
+        message: 'Spend control limit reached.',
+        limits: [],
+      }),
+    ],
+  })
+  assert.equal(overView.state, 'over')
+  assert.equal(overView.statusText, 'Limit reached')
+  assert.equal(overView.message, 'Spend control limit reached.')
+  assert.equal(overView.emptyText, '', 'explicit exhaustion reason replaces generic empty-limit copy')
+  assert.deepEqual(overView.notes, ['Plan: Enterprise (ent26)'])
+  assert.equal(display.summarizeQuota([overView]), 'Limit reached')
+})
+
 test('every quota string the user can read is English', () => {
   for (const [name, text] of [['QuotaMenu.vue', menuSource], ['quotaDisplay.ts', displaySource]]) {
     assert.doesNotMatch(text, /[\u3400-\u9fff\u3040-\u30ff]/, `${name} must not ship non-English copy`)

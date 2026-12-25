@@ -254,6 +254,36 @@ def test_quota_table_renders_booleans_json_style(monkeypatch):
     assert "stale=true" in result.output
 
 
+def test_quota_table_renders_enterprise_windowless_codex_cleanly(monkeypatch):
+    payload = {
+        "providers": [
+            {
+                "provider": "codex",
+                "available": True,
+                "state": "within",
+                "message": "",
+                "as_of": "2026-12-25T10:25:15Z",
+                "stale": False,
+                "limits": [],
+                "plan": "ent26",
+                "credit_balance": None,
+                "enforcing": None,
+            }
+        ]
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    patch_get_client(monkeypatch, handler)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["quota", "--provider", "codex"])
+    assert result.exit_code == 0, result.output
+    assert "codex: within (plan=ent26, as_of=2026-12-25T10:25:15Z)" in result.output
+    assert "No fixed rolling-window limits reported for this account." in result.output
+    assert "scope" not in result.output
+
+
 def test_quota_error_exits_nonzero(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"detail": "boom"})

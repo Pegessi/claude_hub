@@ -74,6 +74,45 @@ def test_is_candidate_quota_exhausted_respects_enforcing_and_freshness() -> None
     }
     assert is_candidate_quota_exhausted(codex_cand, quota_codex_near) is False
 
+    # Windowless Enterprise Codex (ent26): within is eligible & above 10% reserve; over is ineligible
+    from claude_hub.services.cross_reviewer_quota import (
+        is_candidate_below_reserve,
+        is_candidate_ineligible,
+    )
+
+    quota_codex_ent_within = {
+        "codex": ProviderQuota(
+            provider="codex",
+            available=True,
+            state="within",
+            stale=False,
+            plan="ent26",
+            limits=[],
+        )
+    }
+    assert is_candidate_quota_exhausted(codex_cand, quota_codex_ent_within) is False
+    assert is_candidate_ineligible(codex_cand, quota_codex_ent_within) is False
+    assert (
+        is_candidate_below_reserve(codex_cand, quota_codex_ent_within, reserve_percent=10) is False
+    )
+    assert is_candidate_ineligible(traex_cand, quota_codex_ent_within) is False
+
+    quota_codex_ent_over = {
+        "codex": ProviderQuota(
+            provider="codex",
+            available=True,
+            state="over",
+            stale=False,
+            plan="ent26",
+            message="Spend control limit reached.",
+            limits=[],
+        )
+    }
+    assert is_candidate_quota_exhausted(codex_cand, quota_codex_ent_over) is True
+    assert is_candidate_ineligible(codex_cand, quota_codex_ent_over) is True
+    assert is_candidate_below_reserve(codex_cand, quota_codex_ent_over, reserve_percent=10) is True
+    assert is_candidate_ineligible(traex_cand, quota_codex_ent_over) is True
+
     # MASO enforcing=True with Argon over and Astra within
     quota_maso_enforcing = {
         "maso": ProviderQuota(

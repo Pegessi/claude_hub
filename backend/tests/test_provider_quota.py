@@ -436,6 +436,208 @@ def test_codex_bounds_the_number_of_files_it_reads(codex_home, monkeypatch) -> N
     assert quota.state == "no_data"
 
 
+def _enterprise_token_count_line(
+    *,
+    timestamp: str = "2026-12-25T10:25:15.589Z",
+    plan_type: str | None = "ent26",
+    primary: dict | None = None,
+    secondary: dict | None = None,
+    individual_limit: dict | None = None,
+    has_credits: bool | None = True,
+    unlimited: bool | None = False,
+    balance: str | None = None,
+    spend_control_reached: bool | None = None,
+    rate_limit_reached_type: str | None = None,
+) -> str:
+    credits = (
+        None
+        if has_credits is None and unlimited is None and balance is None
+        else {
+            "has_credits": has_credits,
+            "unlimited": unlimited,
+            "balance": balance,
+        }
+    )
+    return json.dumps(
+        {
+            "timestamp": timestamp,
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {"total_token_usage": {"input_tokens": 1}},
+                "rate_limits": {
+                    "limit_id": "codex",
+                    "limit_name": None,
+                    "primary": primary,
+                    "secondary": secondary,
+                    "credits": credits,
+                    "individual_limit": individual_limit,
+                    "spend_control_reached": spend_control_reached,
+                    "plan_type": plan_type,
+                    "rate_limit_reached_type": rate_limit_reached_type,
+                },
+            },
+        }
+    )
+
+
+def test_codex_enterprise_windowless_reading_Does_not_fall_back_to_old_pro_session(
+    codex_home,
+) -> None:
+    """Enterprise accounts without primary/secondary windows must not fall back to older pro sessions."""
+    _write_rollout(
+        codex_home,
+        "rollout-old-pro.jsonl",
+        [_token_count_line(used_percent=36.0, plan_type="pro", balance="27254.5265415000")],
+        mtime=1000.0,
+    )
+    _write_rollout(
+        codex_home,
+        "rollout-new-ent26.jsonl",
+        [_enterprise_token_count_line(plan_type="ent26", has_credits=True, unlimited=False)],
+        mtime=2000.0,
+    )
+
+    quota = pq.read_codex_quota()
+
+    assert quota.provider == "codex"
+    assert quota.available is True
+    assert quota.state == "within"
+    assert quota.stale is False
+    assert quota.plan == "ent26"
+    assert quota.limits == []
+    assert quota.credit_balance is None
+    assert quota.message == ""
+    assert quota.as_of == "2026-12-25T10:25:15.589Z"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_state", "expected_snippet"),
+    [
+        ({"spend_control_reached": True}, "over", "Spend control"),
+        ({"rate_limit_reached_type": "rate_limit_reached"}, "over", "rate limit"),
+        (
+            {"rate_limit_reached_type": "workspace_owner_credits_depleted"},
+            "over",
+            "credits are depleted",
+        ),
+        (
+            {"rate_limit_reached_type": "workspace_member_usage_limit_reached"},
+            "over",
+            "usage limit reached",
+        ),
+        ({"has_credits": False, "unlimited": False}, "over", "No remaining Codex credits"),
+        ({"has_credits": False, "unlimited": True}, "within", ""),
+    ],
+)
+def test_codex_enterprise_account_blockers_and_unlimited_credits(
+    codex_home, kwargs: dict, expected_state: str, expected_snippet: str
+) -> None:
+    _write_rollout(
+        codex_home,
+        "rollout-ent26-status.jsonl",
+        [_enterprise_token_count_line(**kwargs)],
+        mtime=1000.0,
+    )
+
+    quota = pq.read_codex_quota()
+
+    assert quota.available is True
+    assert quota.plan == "ent26"
+    assert quota.state == expected_state
+    if expected_snippet:
+        assert expected_snippet in quota.message
+    else:
+        assert quota.message == ""
+
+
+def test_codex_individual_limit_supports_rolling_and_spend_control_caps(codex_home) -> None:
+    _write_rollout(
+        codex_home,
+        "rollout-ind-spend.jsonl",
+        [
+            _enterprise_token_count_line(
+                individual_limit={
+                    "unit": "usd",
+                    "limit": "100.00",
+                    "used": "85.00",
+                    "remaining_percent": 15.0,
+                    "resets_at": FUTURE_RESET,
+                }
+            )
+        ],
+        mtime=1000.0,
+    )
+    quota = pq.read_codex_quota()
+    assert quota.available is True
+    assert quota.state == "near"
+    assert len(quota.limits) == 1
+    assert quota.limits[0].scope == "individual"
+    assert quota.limits[0].label == "Individual limit"
+    assert quota.limits[0].used_percent == 85
+    assert quota.limits[0].remaining_percent == 15
+
+    # Unlimited spend cap in individual_limit is ignored per Codex SpendControlLimitSnapshot contract
+    _write_rollout(
+        codex_home,
+        "rollout-ind-unlimited.jsonl",
+        [
+            _enterprise_token_count_line(
+                individual_limit={
+                    "unit": "credit",
+                    "limit": "unlimited",
+                    "used": "0",
+                    "remaining_percent": 100,
+                    "resets_at": FUTURE_RESET,
+                }
+            )
+        ],
+        mtime=2000.0,
+    )
+    quota_unlimited = pq.read_codex_quota()
+    assert quota_unlimited.available is True
+    assert quota_unlimited.state == "within"
+    assert quota_unlimited.limits == []
+
+
+def test_codex_auth_json_plan_switch_skips_stale_previous_plan_rollouts(codex_home) -> None:
+    """When auth.json switches to ent26 before a new session finishes, old pro rollouts are skipped."""
+    import base64
+
+    claims = {"https://api.openai.com/auth": {"chatgpt_plan_type": "ent26"}}
+    payload_b64 = (
+        base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).decode("ascii").rstrip("=")
+    )
+    fake_jwt = f"eyJhbGciOiJub25lIn0.{payload_b64}.sig"
+    (codex_home / "auth.json").write_text(
+        json.dumps({"auth_mode": "chatgpt", "tokens": {"id_token": fake_jwt}}),
+        encoding="utf-8",
+    )
+    _write_rollout(
+        codex_home,
+        "rollout-old-pro.jsonl",
+        [_token_count_line(used_percent=36.0, plan_type="pro")],
+        mtime=1000.0,
+    )
+
+    before_new_rollout = pq.read_codex_quota()
+    assert before_new_rollout.available is False
+    assert before_new_rollout.state == "no_data"
+    assert before_new_rollout.plan == "ent26"
+    assert before_new_rollout.limits == []
+
+    _write_rollout(
+        codex_home,
+        "rollout-new-ent26.jsonl",
+        [_enterprise_token_count_line(plan_type="ent26")],
+        mtime=2000.0,
+    )
+    after_new_rollout = pq.read_codex_quota()
+    assert after_new_rollout.available is True
+    assert after_new_rollout.state == "within"
+    assert after_new_rollout.plan == "ent26"
+
+
 # -- MASO ------------------------------------------------------------------
 
 

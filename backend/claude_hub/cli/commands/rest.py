@@ -140,6 +140,8 @@ def _echo_provider_quota(provider: Dict[str, Any]) -> None:
     rows = _quota_limit_rows(provider)
     if rows:
         print_rows(rows, QUOTA_LIMIT_COLUMNS)
+    elif provider.get("available") is True and not provider.get("message") and provider.get("plan"):
+        click.echo("  No fixed rolling-window limits reported for this account.")
 
 
 @click.command("quota")

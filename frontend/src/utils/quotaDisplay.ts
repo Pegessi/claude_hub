@@ -278,9 +278,25 @@ function buildLimitRow(limit: QuotaLimit, index: number, now: number): QuotaLimi
   }
 }
 
+const ENTERPRISE_PLAN_CODES = new Set([
+  'ent26',
+  'enterprise_cbp_automation',
+  'enterprise_cbp_usage_based',
+])
+
+export function formatPlanName(plan: string): string {
+  const trimmed = plan.trim()
+  if (!trimmed) return ''
+  const lower = trimmed.toLowerCase()
+  if (/^ent\d+$/i.test(trimmed) || ENTERPRISE_PLAN_CODES.has(lower)) {
+    return `Enterprise (${trimmed})`
+  }
+  return trimmed
+}
+
 function buildNotes(provider: ProviderQuota): string[] {
   const notes: string[] = []
-  if (provider.plan) notes.push(`Plan: ${provider.plan}`)
+  if (provider.plan) notes.push(`Plan: ${formatPlanName(provider.plan)}`)
   if (provider.credit_balance) {
     if (/^-?\$/.test(provider.credit_balance)) {
       notes.push(`Credit balance: ${provider.credit_balance}`)
@@ -331,6 +347,11 @@ export function buildProviderView(
   const fallbackMessage = !configured
     ? 'This Hub is not configured for this provider.'
     : available ? '' : 'This provider did not report any quota.'
+  const emptyText = rows.length || !available || firstRead || provider.message
+    ? ''
+    : state === 'within' || state === 'no_limit'
+      ? 'No fixed rolling-window limits reported for this account.'
+      : 'This provider reported no limits.'
 
   return {
     key: provider.provider || `provider-${state}`,
@@ -357,7 +378,7 @@ export function buildProviderView(
     refreshing,
     firstRead,
     rows,
-    emptyText: rows.length || !available || firstRead ? '' : 'This provider reported no limits.',
+    emptyText,
     notes: buildNotes(provider),
   }
 }
@@ -420,14 +441,21 @@ export function summarizeQuota(views: QuotaProviderView[]): string {
   // counted as unavailable.
   const settled = configured.filter(view => !view.firstRead)
   const unavailable = settled.filter(view => view.state === 'unavailable').length
+  const hasWindowlessStatus = !remaining.length && settled.some(
+    view => view.state === 'over' || view.state === 'near' || view.state === 'within' || view.state === 'no_limit',
+  )
 
   const parts: string[] = []
   if (remaining.length) parts.push(`Lowest ${formatPercent(Math.min(...remaining))} left`)
   else if (!configured.length) parts.push('Not configured')
   else if (!settled.length) parts.push('Loading')
   else if (unavailable === settled.length) parts.push('Unavailable')
+  else if (settled.some(view => view.state === 'over')) parts.push(STATE_LABELS.over)
+  else if (settled.some(view => view.state === 'near')) parts.push(STATE_LABELS.near)
+  else if (settled.some(view => view.state === 'within')) parts.push(STATE_LABELS.within)
+  else if (settled.some(view => view.state === 'no_limit')) parts.push(STATE_LABELS.no_limit)
   else parts.push('No data')
-  if (remaining.length && unavailable) {
+  if ((remaining.length || hasWindowlessStatus) && unavailable) {
     parts.push(`${unavailable} provider${unavailable > 1 ? 's' : ''} unavailable`)
   }
   // "stale" is the stronger claim and already implies the number is not live.

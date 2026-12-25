@@ -489,6 +489,48 @@ test('computes live quota badges and <15% reserve auto-skip flags accurately', (
   assert.equal(missingBadge.state, 'unknown')
   assert.equal(missingBadge.willAutoSkip, false)
 
+  // Windowless Codex Enterprise (`ent26`, `limits: []`, `available: true`) renders Available / Exhausted accurately
+  const codexEnterpriseWithin = catalog.normalizeProviderCatalogEntry({
+    provider: 'codex',
+    label: 'Codex',
+    models: ['gpt-5.4'],
+    quota_state: 'within',
+    quota_summary: {
+      state: 'within',
+      available: true,
+      stale: false,
+      plan: 'ent26',
+      limits: [],
+    },
+  })
+  const codexEntBadge = catalog.computeProviderQuotaBadge(codexEnterpriseWithin, 15)
+  assert.equal(codexEntBadge.state, 'within')
+  assert.equal(codexEntBadge.label, 'Available')
+  assert.equal(codexEntBadge.remainingPercent, null)
+  assert.equal(codexEntBadge.willAutoSkip, false)
+  assert.equal(codexEntBadge.tone, 'ok')
+  assert.match(codexEntBadge.tooltip, /Enterprise \(ent26\)/)
+
+  const codexEnterpriseOver = catalog.normalizeProviderCatalogEntry({
+    provider: 'codex',
+    label: 'Codex',
+    models: ['gpt-5.4'],
+    quota_state: 'over',
+    quota_summary: {
+      state: 'over',
+      available: true,
+      stale: false,
+      plan: 'ent26',
+      limits: [],
+    },
+  })
+  const codexEntOverBadge = catalog.computeProviderQuotaBadge(codexEnterpriseOver, 15)
+  assert.equal(codexEntOverBadge.state, 'over')
+  assert.equal(codexEntOverBadge.label, 'Exhausted')
+  assert.equal(codexEntOverBadge.willAutoSkip, true)
+  assert.equal(codexEntOverBadge.tone, 'danger')
+  assert.match(codexEntOverBadge.tooltip, /Enterprise \(ent26\)/)
+
   // Stale reading with state: 'over' / available: false must render Stale (willAutoSkip: false), matching backend
   const staleOver = catalog.normalizeProviderCatalogEntry({
     provider: 'codex',
