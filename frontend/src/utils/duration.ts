@@ -14,6 +14,22 @@ export function parseTimestampMs(value?: string | null): number | null {
   return Number.isFinite(timestamp) ? timestamp : null
 }
 
+/** Parse a Hub-written timestamp into epoch milliseconds.
+ *
+ *  The Hub writes UTC, but a serialized datetime can still reach a browser
+ *  without its offset (``2026-11-10T17:18:49.175424``). ``Date.parse`` reads
+ *  that as the *client's* zone, so an eight-hour-old value looks current to a
+ *  +8 reader and a fresh one looks stale anywhere else. A missing offset is
+ *  therefore read as UTC, exactly as the polled runtime status does.
+ *
+ *  Returns ``null`` for a missing or unparseable value. */
+export function parseServerTimestampMs(value?: string | null): number | null {
+  if (!value) return null
+  const normalised = /(Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`
+  const timestamp = Date.parse(normalised)
+  return Number.isFinite(timestamp) ? timestamp : null
+}
+
 /** Render an ISO-8601 timestamp as a wall-clock label — ``17:27``.
  *
  *  Local time, 24-hour, no seconds: this sits beside the actions under a

@@ -1,5 +1,6 @@
 import type { ChatRuntimeStatus } from '../owners'
 import type { AgentRuntimeStatus } from '@/types'
+import { parseServerTimestampMs } from '@/utils/duration'
 
 /** One tab's polled status, as the backend sends it. */
 export interface RuntimeStatusSample {
@@ -15,10 +16,11 @@ export const RUNTIME_STATUS_MAX_AGE_MS = 60_000
  *
  *  ``Date.parse`` would read those as *local* time, so an eight-hour-old sample
  *  looks current to a +8 client (and a future-looking one to anywhere else).
- *  Treat a missing offset as UTC, which is what the Hub writes. */
+ *  {@link parseServerTimestampMs} treats a missing offset as UTC, which is what
+ *  the Hub writes; ``NaN`` here keeps the "no usable timestamp" branch below
+ *  distinguishable from a real instant. */
 function sampledAtMs(raw: string): number {
-  const normalised = /(Z|[+-]\d{2}:?\d{2})$/.test(raw) ? raw : `${raw}Z`
-  return Date.parse(normalised)
+  return parseServerTimestampMs(raw) ?? Number.NaN
 }
 
 /** Reduce a polled status to what a footer sentence needs, or ``null``.

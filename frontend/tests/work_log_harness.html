@@ -137,6 +137,9 @@
             // The pane reports the turn's descriptor count; the gate sets it per
             // case to model a turn whose events are not reduced into parts yet.
             turnEventCount: () => props.eventCount ?? null,
+            // This harness drives the state line and the counts, not the live
+            // writing speed: the pane reports that separately.
+            turnOutputRate: () => null,
             latestTurnKey: ref(props.currentTurn?.key ?? completedTurn.key),
             toggleTurnProcess: () => {},
             retryHistoryDetail: () => {},

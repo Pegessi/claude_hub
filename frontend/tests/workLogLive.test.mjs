@@ -125,7 +125,7 @@ async function mountFooter() {
     setup() {
       // The pane reports the turn's event count; this fixture has no descriptor,
       // so the footer is the parts-only case.
-      vue.provide(owners.chatTimelineKey, { turns, turnEventCount: () => null })
+      vue.provide(owners.chatTimelineKey, { turns, turnEventCount: () => null, turnOutputRate: () => null })
       return () => vue.h(ChatTurnWorking, { startedAt: new Date(Date.now() - 65_000).toISOString() })
     },
   })
@@ -207,7 +207,7 @@ test('a follow-up turn ignores a pre-turn attention sample and updates when post
   const { renderer } = createRenderer()
   const app = renderer.createApp({
     setup() {
-      vue.provide(owners.chatTimelineKey, { turns, turnEventCount: () => null })
+      vue.provide(owners.chatTimelineKey, { turns, turnEventCount: () => null, turnOutputRate: () => null })
       vue.provide(owners.chatIdentityKey, { runtimeSample, connectionState })
       return () => vue.h(ChatTurnWorking, { startedAt: turnStartIso })
     },

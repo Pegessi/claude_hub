@@ -9,10 +9,11 @@ import { isQuietDotTurn } from '@/utils/dotApi'
 import { isTimelineNearBottom } from '@/utils/timelineFollow'
 import { createTimelineActivation, type TimelinePhase } from '@/utils/timelineActivation'
 import { TIMELINE_PAGE_SIZE, selectTimelineWindow, timelineWindowStart } from '@/utils/timelineWindow'
-import { parseTimestampMs } from '@/utils/duration'
+import { parseServerTimestampMs, parseTimestampMs } from '@/utils/duration'
 import { withOptimisticCancelled } from '@/utils/agentStreamStopReset'
 import { createSubthreadThinkingPresenter } from '@/utils/thinkingPresentation'
 import { isTurnProcessExpanded, presentTurnParts, turnProcessFoldSignature } from '@/features/chat/presentation/chatTurnPresentation'
+import { OutputRateTracker, outputRateText, type OutputRate } from '../worklog/outputRate'
 
 interface Dependencies {
   historyReady: Ref<boolean>
@@ -347,15 +348,31 @@ export function useChatTimeline(deps: Dependencies) {
     return count > 0 ? count : null
   }
 
-  /** Output events per turn, counted as they arrive.
+  /** How fast the turn in flight is writing, in tokens per second, or ``null``
+   *  when it is not writing at all.
+   *
+   *  ``nowMs`` comes from the caller: the footer owns the one-second tick, so
+   *  a turn that has gone quiet silences its own speed line without waiting for
+   *  another event to arrive. Only the turn the pane is watching has a window
+   *  (see {@link accountObservedTurnEvents}), so a historical turn reports
+   *  nothing rather than a stale pace. */
+  function turnOutputRate(turn: TimelineTurn, nowMs: number): OutputRate | null {
+    if (!turn.turnId) return null
+    return observedTurnCounts.value.get(turn.turnId)?.output.rate(nowMs) ?? null
+  }
+
+  /** Output events per turn, counted as they arrive, and — for the turn in
+   *  flight — the text each delta carried, so the footer can report how fast
+   *  the model is writing.
    *
    *  ``turn_started``/``turn_completed`` are the turn's punctuation, not output:
    *  counting them would make a turn with nothing on screen look like it had
    *  something to show, and the footer would stop saying it is still waiting for
    *  a first response. Sequences already counted are skipped, so a replay or a
    *  history-detail insertion cannot count the same event twice. */
-  /** Per turn: how many output events this pane watched, and the highest
-   *  sequence it has counted for that turn.
+  /** Per turn: how many output events this pane watched, the highest
+   *  sequence it has counted for that turn, and the delta clock behind that
+   *  turn's live writing speed.
    *
    *  The mark is per turn, not global, so a different turn's events are never
    *  mistaken for a replay — and a detail read that replays a turn's middle
@@ -364,11 +381,35 @@ export function useChatTimeline(deps: Dependencies) {
    *
    *  ``shallowRef`` + copy-on-write: a plain Map mutated in a watcher is invisible
    *  to Vue, and a footer that reads the count would keep showing the number it
-   *  saw first. */
-  const observedTurnCounts = shallowRef(new Map<string, { count: number; through: number }>())
+   *  saw first. The same replacement is what tells the footer that a new delta
+   *  reached the {@link OutputRateTracker}, whose sample window mutates in
+   *  place. */
+  const observedTurnCounts = shallowRef(new Map<string, {
+    count: number
+    through: number
+    output: OutputRateTracker
+  }>())
 
-  function countObservedTurnEvents(): void {
+  /** Which turn the pane last treated as the live one. A turn that finishes
+   *  hands its window to nobody: the next turn starts measuring from its own
+   *  first delta instead of inheriting the previous pace. */
+  let liveOutputTurnId: string | null = null
+
+  /** The newest turn the stream has reported, read from the tail so an idle
+   *  conversation costs one comparison rather than a full scan. */
+  function liveTurnId(): string | null {
+    const events = deps.events.value
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const turnId = events[index].turn_id
+      if (turnId) return turnId
+    }
+    return null
+  }
+
+  function accountObservedTurnEvents(): void {
     const counted = new Map(observedTurnCounts.value)
+    const liveId = liveTurnId()
+    const nowMs = Date.now()
     let changed = false
     for (const event of deps.events.value) {
       const turnId = event.turn_id
@@ -379,13 +420,30 @@ export function useChatTimeline(deps: Dependencies) {
       // counting them would make a turn with nothing on screen look productive
       // and hide the waiting state.
       const produced = event.type === 'turn_started' || event.type === 'turn_completed' ? 0 : 1
-      counted.set(turnId, {
+      const entry = {
         count: (seen?.count ?? 0) + produced,
         through: event.stream_sequence,
-      })
+        output: seen?.output ?? new OutputRateTracker(),
+      }
+      counted.set(turnId, entry)
       changed = true
+      // Only the turn in flight has a speed worth showing, and its samples are
+      // stamped with the provider's write time: a hydration replay of older
+      // text lands outside the window and adds nothing to "now".
+      if (turnId !== liveId) continue
+      const text = outputRateText(event)
+      const atMs = parseServerTimestampMs(event.created_at)
+      if (text === null || atMs === null) continue
+      entry.output.record(text, atMs, nowMs)
     }
     if (changed) observedTurnCounts.value = counted
+    if (liveId !== liveOutputTurnId) {
+      // Drop the previous turn's samples once it stops being the live one:
+      // keeping them would let a finished turn's pace sit in memory and, worse,
+      // answer for a turn it does not belong to.
+      if (liveOutputTurnId !== null) counted.get(liveOutputTurnId)?.output.reset()
+      liveOutputTurnId = liveId
+    }
   }
 
   const subthreadPartsFor = createSubthreadThinkingPresenter()
@@ -684,7 +742,7 @@ export function useChatTimeline(deps: Dependencies) {
   }
 
   function registerWatchers() {
-    watch(() => deps.events.value, countObservedTurnEvents, { immediate: true, deep: false })
+    watch(() => deps.events.value, accountObservedTurnEvents, { immediate: true, deep: false })
 
     watch(
       () => [deps.events.value.length, deps.pendingTurns.value.length],
@@ -820,6 +878,7 @@ export function useChatTimeline(deps: Dependencies) {
     ensureSubthreadDetailsLoaded,
     turnPartsFor,
     turnEventCount,
+    turnOutputRate,
     retryHistoryDetail,
     subthreadPartsFor,
     turnFoldSignature,

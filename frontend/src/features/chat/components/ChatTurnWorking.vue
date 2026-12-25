@@ -35,10 +35,13 @@
       >{{ elapsedLabel }}</time>
     </div>
     <div
-      v-if="countsLabel"
+      v-if="countsLabel || ratePhrase"
       class="turn-working-counts"
     >
-      <span class="turn-working-counts-text">
+      <span
+        v-if="countsLabel"
+        class="turn-working-counts-text"
+      >
         <template
           v-if="countParts.prefix"
         >{{ countParts.prefix }}</template>
@@ -50,6 +53,17 @@
           v-if="countParts.suffix"
         >{{ `${countParts.prefix || countParts.failed ? ' · ' : ''}${countParts.suffix}` }}</template>
       </span>
+      <!-- How fast it is writing, right after how much it has written. The
+           tooltip carries the method: this number is read from the arrived
+           text, never from a provider token counter. Hidden from assistive
+           technology for the same reason the stopwatch is: it changes every
+           second, and a reader that announced it would never stop talking. -->
+      <span
+        v-if="ratePhrase"
+        class="turn-working-rate"
+        :title="rateTitle"
+        aria-hidden="true"
+      >{{ ratePhrase }}</span>
     </div>
     <!-- Nothing has come back yet: say why that can be, once it is worth saying.
          A bare clock in an empty pane reads like a stall. -->
@@ -75,13 +89,14 @@ import {
   workLogCountLabel,
   workLogCountParts,
 } from '../worklog/workLog'
+import { OUTPUT_RATE_TOOLTIP, outputRateLabel } from '../worklog/outputRate'
 
 const props = defineProps<{ startedAt: string | null }>()
 
 // This footer only renders for the turn in flight, which is the newest turn of
 // the pane — reading it from the owner keeps ChatTurn.vue from having to pass
 // the whole part list down just for a label.
-const { turns, turnEventCount } = requireChatOwner(chatTimelineKey)
+const { turns, turnEventCount, turnOutputRate } = requireChatOwner(chatTimelineKey)
 
 // The Hub's own view of this tab is what makes a silent turn legible: "running,
 // nothing written yet" and "offline, nothing can arrive" look identical in a
@@ -155,6 +170,29 @@ const elapsedMs = computed(() => {
 })
 
 const elapsedLabel = computed(() => formatStopwatch(elapsedMs.value))
+
+/** How fast the model is writing right now, in tokens per second.
+ *
+ *  The window ages out on this footer's own one-second clock, so a turn that
+ *  stops writing silences the number without waiting for another event — and a
+ *  blocked turn is not producing anything, so it never shows a speed it could
+ *  not be making. The pane owns the samples: this footer only asks. */
+const outputRate = computed(() => {
+  const turn = turns.value[turns.value.length - 1]
+  if (!turn || step.value.waiting) return null
+  return turnOutputRate(turn, now.value)
+})
+
+/** ``· ~48 tok/s``: the speed rides after the event count and brings its own
+ *  separator, so the second line still reads as one sentence. */
+const ratePhrase = computed(() => {
+  const rate = outputRate.value
+  if (rate === null) return ''
+  return `${countsLabel.value ? ' · ' : ''}${outputRateLabel(rate)}`
+})
+
+/** Why the number carries a tilde: the method, for anyone who hovers. */
+const rateTitle = OUTPUT_RATE_TOOLTIP
 
 /** Only the window before the first event gets an explanation: everywhere else
  *  the step itself says what is happening. */
@@ -259,6 +297,15 @@ const hint = computed(() => {
 
 .turn-working-counts-text {
   color: var(--ch-color-text-subtle);
+  opacity: 0.85;
+}
+
+/* The writing speed sits on the counts line, so it takes the same quiet tone.
+   ``tabular-nums`` keeps the digits from shuffling the label sideways every
+   second: without it, a 3-digit reading visibly shifts the phrase before it. */
+.turn-working-rate {
+  color: var(--ch-color-text-subtle);
+  font-variant-numeric: tabular-nums;
   opacity: 0.85;
 }
 

@@ -707,6 +707,87 @@ test('a turn that began in this pane still reports how many events it has produc
   assert.equal(countFor(), 40, 'the larger count wins')
 })
 
+test('the live speed is measured from live deltas, never from replayed history', async t => {
+  // The footer's "~48 tok/s" must come from text that arrived while the pane
+  // was watching, stamped with the provider's own write time. A hydration
+  // replay delivers a whole turn at one instant, so counting arrival times
+  // would print a burst nobody wrote; counting write times keeps a refresh
+  // honest, and the window silences a turn that has stopped.
+  const h = await mount(t)
+  const stream = h.state.streams[0]
+  const timeline = h.owner(h.keys.chatTimelineKey)
+  const now = Date.now()
+  const event = (sequence, type, payload = {}, offsetMs = 0, turnId = 'live') => ({
+    stream_sequence: sequence, type, payload, session_id: 's', tab_id: 'one',
+    turn_id: turnId, agent_type: 'claude', created_at: new Date(now + offsetMs).toISOString(),
+    redacted: false,
+  })
+  const rateNow = () => timeline.turnOutputRate(timeline.turns.value.at(-1), now)
+
+  // A minute of history arrives as one hydration batch.
+  const replayed = [event(1, 'turn_started', { summary: 'answered a minute ago' }, -60_000, 'old-turn')]
+  for (let index = 0; index < 200; index += 1) {
+    replayed.push(event(
+      2 + index,
+      'text_delta',
+      { text: 'history written a minute ago ' },
+      -60_000 + index * 100,
+      'old-turn',
+    ))
+  }
+  stream.events.value = replayed
+  await flush()
+  assert.equal(
+    rateNow(),
+    null,
+    'a turn that stopped writing before the window has no live speed to report',
+  )
+
+  // A live turn: 20 characters every 100ms is five tokens each, 50 tok/s.
+  const live = [event(300, 'turn_started', { summary: 'answering now' }, -2_000)]
+  for (let index = 0; index < 20; index += 1) {
+    live.push(event(301 + index, 'text_delta', { text: 'x'.repeat(20) }, -2_000 + index * 100))
+  }
+  stream.events.value = live
+  await flush()
+  const rate = rateNow()
+  assert.ok(rate, 'the live turn reports a speed')
+  assert.ok(
+    Math.abs(rate.perSecond - 50) < 8,
+    `expected about 50 tok/s, read ${rate.perSecond.toFixed(1)}`,
+  )
+
+  // Rebuilding the event array (a rescan) must not record the same deltas twice:
+  // the pane's sequence mark already counted them.
+  const before = rateNow()
+  stream.events.value = stream.events.value.map(item => ({ ...item }))
+  await flush()
+  assert.deepEqual(rateNow(), before, 'a rescan is not a second batch of output')
+
+  // Thinking deltas count too: a reasoning burst is the model writing.
+  stream.events.value = [
+    ...stream.events.value,
+    event(330, 'thinking_delta', { text: 'y'.repeat(400) }, -100),
+  ]
+  await flush()
+  const withThinking = rateNow()
+  assert.ok(withThinking.tokens > before.tokens, 'reasoning deltas count toward the rate')
+
+  // Once a new turn starts, the finished turn keeps its count but not its pace.
+  const finished = timeline.turns.value.at(-1)
+  stream.events.value = [
+    ...stream.events.value,
+    event(331, 'turn_started', { summary: 'next question' }, 0, 'turn-2'),
+  ]
+  await flush()
+  assert.equal(timeline.turns.value.at(-1).turnId, 'turn-2')
+  assert.equal(
+    timeline.turnOutputRate(finished, now),
+    null,
+    'a turn that is no longer live reports no stale pace',
+  )
+})
+
 test('a turn that began while the tab was hidden is backfilled on return', async t => {
   // H-2.1(a) of the second review: the "joined mid-flight" baseline was fixed at
   // construction, so a turn that started while the pane was deactivated looked
