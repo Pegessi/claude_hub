@@ -50,10 +50,13 @@ _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _LOCAL_HOME_PATH_RE = re.compile(r"/(?:home|Users)/[^/\s\"'`]+")
 _MAX_ITEM_TITLE_CHARS = 140
 _MAX_ITEM_TARGET_CHARS = 72
+# The raw outlet token (``skill_patch`` / ``workspace_lesson``) stays verbatim.
+_MAX_ITEM_OUTLET_CHARS = 40
 _MAX_CHANGE_SUMMARY_CHARS = 180
 _MAX_HIGHLIGHTS = 4
 _MAX_HIGHLIGHT_CHARS = 160
 _MAX_SUMMARY_CHARS = 300
+_MAX_FOOTER_CHARS = 240
 # A digest mention inside a notice: ``digest-YYYYMMDD-HHMMSS-<hex>``.
 _SLEEP_DIGEST_MENTION_RE = re.compile(r"\b(digest-\d{8}-\d{6}-[0-9a-fA-F]{4,16})\b")
 _TERMINAL_ACCEPTED = frozenset({"accept", "accepted", "applied", "merged", "done"})
@@ -390,14 +393,19 @@ def build_sleep_evolution_digest_card(
 
     Digest v2 fields are rendered when present and every v1 field is still read:
 
-    * ``summary`` — one plain-language conclusion for the whole batch.
+    * ``summary`` — one plain-language conclusion on the top line
+      (``**结论**：…``).
     * ``title`` — the candidate title (up to 140 characters, cut at a sentence
-      or clause boundary instead of ending mid-word).
-    * ``highlights`` — 2-4 plain-language bullets per item; a v1
-      ``friction_evidence`` string is shown as the evidence line instead.
-    * ``change_summary`` — one line of change/verification status; falls back to
-      diff statistics (``change_stats``, ``diff_stat``, ``files_changed``).
-    * ``mr_url`` — rendered as a ``[查看变更]`` link.
+      or clause boundary instead of ending mid-word), followed by the raw
+      ``outlet`` token in parentheses (``（`skill_patch`）``); a digest without
+      an outlet falls back to the target scope.
+    * ``highlights`` — 2-4 plain-language bullets per item, rendered as a plain
+      numbered list with no section label. A v1 ``friction_evidence`` string is
+      split into the same list instead.
+    * ``mr_url`` / ``mr_number`` — the last entry of that list
+      (``- [查看变更](url)``), never a line of its own.
+    * ``footer`` (``footer_note`` / ``note``) — optional closing note at the end
+      of the card.
 
     Each item keeps its three callbacks: ``[合并生效]`` (accept),
     ``[看 diff]`` (diff) and ``[驳回]`` (reject). Bodies are clipped and the
@@ -441,6 +449,10 @@ def build_sleep_evolution_digest_card(
                     or "",
                     _MAX_ITEM_TARGET_CHARS,
                 ),
+                "outlet": _clip(
+                    raw_item.get("outlet") or raw_item.get("source_kind") or "",
+                    _MAX_ITEM_OUTLET_CHARS,
+                ),
                 "change": _format_change_summary(raw_item),
                 "highlights": highlights,
                 "evidence_bullets": [] if highlights else _format_evidence_bullets(raw_item),
@@ -453,6 +465,12 @@ def build_sleep_evolution_digest_card(
                     or "",
                     180,
                 ),
+                "mr_number": str(
+                    raw_item.get("mr_number")
+                    or override.get("mr_number")
+                    or raw_item.get("mr")
+                    or ""
+                ).strip(),
                 "mr_url": mask_secrets(
                     str(
                         override.get("mr_url")
@@ -485,13 +503,18 @@ def build_sleep_evolution_digest_card(
         displayed = prepared_items[:max_items]
         elements: list[dict[str, object]] = []
         digest_summary = _clip(digest.get("summary") or "", _MAX_SUMMARY_CHARS)
+        digest_footer = _clip(
+            digest.get("footer") or digest.get("footer_note") or digest.get("note") or "",
+            _MAX_FOOTER_CHARS,
+        )
         pending_count = sum(1 for st in resolved_statuses if st in {"pending", "failed"})
+        # One clean conclusion on top; the batch identity stays a quiet second line
+        # instead of a bold label of its own.
         meta_lines: list[str] = []
         if digest_summary:
-            meta_lines.append(f"**一句话结论**：{digest_summary}")
+            meta_lines.append(f"**结论**：{digest_summary}")
         meta_lines.append(
-            f"**批次**：`{digest_id}` · 候选 **{len(prepared_items)}** 项 · "
-            f"待处理 **{pending_count}** 项"
+            f"`{digest_id}` · 候选 {len(prepared_items)} 项 · 待处理 {pending_count} 项"
         )
         elements.append(_card_markdown_element(_safe_card_markdown("\n".join(meta_lines))))
 
@@ -499,24 +522,28 @@ def build_sleep_evolution_digest_card(
             elements.append(_card_markdown_element("本批次暂无待确认的候选进化项。"))
 
         for idx, entry in enumerate(displayed, 1):
-            lines = [f"**{idx}. {entry['title']}**  {_status_badge(entry['status'])}"]
-            if entry["target"]:
-                lines.append(f"**目标**：{entry['target']}")
-            lines.append(f"**改了什么**：{entry['change']}")
-            if entry["highlights"]:
-                lines.append("**踩了什么坑 → 记住什么**：")
-                for point_no, point in enumerate(entry["highlights"], 1):
-                    lines.append(f"{point_no}. {_clip(point, highlight_limit)}")
-            elif entry["evidence_bullets"]:
-                lines.append("**踩坑证据**：")
-                for point_no, point in enumerate(entry["evidence_bullets"], 1):
-                    lines.append(f"{point_no}. {_clip(point, highlight_limit)}")
-            elif entry["evidence"]:
-                lines.append(f"**踩坑证据**：{_clip(entry['evidence'], highlight_limit)}")
+            # The outlet token keeps its code shape; a digest without one falls back
+            # to the target scope in plain Chinese parentheses on the title line.
+            tag = f"`{entry['outlet']}`" if entry["outlet"] else entry["target"]
+            head = f"**{idx}. {entry['title']}**"
+            if tag:
+                head += f"（{tag}）"
+            lines = [f"{head}  {_status_badge(entry['status'])}"]
+            points = entry["highlights"] or entry["evidence_bullets"]
+            for point_no, point in enumerate(points, 1):
+                lines.append(f"{point_no}. {_clip(point, highlight_limit)}")
+            if not points:
+                # v1 digest without splittable evidence still shows something useful.
+                fallback_line = entry["evidence"] or entry["change"]
+                if fallback_line:
+                    lines.append(_clip(fallback_line, highlight_limit))
             if entry["result_note"]:
-                lines.append(f"**执行结果**：{entry['result_note']}")
+                lines.append(entry["result_note"])
+            # The MR link is the last entry of the item list, not a label of its own.
             if entry["mr_url"].startswith(("https://", "http://")):
-                lines.append(f"**MR**：[查看变更]({entry['mr_url']})")
+                lines.append(f"- [查看变更]({entry['mr_url']})")
+            elif entry["mr_number"]:
+                lines.append(f"- MR !{entry['mr_number']}")
 
             elements.append(_card_markdown_element(_safe_card_markdown("\n".join(lines))))
             mutating_disabled = entry["status"] in {"accepted", "rejected", "processing"}
@@ -561,6 +588,9 @@ def build_sleep_evolution_digest_card(
                     _safe_card_markdown(f"…（受飞书卡片大小限制，其余 {omitted} 项已折叠）")
                 )
             )
+
+        if digest_footer:
+            elements.append(_card_markdown_element(_safe_card_markdown(digest_footer)))
 
         return {
             "config": {"wide_screen_mode": True, "update_multi": True},
