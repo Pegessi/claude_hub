@@ -1165,13 +1165,17 @@ async def test_scheduled_next_turn_takes_an_idle_root_and_keeps_native_children(
 
 @pytest.mark.asyncio
 async def test_children_after_a_scheduled_takeover_are_never_aborted(tmp_path, monkeypatch) -> None:
-    """A later Feishu message or Web steer must queue, never abort the open tree.
+    """Feishu must park and Web steer must run Steer-First without aborting the tree.
 
     After a due timer takes the next-turn boundary, the Hub turn lane belongs to
     a background turn while the earlier turn's native children keep running.
-    ``cancel_active_turn`` aborts the whole provider tree, so neither the Feishu
-    preemption branch nor a steer fallback may reach it.
+    ``cancel_active_turn`` aborts the whole provider tree, children included. A
+    Feishu message must neither cancel nor steer mid-turn into the streaming
+    scheduled root (always raising ``NativeSteerUnavailable`` -> HTTP 409
+    ``chat_busy`` so Feishu queues cleanly), while a Web steer runs Steer-First
+    in place without aborting children.
     """
+    from claude_hub.api.routes.agent_stream import dispatch as dispatch_api
     from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
 
     monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
@@ -1210,30 +1214,47 @@ async def test_children_after_a_scheduled_takeover_are_never_aborted(tmp_path, m
         assert "child" in provider._active_agents
         posts = [call for call in server.calls if call[1].endswith("/messages")]
 
-        # A transport that cannot queue would park the message: the one thing it
-        # must never do is cancel the tree.
-        with monkeypatch.context() as patch:
-            patch.setattr(provider, "can_steer_in_place", lambda: False)
-            with pytest.raises(NativeSteerUnavailable) as excinfo:
-                await tailer.send_message(
-                    "Feishu reply", [], "feishu-turn", turn_metadata={"origin": "feishu"}
-                )
+        # Even when the transport can steer in place, a Feishu message must NOT
+        # steer mid-turn into the streaming scheduled root or abort children.
+        assert provider.can_steer_in_place() is True
+        with pytest.raises(NativeSteerUnavailable) as excinfo:
+            await tailer.send_message(
+                "Feishu reply", [], "feishu-turn", turn_metadata={"origin": "feishu"}
+            )
         assert excinfo.value.authoritative_unaccepted
+        mapped = dispatch_api.map_send_exception(excinfo.value)
+        assert mapped.status_code == 409
+        assert mapped.headers == {dispatch_api.CHAT_ERROR_REASON_HEADER: "chat_busy"}
         assert [call for call in server.calls if call[1].endswith("/messages")] == posts
         assert "child" in provider._active_agents
         assert provider.turn_in_flight
+        assert tailer._active_turn_id == "turn-2"
+        page = await tailer._store.read_since(-1, 400)
+        assert not [event for event in page.events if event.turn_id == "feishu-turn"]
 
-        # With the tree accepting a queued next turn, the Feishu message joins it.
-        await tailer.send_message(
-            "Feishu reply", [], "feishu-turn", turn_metadata={"origin": "feishu"}
-        )
-        # A Web steer on top of that turn steers the live tree as well.
+        # When the transport cannot steer in place, a Web steer also parks
+        # instead of falling back to cancel_active_turn.
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "can_steer_in_place", lambda: False)
+            with pytest.raises(NativeSteerUnavailable) as steer_exc:
+                await tailer.send_message(
+                    "Web steer blocked",
+                    [],
+                    "steer-blocked",
+                    delivery="steer",
+                    turn_metadata={"origin": "web"},
+                )
+        assert steer_exc.value.authoritative_unaccepted
+        assert [call for call in server.calls if call[1].endswith("/messages")] == posts
+        assert tailer._active_turn_id == "turn-2"
+
+        # A Web steer on top of the open tree steers in place via Steer-First.
         await tailer.send_message(
             "Web steer", [], "steer-turn", delivery="steer", turn_metadata={"origin": "web"}
         )
 
         assert (
-            len([call for call in server.calls if call[1].endswith("/messages")]) == len(posts) + 2
+            len([call for call in server.calls if call[1].endswith("/messages")]) == len(posts) + 1
         )
         assert not any(
             method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
@@ -1243,10 +1264,366 @@ async def test_children_after_a_scheduled_takeover_are_never_aborted(tmp_path, m
         assert "child" in tailer._active_subagent_threads
         assert provider.turn_in_flight
         assert tailer._active_turn_id == "steer-turn"
+        # A Web steer closes the superseded turn as steered/cancelled, NEVER as
+        # a background sub-agent injection.
+        page = await tailer._store.read_since(-1, 400)
+        turn2_completed = [
+            event
+            for event in page.events
+            if event.type == AgentStreamEventType.TURN_COMPLETED and event.turn_id == "turn-2"
+        ]
+        assert len(turn2_completed) == 1
+        assert turn2_completed[0].payload["status"] == "cancelled"
+        assert turn2_completed[0].payload["steered"] is True
+        assert "injected" not in turn2_completed[0].payload
         # The tree still owns the stream: every write reused it.
         assert len(server.streams) == 1
     finally:
         tailer.unsubscribe_completion(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_open_tree_web_steer_rejection_uses_steer_first_and_never_orphans_tree(
+    tmp_path, monkeypatch
+) -> None:
+    """A rejected Web steer on an open tree must publish nothing and keep the tree live.
+
+    If ``steer_active_turn`` returns ``False`` while native children run,
+    Steer-First rejects before publishing any ``TURN_COMPLETED`` or
+    ``TURN_STARTED``, cleans up unpublished previews, keeps ``_active_turn_id``
+    and ``turn_in_flight`` intact, never calls ``cancel_active_turn``, and maps
+    to HTTP 409 ``chat_busy``.
+    """
+    from claude_hub.api.routes.agent_stream import dispatch as dispatch_api
+    from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
+
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "state"))
+    record = session()
+    server = MasoServer()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Investigate.", [], "turn-1", turn_metadata={"origin": "web"})
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "child"})
+        assert await _eventually(lambda: provider.native_children_running)
+        assert await _eventually(lambda: "child" in tailer._active_subagent_threads, attempts=900)
+        posts = [call for call in server.calls if call[1].endswith("/messages")]
+
+        steer_calls: list[tuple[str, list[bytes]]] = []
+
+        async def reject_steer(text: str, images: list[bytes], **_kwargs: Any) -> bool:
+            steer_calls.append((text, list(images)))
+            return False
+
+        deleted_previews: list[str] = []
+        orig_delete = tailer.attachment_store._delete_by_id
+
+        async def track_delete(att_id: str) -> None:
+            deleted_previews.append(att_id)
+            await orig_delete(att_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "steer_active_turn", reject_steer)
+            patch.setattr(tailer.attachment_store, "_delete_by_id", track_delete)
+            with pytest.raises(NativeSteerUnavailable) as excinfo:
+                await tailer.send_message(
+                    "Web steer rejected",
+                    [PNG_IMAGE],
+                    "steer-rejected",
+                    previews=[PNG_IMAGE],
+                    delivery="steer",
+                    turn_metadata={"origin": "web"},
+                )
+
+        assert excinfo.value.authoritative_unaccepted is True
+        mapped = dispatch_api.map_send_exception(excinfo.value)
+        assert mapped.status_code == 409
+        assert mapped.headers == {dispatch_api.CHAT_ERROR_REASON_HEADER: "chat_busy"}
+        assert steer_calls == [("Web steer rejected", [PNG_IMAGE])]
+        assert len(deleted_previews) == 1
+        assert [call for call in server.calls if call[1].endswith("/messages")] == posts
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        # Live MASO tree is NOT orphaned: active turn id and guard remain intact.
+        assert tailer._active_turn_id == "turn-1"
+        assert provider.turn_in_flight is True
+        assert "child" in provider._active_agents
+        assert "child" in tailer._active_subagent_threads
+        page = await tailer._store.read_since(-1, 400)
+        assert not [event for event in page.events if event.turn_id == "steer-rejected"]
+        assert not [
+            event
+            for event in page.events
+            if event.type in {AgentStreamEventType.TURN_COMPLETED, AgentStreamEventType.ERROR}
+        ]
+
+        # The original live turn still completes cleanly when the tree settles.
+        stream.emit(
+            "post_llm_response",
+            {"agent_id": "main", "id": "answer-1", "content": "Finished cleanly."},
+        )
+        stream.emit("agent_end", {"agent_id": "child", "stop_reason": "completed"})
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "turn": 1, "stop_reason": "completed"})
+        completed = None
+        for _ in range(50):
+            event = await asyncio.wait_for(queue.get(), 5)
+            if event.type == AgentStreamEventType.TURN_COMPLETED and event.turn_id == "turn-1":
+                completed = event
+                break
+        assert completed is not None
+        assert completed.payload["status"] == "completed"
+        assert "Finished cleanly." in completed.payload["assistant_text"]
+    finally:
+        tailer.unsubscribe_completion(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_feishu_dispatcher_queues_behind_scheduled_takeover_with_native_children_on_maso(
+    tmp_path, monkeypatch
+) -> None:
+    """End-to-end: Feishu queues behind a scheduled takeover on an open MASO tree.
+
+    While a scheduled turn streams on an open MASO tree with running native
+    children, ``tab_chat_gate`` reports busy ``(True, None)`` so the real
+    ``FeishuMessageDispatcher`` waits instead of steering mid-turn into the
+    scheduled root. A raced direct dispatch also returns HTTP 409 ``chat_busy``
+    rather than closing the scheduled turn early or leaking its root output into
+    the Feishu reply.
+    """
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from fastapi import HTTPException
+
+    from claude_hub.api import agent_stream as stream_api
+    from claude_hub.api import feishu_bot as bot_api
+    from claude_hub.api.routes.agent_stream import dispatch as dispatch_api
+    from claude_hub.api.routes.agent_stream import messages as messages_api
+    from claude_hub.api.routes.feishu_bot import chat_gate
+    from claude_hub.services import dot, goal_run
+    from claude_hub.services.agent_stream.question_answers import answers
+    from claude_hub.services.feishu_bot import (
+        FeishuBotClient,
+        FeishuBotConfig,
+        FeishuMessageEvent,
+    )
+    from claude_hub.services.feishu_bot_pool import BotBinding, EffectiveBot, OwnerIdentity
+
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "state"))
+    tab_id = "maso-feishu-tab"
+    record = session(id=f"terminal-tab-{tab_id}", tab_id=tab_id)
+    server = MasoServer()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    manager = TailerManager(session_getter=lambda sid: record if sid == record.id else None)
+    manager._tailers[record.id] = tailer
+
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda _tid: record)
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream_api, "_is_chat_native", lambda _s: True)
+    monkeypatch.setattr(dispatch_api, "require_tab_input_available", lambda _tid: None)
+    monkeypatch.setattr(answers, "guard_input", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        dot,
+        "get_dot_service",
+        lambda: SimpleNamespace(is_dot_tab=lambda _tid: False, is_system_turn=lambda _t: False),
+    )
+    monkeypatch.setattr(
+        goal_run,
+        "get_goal_manager",
+        lambda: SimpleNamespace(
+            refresh_current=AsyncMock(return_value=None),
+            store=SimpleNamespace(review_steer_receipt=lambda *_args: None),
+        ),
+    )
+    monkeypatch.setattr(messages_api, "get_inbox", lambda: SimpleNamespace(questions={}))
+    monkeypatch.setattr(bot_api, "_tab_dispatch_queues", {})
+    monkeypatch.setattr(bot_api, "_bot_gates", {})
+    monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_QUIET_SECONDS", 0.001)
+    monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_MAX_WAIT_SECONDS", 0.004)
+    monkeypatch.setattr(chat_gate, "CHAT_QUEUE_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(chat_gate, "CHAT_QUEUE_RETRY_PAUSE_SECONDS", 0.01)
+    monkeypatch.setattr(
+        bot_api._message_dispatcher, "_validate_binding_dispatch", lambda *_args: None
+    )
+    monkeypatch.setattr(bot_api, "_event_attachments", AsyncMock(return_value=([], 0, [])))
+
+    replies: list[str] = []
+
+    async def record_reply(_client, _event, _effective, text: str, **_kwargs: Any) -> bool:
+        replies.append(text)
+        return True
+
+    monkeypatch.setattr(bot_api, "_reply_if_current", record_reply)
+
+    effective = EffectiveBot(
+        bot_id="bot",
+        app_id="app",
+        config=FeishuBotConfig(app_id="app", app_secret="test"),
+        revision=1,
+        generation=1,
+        feishu_name="Test Bot",
+        feishu_avatar_url=None,
+        feishu_open_id="bot-open-id",
+    )
+    binding = BotBinding(
+        pairing_id="pair-1",
+        bot_id="bot",
+        owner=OwnerIdentity("owner", "", "local"),
+        tab_id=tab_id,
+        workspace_id=None,
+        sender_open_id="alice",
+        chat_id="chat-1",
+        created_at=1,
+        generation=1,
+        chat_type="p2p",
+        chat_name="DM",
+    )
+
+    completion_q = await tailer.subscribe_completion()
+    try:
+        # 1. Turn 1 finishes its root reply while a native child keeps running.
+        await tailer.send_message("Start work.", [], "turn-1", turn_metadata={"origin": "web"})
+        stream = server.streams[-1]
+        stream.emit(
+            "post_llm_response", {"agent_id": "main", "id": "a-1", "content": "Delegating."}
+        )
+        stream.emit("agent_end", {"agent_id": "main", "turn": 1, "stop_reason": "completed"})
+        stream.emit("agent_start", {"agent_id": "child"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+        assert await _eventually(lambda: "child" in tailer._active_subagent_threads, attempts=900)
+
+        # 2. Scheduled takeover begins streaming its root while "child" runs.
+        await tailer.send_message(
+            "Scheduled check.",
+            [],
+            "scheduled-run-1",
+            delivery="next_turn",
+            turn_metadata={"origin": "scheduled_task"},
+        )
+        stream.emit(
+            "post_llm_response",
+            {"agent_id": "main", "id": "a-2a", "content": "Scheduled progress."},
+        )
+        assert await _eventually(lambda: "Scheduled progress." in tailer._assistant_text)
+
+        # 3. tab_chat_gate MUST treat the non-preemptable open tree as busy.
+        assert await chat_gate.tab_chat_gate(tab_id) == (True, None)
+
+        # 4. A raced direct Feishu send gets 409 chat_busy without steering or aborting.
+        with pytest.raises(HTTPException) as raced:
+            await stream_api.dispatch_tab_chat_and_wait(
+                tab_id,
+                "raced feishu prompt",
+                "feishu-raced",
+                turn_metadata={"origin": "feishu"},
+                timeout_seconds=5,
+            )
+        assert raced.value.status_code == 409
+        assert raced.value.headers == {dispatch_api.CHAT_ERROR_REASON_HEADER: "chat_busy"}
+        assert tailer._active_turn_id == "scheduled-run-1"
+        assert "child" in provider._active_agents
+
+        # 5. Reserve and run a real Feishu batch: it posts the queue notice and waits.
+        item = bot_api._reserve_tab_dispatch(
+            tab_id,
+            bot_id=effective.bot_id,
+            effective=effective,
+            binding=binding,
+            client=Mock(spec=FeishuBotClient),
+            event=FeishuMessageEvent(
+                event_id="ev-feishu-1",
+                message_id="om-feishu-1",
+                app_id=effective.app_id,
+                sender_open_id="alice",
+                chat_id=binding.chat_id,
+                text="User question from Feishu",
+                message_created_at_ms=2000,
+                chat_type="p2p",
+                thread_id=None,
+            ),
+        )
+        queue = bot_api._tab_dispatch_queues[tab_id]
+        batch_task = asyncio.create_task(bot_api._dispatch_tab_batch(tab_id, queue, item))
+        assert await _eventually(lambda: len(replies) == 1)
+        assert "已排队" in replies[0]
+        assert tailer._active_turn_id == "scheduled-run-1"
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+
+        # 6. Scheduled root finishes emitting its remaining output while "child"
+        #    is still running (keeping tab_chat_gate busy), then "child" settles
+        #    the open tree cleanly as status="completed".
+        stream.emit(
+            "post_llm_response",
+            {"agent_id": "main", "id": "a-2b", "content": "Scheduled done."},
+        )
+        stream.emit("agent_end", {"agent_id": "main", "turn": 2, "stop_reason": "completed"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+        assert await chat_gate.tab_chat_gate(tab_id) == (True, None)
+        assert tailer._active_turn_id == "scheduled-run-1"
+
+        stream.emit("agent_end", {"agent_id": "child", "stop_reason": "completed"})
+        server.running = False
+
+        scheduled_completed = None
+        for _ in range(50):
+            ev = await asyncio.wait_for(completion_q.get(), 5)
+            if ev.type == AgentStreamEventType.TURN_COMPLETED and ev.turn_id == "scheduled-run-1":
+                scheduled_completed = ev
+                break
+        assert scheduled_completed is not None
+        assert scheduled_completed.payload["status"] == "completed"
+
+        # 7. Wait for the queued Feishu batch to dispatch as a fresh turn, then answer it.
+        posts_before_feishu = len([c for c in server.calls if c[1].endswith("/messages")])
+        assert await _eventually(
+            lambda: len([c for c in server.calls if c[1].endswith("/messages")])
+            > posts_before_feishu
+        )
+        feishu_stream = server.streams[-1]
+        feishu_stream.emit(
+            "post_llm_response",
+            {"agent_id": "main", "id": "a-3", "content": "Feishu answer only."},
+        )
+        server.running = False
+        feishu_stream.emit("agent_end", {"agent_id": "main", "turn": 3, "stop_reason": "completed"})
+
+        status = await asyncio.wait_for(batch_task, 5)
+        assert status == "completed"
+        assert len(replies) == 2
+        assert replies[1] == "Feishu answer only."
+        assert "Scheduled progress." not in replies[1]
+        assert "Scheduled done." not in replies[1]
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+    finally:
+        tailer.unsubscribe_completion(completion_q)
         await tailer.stop()
 
 

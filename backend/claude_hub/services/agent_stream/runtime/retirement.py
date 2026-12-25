@@ -75,7 +75,12 @@ class RetirementMixin(SessionState):
                     )
                     return True
                 if self._active_turn_id is not None:
-                    if expected_turn_id is not None and self._active_turn_id != expected_turn_id:
+                    quarantined_turn_id = getattr(transport, "_quarantined_turn_id", None)
+                    if (
+                        expected_turn_id is not None
+                        and self._active_turn_id != expected_turn_id
+                        and quarantined_turn_id != expected_turn_id
+                    ):
                         return False
                     await self._cancel_active_turn_locked(
                         transport, await_teardown=True, require_teardown=True

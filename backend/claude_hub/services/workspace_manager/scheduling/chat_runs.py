@@ -109,6 +109,26 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
             logger.debug("Scheduled boundary probe failed for tab %s", tab_id, exc_info=True)
             return False
 
+    async def _scheduled_active_turn_id(self, tab_id: str) -> tuple[bool, Optional[str]]:
+        """Probe ``tab_id``'s live turn id when the manager supports it."""
+        try:
+            from ....api import agent_stream as stream
+
+            session = stream._terminal_tab_session_or_404(tab_id)
+            manager = stream._get_tab_tailer_manager()
+            probe = getattr(manager, "active_turn_id", None)
+            if not callable(probe):
+                return False, None
+            turn_id = await probe(session)
+            return True, turn_id if isinstance(turn_id, str) and turn_id else None
+        except Exception:
+            logger.debug(
+                "Scheduled active turn probe failed for tab %s; keeping Feishu lane held",
+                tab_id,
+                exc_info=True,
+            )
+            return True, None
+
     def _queue_scheduled_chat_run(
         self,
         task: ScheduledTask,
@@ -394,10 +414,21 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
             return "waiting for the active Goal"
         from ....api.routes.feishu_bot.chat_gate import feishu_turn_holds_chat
 
-        if feishu_turn_holds_chat(
-            run.tab_id,
-            idle_root_boundary=await self._scheduled_idle_root_boundary(run.tab_id),
-        ):
+        idle_root = await self._scheduled_idle_root_boundary(run.tab_id)
+        if idle_root:
+            has_active_turn, active_turn_id = await self._scheduled_active_turn_id(run.tab_id)
+            feishu_holds = (
+                feishu_turn_holds_chat(
+                    run.tab_id,
+                    idle_root_boundary=True,
+                    active_turn_id=active_turn_id,
+                )
+                if has_active_turn
+                else feishu_turn_holds_chat(run.tab_id, idle_root_boundary=True)
+            )
+        else:
+            feishu_holds = feishu_turn_holds_chat(run.tab_id, idle_root_boundary=False)
+        if feishu_holds:
             return "waiting for the current Chat response"
         # Injected standalone transports retain their readiness contract. Native
         # production readiness is performed by the one shared inbox adapter.

@@ -27,6 +27,7 @@ from claude_hub.services.agent_stream import (
     TailerManager,
 )
 from claude_hub.services.agent_stream.base import is_substantive_answer
+from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ....services.subagent_timeout import TurnDeadlineController, TurnProgressSnapshot
@@ -253,6 +254,7 @@ def map_send_exception(exc: Exception) -> HTTPException:
 
     ``ValueError`` (invalid image, bad input) → 400.
     ``NotImplementedError`` (provider lacks image support) → 400.
+    ``NativeSteerUnavailable`` (active turn/open tree cannot accept input) → 409 Conflict.
     ``RuntimeError`` for an in-flight turn → 409 Conflict.
     Other ``RuntimeError`` (no native transport, transport died) → 503.
     """
@@ -260,6 +262,12 @@ def map_send_exception(exc: Exception) -> HTTPException:
         return HTTPException(status_code=400, detail=str(exc))
     if isinstance(exc, NotImplementedError):
         return HTTPException(status_code=400, detail=str(exc))
+    if isinstance(exc, NativeSteerUnavailable):
+        return HTTPException(
+            status_code=409,
+            detail=str(exc),
+            headers={CHAT_ERROR_REASON_HEADER: "chat_busy"},
+        )
     if isinstance(exc, RuntimeError):
         msg = str(exc)
         if "turn is already in flight" in msg:

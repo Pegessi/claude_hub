@@ -170,6 +170,49 @@ defects and one probe gap. All six were real:
 - **P2 — reconnect window.** `idle_root_waiting_on_subagents` now also requires
   `not self._reconnecting_stream`.
 
+## Review rework 3
+
+Review round 3 identified five concurrency edge defects, all fixed with
+real-component regression coverage:
+
+- **P0 — open-tree Steer-First and `NativeSteerUnavailable` HTTP mapping.**
+  In `runtime/input.py`, Web steering while `_native_children_running()` is true
+  now runs through the Steer-First block (writing before publishing any turn
+  boundary, passing images, cleaning up unpublished previews on failure, never
+  tagging `"injected": True`, and never clearing `_active_turn_id` or calling
+  `cancel_active_turn` on rejection). Feishu sends under
+  `_native_children_running()` fail fast before any turn boundary with
+  `NativeSteerUnavailable(authoritative_unaccepted=True)`. `dispatch.map_send_exception`
+  now maps `NativeSteerUnavailable` to HTTP `409` with
+  `X-Claude-Hub-Error-Reason: chat_busy`, so raced Feishu sends queue and retry
+  instead of dropping. `retirement.cancel_turn` also accepts
+  `transport._quarantined_turn_id` when a Steer-First POST becomes uncertain.
+- **P0 — Feishu queue gate after scheduled takeover.** `chat_gate.tab_chat_gate`
+  now checks `_native_children_hold_the_turn(session, manager)` for background
+  turns and returns `(True, None)` busy, preventing Feishu from bypassing its
+  queue gate and steering mid-turn into an actively streaming scheduled root.
+  `MasoHttpSession.native_children_running` also stays true while `_tree_end`
+  is pending settlement, so courtesy preemption cannot abort an already-finished
+  scheduled tree during MASO's brief quiescence confirmation window.
+- **P1 — `feishu_turn_holds_chat` coalesced batches and pre-handoff/retry races.**
+  Replaced the `reaction_dispatch_started` check (set only on `batch[0]`, before
+  preparation/attachments, and retained across `chat_busy` retries) with
+  completed native handoff checks across all non-cancelled active items
+  (`native_bridge_started`, `native_handoff_pending`,
+  `native_handoff_done.is_set()`, `not reaction_finished.is_set()`), clearing
+  `native_handoff_pending` on admission failure and aligning `active_turn_id`
+  with the batch leader when available.
+- **P1 — scheduled head starvation behind waiting `subagent_result`.**
+  Narrowed `ChatMessageInbox.pump` so on an open idle-root boundary
+  (`has_accepted and boundary_open`) the due scheduled head is probed first and
+  yields to a waiting `subagent_result` only if the head itself parks (with an
+  unconditional return if `sub_idx is None`).
+- **P2 — `TailerManager` guards and stale comment.** Added
+  `self.session_is_current(session)` to `idle_root_waiting_on_subagents` and
+  `native_children_running`, added tailer `_blocking_approval_call_ids` /
+  `has_pending_question()` guards to `idle_root_waiting_on_subagents`, and
+  removed the stale comment on `runtime/input.py`'s fresh-turn `else:` branch.
+
 ## Tests
 
 - `tests/test_maso_http.py::test_idle_root_waiting_on_subagents_tracks_the_open_tree`

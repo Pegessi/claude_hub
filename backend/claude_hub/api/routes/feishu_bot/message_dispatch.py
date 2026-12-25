@@ -511,6 +511,10 @@ class FeishuMessageDispatcher:
                 for item in batch:
                     self._validate_binding_dispatch(item.effective, item.binding, item.event)
                 yield
+        except BaseException:
+            for item in batch:
+                item.native_handoff_pending = False
+            raise
         finally:
             for item in batch:
                 item.native_handoff_done.set()

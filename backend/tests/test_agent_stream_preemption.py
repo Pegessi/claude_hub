@@ -122,3 +122,113 @@ async def test_preemption_keeps_working_when_the_manager_cannot_report_children(
     manager = _Plain()
     await dispatch_api.preempt_background_turn("tab", SimpleNamespace(id="s"), manager)
     assert manager.cancelled == ["scheduled-run-3"]
+
+
+@pytest.mark.asyncio
+async def test_tab_chat_gate_treats_background_turn_with_native_children_as_busy(monkeypatch):
+    """Feishu's queue gate must wait behind a background turn that still runs native children."""
+    from claude_hub.api import agent_stream as stream_api
+    from claude_hub.api.routes.feishu_bot import chat_gate
+
+    session = SimpleNamespace(id="tab-session")
+
+    class _GateManager(_Manager):
+        def get_tailer(self, _sid: str) -> Any:
+            return SimpleNamespace(has_pending_question=lambda: False)
+
+    manager = _GateManager(children=True, active="scheduled-run-1")
+    monkeypatch.setattr(stream_api, "_terminal_tab_session_or_404", lambda _tid: session)
+    monkeypatch.setattr(stream_api, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(dispatch_api, "_is_background_turn", lambda *args: (True, False))
+
+    # Background turn + native children -> busy (True, None), NOT idle.
+    assert await chat_gate.tab_chat_gate("tab") == (True, None)
+
+    # Plain background turn without native children -> idle (False, None), preemptable.
+    manager.children = False
+    assert await chat_gate.tab_chat_gate("tab") == (False, None)
+
+    # Probe failure stays conservative -> busy (True, None).
+    class _BrokenGateManager(_GateManager):
+        async def native_children_running(self, _session: Any) -> bool:
+            raise RuntimeError("probe boom")
+
+    monkeypatch.setattr(
+        stream_api,
+        "_get_tab_tailer_manager",
+        lambda: _BrokenGateManager(children=False, active="scheduled-run-1"),
+    )
+    assert await chat_gate.tab_chat_gate("tab") == (True, None)
+
+
+@pytest.mark.asyncio
+async def test_tailer_manager_idle_root_and_native_children_guards():
+    """TailerManager probes must guard session currency and open approvals/questions."""
+    from datetime import datetime, timezone
+
+    from claude_hub.models import (
+        AgentType,
+        ManagedSession,
+        ManagedSessionStatus,
+        SessionKind,
+        WorkspaceSessionRole,
+    )
+    from claude_hub.services.agent_stream.tailer import TailerManager
+
+    now = datetime.now(timezone.utc)
+    live_session = ManagedSession(
+        id="terminal-tab-t1",
+        workspace_id="ws-1",
+        tab_id="t1",
+        role=WorkspaceSessionRole.WORKER,
+        agent_type=AgentType.MASO,
+        session_kind=SessionKind.CHAT,
+        status=ManagedSessionStatus.IDLE,
+        title="Test",
+        workspace_path="/tmp",
+        tmux_session="inert",
+        created_at=now,
+        updated_at=now,
+        env={},
+    )
+    stale_session = live_session.model_copy(update={"workspace_id": "ws-old"})
+    current_owner: dict[str, ManagedSession | None] = {"session": live_session}
+    manager = TailerManager(
+        session_getter=lambda sid: current_owner["session"] if sid == live_session.id else None
+    )
+
+    transport = SimpleNamespace(
+        idle_root_waiting_on_subagents=True,
+        native_children_running=True,
+    )
+    question_open = {"value": False}
+    tailer = SimpleNamespace(
+        _native_transport=transport,
+        _blocking_approval_call_ids=set(),
+        has_pending_question=lambda: question_open["value"],
+        matches_session=lambda s: True,
+    )
+    manager._tailers[live_session.id] = tailer  # type: ignore[assignment]
+
+    # Healthy current session with no blocking approval or pending question.
+    assert await manager.idle_root_waiting_on_subagents(live_session) is True
+    assert await manager.native_children_running(live_session) is True
+
+    # Stale session handle is rejected by session_is_current on both probes.
+    assert await manager.idle_root_waiting_on_subagents(stale_session) is False
+    assert await manager.native_children_running(stale_session) is False
+
+    # Blocking approval card closes idle_root_waiting_on_subagents while keeping
+    # native_children_running True (nothing may cancel the tree!).
+    tailer._blocking_approval_call_ids.add("call-1")
+    assert await manager.idle_root_waiting_on_subagents(live_session) is False
+    assert await manager.native_children_running(live_session) is True
+    tailer._blocking_approval_call_ids.clear()
+
+    # Pending provider question also closes idle_root_waiting_on_subagents while
+    # keeping native_children_running True.
+    question_open["value"] = True
+    assert await manager.idle_root_waiting_on_subagents(live_session) is False
+    assert await manager.native_children_running(live_session) is True
+    question_open["value"] = False
+    assert await manager.idle_root_waiting_on_subagents(live_session) is True

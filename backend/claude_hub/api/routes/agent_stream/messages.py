@@ -392,6 +392,19 @@ async def _idle_root_boundary(manager: Any, session: Any) -> bool:
         return False
 
 
+async def _active_turn_id(manager: Any, session: Any) -> tuple[bool, str | None]:
+    """Probe the live active turn id when ``manager`` exposes it."""
+    probe = getattr(manager, "active_turn_id", None)
+    if not callable(probe):
+        return False, None
+    try:
+        turn_id = await probe(session)
+        return True, turn_id if isinstance(turn_id, str) and turn_id else None
+    except Exception:
+        logger.debug("Active turn probe failed; keeping Feishu lane held", exc_info=True)
+        return True, None
+
+
 async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
     from ....services.agent_stream.runtime.values import NativeSteerUnavailable
     from ....services.goal_run import get_goal_admission_lock, get_goal_manager
@@ -461,19 +474,30 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             answers.guard_input(f"terminal-tab-{item.tab_id}", item.turn_id)
         except HTTPException as exc:
             raise InboxError(409, "Waiting for question answer reconciliation") from exc
+        idle_root = await _idle_root_boundary(manager, session) if item.scheduled_run_id else False
         if item.scheduled_run_id:
             from ..feishu_bot.chat_gate import feishu_turn_holds_chat
 
             # A Feishu batch that is only waiting on its own native children no
             # longer needs the lane: its reply is already delivered, so a due
             # timer may share the tree through the next-turn boundary below.
-            if feishu_turn_holds_chat(
-                item.tab_id,
-                idle_root_boundary=await _idle_root_boundary(manager, session),
-            ):
+            if idle_root:
+                has_active_turn, active_turn_id = await _active_turn_id(manager, session)
+                feishu_holds = (
+                    feishu_turn_holds_chat(
+                        item.tab_id,
+                        idle_root_boundary=True,
+                        active_turn_id=active_turn_id,
+                    )
+                    if has_active_turn
+                    else feishu_turn_holds_chat(item.tab_id, idle_root_boundary=True)
+                )
+            else:
+                feishu_holds = feishu_turn_holds_chat(item.tab_id, idle_root_boundary=False)
+            if feishu_holds:
                 raise InboxError(409, "Waiting for the current Chat turn")
         if not injectable and await manager.turn_in_flight(session):
-            if item.scheduled_run_id and await _idle_root_boundary(manager, session):
+            if item.scheduled_run_id and idle_root:
                 # The provider turn already delivered its root reply and only
                 # keeps its guard for native children. A due timer takes the
                 # next-turn boundary; the transport never aborts them.

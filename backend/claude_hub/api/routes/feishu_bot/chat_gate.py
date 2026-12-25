@@ -29,14 +29,24 @@ CHAT_QUEUE_POLL_SECONDS = 0.5
 CHAT_QUEUE_RETRY_PAUSE_SECONDS = 0.25
 
 
+class _UnsetType:
+    """Sentinel distinguishing omitted ``active_turn_id`` from ``None``."""
+
+
+_UNSET = _UnsetType()
+
+
 async def tab_chat_gate(tab_id: str) -> tuple[bool, Optional[TabDispatchReadiness]]:
     """Return ``(busy, terminal)``: a terminal reason means waiting cannot help.
 
     ``busy`` is a turn this Bot must not cancel or steer. A Sub-agent result
-    handoff cancelled by a Feishu message would never reach the main Agent, and
-    a user-owned turn must never be preempted. A background wake, tidy or
-    scheduled turn is not busy: the send path already yields it to the user, so
-    waiting for it would re-introduce the very delay it prevents.
+    handoff cancelled by a Feishu message would never reach the main Agent, a
+    user-owned turn must never be preempted, and a background turn whose open
+    provider tree still runs native children cannot be cancelled without
+    aborting those children (nor steered mid-turn without closing the root early
+    and leaking its output). A plain background wake, tidy or scheduled turn
+    without native children is not busy: the send path already yields it to the
+    user, so waiting for it would re-introduce the very delay it prevents.
 
     An unreadable Chat reports ``(False, None)``: the dispatch attempt owns the
     accurate "Chat unavailable" answer, and this probe must never invent one.
@@ -59,22 +69,36 @@ async def tab_chat_gate(tab_id: str) -> tuple[bool, Optional[TabDispatchReadines
         active = await manager.active_turn_id(session)
         if not active:
             return False, None
-        from claude_hub.api.routes.agent_stream.dispatch import _is_background_turn
+        from claude_hub.api.routes.agent_stream.dispatch import (
+            _is_background_turn,
+            _native_children_hold_the_turn,
+        )
 
         is_background, _ = _is_background_turn(tab_id, active, session, manager)
-        return not is_background, None
+        if not is_background:
+            return True, None
+        if await _native_children_hold_the_turn(session, manager):
+            return True, None
+        return False, None
     except Exception:
         logger.debug("Feishu dispatch could not probe Chat %s", tab_id, exc_info=True)
         return False, None
 
 
-def feishu_turn_holds_chat(tab_id: str, *, idle_root_boundary: bool = False) -> bool:
+def feishu_turn_holds_chat(
+    tab_id: str,
+    *,
+    idle_root_boundary: bool = False,
+    active_turn_id: str | None | _UnsetType = _UNSET,
+) -> bool:
     """Whether a Feishu batch still needs ``tab_id``'s turn lane.
 
     Coalescing and pending batches always hold the lane: their messages are not
     on the provider yet, so letting a timer start would race the batch and get one
-    of them cancelled. The same holds for an active batch that has not crossed
-    the dispatch gate (``reaction_dispatch_started``) or whose reply is finished.
+    of them cancelled. The same holds for an active batch that has not completed
+    its native handoff (preparing events/attachments, waiting inside admission,
+    retrying after ``chat_busy``, or already finishing its reply), or whose
+    batch leader does not own the live ``active_turn_id``.
 
     ``idle_root_boundary`` is the tree-per-turn state where the batch's own turn
     already delivered its root reply and only provider-native children keep the
@@ -82,6 +106,7 @@ def feishu_turn_holds_chat(tab_id: str, *, idle_root_boundary: bool = False) -> 
     through the non-aborting next-turn path.
     """
     from claude_hub.api import feishu_bot
+    from claude_hub.services.feishu_bot_pool import turn_id_for
 
     if not idle_root_boundary:
         # Without a boundary the full contract stands: any coalescing, queued or
@@ -92,11 +117,22 @@ def feishu_turn_holds_chat(tab_id: str, *, idle_root_boundary: bool = False) -> 
         return False
     if queue.processor is not None or any(not item.cancelled for item in queue.pending):
         return True
-    return any(
-        not item.reaction_dispatch_started.is_set() or item.reaction_finished.is_set()
-        for item in queue.active
-        if not item.cancelled
-    )
+    active_items = [item for item in queue.active if not item.cancelled]
+    if not active_items:
+        return False
+    if any(
+        not item.native_bridge_started
+        or not item.native_handoff_pending
+        or not item.native_handoff_done.is_set()
+        or item.reaction_finished.is_set()
+        for item in active_items
+    ):
+        return True
+    if not isinstance(active_turn_id, _UnsetType):
+        leader = queue.active[0]
+        if active_turn_id != turn_id_for(leader.bot_id, leader.event.message_id):
+            return True
+    return False
 
 
 async def wait_tab_dispatch_ready(

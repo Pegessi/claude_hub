@@ -481,6 +481,7 @@ class InputMixin(SessionState):
             steer_handed_off = False
             steer_fallback_prepared = False
             open_tree_takeover = False
+            open_tree_steer = False
 
             async def _prepare_steer_fallback() -> None:
                 nonlocal steer_fallback_prepared
@@ -567,19 +568,27 @@ class InputMixin(SessionState):
                             and self.can_steer_active_turn_in_place()
                         )
                         if _native_children_running():
-                            # The active turn is an open provider tree: its root
-                            # reply already ended and only provider-native
-                            # children keep the guard (a scheduled next-turn
-                            # takeover legitimately hands the lane to such a
-                            # tree). Cancelling it here would abort children this
-                            # message does not own, so queue on the tree when the
-                            # transport supports it and park otherwise.
+                            # The active turn is an open provider tree whose
+                            # native children would be aborted by
+                            # cancel_active_turn. A Feishu turn never steers
+                            # mid-turn into a live open tree (its queue gate
+                            # waits for the tree to settle, and a raced send
+                            # parks with 409 chat_busy instead of closing a
+                            # streaming scheduled root early). A Web steer runs
+                            # Steer-First below so a refusal publishes nothing
+                            # and never falls back to cancelling the tree.
+                            if incoming_origin == "feishu" or delivery != "steer":
+                                raise NativeSteerUnavailable(
+                                    "the open provider tree still runs native children",
+                                    authoritative_unaccepted=True,
+                                )
                             if not _can_steer_open_tree_in_place():
                                 raise NativeSteerUnavailable(
                                     "the open provider tree still runs native children",
                                     authoritative_unaccepted=True,
                                 )
                             use_active_steering = True
+                            open_tree_steer = True
                         elif can_native_steer:
                             use_active_steering = True
                         else:
@@ -646,6 +655,19 @@ class InputMixin(SessionState):
                     elif not _idle_root_on_subagents():
                         raise NativeSteerUnavailable(
                             "the open tree is no longer idle on native sub-agents",
+                            authoritative_unaccepted=True,
+                        )
+                if open_tree_steer:
+                    # Re-check immediately before any write: if the tree
+                    # settled while preparing, deliver normally; if children
+                    # still run and in-place steering closed, park without
+                    # cancelling or publishing a turn boundary.
+                    if not transport.turn_in_flight:
+                        use_active_steering = False
+                        open_tree_steer = False
+                    elif _native_children_running() and not _can_steer_open_tree_in_place():
+                        raise NativeSteerUnavailable(
+                            "the open provider tree can no longer be steered in place",
                             authoritative_unaccepted=True,
                         )
                 # 3. Preview count validation. When the frontend supplies previews,
@@ -778,8 +800,30 @@ class InputMixin(SessionState):
                     if hasattr(transport, "_submission_outcome_uncertain"):
                         transport._submission_outcome_uncertain = False
 
-                if (delivery == "inject" or open_tree_takeover) and transport.turn_in_flight:
+                async def _cleanup_unpublished_previews() -> None:
+                    for att_id in saved_ids:
+                        try:
+                            await self.attachment_store._delete_by_id(att_id)
+                        except Exception:
+                            logger.exception(
+                                "failed to clean up preview %s after rejected delivery",
+                                att_id,
+                            )
+
+                if (
+                    use_active_steering
+                    and not open_tree_takeover
+                    and not open_tree_steer
+                    and delivery == "steer"
+                    and _native_children_running()
+                ):
+                    open_tree_steer = True
+
+                if (
+                    delivery == "inject" or open_tree_takeover or open_tree_steer
+                ) and transport.turn_in_flight:
                     takeover = open_tree_takeover
+                    steer_images = images if (takeover or open_tree_steer) else []
                     queued_write_started = False
 
                     def steer_first_admission() -> None:
@@ -802,6 +846,12 @@ class InputMixin(SessionState):
                                     "the open tree is no longer idle on native sub-agents",
                                     authoritative_unaccepted=True,
                                 )
+                        elif open_tree_steer and _native_children_running():
+                            if not _can_steer_open_tree_in_place():
+                                raise NativeSteerUnavailable(
+                                    "the open provider tree can no longer be steered in place",
+                                    authoritative_unaccepted=True,
+                                )
                         mark_before_delivery()
 
                     try:
@@ -810,16 +860,17 @@ class InputMixin(SessionState):
                                 steer_first_admission()
                                 queued_write_started = True
                                 steer_first_accepted = await transport.steer_active_turn(
-                                    text, images if takeover else []
+                                    text, steer_images
                                 )
                         else:
                             steer_first_admission()
                             queued_write_started = True
                             steer_first_accepted = await transport.steer_active_turn(
-                                text, images if takeover else []
+                                text, steer_images
                             )
                     except NativeSteerUnavailable:
                         _disown_unsubmitted_write()
+                        await _cleanup_unpublished_previews()
                         raise
                     except Exception as exc:
                         # A pre-write provider failure (for example the turn
@@ -836,14 +887,19 @@ class InputMixin(SessionState):
                             )
                         )
                         if uncertain:
+                            if getattr(transport, "_submission_outcome_uncertain", False):
+                                transport._submission_outcome_uncertain = False
+                            await _cleanup_unpublished_previews()
                             raise
                         _disown_unsubmitted_write()
+                        await _cleanup_unpublished_previews()
                         raise NativeSteerUnavailable(
                             "the active turn could not accept the queued input",
                             authoritative_unaccepted=True,
                         ) from exc
                     if not steer_first_accepted:
                         _disown_unsubmitted_write()
+                        await _cleanup_unpublished_previews()
                         raise NativeSteerUnavailable(
                             "the active turn rejected the queued input; "
                             "wait for its next turn boundary",
@@ -885,7 +941,7 @@ class InputMixin(SessionState):
                                 and final != boundary_assistant_text.strip()
                             ):
                                 superseded_payload["final_text"] = final
-                    elif steer_first_accepted:
+                    elif delivery == "inject" and steer_first_accepted:
                         superseded_payload = {
                             "steered": True,
                             "injected": True,
@@ -942,8 +998,6 @@ class InputMixin(SessionState):
                     # still running: their trackers must keep describing them.
                     self._reset_successor_turn_state()
                 else:
-                    # A next-turn takeover opens a genuinely new Hub turn, so it
-                    # starts from the same clean slate as any other new turn.
                     self._reset_turn_watchdog_state()
                 prior_goal_protocol_turn = self._goal_protocol_turn
                 prior_goal_protocol_sanitizer = self._goal_protocol_sanitizer
@@ -953,7 +1007,7 @@ class InputMixin(SessionState):
                 self._goal_protocol_sanitizer = (
                     self._deps._GoalProtocolSanitizer() if self._goal_protocol_turn else None
                 )
-                if steer_first_accepted and not open_tree_takeover and prior_goal_protocol_turn:
+                if delivery == "inject" and steer_first_accepted and prior_goal_protocol_turn:
                     # The injected result continues the same provider turn, so
                     # the Goal protocol quarantine must keep hiding its tags.
                     self._goal_protocol_turn = True

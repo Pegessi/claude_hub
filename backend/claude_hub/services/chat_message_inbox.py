@@ -835,8 +835,10 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                     # occurrence takes its next-turn boundary instead of waiting
                     # for the whole sub-agent tree to settle.
                     boundary_open = False
-                    if head.scheduled_run_id and (
-                        has_accepted or head.message_id in skipped_parked_head
+                    if (
+                        head.scheduled_run_id
+                        and has_accepted
+                        and head.message_id not in skipped_parked_head
                     ):
                         probe = self.scheduled_boundary_open
                         if probe is not None:
@@ -847,7 +849,8 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                             or head.scheduled_run_id is not None
                         )
                         if parked_by_other_owner and (
-                            head.message_id in skipped_parked_head or has_accepted
+                            head.message_id in skipped_parked_head
+                            or (has_accepted and not boundary_open)
                         ):
                             sub_idx = next(
                                 (
@@ -858,10 +861,8 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                                 None,
                             )
                             if sub_idx is None:
-                                if not boundary_open:
-                                    return
-                            else:
-                                idx = sub_idx
+                                return
+                            idx = sub_idx
                         elif has_accepted and not boundary_open:
                             return
                     item = pending[idx]

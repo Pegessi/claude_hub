@@ -964,33 +964,63 @@ async def test_scheduled_inbox_defers_while_feishu_batch_active_and_wakes_on_pro
 
 @pytest.mark.asyncio
 async def test_feishu_turn_holds_chat_until_its_own_turn_crosses_the_boundary(dispatch):
-    """Only a dispatched batch on the idle-root boundary may share the Chat lane.
+    """Only a batch whose native handoff completed may share an idle-root boundary.
 
-    Coalescing, queued and not-yet-dispatched batches still own the lane: a timer
-    that starts under them is preempted and cancelled. A dispatched batch whose
-    reply already ended (only native children keep the tree) no longer competes.
+    Coalescing, queued, pre-handoff (even after ``reaction_dispatch_started``),
+    in-handoff, retrying, and turn-mismatched batches still hold the lane. Only
+    once every non-cancelled active item completed native handoff (and the live
+    ``active_turn_id``, when known, aligns with the batch leader) does an
+    ``idle_root_boundary`` release the lane.
     """
     assert not chat_gate.feishu_turn_holds_chat("tab")
     assert not chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
 
     item = dispatch.reserve("hello")
     queue = bot_api._tab_dispatch_queues["tab"]
+    leader_turn_id = turn_id_for(item.bot_id, item.event.message_id)
     assert chat_gate.feishu_turn_holds_chat("tab")
     assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
 
-    # Claimed by its processor and now dispatching (no longer pending).
+    # Claimed by its processor and now preparing (not yet handed off).
     queue.pending.remove(item)
     queue.processor = None
     queue.active.append(item)
     assert chat_gate.feishu_turn_holds_chat("tab")
     assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
 
-    # Dispatched and still answering: only the idle-root boundary frees the lane.
+    # reaction_dispatch_started is set before _prepare_event / attachment download
+    # and must NOT release the lane ahead of native handoff.
     item.reaction_dispatch_started.set()
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    # Native bridge entered, handoff in flight (latch not yet set): still holds.
+    item.native_bridge_started = True
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+    item.native_handoff_pending = True
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    # Native handoff completed: only the idle-root boundary frees the lane, and
+    # only when active_turn_id (if provided) aligns with the batch leader.
+    item.native_handoff_done.set()
     assert chat_gate.feishu_turn_holds_chat("tab")
     assert not chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+    assert not chat_gate.feishu_turn_holds_chat(
+        "tab", idle_root_boundary=True, active_turn_id=leader_turn_id
+    )
+    assert chat_gate.feishu_turn_holds_chat(
+        "tab", idle_root_boundary=True, active_turn_id="other-turn"
+    )
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True, active_turn_id=None)
 
-    # A finished reaction owns the lane again.
+    # After a chat_busy retry resets bridge/handoff flags while
+    # reaction_dispatch_started and native_handoff_done remain set: holds again.
+    item.native_bridge_started = False
+    item.native_handoff_pending = False
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    # Restored completed handoff, then finished reaction owns the lane again.
+    item.native_bridge_started = True
+    item.native_handoff_pending = True
     item.reaction_finished.set()
     assert chat_gate.feishu_turn_holds_chat("tab")
     assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
@@ -1000,6 +1030,150 @@ async def test_feishu_turn_holds_chat_until_its_own_turn_crosses_the_boundary(di
     assert not chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
 
 
+@pytest.mark.asyncio
+async def test_feishu_turn_holds_chat_coalesced_batch_and_pre_handoff_retry_lifecycle(
+    dispatch: DispatchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Drive a real coalesced Feishu batch through pre-handoff, chat_busy retry, and handoff.
+
+    - During ``_prepare_event`` / attachment downloads (after ``batch[0]`` sets
+      ``reaction_dispatch_started``), ``feishu_turn_holds_chat`` MUST hold.
+    - During a ``chat_busy`` retry (where ``batch[0].reaction_dispatch_started``
+      stays set), ``feishu_turn_holds_chat`` MUST hold.
+    - Once native handoff completes for the coalesced batch (``batch[1:]`` never
+      have ``reaction_dispatch_started`` set), ``feishu_turn_holds_chat`` MUST
+      release when ``active_turn_id`` matches ``batch[0]`` and hold otherwise.
+    - A non-``chat_busy`` handoff failure clears ``native_handoff_pending`` so
+      it still holds while posting its error reply.
+    """
+    monkeypatch.setattr(chat_gate, "CHAT_QUEUE_RETRY_PAUSE_SECONDS", 0.0)
+    monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_QUIET_SECONDS", 0.02)
+    monkeypatch.setattr(bot_api, "_MESSAGE_COALESCE_MAX_WAIT_SECONDS", 0.05)
+
+    observations: dict[str, bool] = {}
+    first = dispatch.reserve("part-1")
+    second = dispatch.reserve("part-2")
+    queue = bot_api._tab_dispatch_queues["tab"]
+    leader_turn_id = turn_id_for(first.bot_id, first.event.message_id)
+    follower_turn_id = turn_id_for(second.bot_id, second.event.message_id)
+
+    orig_prepare = bot_api._message_dispatcher._prepare_event
+
+    async def spy_prepare(client: Any, event: Any) -> Any:
+        if "during_prepare" not in observations:
+            assert first.reaction_dispatch_started.is_set()
+            assert not second.reaction_dispatch_started.is_set()
+            observations["during_prepare"] = chat_gate.feishu_turn_holds_chat(
+                "tab", idle_root_boundary=True, active_turn_id=leader_turn_id
+            )
+        return await orig_prepare(client, event)
+
+    monkeypatch.setattr(bot_api._message_dispatcher, "_prepare_event", spy_prepare)
+
+    wait_calls = 0
+
+    async def spy_wait_ready(_tab_id: str, _timeout: float, *, on_wait: Any = None) -> Any:
+        nonlocal wait_calls
+        wait_calls += 1
+        if wait_calls == 2:
+            # Second wait is after 409 chat_busy retry reset.
+            assert first.reaction_dispatch_started.is_set()
+            observations["during_retry_wait"] = chat_gate.feishu_turn_holds_chat(
+                "tab", idle_root_boundary=True, active_turn_id=leader_turn_id
+            )
+        return chat_gate.TabDispatchReadiness.IDLE
+
+    monkeypatch.setattr(chat_gate, "wait_tab_dispatch_ready", spy_wait_ready)
+
+    attempt = 0
+
+    async def flaky_dispatch(
+        tab_id: str,
+        text: str,
+        turn_id: str,
+        *,
+        admission_guard: Any,
+        visible_text: str,
+        turn_metadata: dict[str, Any],
+        **kwargs: Any,
+    ) -> str:
+        nonlocal attempt
+        attempt += 1
+        assert turn_id == leader_turn_id
+        observations[f"before_guard_{attempt}"] = chat_gate.feishu_turn_holds_chat(
+            "tab", idle_root_boundary=True, active_turn_id=leader_turn_id
+        )
+        async with admission_guard():
+            observations[f"inside_guard_{attempt}"] = chat_gate.feishu_turn_holds_chat(
+                "tab", idle_root_boundary=True, active_turn_id=leader_turn_id
+            )
+            if attempt == 1:
+                raise HTTPException(
+                    status_code=409,
+                    detail="open tree busy",
+                    headers={stream_api.CHAT_ERROR_REASON_HEADER: "chat_busy"},
+                )
+        # Native handoff succeeded for BOTH coalesced items; batch[1] still has
+        # reaction_dispatch_started unset, yet the lane must release cleanly.
+        assert not second.reaction_dispatch_started.is_set()
+        observations["after_handoff_no_boundary"] = chat_gate.feishu_turn_holds_chat(
+            "tab", idle_root_boundary=False
+        )
+        observations["after_handoff_leader"] = chat_gate.feishu_turn_holds_chat(
+            "tab", idle_root_boundary=True, active_turn_id=leader_turn_id
+        )
+        observations["after_handoff_follower_mismatch"] = chat_gate.feishu_turn_holds_chat(
+            "tab", idle_root_boundary=True, active_turn_id=follower_turn_id
+        )
+        observations["after_handoff_other_mismatch"] = chat_gate.feishu_turn_holds_chat(
+            "tab", idle_root_boundary=True, active_turn_id="other-turn"
+        )
+        return "coalesced-answer"
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", flaky_dispatch)
+
+    status = await dispatch.run(first, queue)
+    assert status == "completed"
+    assert attempt == 2
+    assert wait_calls == 2
+    assert observations == {
+        "during_prepare": True,
+        "before_guard_1": True,
+        "inside_guard_1": True,
+        "during_retry_wait": True,
+        "before_guard_2": True,
+        "inside_guard_2": True,
+        "after_handoff_no_boundary": True,
+        "after_handoff_leader": False,
+        "after_handoff_follower_mismatch": True,
+        "after_handoff_other_mismatch": True,
+    }
+
+    # Non-chat_busy failure inside admission_guard must also keep holding while
+    # the error reply is posted (native_handoff_pending cleared on failure).
+    err_item = dispatch.reserve("fail-503")
+    err_queue = bot_api._tab_dispatch_queues["tab"]
+    err_turn_id = turn_id_for(err_item.bot_id, err_item.event.message_id)
+    held_during_error_reply: list[bool] = []
+
+    async def fail_503_dispatch(_tab_id, _text, _turn_id, *, admission_guard, **_kwargs):
+        async with admission_guard():
+            raise HTTPException(status_code=503, detail="transport down")
+
+    async def spy_error_reply(*_args, **_kwargs) -> bool:
+        held_during_error_reply.append(
+            chat_gate.feishu_turn_holds_chat(
+                "tab", idle_root_boundary=True, active_turn_id=err_turn_id
+            )
+        )
+        return True
+
+    monkeypatch.setattr(bot_api, "dispatch_tab_chat_and_wait", fail_503_dispatch)
+    monkeypatch.setattr(bot_api, "_reply_if_current", spy_error_reply)
+    assert await dispatch.run(err_item, err_queue) == "failed"
+    assert held_during_error_reply == [True]
+
+
 async def test_scheduled_turn_shares_a_feishu_turn_that_waits_on_its_children(
     dispatch: DispatchHarness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1007,7 +1181,8 @@ async def test_scheduled_turn_shares_a_feishu_turn_that_waits_on_its_children(
 
     Its ``dispatch_tab_chat_and_wait`` keeps the batch active for the whole tree,
     so the old gate blocked every timer for the entire sub-agent wait — before the
-    inbox even reached its own idle-root boundary check.
+    inbox even reached its own idle-root boundary check. Works for both single
+    and coalesced batches while still holding pre-handoff or mismatched turns.
     """
     from datetime import datetime, timezone
 
@@ -1019,12 +1194,14 @@ async def test_scheduled_turn_shares_a_feishu_turn_that_waits_on_its_children(
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(messages_api, "_target", lambda tid: InboxTarget("inc-1", "conv-1", None))
     boundary = {"open": True}
+    live_turn: dict[str, str | None] = {"id": None}
     monkeypatch.setattr(
         stream_api,
         "_get_tab_tailer_manager",
         lambda: SimpleNamespace(
             cancel_turn=dispatch.stop,
             turn_in_flight=AsyncMock(return_value=True),
+            active_turn_id=AsyncMock(side_effect=lambda session: live_turn["id"]),
             idle_root_waiting_on_subagents=AsyncMock(side_effect=lambda session: boundary["open"]),
         ),
     )
@@ -1106,13 +1283,19 @@ async def test_scheduled_turn_shares_a_feishu_turn_that_waits_on_its_children(
         turn_metadata={"origin": "scheduled_task"},
     )
 
-    # The batch is dispatched and its turn now only waits on native children.
-    item = dispatch.reserve("hello")
+    # A coalesced batch completed native handoff and its turn waits on children.
+    first = dispatch.reserve("hello")
+    second = dispatch.reserve("more")
     queue = bot_api._tab_dispatch_queues["tab"]
-    queue.pending.remove(item)
+    queue.pending.clear()
     queue.processor = None
-    queue.active.append(item)
-    item.reaction_dispatch_started.set()
+    queue.active.extend([first, second])
+    first.reaction_dispatch_started.set()
+    for batch_item in (first, second):
+        batch_item.native_bridge_started = True
+        batch_item.native_handoff_pending = True
+        batch_item.native_handoff_done.set()
+    live_turn["id"] = turn_id_for(first.bot_id, first.event.message_id)
     assert bot_api.feishu_dispatch_in_progress("tab")
 
     assert await workspace_manager._prepare_scheduled_intent(envelope) is None
@@ -1122,19 +1305,29 @@ async def test_scheduled_turn_shares_a_feishu_turn_that_waits_on_its_children(
     assert exc_info.value.status == 503
     assert exc_info.value.detail == "Waiting for the Chat runtime to start"
 
-    # A batch that is only queued still owns the lane.
+    # A mismatched active_turn_id still holds the lane.
+    live_turn["id"] = "unrelated-turn"
+    assert (
+        await workspace_manager._prepare_scheduled_intent(envelope)
+        == "waiting for the current Chat response"
+    )
+    live_turn["id"] = turn_id_for(first.bot_id, first.event.message_id)
+
+    # Closed boundary still holds the lane.
     boundary["open"] = False
     assert (
         await workspace_manager._prepare_scheduled_intent(envelope)
         == "waiting for the current Chat response"
     )
-    item.reaction_dispatch_started.clear()
+    # A pre-handoff / retrying batch still holds the lane even with
+    # reaction_dispatch_started set on batch[0] and boundary open.
+    first.native_handoff_pending = False
     boundary["open"] = True
     assert (
         await workspace_manager._prepare_scheduled_intent(envelope)
         == "waiting for the current Chat response"
     )
-    queue.active.remove(item)
+    queue.active.clear()
     assert await workspace_manager._prepare_scheduled_intent(envelope) is None
 
 

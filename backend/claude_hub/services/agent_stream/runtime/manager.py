@@ -274,8 +274,15 @@ class TailerManager(EditResendMixin):
         boundary instead of parking until every child settles; it is never True
         for a turn that still owns the reader's attention.
         """
+        if not self.session_is_current(session):
+            return False
         tailer = self.get_tailer(session.id)
         if tailer is None or not tailer.matches_session(session):
+            return False
+        if getattr(tailer, "_blocking_approval_call_ids", None):
+            return False
+        question_probe = getattr(tailer, "has_pending_question", None)
+        if callable(question_probe) and question_probe():
             return False
         transport = tailer._native_transport
         probe = getattr(transport, "idle_root_waiting_on_subagents", False)
@@ -288,6 +295,8 @@ class TailerManager(EditResendMixin):
         before any ``cancel_turn`` so a scheduled next-turn takeover never leaves
         them aborting a tree that outlives the root reply.
         """
+        if not self.session_is_current(session):
+            return False
         tailer = self.get_tailer(session.id)
         if tailer is None or not tailer.matches_session(session):
             return False

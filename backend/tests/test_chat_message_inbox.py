@@ -1675,3 +1675,105 @@ async def test_due_scheduled_head_passes_an_accepted_turn_only_on_an_open_bounda
     assert h.inbox.messages[ordinary.message_id].waiting_reason is None
     assert h.calls == ["run-1", "run-2"]
     h.inbox.scheduled_boundary_open = None
+
+
+@pytest.mark.asyncio
+async def test_due_scheduled_head_is_not_starved_by_waiting_subagent_result_on_open_boundary(
+    tmp_path,
+):
+    """On an open idle-root boundary, probe the waiting scheduled head before yielding.
+
+    When an accepted turn owns the open tree and ``pending`` holds a waiting
+    scheduled head ``m1`` followed by a waiting non-injectable
+    ``subagent_result`` ``m2``, ``pump`` must try ``m1`` first instead of
+    jumping straight to ``m2`` and starving ``m1``. If ``m1`` itself parks,
+    ``pump`` still yields to ``m2`` in the same pass without looping.
+    """
+    h = Harness(tmp_path / "store.json")
+    boundary: dict[str, bool] = {"open": False}
+    non_injectable_ids: set[str] = set()
+    prepare_reason: dict[str, str | None] = {"value": None}
+
+    async def probe(tab_id: str) -> bool:
+        assert tab_id == "tab"
+        return boundary["open"]
+
+    async def prepare(item: ChatMessageEnvelope) -> str | None:
+        return prepare_reason["value"]
+
+    orig_submit = h.inbox.submit
+
+    async def submit(item: ChatMessageEnvelope, before) -> None:
+        if item.call_id in non_injectable_ids:
+            raise InboxError(409, "Waiting for the current Chat turn")
+        await orig_submit(item, before)
+
+    h.inbox.submit = submit
+    h.inbox.scheduled_boundary_open = probe
+    h.inbox.scheduled_prepare = prepare
+
+    # 1. Accept an initial turn on the open tree.
+    first = h.inbox.admit_scheduled(_scheduled_envelope("tab", "run-0", "scheduled-run-0"))
+    await h.inbox.pump("tab")
+    assert h.inbox.messages[first.message_id].state == "accepted"
+
+    # 2. Enqueue scheduled head m1 (parked as waiting) and non-injectable m2 behind it.
+    m1 = h.inbox.admit_scheduled(_scheduled_envelope("tab", "run-1", "scheduled-run-1"))
+    h.inbox._change(m1.message_id, "waiting", "waiting for the current Chat response")
+    m2 = await h.inbox.enqueue_subagent_result(
+        "tab",
+        subagent_id="sa-1",
+        subagent_name="helper",
+        turn_id="sub-1",
+        source_tab_id=None,
+        call_id="sub-result-1",
+        message="helper finished",
+        label="Sub-agent result: helper",
+        status="completed",
+    )
+    non_injectable_ids.add(m2.call_id)
+    await h.inbox.pump("tab")
+    # Boundary closed: m1 stays waiting, m2 was probed and parked as waiting.
+    assert h.inbox.messages[m1.message_id].state == "waiting"
+    assert h.inbox.messages[m2.message_id].state == "waiting"
+    assert h.calls == ["run-0"]
+
+    # 3. Open the idle-root boundary: pump MUST try scheduled head m1 first!
+    boundary["open"] = True
+    await h.inbox.pump("tab")
+    assert h.inbox.messages[m1.message_id].state == "accepted"
+    assert h.inbox.messages[m2.message_id].state == "waiting"
+    assert h.calls == ["run-0", "run-1"]
+
+    # 4. When a waiting scheduled head m3 itself parks on an open boundary,
+    #    pump yields to the subagent_result m2 behind it in the same pass.
+    m3 = h.inbox.admit_scheduled(_scheduled_envelope("tab", "run-2", "scheduled-run-2"))
+    # Give m3 an earlier sequence than m2 so m3 is head ahead of m2.
+    h.inbox.messages[m3.message_id].sequence = h.inbox.messages[m2.message_id].sequence - 1
+    h.inbox._change(m3.message_id, "waiting", "waiting for the current Chat response")
+    prepare_reason["value"] = "waiting for the active Goal"
+    non_injectable_ids.discard(m2.call_id)
+    await h.inbox.pump("tab")
+    assert h.inbox.messages[m3.message_id].state == "waiting"
+    assert h.inbox.messages[m3.message_id].waiting_reason == "waiting for the active Goal"
+    assert h.inbox.messages[m2.message_id].state == "accepted"
+    assert h.calls == ["run-0", "run-1", "sub-result-1"]
+
+    # 5. If both m3 and a new non-injectable m4 park on an open boundary, pump
+    #    returns cleanly without looping.
+    m4 = await h.inbox.enqueue_subagent_result(
+        "tab",
+        subagent_id="sa-2",
+        subagent_name="helper-2",
+        turn_id="sub-2",
+        source_tab_id=None,
+        call_id="sub-result-2",
+        message="helper 2 finished",
+        label="Sub-agent result: helper-2",
+        status="completed",
+    )
+    non_injectable_ids.add(m4.call_id)
+    await h.inbox.pump("tab")
+    assert h.inbox.messages[m3.message_id].state == "waiting"
+    assert h.inbox.messages[m4.message_id].state == "waiting"
+    await h.inbox.stop()

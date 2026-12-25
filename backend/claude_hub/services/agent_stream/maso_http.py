@@ -1114,14 +1114,19 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
 
     @property
     def native_children_running(self) -> bool:
-        """The guard is held only because native children of the tree still run.
+        """The guard is held by native children or an open tree awaiting settlement.
 
         ``cancel_active_turn`` aborts the whole provider tree, children
         included, so every caller that would preempt or cancel the active turn
         must treat this as work it does not own: the tree has to be allowed to
-        settle (or be steered in place) instead of being aborted.
+        settle (or be steered in place) instead of being aborted. Keeping this
+        true while ``_tree_end`` awaits settlement also prevents courtesy
+        preemption from aborting an already-finished root during MASO's brief
+        quiescence confirmation window.
         """
-        return bool(self.turn_in_flight and self._has_active_subagents())
+        return bool(
+            self.turn_in_flight and (self._has_active_subagents() or self._tree_end is not None)
+        )
 
     def _has_active_subagents(self) -> bool:
         return any(

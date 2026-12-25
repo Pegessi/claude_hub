@@ -806,6 +806,20 @@ def test_inflight_send_error_has_stable_busy_reason() -> None:
     assert mapped.headers == {stream_api.CHAT_ERROR_REASON_HEADER: "chat_busy"}
 
 
+def test_native_steer_unavailable_maps_to_409_chat_busy() -> None:
+    from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
+
+    mapped = stream_api._map_send_exception(
+        NativeSteerUnavailable(
+            "the open provider tree still runs native children",
+            authoritative_unaccepted=True,
+        )
+    )
+    assert mapped.status_code == 409
+    assert mapped.detail == "the open provider tree still runs native children"
+    assert mapped.headers == {stream_api.CHAT_ERROR_REASON_HEADER: "chat_busy"}
+
+
 @pytest.mark.asyncio
 async def test_external_chat_bridge_classifies_structured_source_failure(
     monkeypatch: pytest.MonkeyPatch,
