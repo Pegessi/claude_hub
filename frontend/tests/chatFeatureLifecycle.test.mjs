@@ -764,10 +764,22 @@ test('the live speed is measured from live deltas, never from replayed history',
   await flush()
   assert.deepEqual(rateNow(), before, 'a rescan is not a second batch of output')
 
+  // A compacted history record is a whole run folded into one payload stamped
+  // with its first chunk's time (store.compact_history_events), so a fresh one
+  // in the window must not move the reading: without this guard an 800-character
+  // back-fill would look like an instant burst of writing.
+  const beforeCompaction = rateNow()
+  stream.events.value = [
+    ...stream.events.value,
+    event(330, 'text_delta', { text: 'z'.repeat(800), _history_chunk_count: 40 }, -200),
+  ]
+  await flush()
+  assert.deepEqual(rateNow(), beforeCompaction, 'a compacted record is not a burst of live writing')
+
   // Thinking deltas count too: a reasoning burst is the model writing.
   stream.events.value = [
     ...stream.events.value,
-    event(330, 'thinking_delta', { text: 'y'.repeat(400) }, -100),
+    event(331, 'thinking_delta', { text: 'y'.repeat(400) }, -100),
   ]
   await flush()
   const withThinking = rateNow()
@@ -777,7 +789,7 @@ test('the live speed is measured from live deltas, never from replayed history',
   const finished = timeline.turns.value.at(-1)
   stream.events.value = [
     ...stream.events.value,
-    event(331, 'turn_started', { summary: 'next question' }, 0, 'turn-2'),
+    event(340, 'turn_started', { summary: 'next question' }, 0, 'turn-2'),
   ]
   await flush()
   assert.equal(timeline.turns.value.at(-1).turnId, 'turn-2')

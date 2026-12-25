@@ -161,6 +161,59 @@ test('only this turn\'s writing counts, never a child thread\'s', async () => {
   )
 })
 
+test('a long continuous stream keeps its own pace instead of sawtoothing', async () => {
+  const { OutputRateTracker } = await load('features/chat/worklog/outputRate.ts')
+  const tracker = new OutputRateTracker()
+  const start = 1_000_000
+  // Ten seconds of steady writing, read while it moves: 20 characters every
+  // 100ms is 50 tok/s. Past the first window a reading must average four
+  // seconds of text, not the 1.5-second floor — restarting the run whenever
+  // four seconds have merely *elapsed* would divide 4.0s of retained tokens by
+  // 1.5s and make a steady 50 tok/s shout ~137 tok/s every four seconds.
+  const checkpoints = [4_200, 5_000, 8_200, 10_000]
+  for (let at = start; at <= start + 10_000; at += 100) {
+    tracker.record('x'.repeat(20), at, at)
+    if (!checkpoints.includes(at - start)) continue
+    const rate = tracker.rate(at)
+    assert.ok(rate, `a moving stream has a reading at +${at - start}ms`)
+    assert.ok(
+      Math.abs(rate.perSecond - 50) < 3,
+      `at +${at - start}ms the steady 50 tok/s stream read ${rate.perSecond.toFixed(1)}`,
+    )
+  }
+})
+
+test('a compacted history record is not one instant of writing', async () => {
+  const { outputRateText } = await load('features/chat/worklog/outputRate.ts')
+  // Hydration with compact=true folds adjacent deltas into one payload stamped
+  // with the first chunk's own time (services/agent_stream/store.py), so a run
+  // of writing would land on a single instant: a spike while that stamp is
+  // fresh, a cliff once it ages out of the window.
+  assert.equal(
+    outputRateText({
+      type: 'text_delta',
+      payload: { text: 'a minute of prose folded into one record', _history_chunk_count: 240 },
+    }),
+    null,
+    'a multi-chunk record is a run, not a delta',
+  )
+  assert.equal(
+    outputRateText({ type: 'thinking_delta', payload: { text: 'folded reasoning', _history_chunk_count: 2 } }),
+    null,
+  )
+  // A single chunk is still one delta, and live deltas carry no such field.
+  assert.equal(
+    outputRateText({ type: 'text_delta', payload: { text: 'one chunk', _history_chunk_count: 1 } }),
+    'one chunk',
+  )
+  assert.equal(outputRateText({ type: 'text_delta', payload: { text: 'live text' } }), 'live text')
+  // A bogus count is a bogus record, not a licence to drop real text.
+  assert.equal(
+    outputRateText({ type: 'text_delta', payload: { text: 'odd', _history_chunk_count: 'many' } }),
+    'odd',
+  )
+})
+
 test('a new burst after a pause is measured on its own', async () => {
   const { OutputRateTracker } = await load('features/chat/worklog/outputRate.ts')
   const tracker = new OutputRateTracker()

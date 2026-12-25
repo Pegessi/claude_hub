@@ -135,6 +135,15 @@ export function outputRateText(event: { type: string; payload: Record<string, un
   // the plan text with it instead of appending), so it is not new writing and
   // must not be counted a second time.
   if (event.payload.snapshot === true) return null
+  // A compacted history record folds several deltas into one payload stamped
+  // with the *first* chunk's own time (``compact_history_events`` keeps the
+  // earlier event's identity — ``services/agent_stream/store.py``), so treating
+  // it as one delta would place a whole run of writing on a single instant: a
+  // spike while that stamp is fresh, a cliff when it ages out. Only hydration
+  // compacts (``compact=true``, tab catch-up, history detail), so no live delta
+  // is affected.
+  const historyChunks = event.payload._history_chunk_count
+  if (typeof historyChunks === 'number' && historyChunks > 1) return null
   const text = event.payload.text
   return typeof text === 'string' && text !== '' ? text : null
 }
@@ -194,6 +203,14 @@ export class OutputRateTracker {
     while (aged < this.samples.length && this.samples[aged].atMs < windowStart) aged += 1
     if (aged > 0) this.samples.splice(0, aged)
     const last = this.samples[this.samples.length - 1]
+    // A run starts on the first delta, and after a gap (the trim above is what
+    // tells a gap from a turn that never stopped: an unbroken stream always
+    // leaves a sample inside the window), and when an out-of-order delta lands
+    // before the run start. Never merely because four seconds have elapsed —
+    // that restarted every continuous stream mid-flight and divided the four
+    // seconds of tokens still in the window by the 1.5s floor, printing a
+    // steady 50 tok/s as ~137 tok/s once per window.
+    const startsRun = last === undefined || this.runStartMs === null || at < this.runStartMs
     // Compared against the sample's own start, never against the previous
     // delta's time: advancing it would let an unbroken stream fold every
     // delta of the turn into a single sample.
@@ -202,9 +219,7 @@ export class OutputRateTracker {
     } else {
       this.samples.push({ atMs: at, tokens })
     }
-    if (this.runStartMs === null || at - this.runStartMs > OUTPUT_RATE_WINDOW_MS) {
-      this.runStartMs = at
-    }
+    if (startsRun) this.runStartMs = at
     // Backstop only: an out-of-order insert can leave a sample the window trim
     // above did not reach.
     if (this.samples.length > MAX_SAMPLES) {

@@ -53,9 +53,11 @@ Checked every producer before choosing a method:
   swallowing an unbroken stream: the first implementation advanced the merged
   timestamp and would have folded every delta of a turn into a single sample.
 - **Averaging span** is `clamp(now - runStart, 1500ms, 4000ms)`: the floor stops
-  a first burst from printing an impossible number, the cap stops a long silence
-  from dividing a slow model into a wrong answer, and a gap longer than the
-  window starts a new run so a resumed burst is measured on its own.
+  a first burst from printing an impossible number and the cap stops a long
+  silence from dividing a slow model into a wrong answer. A run restarts only
+  when the window is *empty* — the first delta, or the first delta after a gap
+  that trimmed everything — never merely because time passed (see the rework
+  note below).
 - **Hide rules.** Nothing when no sample is inside the window, when fewer than
   1 token/s would be shown (never `~0 tok/s`), when the clock or a timestamp is
   unusable, or when the span is not finite. Future-stamped samples (a server
@@ -81,6 +83,36 @@ Checked every producer before choosing a method:
 - `parseServerTimestampMs` moved into `frontend/src/utils/duration.ts` and is
   shared with the polled runtime status: a serialized datetime without an offset
   must be read as UTC, or a fresh delta looks hours old.
+
+## Rework round 1: two rate-calculation defects
+
+The first independent review found two real defects in `outputRate.ts`. Both were
+confirmed against the code before fixing, and each now has a regression test that
+fails on the old implementation.
+
+1. **P0, the four-second sawtooth.** `record()` reset `runStartMs` whenever a
+   delta arrived more than `OUTPUT_RATE_WINDOW_MS` after the run started — which
+   every continuous stream satisfies. `rate()` then divided the four seconds of
+   tokens still retained by the 1.5s floor, so a steady 50 tok/s stream read
+   **136.7 tok/s** at `+4200ms` (2.73x), decayed back to 50 over the next 2.5s,
+   and spiked again at the next window boundary. The earlier tests read at
+   exactly `+4000ms` — just before the first reset — and so never saw it.
+   Fix: the run restarts only when the trim leaves no sample inside the window
+   (a genuine gap) or when an out-of-order delta lands before the run start.
+   `frontend/tests/outputRate.test.mjs` now reads a ten-second steady stream at
+   `+4200`, `+5000`, `+8200` and `+10000ms` and requires ~50 tok/s at each.
+2. **P1, compacted history counted as one instant.** Server-side
+   `compact_history_events` (`services/agent_stream/store.py`) folds adjacent
+   text/thinking deltas into one payload, concatenating `text` and bumping
+   `_history_chunk_count`, and keeps the *first* event's `created_at`. Hydration
+   with `compact=true`, tab catch-up and `loadHistoryDetail` therefore deliver a
+   whole run of writing stamped at a single instant: a spike while that stamp is
+   fresh, a cliff once it ages out 200ms later. The reducer already special-cases
+   `_history_chunk_count > 1` (`timeline/reducer.ts`), so the rate now excludes
+   those records too (`outputRateText`), with unit coverage in
+   `frontend/tests/outputRate.test.mjs` and a pane-level assertion in
+   `frontend/tests/chatFeatureLifecycle.test.mjs` that an 800-character compacted
+   record does not move the reading.
 
 ## Verification
 
