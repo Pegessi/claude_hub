@@ -10,6 +10,7 @@ import json
 import secrets
 import subprocess
 import time
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -928,6 +929,23 @@ def _setup_feishu_callback_harness(
     )
 
 
+def _card_elements(card: Mapping[str, Any]) -> list[dict[str, Any]]:
+    elements = card.get("elements")
+    assert isinstance(elements, list)
+    return [element for element in elements if isinstance(element, dict)]
+
+
+def _card_markdown_texts(card: Mapping[str, Any]) -> list[str]:
+    elements = card.get("elements") or []
+    return [
+        str(element["text"]["content"])
+        for element in elements
+        if isinstance(element, Mapping)
+        and element.get("tag") == "div"
+        and isinstance(element.get("text"), Mapping)
+    ]
+
+
 def test_sleep_evolution_card_builder_and_script_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -985,23 +1003,27 @@ def test_sleep_evolution_card_builder_and_script_fallback(
     card = build_sleep_evolution_digest_card_by_id("digest-20261221", digests_dir=digest_dir)
     assert card is not None and card.msg_type == "interactive"
     content = card.content
-    assert content["schema"] == "2.0"
+    # Card 1.0 on purpose: a Schema 2.0 payload renders as the client-upgrade
+    # placeholder for clients that only support 1.0, dropping body and buttons.
+    assert "schema" not in content
     assert content["config"]["update_multi"] is True  # type: ignore[index]
+    assert content["config"]["wide_screen_mode"] is True  # type: ignore[index]
     dumped = json.dumps(content, ensure_ascii=False)
     assert "sk-1234567890abcdef" not in dumped
     assert "[REDACTED]" in dumped
     assert "3 次远端命令因引号转义失败" in dumped
     assert "+14 / -2" in dumped
+    assert "夜间提炼 2 条候选技能改进" in dumped
 
     # Inspect the 3 callback buttons on pending item-1 vs decided item-2
-    elements: list[dict[str, Any]] = content["body"]["elements"]  # type: ignore[index]
-    col_sets = [el for el in elements if el.get("tag") == "column_set"]
-    assert len(col_sets) == 2
+    elements = _card_elements(content)
+    actions = [el for el in elements if el.get("tag") == "action"]
+    assert len(actions) == 2
 
-    item1_buttons = [col["elements"][0] for col in col_sets[0]["columns"]]
+    item1_buttons = actions[0]["actions"]
     assert [b["text"]["content"] for b in item1_buttons] == ["合并生效", "看 diff", "驳回"]
     assert [b["disabled"] for b in item1_buttons] == [False, False, False]
-    assert [b["behaviors"][0]["value"] for b in item1_buttons] == [
+    assert [b["value"] for b in item1_buttons] == [
         {
             "kind": "sleep_evolution",
             "digest_id": "digest-20261221",
@@ -1023,8 +1045,125 @@ def test_sleep_evolution_card_builder_and_script_fallback(
     ]
 
     # Accepted item-2 has mutating buttons disabled while diff remains enabled
-    item2_buttons = [col["elements"][0] for col in col_sets[1]["columns"]]
+    item2_buttons = actions[1]["actions"]
     assert [b["disabled"] for b in item2_buttons] == [True, False, True]
+    # A disabled button carries no callback value at all.
+    assert "value" not in item2_buttons[0]
+
+
+def test_sleep_evolution_digest_v2_renders_a_readable_chinese_card() -> None:
+    """Digest v2 fields drive a conclusion-first, bulleted, buttoned card 1.0."""
+    digest = {
+        "digest_id": "digest-20261225-200023-aa11bb",
+        "summary": "本批 2 项都能直接生效：一个修飞书卡片渲染，一个补睡眠进化摘要格式。",
+        "items": [
+            {
+                "item_id": "item-1",
+                "outlet": "skill_patch",
+                "title": "睡眠进化飞书卡片改成 1.0 结构，审批按钮恢复可点",
+                "highlights": [
+                    "踩坑：2.0 卡片发送返回成功，但飞书只显示升级提示，按钮全丢。",
+                    "改动：改成 config/header/elements，并用 action 挂按钮。",
+                    "记住：发送返回 code=0 不代表能渲染，要回读校验。",
+                    "补充：回读消息体确认元素与按钮都在。",
+                    "多余：第五条要点应被丢弃。",
+                ],
+                "change_summary": "改了 2 个文件（+120/-40），单测 14 条全过",
+                "mr_url": "https://example.test/mr/54",
+                "status": "pending",
+            }
+        ],
+    }
+
+    card = build_sleep_evolution_digest_card(digest)
+    assert card is not None and card.msg_type == "interactive"
+    content = card.content
+    assert "schema" not in content and "body" not in content
+    assert content["header"]["title"]["content"] == "睡眠进化日报 · digest-20261225-200023-aa11bb"  # type: ignore[index]
+
+    text = "\n".join(_card_markdown_texts(content))
+    assert text.startswith("**一句话结论**：本批 2 项都能直接生效")
+    assert "**批次**：`digest-20261225-200023-aa11bb`" in text
+    assert "**1. 睡眠进化飞书卡片改成 1.0 结构，审批按钮恢复可点**" in text
+    assert "**改了什么**：改了 2 个文件（+120/-40），单测 14 条全过" in text
+    assert "**踩了什么坑 → 记住什么**：" in text
+    # 2-4 bullets are kept, extras dropped; the v1 evidence line is not mixed in.
+    assert text.count("\n1. ") == 1
+    assert "\n4. 补充：" in text
+    assert "多余：第五条要点应被丢弃。" not in text
+    assert "**MR**：[查看变更](https://example.test/mr/54)" in text
+    assert "**踩坑证据**" not in text
+
+    buttons = [el for el in _card_elements(content) if el.get("tag") == "action"][0]["actions"]
+    assert [b["text"]["content"] for b in buttons] == ["合并生效", "看 diff", "驳回"]
+    assert all(b["value"]["kind"] == "sleep_evolution" for b in buttons)
+    assert [b["value"]["decision"] for b in buttons] == ["accept", "diff", "reject"]
+
+
+def test_sleep_evolution_v1_digest_keeps_friction_evidence_and_hides_local_paths() -> None:
+    """A v1 digest (title + friction_evidence only) still renders and stays portable."""
+    digest = {
+        "digest_id": "digest-20261220-200023-bb22cc",
+        "items": [
+            {
+                "item_id": "item-1",
+                "outlet": "workspace_lesson",
+                "title": "Verify compiled shader kernels against the test toolchain",
+                "friction_evidence": (
+                    "Across 4 sessions (sev=46): "
+                    "(1) CompiledKernel is a frozen slots dataclass without __dict__; "
+                    "(2) resolve the toolchain through resolve_toolchain(); "
+                    "(3) compile_kernel needs an explicit build_dir."
+                ),
+                "target_repo_or_scope": "/home/example-user/demo_workspace",
+                "diff_stat": " backend/a.py | 10 +++---\n backend/b.py | 4 ++--",
+                "status": "pending",
+            }
+        ],
+    }
+
+    content = build_sleep_evolution_digest_card(digest).content
+    text = "\n".join(_card_markdown_texts(content))
+    assert "**改了什么**：2 个文件，+5 / -5" in text
+    assert "**踩坑证据**：\n1. CompiledKernel is a frozen slots dataclass" in text
+    assert "\n3. compile_kernel needs an explicit build_dir." in text
+    # Provenance prefix ending in ':' is dropped instead of becoming bullet 1.
+    assert "Across 4 sessions" not in text
+    # A machine-local home path is collapsed to '~'; no username or absolute path leaks.
+    assert "**目标**：~/demo_workspace" in text
+    dumped = json.dumps(content, ensure_ascii=False)
+    assert "/home/" not in dumped and "/Users/" not in dumped
+    assert "example-user" not in dumped
+
+
+def test_sleep_evolution_card_folds_items_to_stay_within_the_byte_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized batches drop items with an explicit folding note, keeping buttons."""
+    from claude_hub.services import sleep_evolution as sleep_service
+
+    monkeypatch.setattr(sleep_service, "_MAX_CARD_BYTES", 4_000)
+    items = [
+        {
+            "item_id": f"item-{index}",
+            "title": f"候选标题 {index} " + "很长的中文说明" * 12,
+            "highlights": ["踩坑要点 " * 20, "改动要点 " * 20, "记住要点 " * 20],
+            "change_summary": "改了 3 个文件（+30/-10），单测全过",
+            "status": "pending",
+        }
+        for index in range(1, 13)
+    ]
+    content = build_sleep_evolution_digest_card(
+        {"digest_id": "digest-20261219-200023-cc33dd", "items": items}
+    ).content
+
+    assert len(json.dumps(content, ensure_ascii=False).encode("utf-8")) <= 4_000
+    actions = [el for el in _card_elements(content) if el.get("tag") == "action"]
+    assert 1 <= len(actions) < 12
+    folded = [text for text in _card_markdown_texts(content) if "项已折叠" in text]
+    assert folded and f"其余 {12 - len(actions)} 项已折叠" in folded[0]
+    # Every remaining item still exposes all three decisions.
+    assert all(len(action["actions"]) == 3 for action in actions)
 
 
 @pytest.mark.asyncio
@@ -1724,3 +1863,106 @@ async def test_push_to_tab_promotes_sleep_evolution_digest_interactive_card(
     parsed = json.loads(raw_card) if isinstance(raw_card, str) else raw_card
     assert "sleep_evolution" in json.dumps(parsed)
     assert digest_id in json.dumps(parsed)
+    # The promoted payload must be a card 1.0 digest card, not the summary card.
+    assert "elements" in parsed and "config" in parsed
+    assert parsed["config"]["update_multi"] is True
+
+
+def test_sleep_digest_mention_regex_matches_published_id_shapes() -> None:
+    """Widened id shapes keep the promotion from silently missing a digest."""
+    from claude_hub.services.sleep_evolution import _SLEEP_DIGEST_MENTION_RE
+
+    for digest_id in (
+        "digest-20261224-200023-3221ac",
+        "digest-20261222-040000-a1b2c3",
+        "digest-20261225-101500-abcd",
+        "digest-20261225-101500-ABCDEF0123",
+    ):
+        assert _SLEEP_DIGEST_MENTION_RE.search(f"消化批次 `{digest_id}` 生成 2 项") is not None
+    # A truncated or unrelated identifier must not hijack an unrelated notice.
+    assert _SLEEP_DIGEST_MENTION_RE.search("digest-20261225-101500") is None
+    assert _SLEEP_DIGEST_MENTION_RE.search("no digest here") is None
+
+
+@pytest.mark.asyncio
+async def test_push_to_tab_logs_promotion_and_survives_a_card_build_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A digest notice must stay deliverable and never degrade without a log line."""
+    from types import SimpleNamespace
+
+    from claude_hub.api import feishu_bot as fb
+    from claude_hub.services import sleep_evolution as sleep_service
+
+    digest_id = "digest-20261222-040000-a1b2c3"
+    sent_calls: list[tuple[str, str, Any]] = []
+
+    class DummyClient:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        async def get_tenant_token(self) -> str:
+            return "tok"
+
+        async def send_message(self, chat_id: str, msg_type: str, content: Any) -> str:
+            sent_calls.append((chat_id, msg_type, content))
+            return "om_sent_1"
+
+    entry = SimpleNamespace(bot_id="b1")
+    effective = SimpleNamespace(bot_id="b1", config=SimpleNamespace(app_id="cli_test"))
+    binding = SimpleNamespace(tab_id="tab-dot", chat_id="oc_dot")
+
+    monkeypatch.setattr(fb, "_bot_bound_to_tab", lambda tid: entry if tid == "tab-dot" else None)
+    monkeypatch.setattr(
+        fb,
+        "_pool",
+        SimpleNamespace(
+            effective=lambda _bid: effective,
+            is_current_for_delivery=lambda _eff: True,
+        ),
+    )
+    monkeypatch.setattr(fb, "FeishuBotClient", DummyClient)
+    monkeypatch.setattr(fb, "_entry_bindings", lambda _e: [binding])
+    monkeypatch.setattr(fb, "_binding_still_routes", lambda _eff, _b: True)
+    monkeypatch.setattr(fb, "remember_text", lambda *_a, **_k: None)
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("digest JSON is unreadable")
+
+    monkeypatch.setattr(sleep_service, "build_sleep_evolution_digest_card_by_id", boom)
+    caplog.set_level("INFO", logger="claude_hub.services.sleep_evolution")
+
+    ok = await fb.push_to_tab(
+        "tab-dot",
+        f"消化批次 `{digest_id}` 生成 1 项待审候选",
+        title="睡眠进化待审摘要 (1 项)",
+        tone="decision",
+    )
+    assert ok is True, "a card build failure must not lose the notice"
+    assert len(sent_calls) == 1
+    assert sent_calls[0][1] == "interactive"
+    assert any(
+        "digest card build failed" in record.message and digest_id in record.message
+        for record in caplog.records
+    ), [record.message for record in caplog.records]
+
+    # A missing digest JSON degrades to the summary card, but says so now.
+    caplog.clear()
+    sent_calls.clear()
+    monkeypatch.setattr(
+        sleep_service, "build_sleep_evolution_digest_card_by_id", lambda *_a, **_k: None
+    )
+    ok = await fb.push_to_tab(
+        "tab-dot",
+        f"消化批次 `{digest_id}` 生成 1 项待审候选",
+        title="睡眠进化待审摘要 (1 项)",
+        tone="decision",
+    )
+    assert ok is True
+    assert len(sent_calls) == 1
+    assert any(
+        "digest card unavailable" in record.message and digest_id in record.message
+        for record in caplog.records
+    ), [record.message for record in caplog.records]

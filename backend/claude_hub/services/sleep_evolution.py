@@ -46,6 +46,16 @@ SLEEP_EVOLUTION_SCRIPT_ENV = "CLAUDE_HUB_SLEEP_EVOLUTION_SCRIPT"
 SLEEP_EVOLUTION_DIGESTS_DIR_ENV = "CLAUDE_HUB_SLEEP_EVOLUTION_DIGESTS_DIR"
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
+# A machine-local home directory is never shown on a card; ``~`` keeps the shape.
+_LOCAL_HOME_PATH_RE = re.compile(r"/(?:home|Users)/[^/\s\"'`]+")
+_MAX_ITEM_TITLE_CHARS = 140
+_MAX_ITEM_TARGET_CHARS = 72
+_MAX_CHANGE_SUMMARY_CHARS = 180
+_MAX_HIGHLIGHTS = 4
+_MAX_HIGHLIGHT_CHARS = 160
+_MAX_SUMMARY_CHARS = 300
+# A digest mention inside a notice: ``digest-YYYYMMDD-HHMMSS-<hex>``.
+_SLEEP_DIGEST_MENTION_RE = re.compile(r"\b(digest-\d{8}-\d{6}-[0-9a-fA-F]{4,16})\b")
 _TERMINAL_ACCEPTED = frozenset({"accept", "accepted", "applied", "merged", "done"})
 _TERMINAL_REJECTED = frozenset({"reject", "rejected", "blocked", "dismissed"})
 _MAX_CARD_BYTES = 28_000
@@ -140,23 +150,45 @@ def _python_bin() -> str:
     return shutil.which("python3") or sys.executable
 
 
+def _strip_local_paths(text: str) -> str:
+    """Collapse a machine-local home path to ``~`` so the card never leaks it."""
+    return _LOCAL_HOME_PATH_RE.sub("~", text)
+
+
+def _clip_at_natural_break(cleaned: str, limit: int) -> str:
+    """Cut ``cleaned`` at a sentence/clause boundary instead of mid-word."""
+    head = cleaned[:limit]
+    floor = max(int(limit * 0.6), 1)
+    cut = -1
+    for index in range(len(head) - 1, floor - 1, -1):
+        if head[index] in "。；！？;!?":
+            cut = index + 1
+            break
+    if cut < 0:
+        for index in range(len(head) - 1, floor - 1, -1):
+            if head[index] in "，、,：:/ ":
+                cut = index
+                break
+    tail = (head if cut < 0 else head[:cut]).rstrip()
+    return (tail or head.rstrip()) + "…"
+
+
 def _clip(text: Any, limit: int) -> str:
-    cleaned = mask_secrets(" ".join(str(text or "").split()))
+    """Mask secrets, drop machine-local paths, and clip at a natural boundary."""
+    cleaned = _strip_local_paths(mask_secrets(" ".join(str(text or "").split())))
     if len(cleaned) <= limit:
         return cleaned
-    return cleaned[: max(limit - 1, 1)].rstrip() + "…"
+    return _clip_at_natural_break(cleaned, limit)
 
 
 def _format_evidence(item: Mapping[str, Any], limit: int = 240) -> str:
     raw = (
-        item.get("evidence_summary")
-        or item.get("pitfall_summary")
-        or item.get("evidence")
-        or item.get("summary")
-        or ""
+        item.get("friction_evidence") or item.get("evidence_summary") or item.get("pitfall_summary")
     )
+    if not raw:
+        raw = item.get("evidence") or item.get("summary") or ""
     if isinstance(raw, list):
-        parts = [_clip(entry, 100) for entry in raw[:3] if str(entry or "").strip()]
+        parts = [_clip(entry, 120) for entry in raw[:3] if str(entry or "").strip()]
         return _clip("；".join(parts), limit)
     if isinstance(raw, Mapping):
         parts = [
@@ -168,6 +200,70 @@ def _format_evidence(item: Mapping[str, Any], limit: int = 240) -> str:
     return _clip(raw, limit)
 
 
+_BULLET_SPLIT_RE = re.compile(r"\n+|\s+[-*•]\s+|；|;\s")
+_EVIDENCE_MARKER_RE = re.compile(r"\((\d{1,2})\)\s*")
+
+
+def _split_evidence_points(raw: str, limit: int = 3) -> list[str]:
+    """Split a v1 ``friction_evidence`` blob into its numbered points.
+
+    The stored evidence reads ``Across slices …: (1) … (2) … ``; rendering those
+    points as separate bullets is what keeps the card readable. A bare
+    provenance prefix (ending in ``:``) is dropped when points follow it.
+    """
+    parts = [segment.strip() for segment in _EVIDENCE_MARKER_RE.split(raw) if segment]
+    parts = [segment for segment in parts if segment and not segment.isdigit()]
+    if len(parts) > 1 and parts[0].rstrip().endswith((":", "：")):
+        parts = parts[1:]
+    if len(parts) < 2:
+        return []
+    return [_clip(part, _MAX_HIGHLIGHT_CHARS) for part in parts[:limit]]
+
+
+def _format_evidence_bullets(item: Mapping[str, Any]) -> list[str]:
+    """Bullets for a v1 digest item that has only free-text pitfall evidence."""
+    for key in ("friction_evidence", "evidence_summary", "pitfall_summary", "evidence"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return _split_evidence_points(raw)
+    return []
+
+
+def _format_highlights(item: Mapping[str, Any]) -> list[str]:
+    """Return 2-4 plain-language digest v2 ``highlights``; empty for v1 digests."""
+    raw = item.get("highlights") or item.get("bullet_points") or item.get("key_points")
+    parts: list[str] = []
+    if isinstance(raw, str):
+        parts = [seg.strip() for seg in _BULLET_SPLIT_RE.split(raw)]
+    elif isinstance(raw, (list, tuple)):
+        for entry in raw:
+            if isinstance(entry, Mapping):
+                text = entry.get("detail") or entry.get("text") or entry.get("title") or ""
+                parts.append(str(text))
+            else:
+                parts.append(str(entry or ""))
+    return [_clip(part, _MAX_HIGHLIGHT_CHARS) for part in parts if part.strip()][:_MAX_HIGHLIGHTS]
+
+
+_DIFF_STAT_LINE_RE = re.compile(r"^(?P<path>.+?)\s*\|\s*(?P<count>\d+)\s*(?P<bar>[+\-]+)?\s*$")
+
+
+def _format_diff_stat(raw: str) -> str:
+    """Summarize a multi-line ``git diff --stat`` blob as files and line counts."""
+    files = added = removed = 0
+    for line in raw.splitlines():
+        match = _DIFF_STAT_LINE_RE.match(line.strip())
+        if match is None:
+            continue
+        files += 1
+        bar = match.group("bar") or ""
+        added += bar.count("+")
+        removed += bar.count("-")
+    if not files:
+        return ""
+    return f"{files} 个文件，+{added} / -{removed}"
+
+
 def _format_change_stats(item: Mapping[str, Any]) -> str:
     raw = (
         item.get("change_stats")
@@ -176,7 +272,7 @@ def _format_change_stats(item: Mapping[str, Any]) -> str:
         or item.get("changes")
     )
     if isinstance(raw, str) and raw.strip():
-        return _clip(raw, 100)
+        return _clip(raw, 120)
     if isinstance(raw, Mapping):
         files = raw.get("files") or raw.get("files_changed") or raw.get("file_count")
         added = raw.get("insertions") if raw.get("insertions") is not None else raw.get("added")
@@ -188,10 +284,31 @@ def _format_change_stats(item: Mapping[str, Any]) -> str:
             bits.append(f"+{int(added or 0)} / -{int(removed or 0)}")
         if bits:
             return ", ".join(bits)
+    diff_stat = item.get("diff_stat") or item.get("stat")
+    if isinstance(diff_stat, str) and diff_stat.strip():
+        summarized = _format_diff_stat(diff_stat)
+        if summarized:
+            return summarized
+        single_line = " ".join(diff_stat.split())
+        if single_line:
+            return _clip(single_line, 120)
     files_changed = item.get("files_changed")
     if isinstance(files_changed, list) and files_changed:
         return f"{len(files_changed)} 个文件"
     return "待查看 diff"
+
+
+def _format_change_summary(item: Mapping[str, Any]) -> str:
+    """Prefer the digest v2 one-line ``change_summary`` over derived diff statistics."""
+    for key in ("change_summary", "change_overview"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return _clip(raw, _MAX_CHANGE_SUMMARY_CHARS)
+        if isinstance(raw, Mapping):
+            text = raw.get("summary") or raw.get("text") or ""
+            if str(text).strip():
+                return _clip(text, _MAX_CHANGE_SUMMARY_CHARS)
+    return _format_change_stats(item)
 
 
 def _normalize_item_status(raw_status: Any) -> str:
@@ -241,18 +358,19 @@ def _card_button(
         "disabled": disabled,
     }
     if not disabled:
-        button["behaviors"] = [
-            {
-                "type": "callback",
-                "value": {
-                    "kind": SLEEP_EVOLUTION_ACTION_KIND,
-                    "digest_id": digest_id,
-                    "item_id": item_id,
-                    "decision": decision,
-                },
-            }
-        ]
+        # Card 1.0 hands the callback payload back through ``action.value``.
+        button["value"] = {
+            "kind": SLEEP_EVOLUTION_ACTION_KIND,
+            "digest_id": digest_id,
+            "item_id": item_id,
+            "decision": decision,
+        }
     return button
+
+
+def _card_markdown_element(content: str) -> dict[str, object]:
+    """A card 1.0 rich-text block (``div`` + ``lark_md``)."""
+    return {"tag": "div", "text": {"tag": "lark_md", "content": content}}
 
 
 def build_sleep_evolution_digest_card(
@@ -261,11 +379,29 @@ def build_sleep_evolution_digest_card(
     item_states: Optional[Mapping[str, Mapping[str, Any]]] = None,
     title: Optional[str] = None,
 ) -> FeishuMessagePayload:
-    """Build a Feishu Schema 2.0 interactive card for a Sleep Evolution digest.
+    """Build a Feishu **card 1.0** interactive digest card for a Sleep Evolution digest.
 
-    Each candidate item renders its title, pitfall evidence summary, change
-    statistics, current decision status, and three callback buttons:
-    ``[合并生效]`` (accept), ``[看 diff]`` (diff), and ``[驳回]`` (reject).
+    Card 1.0 (``config``/``header``/``elements``) is deliberate. A Schema 2.0
+    payload (``schema``/``body.elements``) can be answered with ``code=0`` by
+    ``im/v1/messages`` and still render as the client-upgrade placeholder
+    ("please upgrade your client") on a client that only renders cards 1.0, so
+    the digest silently loses its body and every button. The same card 1.0
+    payload renders natively for the same Bot and chat.
+
+    Digest v2 fields are rendered when present and every v1 field is still read:
+
+    * ``summary`` — one plain-language conclusion for the whole batch.
+    * ``title`` — the candidate title (up to 140 characters, cut at a sentence
+      or clause boundary instead of ending mid-word).
+    * ``highlights`` — 2-4 plain-language bullets per item; a v1
+      ``friction_evidence`` string is shown as the evidence line instead.
+    * ``change_summary`` — one line of change/verification status; falls back to
+      diff statistics (``change_stats``, ``diff_stat``, ``files_changed``).
+    * ``mr_url`` — rendered as a ``[查看变更]`` link.
+
+    Each item keeps its three callbacks: ``[合并生效]`` (accept),
+    ``[看 diff]`` (diff) and ``[驳回]`` (reject). Bodies are clipped and the
+    item count is folded until the payload fits ``_MAX_CARD_BYTES``.
     """
     digest_id = str(digest.get("digest_id") or digest.get("id") or "").strip()
     if not is_valid_sleep_evolution_id(digest_id):
@@ -289,32 +425,42 @@ def build_sleep_evolution_digest_card(
             or raw_item.get("decision")
         )
         resolved_statuses.append(status)
-        item_title = _clip(raw_item.get("title") or raw_item.get("skill") or item_id, 96)
-        target = _clip(
-            raw_item.get("target") or raw_item.get("skill_name") or raw_item.get("file") or "",
-            72,
-        )
-        evidence = _format_evidence(raw_item, limit=220)
-        stats = _format_change_stats(raw_item)
-        result_note = _clip(
-            override.get("summary") or override.get("message") or raw_item.get("result_note") or "",
-            180,
-        )
-        mr_url = mask_secrets(
-            str(
-                override.get("mr_url") or raw_item.get("mr_url") or raw_item.get("url") or ""
-            ).strip()
-        )
+        highlights = _format_highlights(raw_item)
         prepared_items.append(
             {
                 "item_id": item_id,
-                "title": item_title,
-                "target": target,
-                "evidence": evidence,
-                "stats": stats,
+                "title": _clip(
+                    raw_item.get("title") or raw_item.get("skill") or item_id,
+                    _MAX_ITEM_TITLE_CHARS,
+                ),
+                "target": _clip(
+                    raw_item.get("target")
+                    or raw_item.get("target_repo_or_scope")
+                    or raw_item.get("skill_name")
+                    or raw_item.get("file")
+                    or "",
+                    _MAX_ITEM_TARGET_CHARS,
+                ),
+                "change": _format_change_summary(raw_item),
+                "highlights": highlights,
+                "evidence_bullets": [] if highlights else _format_evidence_bullets(raw_item),
+                "evidence": "" if highlights else _format_evidence(raw_item),
                 "status": status,
-                "result_note": result_note,
-                "mr_url": mr_url,
+                "result_note": _clip(
+                    override.get("summary")
+                    or override.get("message")
+                    or raw_item.get("result_note")
+                    or "",
+                    180,
+                ),
+                "mr_url": mask_secrets(
+                    str(
+                        override.get("mr_url")
+                        or raw_item.get("mr_url")
+                        or raw_item.get("url")
+                        or ""
+                    ).strip()
+                ),
             }
         )
 
@@ -328,80 +474,80 @@ def build_sleep_evolution_digest_card(
         template = "blue"
 
     def _safe_card_markdown(text: str) -> str:
-        cleaned = _sanitize_plain_text(mask_secrets(text))
+        cleaned = _strip_local_paths(_sanitize_plain_text(mask_secrets(text)))
         cleaned = cleaned.replace("```", "``\u200b`").replace("~~~", "~~\u200b~")
         try:
             return _prepare_post_markdown(cleaned)
         except ValueError:
             return cleaned[:4000]
 
-    def _assemble(evidence_limit: int, max_items: int) -> dict[str, object]:
+    def _assemble(highlight_limit: int, max_items: int) -> dict[str, object]:
         displayed = prepared_items[:max_items]
         elements: list[dict[str, object]] = []
-        digest_summary = _clip(digest.get("summary") or "", 200)
+        digest_summary = _clip(digest.get("summary") or "", _MAX_SUMMARY_CHARS)
         pending_count = sum(1 for st in resolved_statuses if st in {"pending", "failed"})
-        header_meta = f"**批次**：`{digest_id}` · 候选 **{len(prepared_items)}** 项 · 待处理 **{pending_count}** 项"
+        meta_lines: list[str] = []
         if digest_summary:
-            header_meta += f"\n{digest_summary}"
-        elements.append({"tag": "markdown", "content": _safe_card_markdown(header_meta)})
+            meta_lines.append(f"**一句话结论**：{digest_summary}")
+        meta_lines.append(
+            f"**批次**：`{digest_id}` · 候选 **{len(prepared_items)}** 项 · "
+            f"待处理 **{pending_count}** 项"
+        )
+        elements.append(_card_markdown_element(_safe_card_markdown("\n".join(meta_lines))))
 
         if not displayed:
-            elements.append(
-                {
-                    "tag": "markdown",
-                    "content": "本批次暂无待确认的候选进化项。",
-                }
-            )
+            elements.append(_card_markdown_element("本批次暂无待确认的候选进化项。"))
 
         for idx, entry in enumerate(displayed, 1):
-            lines = [
-                f"**{idx}. {entry['title']}**  {_status_badge(entry['status'])}",
-            ]
+            lines = [f"**{idx}. {entry['title']}**  {_status_badge(entry['status'])}"]
             if entry["target"]:
-                lines.append(f"- **目标**：`{entry['target']}`")
-            if entry["evidence"]:
-                ev = _clip(entry["evidence"], evidence_limit)
-                lines.append(f"- **踩坑证据**：{ev}")
-            lines.append(f"- **改动统计**：{entry['stats']}")
+                lines.append(f"**目标**：{entry['target']}")
+            lines.append(f"**改了什么**：{entry['change']}")
+            if entry["highlights"]:
+                lines.append("**踩了什么坑 → 记住什么**：")
+                for point_no, point in enumerate(entry["highlights"], 1):
+                    lines.append(f"{point_no}. {_clip(point, highlight_limit)}")
+            elif entry["evidence_bullets"]:
+                lines.append("**踩坑证据**：")
+                for point_no, point in enumerate(entry["evidence_bullets"], 1):
+                    lines.append(f"{point_no}. {_clip(point, highlight_limit)}")
+            elif entry["evidence"]:
+                lines.append(f"**踩坑证据**：{_clip(entry['evidence'], highlight_limit)}")
             if entry["result_note"]:
-                lines.append(f"- **执行结果**：{entry['result_note']}")
-            if entry["mr_url"] and entry["mr_url"].startswith(("https://", "http://")):
-                lines.append(f"- **MR 链接**：[查看变更]({entry['mr_url']})")
+                lines.append(f"**执行结果**：{entry['result_note']}")
+            if entry["mr_url"].startswith(("https://", "http://")):
+                lines.append(f"**MR**：[查看变更]({entry['mr_url']})")
 
-            elements.append({"tag": "markdown", "content": _safe_card_markdown("\n".join(lines))})
+            elements.append(_card_markdown_element(_safe_card_markdown("\n".join(lines))))
             mutating_disabled = entry["status"] in {"accepted", "rejected", "processing"}
-            btn_accept = _card_button(
-                label="合并生效",
-                button_type="primary",
-                digest_id=digest_id,
-                item_id=entry["item_id"],
-                decision="accept",
-                disabled=mutating_disabled,
-            )
-            btn_diff = _card_button(
-                label="看 diff",
-                button_type="default",
-                digest_id=digest_id,
-                item_id=entry["item_id"],
-                decision="diff",
-                disabled=False,
-            )
-            btn_reject = _card_button(
-                label="驳回",
-                button_type="danger",
-                digest_id=digest_id,
-                item_id=entry["item_id"],
-                decision="reject",
-                disabled=mutating_disabled,
-            )
             elements.append(
                 {
-                    "tag": "column_set",
-                    "flex_mode": "none",
-                    "columns": [
-                        {"tag": "column", "width": "auto", "elements": [btn_accept]},
-                        {"tag": "column", "width": "auto", "elements": [btn_diff]},
-                        {"tag": "column", "width": "auto", "elements": [btn_reject]},
+                    "tag": "action",
+                    "actions": [
+                        _card_button(
+                            label="合并生效",
+                            button_type="primary",
+                            digest_id=digest_id,
+                            item_id=entry["item_id"],
+                            decision="accept",
+                            disabled=mutating_disabled,
+                        ),
+                        _card_button(
+                            label="看 diff",
+                            button_type="default",
+                            digest_id=digest_id,
+                            item_id=entry["item_id"],
+                            decision="diff",
+                            disabled=False,
+                        ),
+                        _card_button(
+                            label="驳回",
+                            button_type="danger",
+                            digest_id=digest_id,
+                            item_id=entry["item_id"],
+                            decision="reject",
+                            disabled=mutating_disabled,
+                        ),
                     ],
                 }
             )
@@ -411,33 +557,29 @@ def build_sleep_evolution_digest_card(
         omitted = len(prepared_items) - len(displayed)
         if omitted > 0:
             elements.append(
-                {
-                    "tag": "markdown",
-                    "content": _safe_card_markdown(
-                        f"…（受飞书卡片大小限制，其余 {omitted} 项已折叠）"
-                    ),
-                }
+                _card_markdown_element(
+                    _safe_card_markdown(f"…（受飞书卡片大小限制，其余 {omitted} 项已折叠）")
+                )
             )
 
         return {
-            "schema": "2.0",
-            "config": {"update_multi": True, "enable_forward": False},
+            "config": {"wide_screen_mode": True, "update_multi": True},
             "header": {
                 "title": {"tag": "plain_text", "content": heading},
                 "template": template,
             },
-            "body": {"elements": elements},
+            "elements": elements,
         }
 
-    card = _assemble(220, len(prepared_items))
-    for limit in (120, 64, 32):
+    card = _assemble(_MAX_HIGHLIGHT_CHARS, len(prepared_items))
+    for limit in (110, 70, 40):
         if len(json.dumps(card, ensure_ascii=False).encode("utf-8")) <= _MAX_CARD_BYTES:
             break
         card = _assemble(limit, len(prepared_items))
     count = len(prepared_items)
     while len(json.dumps(card, ensure_ascii=False).encode("utf-8")) > _MAX_CARD_BYTES and count > 1:
         count -= 1
-        card = _assemble(32, count)
+        card = _assemble(40, count)
     return FeishuMessagePayload(msg_type="interactive", content=card)
 
 
@@ -455,6 +597,48 @@ def build_sleep_evolution_digest_card_by_id(
     if not digest.get("digest_id"):
         digest = {**digest, "digest_id": digest_id}
     return build_sleep_evolution_digest_card(digest, item_states=item_states, title=title)
+
+
+def promote_sleep_evolution_digest_card(
+    text: str,
+    *,
+    title: Optional[str] = None,
+    digests_dir: Optional[Path] = None,
+) -> Optional[FeishuMessagePayload]:
+    """Render the digest card named in a notice's text, or ``None`` when it cannot.
+
+    A notice that mentions no digest keeps the summary card, and so does a digest
+    whose JSON is missing or unreadable — but both outcomes are logged: silent
+    degradation here once hid a digest card that Feishu rendered as a placeholder.
+    A build error must never cost the notice itself, so it is caught here.
+    """
+    match = _SLEEP_DIGEST_MENTION_RE.search(text)
+    if match is None:
+        return None
+    digest_id = match.group(1)
+    try:
+        card = build_sleep_evolution_digest_card_by_id(
+            digest_id,
+            digests_dir=digests_dir,
+            title=(title.strip() if title and title.strip() else None),
+        )
+    except Exception:
+        logger.warning(
+            "Sleep Evolution digest card build failed; sending the summary notice instead "
+            "digest_id=%s",
+            digest_id,
+            exc_info=True,
+        )
+        return None
+    if card is None or card.msg_type != "interactive":
+        logger.info(
+            "Sleep Evolution digest card unavailable (missing or unreadable digest JSON); "
+            "sending the summary notice instead digest_id=%s",
+            digest_id,
+        )
+        return None
+    logger.info("Sleep Evolution digest card promoted from the notice digest_id=%s", digest_id)
+    return card
 
 
 def format_sleep_evolution_diff_reply(

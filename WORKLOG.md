@@ -295,6 +295,27 @@
 
 **Key Lesson**: An ambient floating overlay anchored to `.terminal-pane` sits in a higher stacking context than `.pane-structured`. Its height must hug content and derive `max-height` dynamically from `.structured-timeline`'s bottom edge rather than hardcoding `bottom: 84px`, and its horizontal gutter threshold must stay wider than the actual `860px` chat/composer column.
 
+## Bug #16: Sleep Evolution Approval Notification Arrived Without Its Buttons
+
+**Symptom**: The nightly Sleep Evolution digest notice showed up in Feishu as a title plus one line of the old English summary, with no `[合并生效]` / `[看 diff]` / `[驳回]` buttons, and approving still had to happen by replying in chat. No Hub log said anything was wrong: the send returned success and no fallback/retry warning was emitted.
+
+**Root Cause**: `build_sleep_evolution_digest_card` emitted a Feishu **Schema 2.0** card (`"schema": "2.0"`, `"body": {"elements": …}`). For a client/tenant that only renders card 1.0, `POST /open-apis/im/v1/messages` still answers `code=0`, and the server stores and displays a downgraded card: the title plus a "please upgrade your client to view this content" line. The body (markdown, buttons, `column_set`) is discarded during that render, so the Hub saw a 200 and the user saw a useless card. Reading the message back through `GET /open-apis/im/v1/messages` proved it: the stored body was `{"title": …, "elements": [[{img}, {text: "请升级至最新版本客户端，以查看内容"}]]}`, identical for every interactive card this Bot had sent.
+
+**Fix**:
+- Emit card **1.0** from `build_sleep_evolution_digest_card` (`config`/`header`/`elements`, `div` + `lark_md` text, `action` element with the three buttons carrying their callback payload in `value`), keeping `config.update_multi` so `PATCH /im/v1/messages/:id` card updates still pass `patch_message_card`'s shared-card guard. `card.action.trigger` already reads `action.value`, so the callback path needed no change.
+- Render digest v2 fields (`summary`, 140-character `title`, 2-4 `highlights` bullets, `change_summary`, `mr_url`) and keep reading every v1 field: `friction_evidence` is split on its `(1) (2) (3)` markers into bullets, `diff_stat` is summarized into `N 个文件，+A / -R`, and clips now cut at a sentence/clause boundary instead of mid-word.
+- Collapse `/home/<user>/…` and `/Users/<user>/…` to `~` so a `target_repo_or_scope` value cannot leak a machine-local path onto a public card.
+- Stop the promotion from degrading silently: `push_to_tab` logs the promotion decision (promoted / digest JSON missing), tolerates 4-16 hex suffix ids, and falls back to the summary notice when the card build raises instead of losing the notice.
+
+**Files Changed**:
+- `backend/claude_hub/services/sleep_evolution.py`
+- `backend/claude_hub/api/feishu_bot.py`
+- `backend/tests/test_attention_topic_sleep_evolution.py`
+- `CHANGELOG.md`
+- `WORKLOG.md`
+
+**Key Lesson**: A Feishu message API `code=0` only proves the payload was accepted, not that it will render. Verify a card by reading the message back (`GET /open-apis/im/v1/messages`) and checking the stored body still contains the elements and buttons; when a client cannot render a card schema, Feishu replaces the body with a client-upgrade placeholder and keeps answering success.
+
 ## Environment Notes
 
 - **System proxy** (`http_proxy=127.0.0.1:7890`) was active on the dev machine. The backend already handles this by clearing proxy env vars at import time and using `trust_env=False` on httpx. But `curl` commands during debugging needed `--noproxy '*'` to avoid false 502 errors.
