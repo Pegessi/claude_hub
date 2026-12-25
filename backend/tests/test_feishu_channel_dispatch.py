@@ -962,6 +962,182 @@ async def test_scheduled_inbox_defers_while_feishu_batch_active_and_wakes_on_pro
     assert woken, "inbox.wake() must be called when Feishu dispatch queue drains"
 
 
+@pytest.mark.asyncio
+async def test_feishu_turn_holds_chat_until_its_own_turn_crosses_the_boundary(dispatch):
+    """Only a dispatched batch on the idle-root boundary may share the Chat lane.
+
+    Coalescing, queued and not-yet-dispatched batches still own the lane: a timer
+    that starts under them is preempted and cancelled. A dispatched batch whose
+    reply already ended (only native children keep the tree) no longer competes.
+    """
+    assert not chat_gate.feishu_turn_holds_chat("tab")
+    assert not chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    item = dispatch.reserve("hello")
+    queue = bot_api._tab_dispatch_queues["tab"]
+    assert chat_gate.feishu_turn_holds_chat("tab")
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    # Claimed by its processor and now dispatching (no longer pending).
+    queue.pending.remove(item)
+    queue.processor = None
+    queue.active.append(item)
+    assert chat_gate.feishu_turn_holds_chat("tab")
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    # Dispatched and still answering: only the idle-root boundary frees the lane.
+    item.reaction_dispatch_started.set()
+    assert chat_gate.feishu_turn_holds_chat("tab")
+    assert not chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    # A finished reaction owns the lane again.
+    item.reaction_finished.set()
+    assert chat_gate.feishu_turn_holds_chat("tab")
+    assert chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+    # A cancelled batch no longer competes for the boundary.
+    item.cancelled = True
+    assert not chat_gate.feishu_turn_holds_chat("tab", idle_root_boundary=True)
+
+
+async def test_scheduled_turn_shares_a_feishu_turn_that_waits_on_its_children(
+    dispatch: DispatchHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Feishu-originated MASO turn parked on native children releases due timers.
+
+    Its ``dispatch_tab_chat_and_wait`` keeps the batch active for the whole tree,
+    so the old gate blocked every timer for the entire sub-agent wait — before the
+    inbox even reached its own idle-root boundary check.
+    """
+    from datetime import datetime, timezone
+
+    from claude_hub.models import AgentType, ScheduledTaskRunStatus, SessionKind
+    from claude_hub.models.chat_message import ChatMessageEnvelope
+    from claude_hub.services import goal_run, ttyd_manager, workspace_manager
+    from claude_hub.services.chat_message_inbox import InboxError, InboxTarget
+
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(messages_api, "_target", lambda tid: InboxTarget("inc-1", "conv-1", None))
+    boundary = {"open": True}
+    monkeypatch.setattr(
+        stream_api,
+        "_get_tab_tailer_manager",
+        lambda: SimpleNamespace(
+            cancel_turn=dispatch.stop,
+            turn_in_flight=AsyncMock(return_value=True),
+            idle_root_waiting_on_subagents=AsyncMock(side_effect=lambda session: boundary["open"]),
+        ),
+    )
+    monkeypatch.setattr(
+        stream_api,
+        "_terminal_tab_session_or_404",
+        lambda tid: SimpleNamespace(id=f"terminal-tab-{tid}", session_kind=SessionKind.CHAT),
+    )
+    monkeypatch.setattr(messages_api, "ensure_chat_runtime", AsyncMock(return_value=False))
+    run = SimpleNamespace(
+        id="sched-run-share",
+        scheduled_task_id="sched-task-share",
+        tab_id="tab",
+        client_turn_id="scheduled-sched-run-share",
+        status=ScheduledTaskRunStatus.QUEUED,
+        waiting_reason=None,
+        error=None,
+        dispatch_attempts=0,
+        dispatched_at=None,
+        completed_at=None,
+        scheduled_for=now,
+        queued_at=now,
+    )
+    task = SimpleNamespace(
+        id="sched-task-share",
+        tab_id="tab",
+        enabled=True,
+        run_at=None,
+        last_run_at=None,
+        next_run_at=now,
+        agent_type=AgentType.CLAUDE,
+    )
+    tab = SimpleNamespace(
+        id="tab",
+        session_kind=SessionKind.CHAT,
+        workspace_role=None,
+        agent_type=AgentType.CLAUDE,
+        archived=False,
+        created_at=now,
+        target=SimpleNamespace(value="local"),
+        cwd="/tmp",
+        env={},
+        chat_mode=SimpleNamespace(value="default"),
+        cursor_transport="native",
+        agent_session_id="conv-1",
+        agent_session_id_verified=True,
+    )
+    monkeypatch.setattr(workspace_manager, "scheduled_task_runs", {run.id: run})
+    monkeypatch.setattr(workspace_manager, "scheduled_tasks", {task.id: task})
+    monkeypatch.setattr(ttyd_manager, "get_tab", lambda tid: tab if tid == "tab" else None)
+    monkeypatch.setattr(
+        goal_run,
+        "get_goal_manager",
+        lambda: SimpleNamespace(
+            current=lambda tid: None,
+            refresh_current=AsyncMock(return_value=None),
+            store=SimpleNamespace(review_steer_receipt=lambda *_: None),
+        ),
+    )
+    monkeypatch.setattr(messages_api, "_inbox", SimpleNamespace(questions={}, wake=lambda: None))
+    envelope = ChatMessageEnvelope(
+        message_id=run.id,
+        call_id=run.id,
+        tab_id="tab",
+        turn_id=run.client_turn_id,
+        state="queued",
+        created_at=now,
+        updated_at=now,
+        status_url="",
+        principal="scheduler",
+        actor="scheduler",
+        incarnation="inc-1",
+        fingerprint=run.id,
+        message="[Scheduled Task] check",
+        sequence=1,
+        attempts=0,
+        scheduled_run_id=run.id,
+        scheduled_task_id=task.id,
+        turn_metadata={"origin": "scheduled_task"},
+    )
+
+    # The batch is dispatched and its turn now only waits on native children.
+    item = dispatch.reserve("hello")
+    queue = bot_api._tab_dispatch_queues["tab"]
+    queue.pending.remove(item)
+    queue.processor = None
+    queue.active.append(item)
+    item.reaction_dispatch_started.set()
+    assert bot_api.feishu_dispatch_in_progress("tab")
+
+    assert await workspace_manager._prepare_scheduled_intent(envelope) is None
+    # It reached the submit path: the runtime gate answers instead of the Feishu one.
+    with pytest.raises(InboxError) as exc_info:
+        await messages_api._submit(envelope, lambda: None)
+    assert exc_info.value.status == 503
+    assert exc_info.value.detail == "Waiting for the Chat runtime to start"
+
+    # A batch that is only queued still owns the lane.
+    boundary["open"] = False
+    assert (
+        await workspace_manager._prepare_scheduled_intent(envelope)
+        == "waiting for the current Chat response"
+    )
+    item.reaction_dispatch_started.clear()
+    boundary["open"] = True
+    assert (
+        await workspace_manager._prepare_scheduled_intent(envelope)
+        == "waiting for the current Chat response"
+    )
+    queue.active.remove(item)
+    assert await workspace_manager._prepare_scheduled_intent(envelope) is None
+
+
 async def test_v3_dispatch_metadata_reconstructs_exact_provider_text(dispatch):
     item = dispatch.reserve("hello", sender="bob")
     queue = bot_api._tab_dispatch_queues["tab"]

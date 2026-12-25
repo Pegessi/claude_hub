@@ -285,6 +285,10 @@ class SessionState(ABC):
     def _reset_turn_watchdog_state(self) -> None:
         raise NotImplementedError()
 
+    def _reset_successor_turn_state(self) -> None:
+        """Start a successor turn without dropping the open tree's trackers."""
+        self._reset_turn_watchdog_state()
+
     @abstractmethod
     def _clear_turn_tracking_state(self) -> None:
         raise NotImplementedError()

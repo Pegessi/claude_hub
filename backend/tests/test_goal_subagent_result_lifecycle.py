@@ -1992,6 +1992,456 @@ async def test_ordinary_message_head_blocked_by_goal_ownership_yields_to_waking_
     assert inbox.messages[sr2.message_id].waiting_reason == "Waiting for the Goal's review decision"
 
 
+async def test_scheduled_turn_fires_while_goal_waits_on_subagents_and_result_still_resumes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A Goal parked on sub-agents releases the Chat for due timers, and the child still resumes it.
+
+    This is the reported failure: the host Chat sits in ``waiting on sub-agent``
+    with an idle dispatch lane, so the scheduled occurrence must run instead of
+    being parked behind that state — and the child's finished result must still
+    resume the Goal afterwards, in order.
+    """
+    from claude_hub.models import ScheduledTaskRunStatus, SessionKind
+    from claude_hub.models.chat_message import ChatMessageEnvelope
+    from claude_hub.services import ttyd_manager, workspace_manager
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    sent: list[tuple[str, str]] = []
+    running: dict[str, bool] = {"turn": False}
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        return goal.pending_step_id or f"goal-turn-{len(sent)}"
+
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+    monkeypatch.setattr(goal_run, "get_goal_manager", lambda: controller)
+
+    async def fake_send_message(
+        session: Any,
+        text: str,
+        attachments: Any,
+        turn_id: str,
+        *,
+        before_delivery: Any = None,
+        delivery: str = "turn",
+        **kwargs: Any,
+    ) -> None:
+        if delivery == "inject" and running["turn"]:
+            # A live turn that is not a Goal turn cannot absorb the result; the
+            # transport parks it instead of interrupting that turn.
+            raise NativeSteerUnavailable(
+                "the active turn is not a Goal continuation", authoritative_unaccepted=True
+            )
+        if before_delivery:
+            before_delivery()
+        sent.append((delivery, text))
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(side_effect=lambda session: running["turn"]),
+        idle_root_waiting_on_subagents=AsyncMock(return_value=False),
+        can_steer_active_turn_in_place=Mock(return_value=False),
+        send_message=AsyncMock(side_effect=fake_send_message),
+        get_tailer=Mock(return_value=_tailer(protocol_turn=False, active_turn_id=None)),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+    monkeypatch.setattr(stream, "_terminal_tab_stream_session", lambda tab_id: SESSION)
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget("inc"),
+        messages._submit,
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    inbox.subagent_coalesce_seconds = 0.0
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(objective="Wait on worker then finish", client_request_id="req-sched-sub"),
+    )
+    assert goal.current_turn_id is not None
+    blocked = await controller.on_turn_completed(
+        "t",
+        goal.current_turn_id,
+        "completed",
+        'Waiting on helper.\n<goal-status state="waiting_subagents">Waiting</goal-status>',
+    )
+    assert blocked is not None
+    assert blocked.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+    assert blocked.status == GoalRunStatus.BLOCKED
+    assert blocked.dispatch_state == GoalDispatchState.IDLE
+
+    # The real scheduler preparation runs before every scheduled submit.
+    now = datetime.now(timezone.utc)
+    run = SimpleNamespace(
+        id="sched-sub",
+        scheduled_task_id="task-sub",
+        tab_id="t",
+        client_turn_id="scheduled-sched-sub",
+        status=ScheduledTaskRunStatus.QUEUED,
+        waiting_reason=None,
+        error=None,
+        dispatch_attempts=0,
+        dispatched_at=None,
+        completed_at=None,
+        scheduled_for=now,
+        queued_at=now,
+    )
+    task = SimpleNamespace(
+        id="task-sub",
+        tab_id="t",
+        enabled=True,
+        run_at=None,
+        last_run_at=None,
+        next_run_at=now,
+        agent_type=AgentType.CLAUDE,
+    )
+    tab = SimpleNamespace(
+        id="t",
+        session_kind=SessionKind.CHAT,
+        workspace_role=None,
+        agent_type=AgentType.CLAUDE,
+        archived=False,
+    )
+    monkeypatch.setattr(workspace_manager, "scheduled_task_runs", {run.id: run})
+    monkeypatch.setattr(workspace_manager, "scheduled_tasks", {task.id: task})
+    monkeypatch.setattr(ttyd_manager, "get_tab", lambda tid: tab if tid == "t" else None)
+    inbox.scheduled_prepare = workspace_manager._prepare_scheduled_intent
+
+    scheduled = inbox.admit_scheduled(
+        ChatMessageEnvelope(
+            message_id="sched-sub",
+            call_id="sched-sub",
+            tab_id="t",
+            turn_id="scheduled-sched-sub",
+            state="queued",
+            created_at=now,
+            updated_at=now,
+            status_url="",
+            principal="scheduler",
+            actor="scheduler",
+            incarnation=inbox._target("t").incarnation,
+            fingerprint="sched-sub",
+            message="[Scheduled Task] patrol",
+            sequence=0,
+            scheduled_run_id="sched-sub",
+            scheduled_task_id="task-sub",
+            turn_metadata={"origin": "scheduled_task"},
+        )
+    )
+    await inbox.pump("t")
+    assert sent == [("turn", "[Scheduled Task] patrol")]
+    assert inbox.messages[scheduled.message_id].state == "accepted"
+    assert run.waiting_reason is None
+    assert store.get(goal.id).status == GoalRunStatus.BLOCKED
+    running["turn"] = True
+
+    # The child finishes while the timer turn is still running: the result waits
+    # behind it instead of being lost, and resumes the Goal once the turn ends.
+    result = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-sub",
+        subagent_name="helper",
+        turn_id="t-sub-result",
+        source_tab_id=None,
+        call_id="call-sub-result",
+        message="Helper finished cleanly.",
+        label="Sub-agent result: helper",
+        status="completed",
+    )
+    await inbox.pump("t")
+    assert inbox.messages[result.message_id].state == "waiting"
+    assert store.get(goal.id).status == GoalRunStatus.BLOCKED
+
+    running["turn"] = False
+    await inbox.completed("t", scheduled.turn_id, "completed")
+    await inbox.pump("t")
+    assert inbox.messages[result.message_id].state == "accepted"
+    # The result resumes the parked Goal instead of opening a competing turn.
+    assert [delivery for delivery, _ in sent] == ["turn"]
+    resumed = store.get(goal.id)
+    assert resumed.status == GoalRunStatus.ACTIVE
+    assert resumed.current_turn_id == inbox.messages[result.message_id].turn_id
+
+
+async def test_scheduled_submit_takes_the_idle_root_boundary_only(monkeypatch, tmp_path) -> None:
+    """A provider turn that only waits on native children releases the Chat for a due timer.
+
+    MASO keeps ``turn_in_flight`` until its whole agent tree settles, so a Chat
+    that already delivered its root reply and is only "waiting on sub-agent(s)"
+    still fails the generic busy check. A due scheduled turn must take that
+    next-turn boundary instead, while every other message keeps the 409 park.
+    """
+    from claude_hub.models.chat_message import ChatMessageCreate, ChatMessageEnvelope
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    sent: list[tuple[str, str]] = []
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        return goal.pending_step_id or f"goal-turn-{len(sent)}"
+
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+    monkeypatch.setattr(goal_run, "get_goal_manager", lambda: controller)
+
+    async def fake_send_message(
+        session: Any,
+        text: str,
+        attachments: Any,
+        turn_id: str,
+        *,
+        before_delivery: Any = None,
+        delivery: str = "turn",
+        **kwargs: Any,
+    ) -> None:
+        if before_delivery:
+            before_delivery()
+        sent.append((delivery, text))
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(return_value=True),
+        idle_root_waiting_on_subagents=AsyncMock(return_value=True),
+        can_steer_active_turn_in_place=Mock(return_value=False),
+        send_message=AsyncMock(side_effect=fake_send_message),
+        get_tailer=Mock(return_value=_tailer(protocol_turn=False, active_turn_id="turn-1")),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+    monkeypatch.setattr(stream, "_terminal_tab_stream_session", lambda tab_id: SESSION)
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget("inc"),
+        messages._submit,
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    now = datetime.now(timezone.utc)
+    scheduled = inbox.admit_scheduled(
+        ChatMessageEnvelope(
+            message_id="idle-root",
+            call_id="idle-root",
+            tab_id="t",
+            turn_id="scheduled-idle-root",
+            state="queued",
+            created_at=now,
+            updated_at=now,
+            status_url="",
+            principal="scheduler",
+            actor="scheduler",
+            incarnation=inbox._target("t").incarnation,
+            fingerprint="idle-root",
+            message="[Scheduled Task] patrol",
+            sequence=0,
+            scheduled_run_id="idle-root",
+            scheduled_task_id="task-idle-root",
+            turn_metadata={"origin": "scheduled_task"},
+        )
+    )
+    await inbox.pump("t")
+    assert sent == [("next_turn", "[Scheduled Task] patrol")]
+    assert inbox.messages[scheduled.message_id].state == "accepted"
+    manager.idle_root_waiting_on_subagents.assert_awaited()
+
+    # Everything that is not a due timer keeps the plain busy park.
+    await inbox.completed("t", scheduled.turn_id, "completed")
+    ordinary = await inbox.enqueue(
+        "t", "user-1", "User", ChatMessageCreate(message="Also do this", call_id="ordinary-1")
+    )
+    await inbox.pump("t")
+    assert sent == [("next_turn", "[Scheduled Task] patrol")]
+    assert inbox.messages[ordinary.message_id].state == "waiting"
+    assert inbox.messages[ordinary.message_id].waiting_reason == "Waiting for the current Chat turn"
+
+
+async def test_parked_scheduled_head_yields_to_a_result_that_joins_the_live_goal_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A scheduled turn parked by Goal ownership must not fence off a child result.
+
+    A scheduled occurrence is admitted while the Goal still owns the Chat, so it
+    parks at the FIFO head. The finished child result behind it is exactly what
+    the live Goal turn can absorb in place; pre-fix the parked head was retried
+    on every pass and the result behind it was never even probed. Once the Goal
+    releases the lane, the parked occurrence runs in order and the result is not
+    replayed.
+    """
+    from claude_hub.models.chat_message import ChatMessageEnvelope
+
+    store = GoalRunStore(tmp_path / "goals.json")
+    sent: list[tuple[str, str]] = []
+    active_turn: dict[str, str | None] = {"id": None}
+
+    async def fake_dispatch(goal: Any, prompt: str) -> str:
+        turn = goal.pending_step_id or f"goal-turn-{len(sent)}"
+        active_turn["id"] = turn
+        return turn
+
+    controller = GoalRunController(store=store, dispatch=fake_dispatch)
+    monkeypatch.setattr(goal_run, "get_goal_manager", lambda: controller)
+
+    async def fake_send_message(
+        session: Any,
+        text: str,
+        attachments: Any,
+        turn_id: str,
+        *,
+        before_delivery: Any = None,
+        delivery: str = "turn",
+        **kwargs: Any,
+    ) -> None:
+        if before_delivery:
+            before_delivery()
+        sent.append((delivery, text))
+
+    manager = SimpleNamespace(
+        turn_in_flight=AsyncMock(side_effect=lambda session: active_turn["id"]),
+        idle_root_waiting_on_subagents=AsyncMock(return_value=False),
+        # The live Goal turn can absorb a finished child result in place.
+        can_steer_active_turn_in_place=Mock(side_effect=lambda session: bool(active_turn["id"])),
+        send_message=AsyncMock(side_effect=fake_send_message),
+        get_tailer=Mock(
+            side_effect=lambda session: SimpleNamespace(
+                _goal_protocol_turn=True,
+                _active_turn_id=active_turn["id"],
+                _active_turn_metadata={"origin": "goal"},
+                can_inject_active_turn_in_place=lambda: True,
+                has_pending_question=lambda: False,
+            )
+        ),
+    )
+    monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
+    monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+    monkeypatch.setattr(stream, "_terminal_tab_stream_session", lambda tab_id: SESSION)
+    monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
+    monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
+
+    inbox = ChatMessageInbox(
+        tmp_path / "inbox.json",
+        lambda tab_id: InboxTarget("inc"),
+        messages._submit,
+        AsyncMock(return_value=InboxEvidence("absent")),
+    )
+    inbox.subagent_coalesce_seconds = 0.0
+    monkeypatch.setattr(messages, "_inbox", inbox)
+
+    goal = await controller.create_and_start(
+        "t",
+        GoalRunCreate(objective="Wait on worker then finish", client_request_id="req-sched-hol"),
+    )
+    assert goal.current_turn_id is not None
+    active_turn["id"] = goal.current_turn_id
+
+    # The real scheduler preparation runs before every scheduled submit and parks
+    # the occurrence while the Goal owns the Chat lane.
+    from claude_hub.models import ScheduledTaskRunStatus, SessionKind
+    from claude_hub.services import ttyd_manager, workspace_manager
+
+    now = datetime.now(timezone.utc)
+    run = SimpleNamespace(
+        id="sched-hol",
+        scheduled_task_id="task-hol",
+        tab_id="t",
+        client_turn_id="scheduled-sched-hol",
+        status=ScheduledTaskRunStatus.QUEUED,
+        waiting_reason=None,
+        error=None,
+        dispatch_attempts=0,
+        dispatched_at=None,
+        completed_at=None,
+        scheduled_for=now,
+        queued_at=now,
+    )
+    task = SimpleNamespace(
+        id="task-hol",
+        tab_id="t",
+        enabled=True,
+        run_at=None,
+        last_run_at=None,
+        next_run_at=now,
+        agent_type=AgentType.CLAUDE,
+    )
+    tab = SimpleNamespace(
+        id="t",
+        session_kind=SessionKind.CHAT,
+        workspace_role=None,
+        agent_type=AgentType.CLAUDE,
+        archived=False,
+    )
+    monkeypatch.setattr(workspace_manager, "scheduled_task_runs", {run.id: run})
+    monkeypatch.setattr(workspace_manager, "scheduled_tasks", {task.id: task})
+    monkeypatch.setattr(ttyd_manager, "get_tab", lambda tid: tab if tid == "t" else None)
+    inbox.scheduled_prepare = workspace_manager._prepare_scheduled_intent
+
+    # 1. A due occurrence is admitted while the Goal owns the Chat and parks.
+    scheduled = inbox.admit_scheduled(
+        ChatMessageEnvelope(
+            message_id="sched-hol",
+            call_id="sched-hol",
+            tab_id="t",
+            turn_id="scheduled-sched-hol",
+            state="queued",
+            created_at=now,
+            updated_at=now,
+            status_url="",
+            principal="scheduler",
+            actor="scheduler",
+            incarnation=inbox._target("t").incarnation,
+            fingerprint="sched-hol",
+            message="[Scheduled Task] patrol",
+            sequence=0,
+            scheduled_run_id="sched-hol",
+            scheduled_task_id="task-hol",
+            turn_metadata={"origin": "scheduled_task"},
+        )
+    )
+    await inbox.pump("t")
+    assert inbox.messages[scheduled.message_id].state == "waiting"
+    assert inbox.messages[scheduled.message_id].waiting_reason == "waiting for the active Goal"
+    assert sent == []
+
+    # 2. The finished child result behind the parked head joins the live Goal turn.
+    result = await inbox.enqueue_subagent_result(
+        "t",
+        subagent_id="sa-sched-hol",
+        subagent_name="helper",
+        turn_id="t-sched-hol",
+        source_tab_id=None,
+        call_id="call-sched-hol",
+        message="Helper finished cleanly.",
+        label="Sub-agent result: helper",
+        status="completed",
+    )
+    await inbox.pump("t")
+    assert inbox.messages[result.message_id].state == "accepted"
+    assert [delivery for delivery, _ in sent] == ["inject"]
+    assert inbox.messages[scheduled.message_id].state == "waiting"
+    still_running = store.get(goal.id)
+    assert still_running.status == GoalRunStatus.ACTIVE
+    assert still_running.current_turn_id == goal.current_turn_id
+
+    # 3. The Goal parks on sub-agents; the queued occurrence then runs in order.
+    blocked = await controller.on_turn_completed(
+        "t",
+        goal.current_turn_id,
+        "completed",
+        'Waiting on helper.\n<goal-status state="waiting_subagents">Waiting</goal-status>',
+    )
+    assert blocked is not None
+    assert blocked.blocked_reason == GoalBlockedReason.WAITING_SUBAGENTS
+    active_turn["id"] = None
+    await inbox.completed("t", inbox.messages[result.message_id].turn_id, "completed")
+    await inbox.pump("t")
+    assert [delivery for delivery, _ in sent] == ["inject", "turn"]
+    assert "patrol" in sent[-1][1]
+    assert inbox.messages[scheduled.message_id].state == "accepted"
+
+
 async def test_pump_coalescing_commits_atomically_and_recovers_on_save_fault(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2287,6 +2737,7 @@ async def test_legacy_oversized_subagent_envelope_splits_before_standalone_deliv
     )
     monkeypatch.setattr(stream, "_get_tab_tailer_manager", lambda: manager)
     monkeypatch.setattr(stream, "_terminal_tab_session_or_404", lambda tab_id: SESSION)
+    monkeypatch.setattr(stream, "_terminal_tab_stream_session", lambda tab_id: SESSION)
     monkeypatch.setattr(messages, "ensure_chat_runtime", AsyncMock(return_value=True))
     monkeypatch.setattr(messages, "_target", lambda tab_id: InboxTarget("inc"))
     monkeypatch.setattr(

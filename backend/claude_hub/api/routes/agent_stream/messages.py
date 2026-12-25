@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -26,6 +27,8 @@ from ....services.chat_message_inbox import (
     inspect_chat_delivery,
 )
 from ....services.runtime_isolation import resolve_runtime_home
+
+logger = logging.getLogger("claude_hub.api.agent_stream.messages")
 
 _inbox: ChatMessageInbox | None = None
 
@@ -372,6 +375,23 @@ def _background_result_goal_block(
     return None
 
 
+async def _idle_root_boundary(manager: Any, session: Any) -> bool:
+    """Whether the tab's open provider turn only waits on its native children.
+
+    A tree-per-turn transport keeps its turn guard after the root reply ended.
+    Reporting that boundary is an optimization, so a manager that cannot answer
+    (or fails) keeps the conservative park it had before.
+    """
+    probe = getattr(manager, "idle_root_waiting_on_subagents", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(await probe(session))
+    except Exception:
+        logger.debug("Idle-root boundary probe failed", exc_info=True)
+        return False
+
+
 async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]) -> None:
     from ....services.agent_stream.runtime.values import NativeSteerUnavailable
     from ....services.goal_run import get_goal_admission_lock, get_goal_manager
@@ -398,6 +418,7 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
         goal_join = False
         hub_goal_join = False
         resume_goal_for_subagent = False
+        idle_root_next_turn = False
         manager = stream._get_tab_tailer_manager()
         if goal is not None and injectable:
             from ....services.goal_run.policy import goal_waits_for_subagents
@@ -441,12 +462,24 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
         except HTTPException as exc:
             raise InboxError(409, "Waiting for question answer reconciliation") from exc
         if item.scheduled_run_id:
-            from ...feishu_bot import feishu_dispatch_in_progress
+            from ..feishu_bot.chat_gate import feishu_turn_holds_chat
 
-            if feishu_dispatch_in_progress(item.tab_id):
+            # A Feishu batch that is only waiting on its own native children no
+            # longer needs the lane: its reply is already delivered, so a due
+            # timer may share the tree through the next-turn boundary below.
+            if feishu_turn_holds_chat(
+                item.tab_id,
+                idle_root_boundary=await _idle_root_boundary(manager, session),
+            ):
                 raise InboxError(409, "Waiting for the current Chat turn")
         if not injectable and await manager.turn_in_flight(session):
-            raise InboxError(409, "Waiting for the current Chat turn")
+            if item.scheduled_run_id and await _idle_root_boundary(manager, session):
+                # The provider turn already delivered its root reply and only
+                # keeps its guard for native children. A due timer takes the
+                # next-turn boundary; the transport never aborts them.
+                idle_root_next_turn = True
+            else:
+                raise InboxError(409, "Waiting for the current Chat turn")
         if not await ensure_chat_runtime(item.tab_id):
             raise InboxError(503, "Waiting for the Chat runtime to start")
         if injectable:
@@ -587,6 +620,10 @@ async def _submit(item: ChatMessageEnvelope, before_delivery: Callable[[], None]
             # Strict in-place path: the transport joins the live turn or parks;
             # it never cancels it.
             send_kwargs["delivery"] = "inject"
+        elif idle_root_next_turn:
+            # The turn guard is held only by native children: queue the next root
+            # turn behind them and never abort the tree.
+            send_kwargs["delivery"] = "next_turn"
         try:
             await manager.send_message(
                 session,

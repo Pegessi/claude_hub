@@ -88,7 +88,26 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
         inbox.scheduled_prepare = self._prepare_scheduled_intent
         inbox.scheduled_changed = self._project_scheduled_intent
         inbox.scheduled_liveness = self._scheduled_intent_liveness
+        inbox.scheduled_boundary_open = self._scheduled_idle_root_boundary
         return inbox
+
+    async def _scheduled_idle_root_boundary(self, tab_id: str) -> bool:
+        """Whether ``tab_id``'s open provider tree only waits on native children.
+
+        A tree-per-turn provider keeps its turn guard after the root reply ends,
+        so a due timer may share the lane with those children. Any doubt (no live
+        runtime, another provider, an open confirmation) reports False and keeps
+        the previous park.
+        """
+        try:
+            from ....api import agent_stream as stream
+
+            session = stream._terminal_tab_session_or_404(tab_id)
+            manager = stream._get_tab_tailer_manager()
+            return bool(await manager.idle_root_waiting_on_subagents(session))
+        except Exception:
+            logger.debug("Scheduled boundary probe failed for tab %s", tab_id, exc_info=True)
+            return False
 
     def _queue_scheduled_chat_run(
         self,
@@ -373,9 +392,12 @@ class _ScheduledChatRunsMixin(_SchedulingHost):
             goal.status.value == "active" or goal.dispatch_state.value != "idle"
         ):
             return "waiting for the active Goal"
-        from ....api.feishu_bot import feishu_dispatch_in_progress
+        from ....api.routes.feishu_bot.chat_gate import feishu_turn_holds_chat
 
-        if feishu_dispatch_in_progress(run.tab_id):
+        if feishu_turn_holds_chat(
+            run.tab_id,
+            idle_root_boundary=await self._scheduled_idle_root_boundary(run.tab_id),
+        ):
             return "waiting for the current Chat response"
         # Injected standalone transports retain their readiness contract. Native
         # production readiness is performed by the one shared inbox adapter.

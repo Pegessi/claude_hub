@@ -928,6 +928,420 @@ async def test_goal_waits_for_root_agent_end_and_hides_protocol(tmp_path, monkey
         await tailer.stop()
 
 
+async def _eventually(predicate, *, attempts: int = 300) -> bool:
+    for _ in range(attempts):
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return False
+
+
+@pytest.mark.asyncio
+async def test_idle_root_waiting_on_subagents_tracks_the_open_tree(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "state"))
+    record = session()
+    server = MasoServer()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Investigate the failure.", [], "turn-1")
+        stream = server.streams[-1]
+        assert not provider.idle_root_waiting_on_subagents
+        assert not provider.native_children_running
+        stream.emit(
+            "post_llm_response",
+            {"agent_id": "main", "id": "answer-1", "content": "Delegating."},
+        )
+        stream.emit("agent_end", {"agent_id": "main", "turn": 1, "stop_reason": "completed"})
+        stream.emit("agent_start", {"agent_id": "child"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+        assert provider.turn_in_flight
+        # Preemption must see the tree it would abort.
+        assert provider.native_children_running
+
+        # An open confirmation card still owns the Chat.
+        stream.emit(
+            "confirmation_required",
+            {"agent_id": "child", "tool_call_id": "call-1", "content": "Approve?"},
+        )
+        assert await _eventually(lambda: not provider.idle_root_waiting_on_subagents)
+        stream.emit("confirmation_resolved", {"agent_id": "child", "tool_call_id": "call-1"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+
+        # A reader in reconnect backoff is not an idle boundary: the queued POST
+        # would race a stream that is not receiving.
+        provider._reconnecting_stream = True
+        assert not provider.idle_root_waiting_on_subagents
+        assert provider.next_turn_boundary_intact is False
+        provider._reconnecting_stream = False
+        assert provider.idle_root_waiting_on_subagents
+
+        # The tree settles only once the child is done, and the state ends with it.
+        assert provider._tree_end is not None
+        stream.emit("agent_end", {"agent_id": "child", "stop_reason": "completed"})
+        server.running = False
+        settled = None
+        for _ in range(50):
+            event = await asyncio.wait_for(queue.get(), 5)
+            if event.type == AgentStreamEventType.TURN_COMPLETED:
+                settled = event
+                break
+        assert settled is not None
+        assert settled.turn_id == "turn-1"
+        assert settled.payload["status"] == "completed"
+        assert not provider.idle_root_waiting_on_subagents
+        assert not provider.native_children_running
+    finally:
+        tailer.unsubscribe_completion(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_next_turn_delivery_parks_while_the_root_still_owns_the_turn(
+    tmp_path, monkeypatch
+) -> None:
+    from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
+
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "state"))
+    record = session()
+    server = MasoServer()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    try:
+        await tailer.send_message("Investigate the failure.", [], "turn-1")
+        stream = server.streams[-1]
+        stream.emit("agent_start", {"agent_id": "child"})
+        assert await _eventually(lambda: "child" in provider._active_agents)
+        posts = [call for call in server.calls if call[1].endswith("/messages")]
+
+        with pytest.raises(NativeSteerUnavailable) as excinfo:
+            await tailer.send_message(
+                "Scheduled check.",
+                [],
+                "turn-2",
+                delivery="next_turn",
+                turn_metadata={"origin": "scheduled_task"},
+            )
+        assert excinfo.value.authoritative_unaccepted
+        # The active root turn still owns the Chat: nothing is posted or aborted.
+        assert [call for call in server.calls if call[1].endswith("/messages")] == posts
+        assert not any(path.endswith("/control") for _, path, _ in server.calls)
+        assert provider.turn_in_flight
+        assert tailer._active_turn_id == "turn-1"
+    finally:
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_next_turn_takes_an_idle_root_and_keeps_native_children(
+    tmp_path, monkeypatch
+) -> None:
+    from claude_hub.services.agent_stream import tailer as tailer_module
+
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setattr(tailer_module, "POLL_INTERVAL_S", 0.01)
+    record = session()
+    server = MasoServer()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    queue = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message(
+            "Investigate the failure.",
+            [],
+            "turn-1",
+            turn_metadata={"origin": "web"},
+        )
+        stream = server.streams[-1]
+        stream.emit(
+            "post_llm_response",
+            {"agent_id": "main", "id": "answer-1", "content": "Delegating."},
+        )
+        stream.emit("agent_end", {"agent_id": "main", "turn": 1, "stop_reason": "completed"})
+        stream.emit("agent_start", {"agent_id": "child"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+        assert await _eventually(lambda: "child" in tailer._active_subagent_threads, attempts=900)
+        posts = [call for call in server.calls if call[1].endswith("/messages")]
+
+        # A due timer takes the next-turn boundary of the open tree.
+        await tailer.send_message(
+            "Scheduled check.",
+            [],
+            "turn-2",
+            delivery="next_turn",
+            turn_metadata={"origin": "scheduled_task"},
+        )
+
+        # The new root turn was queued on the same transport; the children were
+        # never aborted and the superseded root turn closed as a steered boundary.
+        assert (
+            len([call for call in server.calls if call[1].endswith("/messages")]) == len(posts) + 1
+        )
+        assert not any(path.endswith("/control") for _, path, _ in server.calls)
+        assert provider.turn_in_flight
+        assert "child" in provider._active_agents
+        assert not provider.idle_root_waiting_on_subagents
+        page = await tailer._store.read_since(-1, 400)
+        boundaries = [
+            event
+            for event in page.events
+            if event.type == AgentStreamEventType.TURN_COMPLETED and event.turn_id == "turn-1"
+        ]
+        assert len(boundaries) == 1
+        assert boundaries[0].payload["status"] == "completed"
+        assert boundaries[0].payload["steered"] is True
+        assert boundaries[0].payload["open_tree"] is True
+        assert boundaries[0].payload["subagents_running"] is True
+        assert boundaries[0].payload["superseded_by_turn_id"] == "turn-2"
+        # The superseded reply still reaches its consumers: the Feishu/Dot reply
+        # waiter fails a completed turn without ``assistant_text`` and the Dot
+        # journal drops the reply without it.
+        assert boundaries[0].payload["assistant_text"].strip() == "Delegating."
+        assert "final_text" not in boundaries[0].payload
+        # The tree's live child tracking survives the boundary: the takeover
+        # starts a new answer slate but must not forget the running children.
+        assert "child" in tailer._active_subagent_threads
+        assert any(
+            event.type == AgentStreamEventType.TURN_STARTED and event.turn_id == "turn-2"
+            for event in page.events
+        )
+
+        # The child finishes under the scheduled turn and the tree settles it.
+        stream.emit(
+            "post_llm_response",
+            {"agent_id": "main", "id": "answer-2", "content": "Timer ran."},
+        )
+        stream.emit("agent_end", {"agent_id": "child", "stop_reason": "completed"})
+        server.running = False
+        stream.emit("agent_end", {"agent_id": "main", "turn": 2, "stop_reason": "completed"})
+        completed = None
+        for _ in range(50):
+            event = await asyncio.wait_for(queue.get(), 10)
+            if event.type == AgentStreamEventType.TURN_COMPLETED and event.turn_id == "turn-2":
+                completed = event
+                break
+        assert completed is not None
+        await asyncio.sleep(0)
+
+        assert completed.type == AgentStreamEventType.TURN_COMPLETED
+        assert completed.turn_id == "turn-2"
+        assert completed.payload["status"] == "completed"
+        assert "Timer ran." in completed.payload["assistant_text"]
+        assert "Delegating." not in completed.payload["assistant_text"]
+        page = await tailer._store.read_since(-1, 400)
+        assert any(
+            event.type == AgentStreamEventType.STATUS
+            and event.payload.get("subagent_status") == "completed"
+            and event.turn_id == "turn-2"
+            for event in page.events
+        )
+        assert not any(path.endswith("/exit") for _, path, _ in server.calls)
+    finally:
+        tailer.unsubscribe_completion(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_children_after_a_scheduled_takeover_are_never_aborted(tmp_path, monkeypatch) -> None:
+    """A later Feishu message or Web steer must queue, never abort the open tree.
+
+    After a due timer takes the next-turn boundary, the Hub turn lane belongs to
+    a background turn while the earlier turn's native children keep running.
+    ``cancel_active_turn`` aborts the whole provider tree, so neither the Feishu
+    preemption branch nor a steer fallback may reach it.
+    """
+    from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
+
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "state"))
+    record = session()
+    server = MasoServer()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    # A live Chat has a subscriber attached; the runtime only observes provider
+    # events (sub-agent lifecycle tracking included) while one is present.
+    queue = await tailer.subscribe_completion()
+    try:
+        await tailer.send_message("Investigate.", [], "turn-1", turn_metadata={"origin": "web"})
+        stream = server.streams[-1]
+        stream.emit(
+            "post_llm_response", {"agent_id": "main", "id": "answer-1", "content": "Delegating."}
+        )
+        stream.emit("agent_end", {"agent_id": "main", "turn": 1, "stop_reason": "completed"})
+        stream.emit("agent_start", {"agent_id": "child"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+        assert await _eventually(lambda: "child" in tailer._active_subagent_threads, attempts=900)
+
+        await tailer.send_message(
+            "Scheduled check.",
+            [],
+            "turn-2",
+            delivery="next_turn",
+            turn_metadata={"origin": "scheduled_task"},
+        )
+        assert "child" in provider._active_agents
+        posts = [call for call in server.calls if call[1].endswith("/messages")]
+
+        # A transport that cannot queue would park the message: the one thing it
+        # must never do is cancel the tree.
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "can_steer_in_place", lambda: False)
+            with pytest.raises(NativeSteerUnavailable) as excinfo:
+                await tailer.send_message(
+                    "Feishu reply", [], "feishu-turn", turn_metadata={"origin": "feishu"}
+                )
+        assert excinfo.value.authoritative_unaccepted
+        assert [call for call in server.calls if call[1].endswith("/messages")] == posts
+        assert "child" in provider._active_agents
+        assert provider.turn_in_flight
+
+        # With the tree accepting a queued next turn, the Feishu message joins it.
+        await tailer.send_message(
+            "Feishu reply", [], "feishu-turn", turn_metadata={"origin": "feishu"}
+        )
+        # A Web steer on top of that turn steers the live tree as well.
+        await tailer.send_message(
+            "Web steer", [], "steer-turn", delivery="steer", turn_metadata={"origin": "web"}
+        )
+
+        assert (
+            len([call for call in server.calls if call[1].endswith("/messages")]) == len(posts) + 2
+        )
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        assert "child" in provider._active_agents
+        assert "child" in tailer._active_subagent_threads
+        assert provider.turn_in_flight
+        assert tailer._active_turn_id == "steer-turn"
+        # The tree still owns the stream: every write reused it.
+        assert len(server.streams) == 1
+    finally:
+        tailer.unsubscribe_completion(queue)
+        await tailer.stop()
+
+
+@pytest.mark.asyncio
+async def test_next_turn_takeover_publishes_nothing_when_the_boundary_closes(
+    tmp_path, monkeypatch
+) -> None:
+    """Steer-First: a refused next-turn write leaves no boundary behind.
+
+    The provider re-checks the boundary immediately before its POST. A card that
+    opens in that window is authoritative non-execution: no superseded
+    completion, no successor turn, no cancelled tree and no uncertain fence.
+    """
+    from claude_hub.services.agent_stream.runtime.values import NativeSteerUnavailable
+
+    monkeypatch.setenv("CLAUDE_HUB_HOME", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_HUB_STATE_ROOT", str(tmp_path / "state"))
+    record = session()
+    server = MasoServer()
+    provider = transport(server, record)
+    tailer = SessionTailer(
+        workspace_id=record.workspace_id,
+        session_id=record.id,
+        adapter=MasoEventAdapter(),
+        session_getter=lambda: record,
+        native_transport=provider,
+    )
+    try:
+        await tailer.send_message("Investigate.", [], "turn-1", turn_metadata={"origin": "web"})
+        stream = server.streams[-1]
+        stream.emit(
+            "post_llm_response", {"agent_id": "main", "id": "answer-1", "content": "Delegating."}
+        )
+        stream.emit("agent_end", {"agent_id": "main", "turn": 1, "stop_reason": "completed"})
+        stream.emit("agent_start", {"agent_id": "child"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+        posts = [call for call in server.calls if call[1].endswith("/messages")]
+
+        real_message_content = provider._message_content
+
+        async def open_a_card_before_the_post(text, images):
+            # This runs inside the provider write, after the caller's pre-write
+            # re-check and before the POST admission check.
+            stream.emit(
+                "confirmation_required",
+                {"agent_id": "child", "tool_call_id": "call-2", "content": "Approve?"},
+            )
+            assert await _eventually(lambda: bool(provider._pending_confirmations))
+            return await real_message_content(text, images)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(provider, "_message_content", open_a_card_before_the_post)
+            with pytest.raises(NativeSteerUnavailable) as excinfo:
+                await tailer.send_message(
+                    "Scheduled check.",
+                    [],
+                    "turn-2",
+                    delivery="next_turn",
+                    turn_metadata={"origin": "scheduled_task"},
+                )
+        assert excinfo.value.authoritative_unaccepted
+
+        # Nothing reached the provider, nothing was published, nothing aborted.
+        assert [call for call in server.calls if call[1].endswith("/messages")] == posts
+        assert not any(
+            method == "POST" and (path.endswith("/control") or path.endswith("/exit"))
+            for method, path, _ in server.calls
+        )
+        page = await tailer._store.read_since(-1, 400)
+        assert not [event for event in page.events if event.turn_id == "turn-2"]
+        assert tailer._active_turn_id == "turn-1"
+        assert provider._awaiting_message_id is None
+        assert provider._submission_outcome_uncertain is False
+        assert provider._submission_delivery_uncertain is False
+        assert provider._tree_end is not None
+        assert "child" in provider._active_agents
+
+        # Once the card is answered the boundary is open again and the timer runs.
+        stream.emit("confirmation_resolved", {"agent_id": "child", "tool_call_id": "call-2"})
+        assert await _eventually(lambda: provider.idle_root_waiting_on_subagents)
+        await tailer.send_message(
+            "Scheduled check.",
+            [],
+            "turn-3",
+            delivery="next_turn",
+            turn_metadata={"origin": "scheduled_task"},
+        )
+        assert (
+            len([call for call in server.calls if call[1].endswith("/messages")]) == len(posts) + 1
+        )
+        assert tailer._active_turn_id == "turn-3"
+    finally:
+        await tailer.stop()
+
+
 @pytest.mark.asyncio
 async def test_compression_keeps_display_history_and_session_across_turns(
     tmp_path, monkeypatch

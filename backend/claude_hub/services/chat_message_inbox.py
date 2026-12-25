@@ -100,6 +100,10 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
         self.scheduled_prepare: Callable[[ChatMessageEnvelope], Awaitable[str | None]] | None = None
         self.scheduled_changed: Callable[[ChatMessageEnvelope], None] | None = None
         self.scheduled_liveness: Callable[[ChatMessageEnvelope], Awaitable[str]] | None = None
+        # Whether the tab's open provider tree already delivered its root reply
+        # and only waits on native children. A due occurrence may share that
+        # lane, so the tab's accepted turn must not fence it off.
+        self.scheduled_boundary_open: Callable[[str], Awaitable[bool]] | None = None
         self.path, self.target, self.submit, self.evidence = path, target, submit, evidence
         self.max_pending, self.max_bytes = max_pending, max_bytes
         self.messages: dict[str, ChatMessageEnvelope] = {}
@@ -767,10 +771,35 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
             if expired or questions_changed:
                 self._save(dirty=tuple(expired))
 
+    def _subagent_result_behind(self, tab_id: str, message_id: str) -> bool:
+        """Whether a queued background result sits behind a parked head.
+
+        A parked head owns the tab FIFO, so the wake-up that would release it has
+        to be considered even while that head waits: a finished child result is
+        what resumes a Goal parked on sub-agents, or hands its output to a host
+        Chat between turns. Without this precedence the parked head is retried
+        forever and the result behind it is never even probed. Only background
+        results get the precedence — ordinary and scheduled messages keep strict
+        FIFO order behind one another.
+        """
+        item = self.messages.get(message_id)
+        if item is None or item.kind in {"subagent_result", "subagent_advisory"}:
+            return False
+        if item.scheduled_run_id is None and item.waiting_reason != GOAL_OWNERSHIP_WAITING_REASON:
+            return False
+        return any(
+            m.tab_id == tab_id
+            and m.blocks_queue
+            and m.kind in {"subagent_result", "subagent_advisory"}
+            and m.state in {"queued", "waiting"}
+            and m.sequence > item.sequence
+            for m in self.messages.values()
+        )
+
     async def pump(self, tab_id: str) -> None:
         self._cancel_coalesce(tab_id)
         async with self._pump_locks.setdefault(tab_id, asyncio.Lock()):
-            skipped_goal_head: set[str] = set()
+            skipped_parked_head: set[str] = set()
             while not self._closing:
                 async with self._lock:
                     active = sorted(
@@ -800,12 +829,26 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                     has_accepted = any(m.state == "accepted" for m in active)
                     idx = 0
                     head = pending[0]
+                    # A scheduled head whose turn already handed the lane to an
+                    # open provider tree may be retried while another turn of the
+                    # same tree is accepted: the tree keeps running, and the due
+                    # occurrence takes its next-turn boundary instead of waiting
+                    # for the whole sub-agent tree to settle.
+                    boundary_open = False
+                    if head.scheduled_run_id and (
+                        has_accepted or head.message_id in skipped_parked_head
+                    ):
+                        probe = self.scheduled_boundary_open
+                        if probe is not None:
+                            boundary_open = bool(await probe(tab_id))
                     if head.kind not in {"subagent_result", "subagent_advisory"}:
-                        goal_held = (
-                            head.state == "waiting"
-                            and head.waiting_reason == GOAL_OWNERSHIP_WAITING_REASON
+                        parked_by_other_owner = head.state == "waiting" and (
+                            head.waiting_reason == GOAL_OWNERSHIP_WAITING_REASON
+                            or head.scheduled_run_id is not None
                         )
-                        if goal_held and (head.message_id in skipped_goal_head or has_accepted):
+                        if parked_by_other_owner and (
+                            head.message_id in skipped_parked_head or has_accepted
+                        ):
                             sub_idx = next(
                                 (
                                     i
@@ -815,9 +858,11 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                                 None,
                             )
                             if sub_idx is None:
-                                return
-                            idx = sub_idx
-                        elif has_accepted:
+                                if not boundary_open:
+                                    return
+                            else:
+                                idx = sub_idx
+                        elif has_accepted and not boundary_open:
                             return
                     item = pending[idx]
                     if item.scheduled_run_id and self.scheduled_prepare:
@@ -826,6 +871,9 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                             continue
                         if reason:
                             self._change(item.message_id, "waiting", reason)
+                            if self._subagent_result_behind(tab_id, item.message_id):
+                                skipped_parked_head.add(item.message_id)
+                                continue
                             return
                     try:
                         target = self._target(tab_id)
@@ -906,19 +954,11 @@ class ChatMessageInbox(ChatInboxActions, ChatInboxSubagentsMixin):
                         raise
                     logger.debug("Chat inbox submit deferred", exc_info=True)
                     if self.messages[item.message_id].state == "waiting":
-                        if (
-                            item.kind not in {"subagent_result", "subagent_advisory"}
-                            and self.messages[item.message_id].waiting_reason
-                            == GOAL_OWNERSHIP_WAITING_REASON
-                            and any(
-                                m.tab_id == tab_id
-                                and m.kind in {"subagent_result", "subagent_advisory"}
-                                and m.state in {"queued", "waiting"}
-                                and m.blocks_queue
-                                for m in self.messages.values()
-                            )
-                        ):
-                            skipped_goal_head.add(item.message_id)
+                        if self._subagent_result_behind(tab_id, item.message_id):
+                            # The head is parked for another owner's state; let the
+                            # finished background result that can release it through
+                            # instead of retrying the same head forever.
+                            skipped_parked_head.add(item.message_id)
                             continue
                         if self._ready_seq.get(tab_id, 0) != ready_before:
                             # The turn guard was released while this submission

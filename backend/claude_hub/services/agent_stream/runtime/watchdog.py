@@ -70,6 +70,26 @@ class WatchdogMixin(SessionState):
         self._final_text_after_tool = False
         self._clear_turn_tracking_state()
 
+    def _reset_successor_turn_state(self) -> None:
+        """Start a successor turn on top of an open tree that still has children.
+
+        A next-turn takeover hands the Hub turn lane to a new turn while the
+        earlier turn's native sub-agents and their tool calls keep running. That
+        new turn therefore needs its own clocks, output buffers and queue-wait
+        tracking, but the trackers that describe the still-running children and
+        their approvals must survive: clearing them would hide live sub-agents
+        from the watchdog, from approval routing and from the sub-agent status
+        derivation for the rest of the tree.
+        """
+        self._last_event_at = time.monotonic()
+        self._turn_in_flight_since = None
+        self._assistant_text = ""
+        self._visible_assistant_text = ""
+        self._final_assistant_text = ""
+        self._final_text_after_tool = False
+        self._reset_queue_wait_state()
+        self._goal_terminal_at = None
+
     def _reset_queue_wait_state(self) -> None:
         """Clear the capacity-queue waiting tracking for the active turn.
 

@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional
 
 from ....models import AgentStreamEventType
-from ..base import NativeInputNotSubmittedError, NormalizeContext
+from ..base import NativeInputNotSubmittedError, NormalizeContext, is_substantive_answer
 from ..interrupted_turn import (
     _MAX_INTERRUPTED_TURNS,
     InterruptedTurnContext,
@@ -480,6 +480,7 @@ class InputMixin(SessionState):
             use_active_steering = False
             steer_handed_off = False
             steer_fallback_prepared = False
+            open_tree_takeover = False
 
             async def _prepare_steer_fallback() -> None:
                 nonlocal steer_fallback_prepared
@@ -487,6 +488,32 @@ class InputMixin(SessionState):
                     return
                 steer_fallback_prepared = True
                 await before_steer_fallback()
+
+            def _idle_root_on_subagents() -> bool:
+                """Whether the open tree's root reply ended and only children run."""
+                if self._blocking_approval_call_ids or self.has_pending_question():
+                    # A card or a provider question still owns the reader's
+                    # attention, so the boundary is not this turn's to take.
+                    return False
+                probe = getattr(transport, "idle_root_waiting_on_subagents", False)
+                return bool(probe() if callable(probe) else probe)
+
+            def _next_turn_boundary_intact() -> bool:
+                """The open tree still holds while this session queues its next turn."""
+                if self._blocking_approval_call_ids or self.has_pending_question():
+                    return False
+                probe = getattr(transport, "next_turn_boundary_intact", False)
+                return bool(probe() if callable(probe) else probe)
+
+            def _native_children_running() -> bool:
+                """Whether cancelling the active turn would abort native children."""
+                probe = getattr(transport, "native_children_running", False)
+                return bool(probe() if callable(probe) else probe)
+
+            def _can_steer_open_tree_in_place() -> bool:
+                """Whether this transport can queue input without aborting the tree."""
+                probe = getattr(transport, "can_steer_in_place", None)
+                return bool(probe()) if callable(probe) else False
 
             try:
                 goal_join = bool((turn_metadata or {}).get("goal_join"))
@@ -514,6 +541,21 @@ class InputMixin(SessionState):
                                 authoritative_unaccepted=True,
                             )
                         use_active_steering = True
+                    elif delivery == "next_turn":
+                        # A due scheduled turn takes the boundary of a provider
+                        # tree whose root reply already ended and whose native
+                        # children keep the turn guard: the queued next-turn POST
+                        # starts a new root and never aborts them. Nothing of the
+                        # open tree is cancelled or interrupted here, so it does
+                        # not matter whether that root turn was a background one.
+                        # Any other shape still owns the Chat, so park instead.
+                        if not _idle_root_on_subagents():
+                            raise NativeSteerUnavailable(
+                                "the active turn is not idle on native sub-agents",
+                                authoritative_unaccepted=True,
+                            )
+                        use_active_steering = True
+                        open_tree_takeover = True
                     elif delivery == "steer" or (is_bg_active and incoming_origin == "feishu"):
                         # Providers with supports_active_steering (Codex turn/steer,
                         # Claude persistent stream-json stdin) steer the active turn
@@ -524,7 +566,21 @@ class InputMixin(SessionState):
                             and not is_bg_active
                             and self.can_steer_active_turn_in_place()
                         )
-                        if can_native_steer:
+                        if _native_children_running():
+                            # The active turn is an open provider tree: its root
+                            # reply already ended and only provider-native
+                            # children keep the guard (a scheduled next-turn
+                            # takeover legitimately hands the lane to such a
+                            # tree). Cancelling it here would abort children this
+                            # message does not own, so queue on the tree when the
+                            # transport supports it and park otherwise.
+                            if not _can_steer_open_tree_in_place():
+                                raise NativeSteerUnavailable(
+                                    "the open provider tree still runs native children",
+                                    authoritative_unaccepted=True,
+                                )
+                            use_active_steering = True
+                        elif can_native_steer:
                             use_active_steering = True
                         else:
                             # Fallback steer or user Feishu preemption of a background
@@ -577,6 +633,19 @@ class InputMixin(SessionState):
                     elif not self.can_inject_active_turn_in_place():
                         raise NativeSteerUnavailable(
                             "the active turn can no longer accept a lossless injection",
+                            authoritative_unaccepted=True,
+                        )
+                if open_tree_takeover:
+                    # Re-check immediately before any write: the boundary must
+                    # still be exactly an idle root with live native children.
+                    if not transport.turn_in_flight:
+                        # The tree settled while preparing; deliver this turn
+                        # normally instead of publishing a stale boundary.
+                        use_active_steering = False
+                        open_tree_takeover = False
+                    elif not _idle_root_on_subagents():
+                        raise NativeSteerUnavailable(
+                            "the open tree is no longer idle on native sub-agents",
                             authoritative_unaccepted=True,
                         )
                 # 3. Preview count validation. When the frontend supplies previews,
@@ -682,29 +751,75 @@ class InputMixin(SessionState):
                         before_delivery_called = True
                         before_delivery()
 
-                # Steer-First injection: the provider write happens before any
+                # Steer-First delivery: the provider write happens before any
                 # Hub event is published, so a rejection publishes nothing and
                 # leaves the superseded turn, its epoch and the adapter state
                 # exactly as they were. Nothing on this path may cancel.
-                inject_accepted = False
+                steer_first_accepted = False
                 prior_quarantined_turn = getattr(transport, "_quarantined_turn_id", None)
-                if delivery == "inject" and transport.turn_in_flight:
+                # The superseded turn's answer, read before the write. A next-turn
+                # takeover closes that turn as completed and must hand its reply
+                # to the Feishu/Dot consumers, and the successor's first deltas
+                # can already land in these buffers once the write returns.
+                boundary_assistant_text = (
+                    self._visible_assistant_text
+                    if self._goal_protocol_sanitizer is not None
+                    else self._assistant_text
+                )
+                boundary_final_text = self._final_assistant_text
 
-                    def inject_admission() -> None:
+                def _disown_unsubmitted_write() -> None:
+                    """Undo pre-POST bookkeeping after an authoritative non-delivery."""
+                    if hasattr(transport, "_quarantined_turn_id"):
+                        transport._quarantined_turn_id = prior_quarantined_turn
+                    # The transport records "outcome uncertain" for a steering
+                    # write that never started; nothing reached the provider, so
+                    # the caller may safely retry at the next boundary.
+                    if hasattr(transport, "_submission_outcome_uncertain"):
+                        transport._submission_outcome_uncertain = False
+
+                if (delivery == "inject" or open_tree_takeover) and transport.turn_in_flight:
+                    takeover = open_tree_takeover
+                    queued_write_started = False
+
+                    def steer_first_admission() -> None:
                         if delivery_guard is not None:
                             delivery_guard()
+                        if takeover:
+                            # The provider calls this again immediately before
+                            # its POST, so a race that opens a confirmation card
+                            # or wakes the root still publishes nothing. Once the
+                            # queued write itself is under way it has already
+                            # cleared the tree's end marker, so only the tree-side
+                            # facts are re-asserted.
+                            intact = (
+                                _next_turn_boundary_intact()
+                                if queued_write_started
+                                else _idle_root_on_subagents()
+                            )
+                            if not intact:
+                                raise NativeSteerUnavailable(
+                                    "the open tree is no longer idle on native sub-agents",
+                                    authoritative_unaccepted=True,
+                                )
                         mark_before_delivery()
 
                     try:
                         if hasattr(transport, "delivery_admission"):
-                            with transport.delivery_admission(inject_admission):
-                                if delivery_guard is not None:
-                                    delivery_guard()
-                                inject_accepted = await transport.steer_active_turn(text, [])
+                            with transport.delivery_admission(steer_first_admission):
+                                steer_first_admission()
+                                queued_write_started = True
+                                steer_first_accepted = await transport.steer_active_turn(
+                                    text, images if takeover else []
+                                )
                         else:
-                            inject_admission()
-                            inject_accepted = await transport.steer_active_turn(text, [])
+                            steer_first_admission()
+                            queued_write_started = True
+                            steer_first_accepted = await transport.steer_active_turn(
+                                text, images if takeover else []
+                            )
                     except NativeSteerUnavailable:
+                        _disown_unsubmitted_write()
                         raise
                     except Exception as exc:
                         # A pre-write provider failure (for example the turn
@@ -722,17 +837,15 @@ class InputMixin(SessionState):
                         )
                         if uncertain:
                             raise
-                        if hasattr(transport, "_quarantined_turn_id"):
-                            transport._quarantined_turn_id = prior_quarantined_turn
+                        _disown_unsubmitted_write()
                         raise NativeSteerUnavailable(
-                            "the active turn could not accept in-place injection",
+                            "the active turn could not accept the queued input",
                             authoritative_unaccepted=True,
                         ) from exc
-                    if not inject_accepted:
-                        if hasattr(transport, "_quarantined_turn_id"):
-                            transport._quarantined_turn_id = prior_quarantined_turn
+                    if not steer_first_accepted:
+                        _disown_unsubmitted_write()
                         raise NativeSteerUnavailable(
-                            "the active turn rejected in-place injection; "
+                            "the active turn rejected the queued input; "
                             "wait for its next turn boundary",
                             authoritative_unaccepted=True,
                         )
@@ -747,20 +860,45 @@ class InputMixin(SessionState):
                     superseded_turn_id = self._active_turn_id
                     superseded_snapshot = self._snapshot_active_turn()
                     superseded_carried = list(self._active_turn_carried_interrupted_turns)
+                    if open_tree_takeover:
+                        # The tree's root reply already ended; only native
+                        # children keep the guard. Close this Hub turn as a
+                        # completed *steered* boundary: the successor owns the
+                        # lane (so nothing treats this as a release), while the
+                        # turn's open sub-threads stay attached to it. Its answer
+                        # still has to reach consumers: a Feishu/Dot reply waiter
+                        # fails the turn without ``assistant_text`` and the Dot
+                        # journal drops the reply without it.
+                        superseded_payload: Dict[str, Any] = {
+                            "steered": True,
+                            "open_tree": True,
+                            "subagents_running": True,
+                            "superseded_by_turn_id": client_turn_id,
+                        }
+                        if isinstance(boundary_assistant_text, str) and (
+                            boundary_assistant_text.strip()
+                        ):
+                            superseded_payload["assistant_text"] = boundary_assistant_text
+                            final = boundary_final_text.strip()
+                            if (
+                                is_substantive_answer(final)
+                                and final != boundary_assistant_text.strip()
+                            ):
+                                superseded_payload["final_text"] = final
+                    elif steer_first_accepted:
+                        superseded_payload = {
+                            "steered": True,
+                            "injected": True,
+                            "superseded_by_turn_id": client_turn_id,
+                        }
+                    else:
+                        superseded_payload = {"steered": True}
                     try:
                         superseded_completed = await self._publish_turn_completion(
                             turn_id=superseded_turn_id,
                             run_epoch=superseded_epoch,
-                            status="cancelled",
-                            extra_payload=(
-                                {
-                                    "steered": True,
-                                    "injected": True,
-                                    "superseded_by_turn_id": client_turn_id,
-                                }
-                                if inject_accepted
-                                else {"steered": True}
-                            ),
+                            status="completed" if open_tree_takeover else "cancelled",
+                            extra_payload=superseded_payload,
                         )
                         self._notify_post_persist(superseded_completed)
                     except Exception:
@@ -775,7 +913,11 @@ class InputMixin(SessionState):
                 self._active_turn_summary = text if visible_text is None else visible_text
                 self._active_turn_provider_text = clean_user_prompt_text(text)
                 self._active_turn_images = list(images)
-                if inject_accepted and getattr(transport, "adapter_id", None) == "claude-native":
+                if (
+                    steer_first_accepted
+                    and not open_tree_takeover
+                    and getattr(transport, "adapter_id", None) == "claude-native"
+                ):
                     # Claude may have to replay the same envelope after an
                     # unexpected EOF, so the superseded turn's un-retained user
                     # context must keep travelling with the injected turn.
@@ -787,14 +929,21 @@ class InputMixin(SessionState):
                     ]
                 else:
                     self._active_turn_carried_interrupted_turns = []
-                if use_active_steering:
+                if use_active_steering and not open_tree_takeover:
                     self._last_event_at = asyncio.get_running_loop().time()
                     self._assistant_text = ""
                     self._visible_assistant_text = ""
                     self._final_assistant_text = ""
                     self._final_text_after_tool = False
                     self._goal_terminal_at = None
+                elif open_tree_takeover:
+                    # The successor turn starts from its own answer slate, but
+                    # the earlier turn's native children and their tool calls are
+                    # still running: their trackers must keep describing them.
+                    self._reset_successor_turn_state()
                 else:
+                    # A next-turn takeover opens a genuinely new Hub turn, so it
+                    # starts from the same clean slate as any other new turn.
                     self._reset_turn_watchdog_state()
                 prior_goal_protocol_turn = self._goal_protocol_turn
                 prior_goal_protocol_sanitizer = self._goal_protocol_sanitizer
@@ -804,7 +953,7 @@ class InputMixin(SessionState):
                 self._goal_protocol_sanitizer = (
                     self._deps._GoalProtocolSanitizer() if self._goal_protocol_turn else None
                 )
-                if inject_accepted and prior_goal_protocol_turn:
+                if steer_first_accepted and not open_tree_takeover and prior_goal_protocol_turn:
                     # The injected result continues the same provider turn, so
                     # the Goal protocol quarantine must keep hiding its tags.
                     self._goal_protocol_turn = True
@@ -891,7 +1040,7 @@ class InputMixin(SessionState):
                         raise NativeInputNotSubmittedError(
                             "service is shutting down; try again after it reconnects"
                         )
-                    if inject_accepted:
+                    if steer_first_accepted:
                         # The provider already consumed this input before the Hub
                         # turn boundary was published; never write it twice.
                         return
@@ -929,6 +1078,14 @@ class InputMixin(SessionState):
                                 # later Stop cancels it before injection.
                                 self._active_turn_carried_interrupted_turns = []
                             return
+                        if open_tree_takeover or _native_children_running():
+                            # Never fall back to cancelling here: the open tree
+                            # owns native children this input must not abort.
+                            # Park the intent for the next boundary instead.
+                            raise NativeSteerUnavailable(
+                                "the open provider tree rejected the queued input",
+                                authoritative_unaccepted=True,
+                            )
                         self._steer_in_progress = True
                         await _prepare_steer_fallback()
                         if hasattr(transport, "_last_cancelled_turn_retained"):

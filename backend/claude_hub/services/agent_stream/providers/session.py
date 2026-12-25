@@ -329,6 +329,28 @@ class SessionCore(ABC):
         return self._turn_in_flight
 
     @property
+    def idle_root_waiting_on_subagents(self) -> bool:
+        """Whether the only thing left in the turn is provider-native children.
+
+        A provider whose turn unit is a whole agent tree keeps its turn guard
+        after the root reply ends. Only a subclass that can start the next root
+        turn without aborting those children reports True; a due scheduled turn
+        may then take that boundary instead of parking until every child
+        settles.
+        """
+        return False
+
+    @property
+    def native_children_running(self) -> bool:
+        """Whether cancelling the active turn would abort provider-native children.
+
+        The default provider owns its turn directly, so a cancel ends the
+        caller's own turn. A tree-per-turn transport (MASO) overrides this: its
+        children outlive the root reply and a cancel kills them.
+        """
+        return False
+
+    @property
     def last_cancelled_turn_retained(self) -> Optional[bool]:
         return self._last_cancelled_turn_retained
 

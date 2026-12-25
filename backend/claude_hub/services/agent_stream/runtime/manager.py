@@ -266,6 +266,35 @@ class TailerManager(EditResendMixin):
             or getattr(tailer, "_steer_in_progress", False)
         )
 
+    async def idle_root_waiting_on_subagents(self, session: ManagedSession) -> bool:
+        """Whether an active provider turn only waits on its native children.
+
+        A tree-per-turn provider keeps its guard after the root reply ends. This
+        reports that narrow state so a due scheduled turn can take the next-turn
+        boundary instead of parking until every child settles; it is never True
+        for a turn that still owns the reader's attention.
+        """
+        tailer = self.get_tailer(session.id)
+        if tailer is None or not tailer.matches_session(session):
+            return False
+        transport = tailer._native_transport
+        probe = getattr(transport, "idle_root_waiting_on_subagents", False)
+        return bool(probe() if callable(probe) else probe)
+
+    async def native_children_running(self, session: ManagedSession) -> bool:
+        """Whether the active provider turn holds native children a cancel kills.
+
+        Preemption paths (background turns, Dot yields, steer fallbacks) ask this
+        before any ``cancel_turn`` so a scheduled next-turn takeover never leaves
+        them aborting a tree that outlives the root reply.
+        """
+        tailer = self.get_tailer(session.id)
+        if tailer is None or not tailer.matches_session(session):
+            return False
+        transport = tailer._native_transport
+        probe = getattr(transport, "native_children_running", False)
+        return bool(probe() if callable(probe) else probe)
+
     def can_steer_active_turn_in_place(
         self, session: ManagedSession, expected_turn_id: Optional[str] = None
     ) -> bool:

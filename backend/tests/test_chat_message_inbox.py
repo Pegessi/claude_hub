@@ -1602,3 +1602,76 @@ async def test_queued_message_and_child_result_both_survive_a_busy_chat(tmp_path
     assert chat.delivered == ["call-first", "subagent-result:sub-2:sub-turn-2"]
     assert chat.inbox.messages[result.message_id].state == "accepted"
     await chat.inbox.stop()
+
+
+def _scheduled_envelope(tab_id: str, run_id: str, turn_id: str) -> ChatMessageEnvelope:
+    now = utc_now()
+    return ChatMessageEnvelope(
+        message_id=run_id,
+        call_id=run_id,
+        tab_id=tab_id,
+        turn_id=turn_id,
+        state="queued",
+        created_at=now,
+        updated_at=now,
+        status_url="",
+        principal="scheduler",
+        actor="scheduler",
+        incarnation="",
+        fingerprint=run_id,
+        message=f"[Scheduled Task] {run_id}",
+        sequence=0,
+        scheduled_run_id=run_id,
+        scheduled_task_id=f"task-{run_id}",
+        turn_metadata={"origin": "scheduled_task"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_due_scheduled_head_passes_an_accepted_turn_only_on_an_open_boundary(tmp_path):
+    """A second due timer may share a tree that already handed over its reply.
+
+    The first timer's turn stays ``accepted`` for the whole life of the tree, so
+    the FIFO head used to park behind it until every native child settled. Once
+    the runtime reports the idle-root boundary the due occurrence is probed again
+    — and only then: with the boundary closed it keeps waiting.
+    """
+    h = Harness(tmp_path / "store.json")
+    boundary: dict[str, bool] = {"open": False}
+
+    async def probe(tab_id: str) -> bool:
+        assert tab_id == "tab"
+        return boundary["open"]
+
+    h.inbox.scheduled_boundary_open = probe
+
+    first = h.inbox.admit_scheduled(_scheduled_envelope("tab", "run-1", "scheduled-run-1"))
+    await h.inbox.pump("tab")
+    assert h.inbox.messages[first.message_id].state == "accepted"
+    assert h.calls == ["run-1"]
+
+    # A second due occurrence queues behind the accepted turn: closed boundary.
+    second = h.inbox.admit_scheduled(_scheduled_envelope("tab", "run-2", "scheduled-run-2"))
+    await h.inbox.pump("tab")
+    assert h.inbox.messages[second.message_id].state == "queued"
+    assert h.calls == ["run-1"]
+
+    # The tree delivered its root reply and only waits on native children.
+    boundary["open"] = True
+    await h.inbox.pump("tab")
+    assert h.inbox.messages[second.message_id].state == "accepted"
+    assert h.calls == ["run-1", "run-2"]
+
+    # An ordinary message never takes the boundary.
+    boundary["open"] = True
+    from claude_hub.models.chat_message import ChatMessageCreate
+
+    ordinary = await h.inbox.enqueue(
+        "tab", "actor", "actor", ChatMessageCreate(message="also this", call_id="ordinary-1")
+    )
+    await h.inbox.pump("tab")
+    # It stays queued behind the accepted turns instead of taking their lane.
+    assert h.inbox.messages[ordinary.message_id].state == "queued"
+    assert h.inbox.messages[ordinary.message_id].waiting_reason is None
+    assert h.calls == ["run-1", "run-2"]
+    h.inbox.scheduled_boundary_open = None

@@ -273,6 +273,24 @@ def map_send_exception(exc: Exception) -> HTTPException:
     return HTTPException(status_code=500, detail=str(exc))
 
 
+async def _native_children_hold_the_turn(session: ManagedSession, manager: TailerManager) -> bool:
+    """Whether cancelling this turn would abort provider-native children.
+
+    A provider that treats one Hub turn as a whole agent tree keeps its root
+    reply's native children running after the root ended; ``cancel_turn`` aborts
+    them all. Preemption is a best-effort courtesy for the user's next message, so
+    it must never destroy work the tree still owns.
+    """
+    probe = getattr(manager, "native_children_running", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(await probe(session))
+    except Exception:
+        logger.exception("Native children probe failed; keeping the active turn")
+        return True
+
+
 async def yield_dot_turn(tab_id: str, session: ManagedSession, manager: TailerManager) -> None:
     """The user comes first: their message stops Dot's own wake-up or tidy turn.
 
@@ -286,6 +304,10 @@ async def yield_dot_turn(tab_id: str, session: ManagedSession, manager: TailerMa
     try:
         active = await manager.active_turn_id(session)
         if not active or not service.is_system_turn(active):
+            return
+        if await _native_children_hold_the_turn(session, manager):
+            # Cancelling would abort the tree's still-running children; this
+            # wake-up turn gives way at its next boundary instead.
             return
         # Before the stop: its end drains the scheduler, which must find nothing to send.
         service.drop_queued_system_runs()
@@ -412,6 +434,10 @@ async def preempt_background_turn(
             return
         is_bg, is_dot_system = _is_background_turn(tab_id, active, session, manager)
         if not is_bg:
+            return
+        if await _native_children_hold_the_turn(session, manager):
+            # A background turn that only waits on native children is not this
+            # message's to cancel: the tree keeps running and the message queues.
             return
         service = get_dot_service()
         if service.is_dot_tab(tab_id):

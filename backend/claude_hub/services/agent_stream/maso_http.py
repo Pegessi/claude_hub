@@ -1068,6 +1068,61 @@ class MasoHttpSession(MasoStreamMixin, ProviderSession):
         finally:
             self._submission_in_progress = False
 
+    @property
+    def idle_root_waiting_on_subagents(self) -> bool:
+        """The root reply ended while the native tree still has children.
+
+        MASO keeps ``turn_in_flight`` until the whole tree settles, so this is
+        the one state where the Chat is idle from a reader's point of view while
+        the guard is held. It is only reported when nothing else can be
+        disturbed: the root ended (``_tree_end``), at least one non-maintenance
+        child is still active, no confirmation card is open, no POST is in
+        flight and the stream is healthy. A next-turn POST then queues a new
+        root message without aborting those children.
+        """
+        return bool(
+            self.next_turn_boundary_intact
+            and self._tree_end is not None
+            and self._awaiting_message_id is None
+            and not self._submission_in_progress
+        )
+
+    @property
+    def next_turn_boundary_intact(self) -> bool:
+        """The open-tree facts a queued next-turn write cannot change itself.
+
+        ``idle_root_waiting_on_subagents`` is the read taken *before* a write.
+        The provider re-asserts this narrower form from its own admission check
+        immediately before the next-turn POST: by then the queued write has
+        already cleared ``_tree_end`` and flagged the submission, while a
+        confirmation card, a waking root or a broken stream must still refuse it.
+        """
+        return bool(
+            self.turn_in_flight
+            and self._root_started
+            and self._root_agent_id is not None
+            and self._root_agent_id not in self._active_agents
+            and self._has_active_subagents()
+            and not self._pending_confirmations
+            and not self._needs_abort
+            and not self._delivery_uncertain
+            and self._stream_failed_generation != self._stdout_generation
+            and not self._reconnecting_stream
+            and self._reader_task is not None
+            and not self._reader_task.done()
+        )
+
+    @property
+    def native_children_running(self) -> bool:
+        """The guard is held only because native children of the tree still run.
+
+        ``cancel_active_turn`` aborts the whole provider tree, children
+        included, so every caller that would preempt or cancel the active turn
+        must treat this as work it does not own: the tree has to be allowed to
+        settle (or be steered in place) instead of being aborted.
+        """
+        return bool(self.turn_in_flight and self._has_active_subagents())
+
     def _has_active_subagents(self) -> bool:
         return any(
             agent_id != self._root_agent_id and agent_id not in self._maintenance_agents

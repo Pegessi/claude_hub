@@ -68,6 +68,37 @@ async def tab_chat_gate(tab_id: str) -> tuple[bool, Optional[TabDispatchReadines
         return False, None
 
 
+def feishu_turn_holds_chat(tab_id: str, *, idle_root_boundary: bool = False) -> bool:
+    """Whether a Feishu batch still needs ``tab_id``'s turn lane.
+
+    Coalescing and pending batches always hold the lane: their messages are not
+    on the provider yet, so letting a timer start would race the batch and get one
+    of them cancelled. The same holds for an active batch that has not crossed
+    the dispatch gate (``reaction_dispatch_started``) or whose reply is finished.
+
+    ``idle_root_boundary`` is the tree-per-turn state where the batch's own turn
+    already delivered its root reply and only provider-native children keep the
+    guard. That batch no longer competes for the lane, so a due timer may share it
+    through the non-aborting next-turn path.
+    """
+    from claude_hub.api import feishu_bot
+
+    if not idle_root_boundary:
+        # Without a boundary the full contract stands: any coalescing, queued or
+        # executing batch owns the Chat.
+        return feishu_bot.feishu_dispatch_in_progress(tab_id)
+    queue = feishu_bot._tab_dispatch_queues.get(tab_id)
+    if queue is None:
+        return False
+    if queue.processor is not None or any(not item.cancelled for item in queue.pending):
+        return True
+    return any(
+        not item.reaction_dispatch_started.is_set() or item.reaction_finished.is_set()
+        for item in queue.active
+        if not item.cancelled
+    )
+
+
 async def wait_tab_dispatch_ready(
     tab_id: str,
     timeout_seconds: float,
