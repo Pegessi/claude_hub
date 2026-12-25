@@ -58,6 +58,11 @@ _MAX_SUMMARY_CHARS = 300
 _MAX_FOOTER_CHARS = 240
 # ``_format_change_stats`` returns this when a v1 item carries no statistics at all.
 _PENDING_DIFF_PLACEHOLDER = "待查看 diff"
+# Card callbacks are off in this Chat, so the buttons cannot answer: ask for text.
+_NO_CALLBACK_RECOMMENDATION = (
+    "本群未开通卡片回调，按钮暂不可用；请直接在聊天里回复审批结果"
+    "（例如「合并生效 第 1 项」或「驳回 第 2 项」）。"
+)
 # A digest mention inside a notice: ``digest-YYYYMMDD-HHMMSS-<hex>``.
 _SLEEP_DIGEST_MENTION_RE = re.compile(r"\b(digest-\d{8}-\d{6}-[0-9a-fA-F]{4,16})\b")
 _TERMINAL_ACCEPTED = frozenset({"accept", "accepted", "applied", "merged", "done"})
@@ -382,6 +387,7 @@ def build_sleep_evolution_digest_card(
     *,
     item_states: Optional[Mapping[str, Mapping[str, Any]]] = None,
     title: Optional[str] = None,
+    include_actions: bool = True,
 ) -> FeishuMessagePayload:
     """Build a Feishu **card 1.0** interactive digest card for a Sleep Evolution digest.
 
@@ -411,9 +417,16 @@ def build_sleep_evolution_digest_card(
     * ``recommendation`` (``footer`` / ``footer_note`` / ``note``) — optional
       ``**建议**：…`` closing line.
 
-    Each item keeps its three callbacks: ``[合并生效]`` (accept),
-    ``[看 diff]`` (diff) and ``[驳回]`` (reject). Bodies are clipped and the
-    item count is folded until the payload fits ``_MAX_CARD_BYTES``.
+    ``include_actions`` (default ``True``) controls the per-item callbacks: a Bot
+    without card callbacks (``callback_enabled=False``) passes ``False`` so the
+    card keeps its full 1.0 structure and every plain-language section while the
+    ``action`` element is omitted — pressing a button could never reach Hub. In
+    that case a digest without its own ``recommendation`` gets a default closing
+    line that asks for a plain chat reply instead of pointing at missing buttons.
+
+    With ``include_actions`` each item keeps its three callbacks: ``[合并生效]``
+    (accept), ``[看 diff]`` (diff) and ``[驳回]`` (reject). Bodies are clipped and
+    the item count is folded until the payload fits ``_MAX_CARD_BYTES``.
     """
     digest_id = str(digest.get("digest_id") or digest.get("id") or "").strip()
     if not is_valid_sleep_evolution_id(digest_id):
@@ -513,6 +526,10 @@ def build_sleep_evolution_digest_card(
             or "",
             _MAX_FOOTER_CHARS,
         )
+        if not digest_recommendation and not include_actions:
+            # Without card callbacks the buttons cannot answer, so the closing line asks
+            # for a plain chat reply instead of pointing at buttons that are not there.
+            digest_recommendation = _NO_CALLBACK_RECOMMENDATION
         pending_count = sum(1 for st in resolved_statuses if st in {"pending", "failed"})
         # One clean conclusion on top; the batch identity stays a quiet second line
         # instead of a bold label of its own.
@@ -552,6 +569,10 @@ def build_sleep_evolution_digest_card(
                 lines.append(f"- **MR 链接**：MR !{entry['mr_number']}")
 
             elements.append(_card_markdown_element(_safe_card_markdown("\n".join(lines))))
+            if not include_actions:
+                if idx < len(displayed):
+                    elements.append({"tag": "hr"})
+                continue
             mutating_disabled = entry["status"] in {"accepted", "rejected", "processing"}
             elements.append(
                 {
@@ -627,6 +648,7 @@ def build_sleep_evolution_digest_card_by_id(
     digests_dir: Optional[Path] = None,
     item_states: Optional[Mapping[str, Mapping[str, Any]]] = None,
     title: Optional[str] = None,
+    include_actions: bool = True,
 ) -> Optional[FeishuMessagePayload]:
     """Load ``<digest_id>.json`` and render its Feishu interactive card, or ``None`` if absent."""
     digest = load_sleep_evolution_digest(digest_id, digests_dir=digests_dir)
@@ -634,7 +656,9 @@ def build_sleep_evolution_digest_card_by_id(
         return None
     if not digest.get("digest_id"):
         digest = {**digest, "digest_id": digest_id}
-    return build_sleep_evolution_digest_card(digest, item_states=item_states, title=title)
+    return build_sleep_evolution_digest_card(
+        digest, item_states=item_states, title=title, include_actions=include_actions
+    )
 
 
 def promote_sleep_evolution_digest_card(
@@ -642,6 +666,7 @@ def promote_sleep_evolution_digest_card(
     *,
     title: Optional[str] = None,
     digests_dir: Optional[Path] = None,
+    include_actions: bool = True,
 ) -> Optional[FeishuMessagePayload]:
     """Render the digest card named in a notice's text, or ``None`` when it cannot.
 
@@ -659,6 +684,7 @@ def promote_sleep_evolution_digest_card(
             digest_id,
             digests_dir=digests_dir,
             title=(title.strip() if title and title.strip() else None),
+            include_actions=include_actions,
         )
     except Exception:
         logger.warning(

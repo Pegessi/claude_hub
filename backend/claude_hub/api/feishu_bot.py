@@ -741,7 +741,13 @@ async def push_to_tab(
             payloads.insert(0, card)
     from ..services.sleep_evolution import promote_sleep_evolution_digest_card
 
-    digest_card = promote_sleep_evolution_digest_card(text, title=title)
+    # A Bot without card callbacks cannot receive a button press, so the digest card
+    # ships without the three approval buttons and asks for a plain chat reply.
+    digest_card = promote_sleep_evolution_digest_card(
+        text,
+        title=title,
+        include_actions=bool(getattr(effective, "callback_enabled", False)),
+    )
     if digest_card is not None:
         payloads.insert(0, digest_card)
     try:

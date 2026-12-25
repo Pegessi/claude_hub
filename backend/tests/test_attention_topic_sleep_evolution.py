@@ -1875,7 +1875,10 @@ async def test_push_to_tab_promotes_sleep_evolution_digest_interactive_card(
             return "om_sent_1"
 
     entry = SimpleNamespace(bot_id="b1")
-    effective = SimpleNamespace(bot_id="b1", config=SimpleNamespace(app_id="cli_test"))
+    # Card callbacks are on for this Bot, so the promoted card keeps its buttons.
+    effective = SimpleNamespace(
+        bot_id="b1", config=SimpleNamespace(app_id="cli_test"), callback_enabled=True
+    )
     binding = SimpleNamespace(tab_id="tab-dot", chat_id="oc_dot")
 
     monkeypatch.setattr(fb, "_bot_bound_to_tab", lambda tid: entry if tid == "tab-dot" else None)
@@ -1908,6 +1911,209 @@ async def test_push_to_tab_promotes_sleep_evolution_digest_interactive_card(
     # The promoted payload must be a card 1.0 digest card, not the summary card.
     assert "elements" in parsed and "config" in parsed
     assert parsed["config"]["update_multi"] is True
+
+
+def test_sleep_evolution_card_omits_actions_when_card_callbacks_are_off() -> None:
+    """``include_actions=False`` keeps every section but renders no dead buttons."""
+    digest = {
+        "digest_id": "digest-20261225-200023-aa11bb",
+        "summary": "一句话结论：本批 1 项可直接生效。",
+        "items": [
+            {
+                "item_id": "item-1",
+                "outlet": "skill_patch",
+                "title": "睡眠进化飞书卡片恢复可读",
+                "highlights": ["踩坑：2.0 卡片只显示升级提示。", "改动：改成 1.0 结构。"],
+                "change_summary": "Draft MR !54，2 文件 +120/-40",
+                "mr_url": "https://example.test/mr/54",
+                "status": "pending",
+            }
+        ],
+    }
+
+    hidden = build_sleep_evolution_digest_card(digest, include_actions=False).content
+    dumped = json.dumps(hidden, ensure_ascii=False)
+    assert '"tag": "action"' not in dumped and '"tag": "button"' not in dumped
+    texts = _card_markdown_texts(hidden)
+    text = "\n".join(texts)
+    # The whole plain-language card survives: conclusion, batch line, title line with
+    # its parenthetical change summary, bullets and the MR entry.
+    assert texts[0].startswith("**结论**：一句话结论")
+    assert "`digest-20261225-200023-aa11bb` · 候选 1 项 · 待处理 1 项" in text
+    assert (
+        "**1. `[skill_patch]` 睡眠进化飞书卡片恢复可读（Draft MR !54，2 文件 +120/-40）**" in text
+    )
+    assert "\n- 踩坑：2.0 卡片只显示升级提示。" in text
+    assert "\n- **MR 链接**：[查看 MR](https://example.test/mr/54)" in text
+    # Without a custom recommendation the closing line asks for a text reply.
+    assert texts[-1].startswith("**建议**：本群未开通卡片回调")
+    assert "直接在聊天里回复审批结果" in texts[-1]
+
+    # A digest-supplied recommendation wins verbatim, even with the buttons hidden.
+    customized = build_sleep_evolution_digest_card(
+        {**digest, "recommendation": "先合这一项，其余下次再说。"}, include_actions=False
+    ).content
+    assert _card_markdown_texts(customized)[-1] == "**建议**：先合这一项，其余下次再说。"
+
+    # The default stays an interactive card with all three callbacks.
+    default = build_sleep_evolution_digest_card(digest).content
+    actions = [el for el in _card_elements(default) if el.get("tag") == "action"]
+    assert len(actions) == 1
+    assert [b["text"]["content"] for b in actions[0]["actions"]] == ["合并生效", "看 diff", "驳回"]
+
+
+def _stub_push_to_tab(
+    monkeypatch: pytest.MonkeyPatch, *, callback_enabled: bool
+) -> list[tuple[str, str, Any]]:
+    """Point ``feishu_bot.push_to_tab`` at a fake pool/chat and record the sends."""
+    from types import SimpleNamespace
+
+    from claude_hub.api import feishu_bot as fb
+
+    sent_calls: list[tuple[str, str, Any]] = []
+
+    class DummyClient:
+        def __init__(self, _cfg: Any) -> None:
+            pass
+
+        async def get_tenant_token(self) -> str:
+            return "tok"
+
+        async def send_message(self, chat_id: str, msg_type: str, content: Any) -> str:
+            sent_calls.append((chat_id, msg_type, content))
+            return "om_sent_1"
+
+    entry = SimpleNamespace(bot_id="b1")
+    effective = SimpleNamespace(
+        bot_id="b1",
+        config=SimpleNamespace(app_id="cli_test"),
+        callback_enabled=callback_enabled,
+    )
+    binding = SimpleNamespace(tab_id="tab-dot", chat_id="oc_dot")
+
+    monkeypatch.setattr(fb, "_bot_bound_to_tab", lambda tid: entry if tid == "tab-dot" else None)
+    monkeypatch.setattr(
+        fb,
+        "_pool",
+        SimpleNamespace(
+            effective=lambda _bid: effective,
+            is_current_for_delivery=lambda _eff: True,
+        ),
+    )
+    monkeypatch.setattr(fb, "FeishuBotClient", DummyClient)
+    monkeypatch.setattr(fb, "_entry_bindings", lambda _e: [binding])
+    monkeypatch.setattr(fb, "_binding_still_routes", lambda _eff, _b: True)
+    monkeypatch.setattr(fb, "remember_text", lambda *_a, **_k: None)
+    return sent_calls
+
+
+def _write_push_digest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    digest_id = "digest-20261225-200023-aa11bb"
+    digest_dir = tmp_path / "digests"
+    digest_dir.mkdir(parents=True)
+    (digest_dir / f"{digest_id}.json").write_text(
+        json.dumps(
+            {
+                "digest_id": digest_id,
+                "summary": "本批 1 项可直接生效：恢复飞书审批卡的可读性。",
+                "items": [
+                    {
+                        "item_id": "item-1",
+                        "outlet": "skill_patch",
+                        "title": "睡眠进化飞书卡片恢复可读",
+                        "highlights": [
+                            "踩坑：2.0 卡片只显示升级提示，按钮全丢。",
+                            "记住：发送返回 code=0 不代表能渲染。",
+                        ],
+                        "change_summary": "Draft MR !54，2 文件 +120/-40，自测全绿",
+                        "mr_number": 54,
+                        "mr_url": "https://example.test/mr/54",
+                        "status": "pending",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CLAUDE_HUB_SLEEP_EVOLUTION_DIGESTS_DIR", str(digest_dir))
+    return digest_id
+
+
+@pytest.mark.asyncio
+async def test_push_to_tab_digest_card_has_no_buttons_without_card_callbacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Bot without card callbacks gets the full card minus the buttons it cannot use."""
+    from claude_hub.api import feishu_bot as fb
+
+    digest_id = _write_push_digest(tmp_path, monkeypatch)
+    sent_calls = _stub_push_to_tab(monkeypatch, callback_enabled=False)
+
+    ok = await fb.push_to_tab(
+        "tab-dot",
+        f"消化批次 `{digest_id}` 生成 1 项待审候选",
+        title="睡眠进化待审摘要 (1 项)",
+        tone="decision",
+    )
+
+    assert ok is True
+    assert len(sent_calls) == 1
+    _, msg_type, raw_card = sent_calls[0]
+    assert msg_type == "interactive"
+    parsed = json.loads(raw_card) if isinstance(raw_card, str) else raw_card
+    dumped = json.dumps(parsed, ensure_ascii=False)
+    # Still a complete card 1.0, just without any action element or button.
+    assert parsed["config"]["update_multi"] is True
+    assert '"tag": "action"' not in dumped
+    assert '"tag": "button"' not in dumped
+    assert "合并生效" not in json.dumps(
+        [el for el in parsed["elements"] if el.get("tag") == "action"], ensure_ascii=False
+    )
+    texts = _card_markdown_texts(parsed)
+    text = "\n".join(texts)
+    assert texts[0].startswith("**结论**：本批 1 项可直接生效")
+    assert f"`{digest_id}` · 候选 1 项 · 待处理 1 项" in text
+    assert (
+        "**1. `[skill_patch]` 睡眠进化飞书卡片恢复可读（Draft MR !54，2 文件 +120/-40，自测全绿）**"
+        in text
+    )
+    assert "\n- 踩坑：2.0 卡片只显示升级提示，按钮全丢。" in text
+    assert "\n- **MR 链接**：[MR !54](https://example.test/mr/54)" in text
+    # The closing line tells the user to answer in chat, not to press a missing button.
+    assert texts[-1].startswith("**建议**：本群未开通卡片回调")
+
+
+@pytest.mark.asyncio
+async def test_push_to_tab_digest_card_keeps_buttons_when_card_callbacks_are_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With card callbacks enabled the three approval buttons stay on every item."""
+    from claude_hub.api import feishu_bot as fb
+
+    digest_id = _write_push_digest(tmp_path, monkeypatch)
+    sent_calls = _stub_push_to_tab(monkeypatch, callback_enabled=True)
+
+    ok = await fb.push_to_tab(
+        "tab-dot",
+        f"消化批次 `{digest_id}` 生成 1 项待审候选",
+        title="睡眠进化待审摘要 (1 项)",
+        tone="decision",
+    )
+
+    assert ok is True
+    assert len(sent_calls) == 1
+    _, msg_type, raw_card = sent_calls[0]
+    assert msg_type == "interactive"
+    parsed = json.loads(raw_card) if isinstance(raw_card, str) else raw_card
+    actions = [el for el in _card_elements(parsed) if el.get("tag") == "action"]
+    assert len(actions) == 1
+    buttons = actions[0]["actions"]
+    assert [b["text"]["content"] for b in buttons] == ["合并生效", "看 diff", "驳回"]
+    assert [b["value"]["decision"] for b in buttons] == ["accept", "diff", "reject"]
+    assert all(b["value"]["digest_id"] == digest_id for b in buttons)
+    # No text-reply fallback advice when the buttons can answer.
+    assert "本群未开通卡片回调" not in "\n".join(_card_markdown_texts(parsed))
 
 
 def test_sleep_digest_mention_regex_matches_published_id_shapes() -> None:
