@@ -1011,10 +1011,9 @@ def test_sleep_evolution_card_builder_and_script_fallback(
     assert "sk-1234567890abcdef" not in dumped
     assert "[REDACTED]" in dumped
     assert "3 次远端命令因引号转义失败" in dumped
-    # Plain-language evidence supersedes the derived statistics for that item; an item
-    # with nothing else still shows them, unlabelled.
-    assert "+14 / -2" not in dumped
-    assert "2 个文件, +5 / -1" in dumped
+    # Derived statistics ride in the title-line parentheses, with or without evidence.
+    assert "（1 个文件, +14 / -2）" in dumped
+    assert "（2 个文件, +5 / -1）" in dumped
     assert "夜间提炼 2 条候选技能改进" in dumped
 
     # Inspect the 3 callback buttons on pending item-1 vs decided item-2
@@ -1058,7 +1057,7 @@ def test_sleep_evolution_digest_v2_renders_a_readable_chinese_card() -> None:
     digest = {
         "digest_id": "digest-20261225-200023-aa11bb",
         "summary": "本批 2 项都能直接生效：一个修飞书卡片渲染，一个补睡眠进化摘要格式。",
-        "footer": "本卡片由睡眠进化 dot 生成，点按钮即可审批。",
+        "recommendation": "建议先合第 1 项（恢复审批按钮），第 2 项可等下次迭代一起验证。",
         "items": [
             {
                 "item_id": "item-1",
@@ -1071,7 +1070,8 @@ def test_sleep_evolution_digest_v2_renders_a_readable_chinese_card() -> None:
                     "补充：回读消息体确认元素与按钮都在。",
                     "多余：第五条要点应被丢弃。",
                 ],
-                "change_summary": "改了 2 个文件（+120/-40），单测 14 条全过",
+                "change_summary": "Draft MR !54，2 文件 +120/-40，自测全绿",
+                "mr_number": 54,
                 "mr_url": "https://example.test/mr/54",
                 "status": "pending",
             }
@@ -1089,22 +1089,30 @@ def test_sleep_evolution_digest_v2_renders_a_readable_chinese_card() -> None:
     # One clean conclusion, then the batch identity without a bold label of its own.
     assert texts[0].startswith("**结论**：本批 2 项都能直接生效")
     assert "`digest-20261225-200023-aa11bb` · 候选 1 项 · 待处理 1 项" in text
-    # The outlet keeps its raw code shape inside the title line's parentheses.
-    assert "**1. 睡眠进化飞书卡片改成 1.0 结构，审批按钮恢复可点**（`skill_patch`）" in text
-    # Highlights render as a plain numbered list with no section label of their own.
-    assert "\n1. 踩坑：2.0 卡片发送返回成功" in text
-    assert "\n4. 补充：回读消息体确认元素与按钮都在。" in text
-    assert "多余：第五条要点应被丢弃。" not in text
-    # The MR link is the last entry of that list, not a separate labelled line.
+    # The outlet keeps its raw token in code style ahead of the title, and the change
+    # summary rides in Chinese parentheses on that same line.
     assert (
-        "4. 补充：回读消息体确认元素与按钮都在。\n- [查看变更](https://example.test/mr/54)" in text
-    )
+        "**1. `[skill_patch]` 睡眠进化飞书卡片改成 1.0 结构，审批按钮恢复可点"
+        "（Draft MR !54，2 文件 +120/-40，自测全绿）**  🟡 待确认"
+    ) in text
+    # Highlights render as a plain ``- `` list with no section label of their own.
+    assert "\n- 踩坑：2.0 卡片发送返回成功" in text
+    assert "\n- 补充：回读消息体确认元素与按钮都在。" in text
+    assert "多余：第五条要点应被丢弃。" not in text
+    # The MR link is the list's last entry and carries its MR number.
+    assert "\n- **MR 链接**：[MR !54](https://example.test/mr/54)" in text
     # Machine fields are not piled up next to the plain-language highlights.
-    assert "改了 2 个文件（+120/-40）" not in text
-    for label in ("**目标**", "**改了什么**", "**踩坑证据**", "**MR**", "**一句话结论**"):
+    for label in (
+        "**目标**",
+        "**改了什么**",
+        "**踩坑证据**",
+        "改动统计",
+        "改动与验证",
+        "[查看变更]",
+    ):
         assert label not in text
-    # Optional top-level footer closes the card.
-    assert texts[-1] == "本卡片由睡眠进化 dot 生成，点按钮即可审批。"
+    # The optional recommendation closes the card.
+    assert texts[-1] == "**建议**：建议先合第 1 项（恢复审批按钮），第 2 项可等下次迭代一起验证。"
 
     buttons = [el for el in _card_elements(content) if el.get("tag") == "action"][0]["actions"]
     assert [b["text"]["content"] for b in buttons] == ["合并生效", "看 diff", "驳回"]
@@ -1123,21 +1131,19 @@ def test_sleep_evolution_v1_digest_keeps_friction_evidence_and_hides_local_paths
                 "friction_evidence": (
                     "Across 4 sessions (sev=46): "
                     "(1) CompiledKernel is a frozen slots dataclass without __dict__; "
-                    "(2) resolve the toolchain through resolve_toolchain(); "
+                    "(2) the toolchain lives in /home/example-user/demo_workspace/toolchain.py; "
                     "(3) compile_kernel needs an explicit build_dir."
                 ),
-                "target_repo_or_scope": "/home/example-user/demo_workspace",
                 "diff_stat": " backend/a.py | 10 +++---\n backend/b.py | 4 ++--",
+                "mr_url": "https://example.test/mr/53",
                 "status": "pending",
             },
             {
-                # No evidence and no highlights: the diff statistics line still shows,
-                # without a label, and a bare MR number becomes the last list entry.
+                # No evidence, no highlights, no statistics: nothing is invented, and a
+                # bare MR number still becomes the last entry of the item.
                 "item_id": "item-2",
                 "outlet": "workspace_lesson",
                 "title": "Collapse machine-local paths before rendering",
-                "target_repo_or_scope": "/home/example-user/demo_workspace",
-                "diff_stat": " backend/a.py | 10 +++---\n backend/b.py | 4 ++--",
                 "mr_number": 57,
                 "status": "pending",
             },
@@ -1146,19 +1152,27 @@ def test_sleep_evolution_v1_digest_keeps_friction_evidence_and_hides_local_paths
 
     content = build_sleep_evolution_digest_card(digest).content
     text = "\n".join(_card_markdown_texts(content))
-    # v1 friction_evidence becomes the item's numbered list; the provenance prefix ends
-    # in ':' and is dropped instead of becoming bullet 1.
-    assert "**1. Verify compiled shader kernels against the test toolchain**（~/demo_workspace）" in text
-    assert "\n1. CompiledKernel is a frozen slots dataclass" in text
-    assert "\n3. compile_kernel needs an explicit build_dir." in text
+    # Without an outlet the title line degrades naturally: no code tag, and the derived
+    # statistics take the same parenthetical slot as a v2 change summary.
+    assert (
+        "**1. Verify compiled shader kernels against the test toolchain（2 个文件，+5 / -5）**  🟡 待确认"
+    ) in text
+    # v1 friction_evidence becomes the item's ``- `` list; the provenance prefix ends in
+    # ':' and is dropped instead of becoming the first bullet.
+    assert "\n- CompiledKernel is a frozen slots dataclass" in text
+    assert "\n- compile_kernel needs an explicit build_dir." in text
     assert "Across 4 sessions" not in text
-    # Evidence makes the diff statistics redundant for this item; the item that has
-    # nothing else still gets them, unlabelled.
-    assert text.count("2 个文件，+5 / -5") == 1
-    assert "**2. Collapse machine-local paths before rendering**（`workspace_lesson`）" in text
-    assert "2 个文件，+5 / -5\n- MR !57" in text
+    # Without an MR number the link text falls back to 查看 MR.
+    assert "\n- **MR 链接**：[查看 MR](https://example.test/mr/53)" in text
+    # An item with no plain-language text and no statistics invents no change line.
+    assert (
+        "**2. `[workspace_lesson]` Collapse machine-local paths before rendering**  🟡 待确认"
+        in text
+    )
+    assert "待查看 diff" not in text
+    assert "\n- **MR 链接**：MR !57" in text
     # A machine-local home path is collapsed to '~'; no username or absolute path leaks.
-    assert "（~/demo_workspace）" in text
+    assert "~/demo_workspace/toolchain.py" in text
     dumped = json.dumps(content, ensure_ascii=False)
     assert "/home/" not in dumped and "/Users/" not in dumped
     assert "example-user" not in dumped
