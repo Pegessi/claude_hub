@@ -299,7 +299,9 @@ class ScoutingEngine:
         Failures reading one source degrade to empty; scouting never blocks on
         an unreadable optional source.
         """
-        journal = _safe(lambda: dot_store.recent_journal(MAX_JOURNAL_ENTRIES, 600), [])
+        journal = _safe(
+            lambda: dot_store.recent_journal(MAX_JOURNAL_ENTRIES, MAX_JOURNAL_CHARS), []
+        )
         cards = _safe(lambda: dot_store.list_cards(), [])
         card_titles = [
             (str(card.title), str(card.summary or ""))

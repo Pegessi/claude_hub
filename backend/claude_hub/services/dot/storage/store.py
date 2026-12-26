@@ -42,9 +42,22 @@ class DotStore(DotMemoryStore):
             path.stem for path in self.journal_dir.glob("*.md") if _DAY_RE.fullmatch(path.stem)
         )
 
-    def recent_journal(self, max_entries: int = 8, max_chars: int = 400) -> list[str]:
-        """Return the newest journal entries (oldest first), each shortened."""
+    def recent_journal(self, max_entries: int = 8, max_chars: int = 3200) -> list[str]:
+        """Return the newest journal entries (oldest first) within one character budget.
+
+        ``max_chars`` bounds the whole page, so a prompt that quotes the
+        journal stays bounded however much talk piled up. Each entry gets one
+        ``max_chars // max_entries`` share of the page — a long paste cannot
+        crowd out the turns before it — the newest talk spends the budget
+        first, and the page stops when it is spent. The defaults keep the page
+        the old per-entry cap allowed: 8 entries of 400 characters.
+        """
+        if max_entries <= 0 or max_chars <= 0:
+            return []
         entries: list[str] = []
+        budget = max_chars
+        # Never a share so small that an entry is only its own header.
+        share = max(64, max_chars // max_entries)
         for day in reversed(self.journal_days()[-3:]):
             try:
                 # A cut-off write must not hide the rest of the recent talk.
@@ -55,12 +68,18 @@ class DotStore(DotMemoryStore):
             # split() yields [preamble, time, who, body, time, who, body, ...]
             chunks = [(parts[i], parts[i + 1], parts[i + 2]) for i in range(1, len(parts) - 2, 3)]
             for clock, who, body in reversed(chunks):
-                head = f"{clock} {who}"
+                head = f"[{day} {clock} {who}] "
+                room = min(budget, share) - len(head)
+                if room < 2:
+                    return list(reversed(entries))
                 body = " ".join(body.split())
-                if len(body) > max_chars:
-                    body = body[: max_chars - 1] + "…"
-                entries.append(f"[{day} {head}] {body}")
-                if len(entries) >= max_entries:
+                if len(body) > room:
+                    body = body[: room - 1] + "…"
+                line = f"{head}{body}"
+                entries.append(line)
+                # The joining newline counts too: the budget bounds the joined text.
+                budget -= len(line) + 1
+                if len(entries) >= max_entries or budget <= 1:
                     return list(reversed(entries))
         return list(reversed(entries))
 

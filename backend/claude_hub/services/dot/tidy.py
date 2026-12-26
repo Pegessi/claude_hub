@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
@@ -19,9 +20,34 @@ from .storage.store import DotStore
 logger = logging.getLogger(__name__)
 
 TidyModelCaller = Callable[[str], Awaitable[str]]
-_TIDY_TURN_TIMEOUT_SECONDS = 300
-_TIDY_JOURNAL_ENTRIES = 40
+#: ``(agent_type, model, effort, launch_env)`` as Subagent Priority resolves it.
+TidyTarget = tuple[Any, Optional[str], Optional[str], dict[str, str]]
+# A real tidy tool chain runs for minutes: the old 300 s cap killed the worker
+# mid-chain (observed tidy turns took 302.5-705.0 s) and lost the whole pass.
+_TIDY_TURN_TIMEOUT_SECONDS = 900
+# A 6000-character page of journal digest is ~12 entries at the length a real
+# journal entry has (median ~700 characters); the worker reads the files for more.
+_TIDY_JOURNAL_ENTRIES = 12
 _TIDY_JOURNAL_CHARS = 6000
+#: One provider that cannot start costs a retry elsewhere, not the night.
+_TIDY_MAX_ATTEMPTS = 3
+# A provider that answers "log in first" before doing any work is worth one
+# attempt on the next candidate; a turn that ran out of time is not (a second
+# 900 s window would overrun the night), and neither is a Hub-side refusal.
+_TIDY_STARTUP_FAILURE_MARKERS = (
+    "authentication required",
+    "authentication failed",
+    "unauthenticated",
+    "unauthorized",
+    "not logged in",
+    "please log in",
+    "please sign in",
+    "login required",
+    "invalid_grant",
+    "invalid credentials",
+    "token expired",
+)
+_TIDY_STARTUP_FAILURE_RE = re.compile(r"\b(?:http|code|status)\s*[:=]?\s*401\b", re.IGNORECASE)
 
 
 def build_isolated_tidy_prompt(
@@ -151,24 +177,48 @@ async def _run_ephemeral_tidy_turn(
         manager.unsubscribe_completion(session.id, queue)
 
 
-async def default_tidy_model_caller(prompt: str) -> str:
-    """Run one isolated Dot tidy turn in a disposable ephemeral background worker session."""
-    from ...models import (
-        EnsureWorkspaceAgentRequest,
-        SessionKind,
-        WorkspaceSessionRole,
+def _is_startup_failure(exc: BaseException) -> bool:
+    """Whether ``exc`` is an auth/startup fault another candidate can serve."""
+    if isinstance(exc, (TimeoutError, asyncio.CancelledError)):
+        return False
+    message = str(exc).strip()
+    if not message:
+        return False
+    lowered = message.lower()
+    return any(marker in lowered for marker in _TIDY_STARTUP_FAILURE_MARKERS) or bool(
+        _TIDY_STARTUP_FAILURE_RE.search(lowered)
     )
+
+
+async def _resolve_tidy_target(excluded: set[Any]) -> Optional[TidyTarget]:
+    """Resolve the next Subagent Priority candidate, skipping ``excluded`` providers."""
+    from ...models import AgentType
     from ..cross_reviewer import resolve_priority_target
+
+    # Same pool an unrestricted resolve draws from: TRAEX stays out.
+    allowed = {
+        AgentType.CLAUDE,
+        AgentType.CODEX,
+        AgentType.CURSOR,
+        AgentType.MASO,
+        AgentType.ANTIGRAVITY,
+    } - excluded
+    if not allowed:
+        return None
+    for tier in ("lightweight", "primary"):
+        target = await resolve_priority_target(tier, allowed_agent_types=allowed)
+        if target is not None:
+            return target
+    return None
+
+
+async def _run_tidy_target(prompt: str, target: TidyTarget) -> str:
+    """Run one isolated tidy turn on ``target`` in a disposable ephemeral worker session."""
+    from ...models import EnsureWorkspaceAgentRequest, SessionKind, WorkspaceSessionRole
+    from ..env_preset_resolver import split_priority_env
     from ..workspace_manager import workspace_manager
 
-    target = await resolve_priority_target("lightweight")
-    if target is None:
-        target = await resolve_priority_target("primary")
-    if target is None:
-        raise RuntimeError("No supported model provider available for isolated Dot tidy")
     agent_type, _model, _effort, launch_env = target
-    from ..env_preset_resolver import split_priority_env
-
     launch_env, priority_preset = split_priority_env(launch_env)
     host_workspace_id = _resolve_tidy_host_workspace_id()
     request = EnsureWorkspaceAgentRequest(
@@ -192,3 +242,35 @@ async def default_tidy_model_caller(prompt: str) -> str:
         return await _run_ephemeral_tidy_turn(session, prompt)
     finally:
         await _shield_archive_tidy_session(host_workspace_id, session.id)
+
+
+async def default_tidy_model_caller(prompt: str) -> str:
+    """Run one isolated Dot tidy turn, moving down Subagent Priority if a provider cannot start."""
+    excluded: set[Any] = set()
+    attempts: list[str] = []
+    last_error: Optional[BaseException] = None
+    while len(attempts) < _TIDY_MAX_ATTEMPTS:
+        target = await _resolve_tidy_target(excluded)
+        if target is None:
+            break
+        provider = target[0]
+        attempts.append(str(getattr(provider, "value", provider)))
+        try:
+            return await _run_tidy_target(prompt, target)
+        except Exception as exc:
+            if not _is_startup_failure(exc):
+                raise
+            last_error = exc
+            excluded.add(provider)
+            logger.warning(
+                "dot tidy: %s could not start the tidy worker (%s); falling back to the "
+                "next Subagent Priority candidate",
+                attempts[-1],
+                mask_secrets(str(exc))[:200],
+            )
+    if last_error is None:
+        raise RuntimeError("No supported model provider available for isolated Dot tidy")
+    raise RuntimeError(
+        "Dot isolated tidy could not start on any available provider "
+        f"({', '.join(attempts)}): {mask_secrets(str(last_error))[:200]}"
+    ) from last_error

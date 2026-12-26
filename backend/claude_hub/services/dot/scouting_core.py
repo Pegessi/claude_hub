@@ -58,6 +58,9 @@ MAX_RUN_HISTORY = 40
 MAX_PROFILE_TERMS = 24
 MAX_TAB_TITLES = 30
 MAX_JOURNAL_ENTRIES = 24
+#: Total characters of journal history read for interest profiling; it was the
+#: per-entry cap before the store bounded the whole tail.
+MAX_JOURNAL_CHARS = MAX_JOURNAL_ENTRIES * 600
 
 #: The two evolving "main line" interest axes the radar maintains.
 INTEREST_LINES: tuple[str, ...] = (
@@ -1139,6 +1142,7 @@ __all__ = [
     "MAX_PROFILE_TERMS",
     "MAX_TAB_TITLES",
     "MAX_JOURNAL_ENTRIES",
+    "MAX_JOURNAL_CHARS",
     "INTEREST_LINES",
     "INTEREST_LINE_LABELS",
     # protocol seams
