@@ -46,6 +46,10 @@ for (const [specifier, url] of [
   ['@/stores/appStore', appStoreStubUrl],
   ['@/composables/usePendingApprovals', pendingApprovalsStubUrl],
   ['../presentation/subagentJump', presentationUrl],
+  [
+    './useChildWorkRevision',
+    dataUrl('export const useChildWorkRevision = () => {};'),
+  ],
 ]) {
   composableCode = composableCode.replaceAll(`'${specifier}'`, JSON.stringify(url))
 }

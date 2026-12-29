@@ -211,6 +211,9 @@ function buildFallbackTaskFromSummary(summary: SubagentSummary): DelegatedWorksp
     title: summary.name || summary.task_id,
     code: '#' + (cleanCode || 'TASK'),
     status: taskStatus,
+    // The subagent summary carries no lifecycle phase; the linked Task row
+    // replaces this fallback card as soon as the child-work query answers.
+    phase: null,
     statusLabel,
     stageLabel,
     actorLabel: summary.model || summary.agent_type || 'Agent',

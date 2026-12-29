@@ -9,6 +9,7 @@ from claude_hub.cli.client import HubError
 from claude_hub.cli.commands.common import (
     merge_payload,
     parse_attachment_json,
+    parse_json_object,
     resolve_task_cwd_for_cli,
 )
 from claude_hub.cli.output import emit
@@ -16,6 +17,7 @@ from claude_hub.cli.task_commands.creation import (
     REVIEW_PROFILES,
     TASK_AGENT_TYPES,
     TASK_MODES,
+    _parent_chat_source,
 )
 from claude_hub.cli.task_commands.execution_support import (
     _reject_task_execution_fields,
@@ -55,6 +57,15 @@ from claude_hub.models.schemas import WorkspaceTaskStatus
     help="Related prior task id (wakes its archived Chat session when compatible).",
 )
 @click.option("--payload-json", default=None, help="Raw JSON object merged into the body.")
+@click.option(
+    "--parent-tab-id",
+    default=None,
+    envvar="CLAUDE_HUB_TAB_ID",
+    help=(
+        "Chat tab dispatching this Task (default $CLAUDE_HUB_TAB_ID). Applied only "
+        "when the Task has no recorded source yet."
+    ),
+)
 @click.pass_context
 def task_start(
     ctx: click.Context,
@@ -69,8 +80,10 @@ def task_start(
     clear_context: Optional[bool],
     related_task_id: Optional[str],
     payload_json: Optional[str],
+    parent_tab_id: Optional[str],
 ) -> None:
     """Start (dispatch) a workspace-controlled Task."""
+    raw_payload = parse_json_object(payload_json)
     body = merge_payload(
         payload_json,
         agent_type=agent_type,
@@ -82,6 +95,9 @@ def task_start(
         clear_context=clear_context,
         related_task_id=related_task_id,
     )
+    source = _parent_chat_source(ctx, parent_tab_id, raw_payload)
+    if source is not None:
+        body["source"] = source
     try:
         with cli_main.get_client(ctx) as client:
             if cwd is not None:

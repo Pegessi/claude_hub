@@ -19,6 +19,7 @@ from .scheduled_tasks import router as scheduled_tasks_router
 from .search import router as search_router
 from .subagents import router as subagents_router
 from .system import router as system_router
+from .tab_child_work import router as tab_child_work_router
 from .tabs import router as tabs_router
 from .terminal import router as terminal_router
 from .timing import router as timing_router
@@ -30,6 +31,7 @@ api_router = APIRouter()
 api_router.include_router(auth_router)
 api_router.include_router(feedback_automation_router)
 api_router.include_router(tabs_router)
+api_router.include_router(tab_child_work_router)
 api_router.include_router(terminal_router)
 api_router.include_router(filesystem_router)
 api_router.include_router(feishu_bot_router)

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import claude_hub.services.dot as dot_service_mod
 
+from ..child_work_events import record_tasks as record_child_work_tasks
 from ..local_storage import has_stored_document, read_document, write_document
 from ..workspace_snapshot import render_workspace_snapshot
 from ._base import _WorkspaceManagerBase
@@ -193,6 +194,18 @@ class _PersistenceMixin(_WorkspaceManagerBase):
             self._save_workspace_state(workspace.id)
         if self._maso_archive_source is not None:
             self._maso_archive_source.committed()
+        self._announce_child_work_changes()
+
+    def _announce_child_work_changes(self) -> None:
+        """Bump live child-work revisions for the parent Chats that dispatched Tasks.
+
+        Runs after durable state writes and on Task commits; it only compares
+        digests, so it announces a change exactly once per real transition.
+        """
+        try:
+            record_child_work_tasks(self.tasks.values())
+        except Exception:
+            logger.debug("Child-work revision update failed", exc_info=True)
 
     def _notify_dot_task_created(self, task: WorkspaceTask | None) -> None:
         if task is None:
@@ -211,6 +224,7 @@ class _PersistenceMixin(_WorkspaceManagerBase):
     def _notify_dot_task_committed(self, task: WorkspaceTask | None) -> None:
         if task is None:
             return
+        self._announce_child_work_changes()
         try:
             dot_service_mod.get_dot_service().on_workspace_task_committed(task)
         except Exception:

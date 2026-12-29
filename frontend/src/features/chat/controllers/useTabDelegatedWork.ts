@@ -8,6 +8,12 @@ import {
 import { useAppStore } from '@/stores/appStore'
 import type { AgentReport, WorkspaceTask } from '@/types'
 import { canMarkDoneTask } from '@/utils/taskAcceptance'
+import {
+  phaseToLegacyStatus,
+  resolvePhaseAttention,
+  resolvePhaseApproval,
+} from '../presentation/childWorkPhase'
+import { useChildWorkRevision } from './useChildWorkRevision'
 import { formatTaskShortCode, type InspectedWorkspaceTaskTarget } from './workInspector'
 
 export interface LinkedBackgroundTaskRaw {
@@ -16,16 +22,27 @@ export interface LinkedBackgroundTaskRaw {
   workspace_name?: string | null
   title: string
   status: string
+  /** Live lifecycle phase from the unified child-work query. */
+  phase?: string | null
+  phase_reason?: string | null
+  phase_reason_text?: string | null
+  lifecycle_attention?: boolean
   pending_approval?: boolean
   worktree_branch?: string | null
   cwd?: string | null
   summary?: string
   updated_at?: string
   execution_control?: string | null
+  subagent_id?: string | null
+  session_id?: string | null
+  session_status?: string | null
+  review_cycle?: number
 }
 
 export interface DelegatedWorkspaceTaskCard extends InspectedWorkspaceTaskTarget {
   code: string
+  /** Live lifecycle phase; the coarse board status is only a fallback. */
+  phase: string | null
   statusLabel: string
   stageLabel: string
   actorLabel: string
@@ -45,6 +62,7 @@ interface HydratedTaskMeta {
   agentType: string | null
   model: string | null
   cleanSummary: string | null
+  phase: string | null
   needsAttention: boolean
   status: string
   pendingApproval: boolean
@@ -199,7 +217,7 @@ export function resolveTaskNeedsAttention(
   if (task.status === 'failed') return true
   const phase = task.lifecycle?.phase
   if (phase) {
-    return phase === 'failed' || phase === 'needs_user' || phase === 'orphaned'
+    return resolvePhaseAttention(phase)
   }
   if (task.status === 'done' || task.status === 'todo') return false
   if (task.latest_progress?.state === 'needs_input' || task.latest_progress?.state === 'blocked') {
@@ -258,6 +276,7 @@ async function hydrateLinkedTask(
       agentType: task.agent_type || null,
       model: task.model || null,
       cleanSummary: deriveCleanSummary(task, reports, raw.summary || ''),
+      phase: task.lifecycle?.phase || null,
       needsAttention,
       status: task.status,
       pendingApproval,
@@ -370,27 +389,36 @@ export function useTabDelegatedWork(tabId: Ref<string>, active?: Ref<boolean>) {
         if (executionControl === 'initiator') continue
 
         const effectiveStatus = hydrated?.status || raw.status
-        const pendingApproval = hydrated
-          ? hydrated.pendingApproval
-          : Boolean(raw.pending_approval)
-        const needsAttention = Boolean(hydrated?.needsAttention) || effectiveStatus === 'failed'
+        // The list query's phase is authoritative (recomputed on every read);
+        // hydration is a cached fallback for the metadata it adds.
+        const phase = raw.phase || hydrated?.phase || null
+        const phaseStatus = phaseToLegacyStatus(phase)
+        const pendingApproval = phase
+          ? resolvePhaseApproval(phase)
+          : hydrated
+            ? hydrated.pendingApproval
+            : Boolean(raw.pending_approval)
+        const needsAttention = phase
+          ? resolvePhaseAttention(phase)
+          : Boolean(hydrated?.needsAttention) || effectiveStatus === 'failed'
+        const displayStatus = phaseStatus || effectiveStatus
         const hasRealReviewer =
           Boolean(hydrated?.reviewSessionId) &&
           !isSyntheticReviewerSession(hydrated?.reviewSessionId)
         const inReviewStage =
-          effectiveStatus === 'review' || (effectiveStatus === 'working' && hasRealReviewer)
+          displayStatus === 'review' || (displayStatus === 'working' && hasRealReviewer)
         const badge = statusBadgeForTask(
-          effectiveStatus,
+          displayStatus,
           pendingApproval,
           needsAttention,
           inReviewStage,
         )
         const pipeline = describeTaskPipeline(
-          effectiveStatus,
+          displayStatus,
           pendingApproval,
           needsAttention,
           inReviewStage,
-          hydrated?.reviewAttempts || 0,
+          hydrated?.reviewAttempts || raw.review_cycle || 0,
           hydrated?.agentType || null,
           hydrated?.model || null,
         )
@@ -401,6 +429,7 @@ export function useTabDelegatedWork(tabId: Ref<string>, active?: Ref<boolean>) {
           workspaceName: raw.workspace_name ?? null,
           title: raw.title,
           code: formatTaskShortCode(raw.id, raw.title),
+          phase,
           status: effectiveStatus,
           statusLabel: badge.label,
           stageLabel: pipeline.stageLabel,
@@ -488,6 +517,15 @@ export function useTabDelegatedWork(tabId: Ref<string>, active?: Ref<boolean>) {
       void refresh()
     },
   )
+
+  // Live path: a child-work revision means the dispatched Task list changed
+  // (queued → working → reviewing → awaiting_acceptance → done/failed), so
+  // re-query now instead of waiting out POLL_MS.
+  useChildWorkRevision(tabId, () => {
+    if (!shouldPoll.value) return
+    for (const c of cards.value) invalidateTaskHydration(c.taskId)
+    void refresh()
+  })
 
   onMounted(() => {
     if (typeof document !== 'undefined') {

@@ -146,6 +146,7 @@ test('Runtime: resolveTaskPendingApproval & resolveTaskNeedsAttention respect ba
   const taskAcceptanceMod = transpileTsWithMocks('utils/taskAcceptance.ts', {
     '@/features/workspace/presentation/reports': reportsMod,
   })
+  const childWorkPhaseMod = transpileTsWithMocks('features/chat/presentation/childWorkPhase.ts')
   const utdwMod = transpileTsWithMocks('features/chat/controllers/useTabDelegatedWork.ts', {
     vue: vueStub,
     pinia: `data:text/javascript;base64,${Buffer.from('export const getActivePinia = () => null;').toString('base64')}`,
@@ -160,6 +161,10 @@ test('Runtime: resolveTaskPendingApproval & resolveTaskNeedsAttention respect ba
     '@/utils/taskAcceptance': taskAcceptanceMod,
     './workInspector': `data:text/javascript;base64,${Buffer.from(
       'export const formatTaskShortCode = id => "#" + id;',
+    ).toString('base64')}`,
+    '../presentation/childWorkPhase': childWorkPhaseMod,
+    './useChildWorkRevision': `data:text/javascript;base64,${Buffer.from(
+      'export const useChildWorkRevision = () => {};',
     ).toString('base64')}`,
   })
   const {

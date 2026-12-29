@@ -6,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from claude_hub.models.schema_domains.execution import (
+    TaskSourceReference,
     validate_workspace_session_surface,
 )
 from claude_hub.models.schema_domains.runtime import (
@@ -129,6 +130,9 @@ class StartTaskRequest(BaseModel):
     fast: Optional[bool] = None
     env_preset: Optional[str] = None
     cwd: Optional[str] = None
+    # Chat that dispatches this Task. Only applied when the Task carries no
+    # provenance yet, so a later start from another Chat cannot rewrite it.
+    source: Optional[TaskSourceReference] = None
 
     @field_validator("model", "effort", "env_preset", "cwd")
     @classmethod

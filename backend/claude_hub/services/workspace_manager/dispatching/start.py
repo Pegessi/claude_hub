@@ -2,7 +2,7 @@
 
 import os
 
-from claude_hub.models.schemas import validate_workspace_session_surface
+from claude_hub.models.schemas import TaskSourceReference, validate_workspace_session_surface
 from claude_hub.services import (
     cross_reviewer,
     env_preset_resolver,
@@ -22,6 +22,28 @@ from claude_hub.services.workspace_manager._constants import *  # noqa: F401,F40
 
 
 class _TaskStartMixin(_WorkspaceManagerBase):
+    async def _adopt_task_source(self, task_id: str, source: TaskSourceReference) -> WorkspaceTask:
+        """Stamp the dispatching Chat's provenance before the first dispatch.
+
+        ``task run``/``task start`` may be the first place the parent Chat is
+        known. An existing ``source`` is authoritative and never rewritten: two
+        Chats starting the same Task must not steal each other's child-work view
+        or wake-on-completion delivery.
+        """
+        existing = self.tasks.get(task_id)
+        if existing is None:
+            raise KeyError(task_id)
+        async with self.workspace_mutation_lock(existing.workspace_id):
+            task = self.tasks.get(task_id)
+            if task is None:
+                raise KeyError(task_id)
+            if task.source is not None:
+                return task
+            updated = task.model_copy(update={"source": source, "updated_at": self._runtime_now()})
+            self.tasks[task_id] = updated
+            self._save_state()
+            return updated
+
     def _validate_start_admission_inputs(
         self,
         workspace: Workspace,
@@ -93,6 +115,13 @@ class _TaskStartMixin(_WorkspaceManagerBase):
 
         if task.status != WorkspaceTaskStatus.WORKING:
             require_task_dependencies(self.tasks, task)
+
+        # Provenance is recorded only once the Task is actually admissible: a
+        # rejected start must not leave a row in the Chat's child-work dock. It
+        # is applied before the idempotent return so an already-queued Task can
+        # still gain its parent Chat retroactively.
+        if payload.source is not None and payload.source.tab_id:
+            task = await self._adopt_task_source(task_id, payload.source)
 
         # Idempotency: if the task was already started (QUEUED or WORKING),
         # do not re-dispatch.

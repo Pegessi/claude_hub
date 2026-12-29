@@ -1241,58 +1241,6 @@ async def _extract_chat_context_summary(tab: TerminalTab, *, max_chars: int = 30
     return summary[-max_chars:]
 
 
-@router.get("/{tab_id}/background-tasks")
-async def list_tab_background_tasks(
-    tab_id: str,
-    current_user: User = Depends(get_current_user),
-) -> list[dict[str, Any]]:
-    """List workspace background tasks dispatched from ``tab_id``."""
-    tab = ttyd_manager.get_tab(tab_id)
-    if tab is None:
-        raise HTTPException(status_code=404, detail="Tab not found")
-    from ..services.subagent_task_lifecycle.predicates import is_task_pending_approval
-
-    linked = [
-        task
-        for task in workspace_manager.tasks.values()
-        if task.source is not None
-        and task.source.tab_id == tab_id
-        and task.execution_control != TaskExecutionControl.INITIATOR
-    ]
-    linked.sort(key=lambda t: t.updated_at, reverse=True)
-    result: list[dict[str, Any]] = []
-    for task in linked[:8]:
-        ws = workspace_manager.workspaces.get(task.workspace_id)
-        reports = [
-            rep
-            for rep in workspace_manager.reports.values()
-            if rep.task_id == task.id and rep.workspace_id == task.workspace_id
-        ]
-        latest = max(reports, key=lambda r: r.created_at) if reports else None
-        summary = (
-            (task.latest_progress.summary if task.latest_progress else None)
-            or (latest.summary_zh or latest.message_zh or latest.message if latest else None)
-            or ""
-        )
-        result.append(
-            {
-                "id": task.id,
-                "workspace_id": task.workspace_id,
-                "workspace_name": ws.name if ws is not None else None,
-                "title": task.title,
-                "status": task.status.value,
-                "execution_control": task.execution_control.value,
-                "subagent_id": task.subagent_id,
-                "pending_approval": is_task_pending_approval(task),
-                "worktree_branch": task.worktree_branch,
-                "cwd": task.worktree_path or task.cwd,
-                "summary": " ".join(summary.split())[:220],
-                "updated_at": task.updated_at.isoformat(),
-            }
-        )
-    return result
-
-
 @router.post("/{tab_id}/dispatch-background", status_code=201)
 async def dispatch_tab_background_task(
     tab_id: str,

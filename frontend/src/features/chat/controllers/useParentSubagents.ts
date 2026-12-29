@@ -19,6 +19,8 @@ import {
   type SubagentSummary,
 } from '../presentation/subagentJump'
 
+import { useChildWorkRevision } from './useChildWorkRevision'
+
 /**
  * Lists Hub subagents (`claude-hub agent run`) attached to a parent Chat tab
  * and exposes the one-click jump used by the pane's Agents dock. Owned by
@@ -177,6 +179,13 @@ export function useParentSubagents(tabId: Ref<string>) {
     summaries.value = []
     failed.value = false
     void refresh()
+  })
+
+  // The same live revision the dispatched-Task list reads. A child Task
+  // converging usually also ends the Subagent turn that produced it, so one
+  // frame refreshes both halves of the dock together.
+  useChildWorkRevision(tabId, () => {
+    if (polling) void refresh()
   })
 
   onUnmounted(() => {

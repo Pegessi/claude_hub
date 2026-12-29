@@ -83,6 +83,16 @@ def _task_spec_options(func: Callable[..., Any]) -> Callable[..., Any]:
             help="Read-only investigation: sets triage_diagnose recipe, subagent mode, no worktree.",
         ),
         click.option(
+            "--parent-tab-id",
+            default=None,
+            envvar="CLAUDE_HUB_TAB_ID",
+            help=(
+                "Chat tab that dispatched this Task (default $CLAUDE_HUB_TAB_ID): "
+                "that Chat lists it as child work and is woken when it converges. "
+                "Pass an empty value to dispatch without a parent Chat link."
+            ),
+        ),
+        click.option(
             "--session-kind",
             type=click.Choice(["terminal", "chat"]),
             default=None,
@@ -188,6 +198,7 @@ def _build_task_create_body(
     fast: Optional[bool] = None,
     readonly: bool,
     session_kind: Optional[str],
+    parent_tab_id: Optional[str],
     task_mode: str,
     recipe: Optional[str],
     demand_id: Optional[str],
@@ -291,8 +302,35 @@ def _build_task_create_body(
         body["depends_on_task_ids"] = list(depends_on)
     if attachment_json:
         body["attachments"] = parse_attachment_json(attachment_json)
+    source = _parent_chat_source(ctx, parent_tab_id, raw_payload)
+    if source is not None:
+        body["source"] = source
     body["execution_control"] = "workspace"
     return body
+
+
+_CHAT_SOURCE_KIND = "chat"
+
+
+def _parent_chat_source(
+    ctx: click.Context, parent_tab_id: Optional[str], raw_payload: Dict[str, Any]
+) -> Optional[Dict[str, str]]:
+    """Provenance of the Chat that dispatched this Task.
+
+    One rule for every dispatch surface: ``--parent-tab-id`` (or a
+    ``$CLAUDE_HUB_TAB_ID`` fallback inside a Chat) records the calling Chat as
+    the Task's ``source``, which is what the Chat's child-work dock and the
+    converge-wakeup both read. An explicit CLI value wins over ``payload_json``;
+    the environment fallback never overwrites provenance the caller stated.
+    """
+    tab_id = (parent_tab_id or "").strip()
+    if not tab_id:
+        return None
+    origin = ctx.get_parameter_source("parent_tab_id")
+    explicit = origin is click.core.ParameterSource.COMMANDLINE
+    if not explicit and raw_payload.get("source") is not None:
+        return None
+    return {"kind": _CHAT_SOURCE_KIND, "tab_id": tab_id}
 
 
 @task.command("create")
@@ -343,6 +381,10 @@ def task_run(
         start_body["clear_context"] = kwargs["clear_context"]
     if kwargs.get("related_task_id"):
         start_body["related_task_id"] = kwargs["related_task_id"]
+    if body.get("source"):
+        # Re-stated on start so a Task created without provenance (older create
+        # path, imported board) still records the Chat that dispatched it.
+        start_body["source"] = body["source"]
 
     created_task_id: Optional[str] = None
     try:
