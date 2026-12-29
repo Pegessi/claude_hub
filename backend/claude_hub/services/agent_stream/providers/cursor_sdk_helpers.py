@@ -137,7 +137,7 @@ def cursor_sdk_transport_enabled(session: ManagedSession) -> bool:
     return False
 
 
-def _read_sdk_login_api_key() -> Optional[str]:
+def _read_sdk_login_api_key(session: Optional[ManagedSession] = None) -> Optional[str]:
     """Read the key persisted by the official TypeScript SDK Login flow.
 
     Python ``cursor-sdk`` 1.7.0 only resolves explicit keys from its
@@ -145,7 +145,12 @@ def _read_sdk_login_api_key() -> Optional[str]:
     read ``~/.cursor/sdk/auth.json`` itself. Hub performs that local-file
     fallback without logging the credential.
     """
-    raw_path = os.environ.get(_SDK_LOGIN_AUTH_FILE_ENV, "").strip()
+    env = getattr(session, "env", None) or {}
+    raw_path = ""
+    if isinstance(env, Mapping):
+        raw_path = str(env.get(_SDK_LOGIN_AUTH_FILE_ENV) or "").strip()
+    if not raw_path:
+        raw_path = os.environ.get(_SDK_LOGIN_AUTH_FILE_ENV, "").strip()
     auth_path = (
         Path(raw_path).expanduser() if raw_path else Path.home() / ".cursor" / "sdk" / "auth.json"
     )
@@ -175,7 +180,7 @@ def _resolve_sdk_api_key(session: ManagedSession) -> Optional[str]:
             raw = scope.get(key)
             if isinstance(raw, str) and raw.strip():
                 return raw.strip()
-    return _read_sdk_login_api_key()
+    return _read_sdk_login_api_key(session)
 
 
 def cursor_sdk_state_root(session: Optional[ManagedSession] = None) -> Path:
@@ -207,7 +212,13 @@ def _legacy_acp_store_exists(
     cwd: str = "",
 ) -> bool:
     """Return ``True`` if ``conversation_id`` belongs to a legacy ACP SQLite store."""
-    if not conversation_id:
+    if (
+        not conversation_id
+        or conversation_id in {".", ".."}
+        or "/" in conversation_id
+        or "\\" in conversation_id
+        or Path(conversation_id).name != conversation_id
+    ):
         return False
     env = dict(os.environ)
     if isinstance(getattr(session, "env", None), Mapping):
@@ -317,7 +328,14 @@ def _derive_sdk_tool_kind_and_title(
             raw_input.setdefault("path", path)
             raw_input.setdefault("file_path", path)
         return "read", f"Read: {path}" if path else "Read", raw_input
-    if low_lower in {"write", "edit", "str_replace", "strreplace", "edit_file", "write_file"}:
+    if low_lower in {
+        "write",
+        "edit",
+        "str_replace",
+        "strreplace",
+        "edit_file",
+        "write_file",
+    }:
         path = raw_input.get("path") or raw_input.get("file_path")
         if isinstance(path, str) and path:
             raw_input.setdefault("path", path)
@@ -447,7 +465,11 @@ def _unwrap_sdk_tool_result(
                 mcp_text = _extract_mcp_content_text(unwrapped.get("content"))
                 if unwrapped.get("isError") is True:
                     err_text = mcp_text or "MCP tool execution failed"
-                    return {"error": err_text, "isError": True, "content": mcp_text}, True
+                    return {
+                        "error": err_text,
+                        "isError": True,
+                        "content": mcp_text,
+                    }, True
                 if mcp_text:
                     unwrapped["content"] = mcp_text
                 return unwrapped, False

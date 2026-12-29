@@ -17,7 +17,6 @@ import json
 import logging
 import os
 import shutil
-from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
 import httpx
@@ -41,21 +40,12 @@ from cursor_sdk import (
     SDKToolUseMessage,
     SDKUsageMessage,
     SendOptions,
-    ShellOutputDeltaUpdate,
-    ShellToolCallDeltaUpdate,
-    SummaryCompletedUpdate,
-    SummaryStartedUpdate,
     TextBlock,
-    TextDeltaUpdate,
-    ThinkingDeltaUpdate,
     ToolApprovalDecision,
     ToolApprovalRequest,
     ToolApproved,
-    ToolCallCompletedUpdate,
-    ToolCallStartedUpdate,
     ToolRejected,
     ToolUseBlock,
-    TurnEndedUpdate,
     UnsupportedRunOperationError,
     UserMessage,
 )
@@ -64,7 +54,6 @@ from cursor_sdk._vendor import resolve_bridge_path
 from ....models import ChatMode, ManagedSession, StreamCapabilities, StreamModeOption
 from .cursor_helpers import (
     _build_pending_question_actions,
-    _cursor_config_root,
     _format_acp_error_text,
 )
 from .cursor_sdk_helpers import (
@@ -80,7 +69,6 @@ from .cursor_sdk_helpers import (
     _derive_sdk_tool_kind_and_title,
     _format_approval_prompt,
     _is_hub_ask_user_tool_call,
-    _is_hub_ask_user_tool_name,
     _legacy_acp_store_exists,
     _normalize_sdk_usage_payload,
     _question_result_from_outcome,
@@ -88,8 +76,8 @@ from .cursor_sdk_helpers import (
     _session_update_chunk,
     _unwrap_sdk_tool_result,
     cursor_sdk_state_root,
-    cursor_sdk_transport_enabled,
 )
+from .cursor_sdk_helpers import cursor_sdk_transport_enabled as cursor_sdk_transport_enabled
 from .process import ProcessSession
 
 logger = logging.getLogger(__name__)
@@ -146,7 +134,6 @@ class CursorSdkSession(ProcessSession):
         self._pending_question_futures: Dict[Any, asyncio.Future[Dict[str, Any]]] = {}
         self._resolved_question_results: Dict[str, Dict[str, Any]] = {}
         self._question_call_ids: set[str] = set()
-        self._approval_call_ids: set[str] = set()
         self._next_callback_seq = 0
         self._saw_text_deltas = False
         self._saw_thinking_deltas = False
@@ -236,14 +223,13 @@ class CursorSdkSession(ProcessSession):
         return LocalAgentStoreConfig(type="jsonl", root_dir=str(state_root))
 
     def _configuration_fingerprint(self) -> str:
-        effective_solo = (
-            bool(self.session.solo_mode) and self._current_mode == ChatMode.DEFAULT.value
-        )
+        # Only launch-time identity/environment inputs belong here. Model and
+        # mode are applied per turn via SendOptions; approval policy reads the
+        # live session state; bridge proxy env is inherited at process launch.
+        api_key = _resolve_sdk_api_key(self.session) or ""
         material = json.dumps(
             {
-                "network": self._provider_network_fingerprint(),
-                "model": self._selected_model(),
-                "solo": effective_solo,
+                "api_key_sha256": hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
                 "cwd": self._cwd,
                 "state_root": str(cursor_sdk_state_root(self.session)),
             },
@@ -304,7 +290,6 @@ class CursorSdkSession(ProcessSession):
             await asyncio.to_thread(lambda: state_root.mkdir(parents=True, exist_ok=True))
             store_cfg = LocalAgentStoreConfig(type="jsonl", root_dir=str(state_root))
             api_key = _resolve_sdk_api_key(self.session)
-            allow_env_fallback = True if api_key else None
             # The SDK client only calls the loopback bridge. Do not let ambient
             # proxy/NO_PROXY parsing (for example IPv6 CIDR entries) affect it.
             sdk_http_client = httpx.AsyncClient(
@@ -319,7 +304,6 @@ class CursorSdkSession(ProcessSession):
                     state_root=str(state_root),
                     local=LocalAgentOptions(cwd=workspace, store=store_cfg),
                     timeout=_SDK_BRIDGE_STARTUP_TIMEOUT_S,
-                    allow_api_key_env_fallback=allow_env_fallback,
                     http_client=sdk_http_client,
                 )
             except BaseException:
@@ -372,9 +356,6 @@ class CursorSdkSession(ProcessSession):
     async def _ensure_started(self) -> None:
         if not self._started or not self._bridge_is_alive() or self._sdk_agent is None:
             await self.start()
-
-    async def set_mode(self, mode: str) -> None:
-        await super().set_mode(mode)
 
     def _stage_images(self, images: List[bytes]) -> None:
         if not images:
@@ -440,23 +421,6 @@ class CursorSdkSession(ProcessSession):
             )
             return await asyncio.wrap_future(cfut, loop=running_loop)
         return await self._handle_hub_ask_user_on_loop(dict(args), context)
-
-    def invoke_hub_ask_user_threadsafe(
-        self,
-        args: Mapping[str, Any],
-        context: Optional[CustomToolContext] = None,
-        *,
-        timeout: Optional[float] = None,
-    ) -> Dict[str, Any]:
-        """Thread-safe entry point for invoking ``hub_ask_user`` from a worker thread."""
-        if self._loop is None or not self._loop.is_running():
-            raise RuntimeError("CursorSdkSession event loop is not running")
-        ctx = context or CustomToolContext(tool_call_id="")
-        cfut = asyncio.run_coroutine_threadsafe(
-            self._handle_hub_ask_user_on_loop(dict(args), ctx),
-            self._loop,
-        )
-        return cfut.result(timeout=timeout)
 
     async def _handle_hub_ask_user_on_loop(
         self,
@@ -545,21 +509,6 @@ class CursorSdkSession(ProcessSession):
             return await asyncio.wrap_future(cfut, loop=running_loop)
         return await self._handle_tool_approval_on_loop(request)
 
-    def invoke_tool_approval_threadsafe(
-        self,
-        request: ToolApprovalRequest,
-        *,
-        timeout: Optional[float] = None,
-    ) -> ToolApprovalDecision:
-        """Thread-safe entry point for invoking ``on_tool_approval`` from a worker thread."""
-        if self._loop is None or not self._loop.is_running():
-            raise RuntimeError("CursorSdkSession event loop is not running")
-        cfut = asyncio.run_coroutine_threadsafe(
-            self._handle_tool_approval_on_loop(request),
-            self._loop,
-        )
-        return cfut.result(timeout=timeout)
-
     async def _handle_tool_approval_on_loop(
         self,
         request: ToolApprovalRequest,
@@ -572,9 +521,6 @@ class CursorSdkSession(ProcessSession):
         raw_call_id = (getattr(request, "tool_call_id", None) or "").strip()
         req_key = raw_call_id or self._next_req_id(f"perm_{kind}")
         question_id = req_key if req_key.startswith("permission:") else f"permission:{req_key}"
-        self._approval_call_ids.add(question_id)
-        if raw_call_id:
-            self._approval_call_ids.add(raw_call_id)
         existing_fut = self._pending_permission_futures.get(req_key)
         if existing_fut is not None:
             return await existing_fut
@@ -737,7 +683,6 @@ class CursorSdkSession(ProcessSession):
             return
         if current == self._launch_fingerprint:
             return
-        await self._build_provider_env()
         self._runtime.logger().info(
             "cursor sdk restarting after launch configuration changed tab=%s",
             self.session.tab_id,
@@ -765,12 +710,13 @@ class CursorSdkSession(ProcessSession):
             self._latest_usage = None
             self._shell_output_by_call_id.clear()
             self._seen_subagent_ids.clear()
+            self._resolved_question_results.clear()
+            self._question_call_ids.clear()
             gen = self._stdout_generation
             mode: Any = "plan" if self._current_mode == ChatMode.PLAN.value else "agent"
             send_options = SendOptions(
-                model=self._selected_model(),
+                model=self._sdk_model(),
                 mode=mode,
-                on_delta=lambda update: self._handle_sdk_delta(update, generation=gen),
             )
             run = await self._sdk_agent.send(user_message, send_options)
             self._active_run = run
@@ -788,178 +734,6 @@ class CursorSdkSession(ProcessSession):
 
     def _session_id_for_wire(self) -> str:
         return self._sdk_agent_id or self._conversation_id or self.session.id
-
-    def _handle_sdk_delta(
-        self,
-        update: Any,
-        *,
-        generation: Optional[int] = None,
-    ) -> None:
-        if self._suppress_active_turn_updates or not self._turn_in_flight:
-            return
-        gen = self._stdout_generation if generation is None else generation
-        if gen != self._stdout_generation:
-            return
-        sid = self._session_id_for_wire()
-        if isinstance(update, TextDeltaUpdate) or getattr(update, "type", None) == "text-delta":
-            text = getattr(update, "text", "")
-            if isinstance(text, str) and text:
-                self._saw_text_deltas = True
-                self._streamed_text += text
-                self._enqueue_notification_nowait(
-                    _session_update_chunk(sid, "agent_message_chunk", text),
-                    generation=gen,
-                )
-            return
-        if (
-            isinstance(update, ThinkingDeltaUpdate)
-            or getattr(update, "type", None) == "thinking-delta"
-        ):
-            text = getattr(update, "text", "")
-            if isinstance(text, str) and text:
-                self._saw_thinking_deltas = True
-                self._enqueue_notification_nowait(
-                    _session_update_chunk(sid, "agent_thought_chunk", text),
-                    generation=gen,
-                )
-            return
-        if (
-            isinstance(update, ShellToolCallDeltaUpdate)
-            or getattr(update, "type", None) == "shell-tool-call-delta"
-        ):
-            call_id = getattr(update, "call_id", "") or ""
-            stream_name = getattr(update, "stream", "stdout")
-            content = getattr(update, "content", "")
-            if isinstance(call_id, str) and call_id and isinstance(content, str) and content:
-                buf = self._shell_output_by_call_id.setdefault(
-                    call_id, {"stdout": "", "stderr": ""}
-                )
-                key = "stderr" if stream_name == "stderr" else "stdout"
-                buf[key] += content
-            return
-        if (
-            isinstance(update, ShellOutputDeltaUpdate)
-            or getattr(update, "type", None) == "shell-output-delta"
-        ):
-            ev = getattr(update, "event", None)
-            if isinstance(ev, Mapping):
-                call_id = str(ev.get("callId") or ev.get("call_id") or "")
-                data = ev.get("data") or ev.get("content") or ""
-                stream_name = ev.get("stream") or "stdout"
-                if call_id and isinstance(data, str) and data:
-                    buf = self._shell_output_by_call_id.setdefault(
-                        call_id, {"stdout": "", "stderr": ""}
-                    )
-                    key = "stderr" if stream_name == "stderr" else "stdout"
-                    buf[key] += data
-            return
-        if (
-            isinstance(update, ToolCallStartedUpdate)
-            or getattr(update, "type", None) == "tool-call-started"
-        ):
-            call_id = getattr(update, "call_id", "") or ""
-            tool_call = getattr(update, "tool_call", None)
-            self._emit_tool_delta(
-                call_id=str(call_id),
-                tool_call=tool_call,
-                subtype="started",
-                generation=gen,
-            )
-            return
-        if (
-            isinstance(update, ToolCallCompletedUpdate)
-            or getattr(update, "type", None) == "tool-call-completed"
-        ):
-            call_id = getattr(update, "call_id", "") or ""
-            tool_call = getattr(update, "tool_call", None)
-            self._emit_tool_delta(
-                call_id=str(call_id),
-                tool_call=tool_call,
-                subtype="completed",
-                generation=gen,
-            )
-            return
-        if isinstance(update, TurnEndedUpdate) or getattr(update, "type", None) == "turn-ended":
-            normalized_usage = _normalize_sdk_usage_payload(getattr(update, "usage", None))
-            if normalized_usage is not None:
-                self._latest_usage = normalized_usage
-            return
-        if (
-            isinstance(update, SummaryStartedUpdate)
-            or getattr(update, "type", None) == "summary-started"
-        ):
-            self._enqueue_notification_nowait(
-                {
-                    "type": "acp_status",
-                    "state": "reconnecting",
-                    "text": "Summarizing conversation context...",
-                },
-                generation=gen,
-            )
-            return
-        if (
-            isinstance(update, SummaryCompletedUpdate)
-            or getattr(update, "type", None) == "summary-completed"
-        ):
-            self._enqueue_notification_nowait(
-                {
-                    "type": "acp_status",
-                    "state": "connected",
-                    "text": "Conversation context summarized.",
-                },
-                generation=gen,
-            )
-            return
-
-    def _emit_tool_delta(
-        self,
-        *,
-        call_id: str,
-        tool_call: Any,
-        subtype: str,
-        generation: int,
-    ) -> None:
-        if not call_id or call_id in self._question_call_ids:
-            return
-        if isinstance(tool_call, Mapping):
-            mcp_tc = tool_call.get("mcpToolCall")
-            if isinstance(mcp_tc, Mapping):
-                mcp_args = mcp_tc.get("args")
-                if isinstance(mcp_args, Mapping) and _is_hub_ask_user_tool_call(None, mcp_args):
-                    self._question_call_ids.add(call_id)
-                    return
-            if any(str(k).endswith("ToolCall") for k in tool_call.keys()):
-                self._enqueue_notification_nowait(
-                    {
-                        "type": "tool_call",
-                        "subtype": subtype,
-                        "call_id": call_id,
-                        "tool_call": dict(tool_call),
-                    },
-                    generation=generation,
-                )
-                return
-            name = str(
-                tool_call.get("type")
-                or tool_call.get("name")
-                or tool_call.get("toolName")
-                or "Tool"
-            )
-            raw_args = tool_call.get("args")
-            args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
-            if _is_hub_ask_user_tool_call(name, args):
-                self._question_call_ids.add(call_id)
-                return
-            result = tool_call.get("result")
-            status = "in_progress" if subtype == "started" else "completed"
-            self._enqueue_acp_tool_update(
-                call_id=call_id,
-                name=name,
-                args=args,
-                status=status,
-                result=result,
-                generation=generation,
-            )
 
     def _enqueue_acp_tool_update(
         self,
@@ -1018,37 +792,6 @@ class CursorSdkSession(ProcessSession):
         if self._suppress_active_turn_updates or not self._turn_in_flight:
             return
         if generation != self._stdout_generation:
-            return
-        # Allow fake/test streams to yield InteractionUpdate items directly
-        # from `run.stream()` without invoking `SendOptions.on_delta`.
-        if isinstance(
-            msg,
-            (
-                TextDeltaUpdate,
-                ThinkingDeltaUpdate,
-                ToolCallStartedUpdate,
-                ToolCallCompletedUpdate,
-                ShellOutputDeltaUpdate,
-                ShellToolCallDeltaUpdate,
-                TurnEndedUpdate,
-                SummaryStartedUpdate,
-                SummaryCompletedUpdate,
-            ),
-        ) or (
-            getattr(msg, "type", None)
-            in {
-                "text-delta",
-                "thinking-delta",
-                "tool-call-started",
-                "tool-call-completed",
-                "shell-output-delta",
-                "shell-tool-call-delta",
-                "turn-ended",
-                "summary-started",
-                "summary-completed",
-            }
-        ):
-            self._handle_sdk_delta(msg, generation=generation)
             return
         sid = self._session_id_for_wire()
         msg_type = getattr(msg, "type", None)
@@ -1341,6 +1084,14 @@ class CursorSdkSession(ProcessSession):
                             asyncio.shield(self._run_task),
                             timeout=_SDK_CANCEL_CONFIRM_TIMEOUT_S,
                         )
+                    except asyncio.CancelledError:
+                        self._run_task.cancel()
+                        try:
+                            await self._run_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        self._restart_before_send = True
+                        raise
                     except (asyncio.TimeoutError, Exception):
                         self._run_task.cancel()
                         try:
@@ -1387,8 +1138,14 @@ class CursorSdkSession(ProcessSession):
         if self._pending_rotation is None or self._pending_rotation[0] != conversation_id:
             raise RuntimeError(f"{self.adapter_id} has no matching prepared rotation")
         _, new_agent = self._pending_rotation
-        self._pending_rotation = None
         old_agent = self._sdk_agent
+        # Persist before mutating transport state. If this raises, the caller's
+        # rollback can still discard the prepared candidate while the old agent
+        # and pending rotation remain intact.
+        self._adopt_rotated_conversation_id(conversation_id)
+        self._pending_rotation = None
+        self._sdk_agent = new_agent
+        self._sdk_agent_id = conversation_id
         if old_agent is not None and old_agent is not new_agent:
             if self._sdk_client is not None and getattr(old_agent, "agent_id", None):
                 try:
@@ -1396,16 +1153,16 @@ class CursorSdkSession(ProcessSession):
                     if callable(unregister):
                         unregister(old_agent.agent_id)
                 except Exception:
-                    pass
+                    logger.debug(
+                        "Cursor SDK old-agent tool unregister failed during rotation",
+                        exc_info=True,
+                    )
             try:
                 loop = self._loop or asyncio.get_running_loop()
                 if loop.is_running():
                     loop.create_task(self._safe_close_agent(old_agent))
             except RuntimeError:
-                pass
-        self._sdk_agent = new_agent
-        self._sdk_agent_id = conversation_id
-        self._adopt_rotated_conversation_id(conversation_id)
+                logger.debug("Cursor SDK old-agent close scheduling failed", exc_info=True)
 
     async def discard_rotated_conversation(self, conversation_id: str) -> None:
         if self._pending_rotation is not None and self._pending_rotation[0] == conversation_id:
@@ -1424,6 +1181,46 @@ class CursorSdkSession(ProcessSession):
                     await res
         except Exception:
             logger.debug("Cursor SDK agent.close() failed during cleanup", exc_info=True)
+
+    async def _close_owned_bridge(
+        self, owned_bridge: Any, *, attempt_graceful: bool = True
+    ) -> None:
+        """Close an SDK bridge handle even when its httpx shutdown URL fails.
+
+        ``AsyncBridge.aclose()`` builds a default ``trust_env=True`` httpx client
+        for its shutdown RPC. In hosts with IPv6 CIDR entries in ``NO_PROXY``,
+        httpx 0.28.1 raises ``InvalidURL`` before process/callback cleanup.
+        """
+        if owned_bridge is None:
+            return
+        if attempt_graceful:
+            try:
+                aclose_fn = getattr(owned_bridge, "aclose", None)
+                if callable(aclose_fn):
+                    result = aclose_fn()
+                    if inspect.isawaitable(result):
+                        await result
+            except Exception:
+                logger.warning(
+                    "Cursor SDK bridge graceful shutdown failed; forcing cleanup",
+                    exc_info=True,
+                )
+        process = getattr(owned_bridge, "process", None)
+        if process is not None and getattr(process, "returncode", None) is None:
+            try:
+                from cursor_sdk._async_bridge import _terminate_process
+
+                await _terminate_process(process)
+            except Exception:
+                logger.warning("Cursor SDK bridge process termination failed", exc_info=True)
+        for server_attr in ("_tool_callback_server", "_store_callback_server"):
+            server = getattr(owned_bridge, server_attr, None)
+            close_fn = getattr(server, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.warning("Cursor SDK callback server close failed", exc_info=True)
 
     async def _close_sdk_resources_locked(self) -> None:
         self._cancel_all_pending_interactions("Session stopped")
@@ -1446,25 +1243,33 @@ class CursorSdkSession(ProcessSession):
             await self._safe_close_agent(agent)
         client = self._sdk_client
         self._sdk_client = None
+        owned_bridge = getattr(client, "_owned_bridge", None) if client is not None else None
+        client_close_attempted = False
         if client is not None:
-            try:
-                aclose_fn = getattr(client, "aclose", None) or getattr(client, "close", None)
-                if callable(aclose_fn):
+            aclose_fn = getattr(client, "aclose", None) or getattr(client, "close", None)
+            if callable(aclose_fn):
+                client_close_attempted = True
+                try:
                     res = aclose_fn()
                     if inspect.isawaitable(res):
                         await res
-            except Exception:
-                logger.debug("Cursor SDK client.aclose() failed during cleanup", exc_info=True)
+                except Exception:
+                    logger.warning(
+                        "Cursor SDK client.aclose() failed during cleanup", exc_info=True
+                    )
+        await self._close_owned_bridge(owned_bridge, attempt_graceful=not client_close_attempted)
         http_client = self._sdk_http_client
         self._sdk_http_client = None
         if http_client is not None:
             try:
                 await http_client.aclose()
             except Exception:
-                logger.debug(
+                logger.warning(
                     "Cursor SDK loopback httpx client close failed during cleanup",
                     exc_info=True,
                 )
+        self._resolved_question_results.clear()
+        self._question_call_ids.clear()
 
     async def aclose(self) -> None:
         """Close the Cursor SDK agent and bridge client."""
@@ -1472,7 +1277,6 @@ class CursorSdkSession(ProcessSession):
 
     async def stop(self) -> None:
         async with self._start_lock:
-            retired_gen = self._stdout_generation
             self._stdout_generation += 1
             self._clear_staged_images()
             await self._close_sdk_resources_locked()
@@ -1482,4 +1286,3 @@ class CursorSdkSession(ProcessSession):
             self._delivery_uncertain = False
             self._submission_outcome_uncertain = False
             self._end_turn()
-            self._enqueue_notification_nowait(None, generation=retired_gen)

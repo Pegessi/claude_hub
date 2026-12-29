@@ -46,23 +46,30 @@ Rather than introducing a second runtime consumer loop or rewriting `CursorCliTr
 - `./scripts/verify.sh backend-tests -- tests/test_cursor_sdk_transport.py tests/test_agent_stream_native.py tests/test_provider_spec_registry.py`: exit 0 (`342 passed`).
 - `./scripts/verify.sh backend-tests -- <all 21 cursor/agent_stream/question test modules>`: exit 0 (`1049 passed`).
 
-## Live SDK Smoke Status & Verified `cursor-sdk==1.7.0` SDK-Login Blocker
+## Live SDK Smoke Status & `cursor-sdk==1.7.0` Credential Boundary
 
-- **Status**: Blocked / not run (`~/.cursor/sdk/auth.json` does not exist on the host, and no `CURSOR_API_KEY` / `GROK_BUILD_API_KEY` is configured in the environment; verified via boolean path/env check without reading any credential files or starting a competing login).
-- **Verified Python `cursor-sdk==1.7.0` SDK-Login Blocker**:
-  - In `cursor_sdk/_helpers.py:163-197` (`_resolve_create_agent_options`), the Python SDK client enforces a client-side check that raises `ConfigurationError("Agent.create requires api_key (pass api_key=... or set GROK_BUILD_API_KEY or CURSOR_API_KEY on a local client)", code="missing_api_key")` before sending `CreateAgent` over RPC whenever no explicit `api_key` or `GROK_BUILD_API_KEY` / `CURSOR_API_KEY` env var is present — even though the underlying Node.js bridge (`@cursor/sdk`) supports `~/.cursor/sdk/auth.json` when `apiKey` is omitted.
-  - Per the task stop condition ("do not monkey-patch SDK internals"), we did not patch `cursor_sdk._helpers`; `test_real_async_client_validation_default_model_api_key_and_sdk_login_blocker` verifies both API-key operation (`GROK_BUILD_API_KEY` / `CURSOR_API_KEY`) and the exact `ConfigurationError(code="missing_api_key")` behavior when no API key is provided.
-- **Offline loopback verification**: `test_real_sdk_tool_callback_server_loopback_integration` exercises `cursor_sdk._tool_callback.ToolCallbackServer` over real loopback HTTP (`CallCustomTool` and `CallToolApproval`) against `CursorSdkNativeSession`.
+- **Status**: Passed on the dev host after official TypeScript SDK Login; see the controller follow-up evidence below.
+- In `cursor_sdk/_helpers.py:163-197` (`_resolve_create_agent_options`), the Python SDK client still enforces `ConfigurationError(code="missing_api_key")` before `CreateAgent` when no explicit `apiKey` or `GROK_BUILD_API_KEY` / `CURSOR_API_KEY` environment variable is present. Hub's `_resolve_sdk_api_key()` therefore resolves session/process environment first and then reads the TypeScript Login file (`~/.cursor/sdk/auth.json` or `CURSOR_SDK_AUTH_FILE`, including `session.env` override). The real-client test isolates `CURSOR_SDK_AUTH_FILE` to a temporary path so a developer login cannot make the missing-key case non-hermetic.
 
 ## Remaining Gaps vs. ACP Parity and Follow-ups
 
-1. **SDK Login (`~/.cursor/sdk/auth.json`) without API Key**: Supporting `~/.cursor/sdk/auth.json` without `CURSOR_API_KEY` / `GROK_BUILD_API_KEY` requires an upstream `cursor-sdk` Python client update allowing `api_key=None` on local bridge `create_agent` calls (matching `@cursor/sdk` in TypeScript).
+1. **SDK Login file support is Hub-side**: `cursor-sdk` Python 1.7.0 still requires an explicit key/environment value on the wire; Hub reads the TypeScript Login `auth.json` as a fallback. A native upstream Python client credential store remains desirable.
 2. **Question UI & Freeform Answers**: `hub_ask_user` reuses Hub's option-based `ask_question` card schema (`title`, `questions[].id/prompt/options/allow_multiple`). Freeform text input is not yet wired in the question card protocol; if a model ignores `disallowed_tools=("askQuestion",)`, the SDK bridge returns its built-in rejection.
 3. **Approval Granularity**: SDK `on_tool_approval` provides per-call `ToolApproved()` / `ToolRejected(reason, interrupt)` decisions (`allow_once`, `reject_once`, `reject_interrupt`), whereas ACP also exposes session-sticky `allow_always` option IDs on some permission requests.
 4. **Subagent & Tool Fidelity**: SDK `SDKTaskMessage` notifications carry `agent_id`, `run_id`, `status`, and `text`, which map to `subagent_spawned` / `subagent_state_update` (`AgentStreamEventType.STATUS` with `provider_status="subagent_lifecycle"`), whereas ACP `Task` tool calls emit dedicated subagent thread timelines.
 5. **Resume & Store Migration**: SDK agent state lives under the per-session JSONL store (`<runtime_home>/cursor-sdk/<session_id>/state`), separate from legacy ACP `~/.cursor/acp-sessions/<sid>/store.db` SQLite stores. Switching an existing tab from `acp` to `sdk` starts a fresh SDK agent rather than migrating ACP SQLite history.
-6. **Proxy & Network Environment**: `AsyncClient.launch_bridge()` spawns `cursor-sdk-bridge` using `_bridge_subprocess_env()` (`os.environ`); per-session custom proxy overrides in `session.env` require upstream bridge support for custom subprocess `env` injection in `cursor_sdk._async_bridge.AsyncBridge.launch`.
+6. **Bridge subprocess environment & guards**: `AsyncClient.launch_bridge()` spawns `cursor-sdk-bridge` using `_bridge_subprocess_env()` (`os.environ`); per-session `session.env` presets, `CLAUDE_HUB_TAB_ID` needed by first-turn guidance, and `shell_signal_guard` injection are not yet propagated to the bridge subprocess. Per-session custom proxy overrides likewise require upstream bridge support for custom subprocess `env` injection in `cursor_sdk._async_bridge.AsyncBridge.launch`. The Python loopback client itself uses `trust_env=False`; upstream Node traffic still inherits the host proxy environment.
 7. **Bridge Resource Usage**: Each active `CursorSdkSession` currently owns one `AsyncClient` + `cursor-sdk-bridge` subprocess (`max_retries=0`); pooling a shared bridge per workspace/runtime home is a follow-up once live multi-tab memory usage is benchmarked.
+
+## Independent Cross-Review Round 1 Follow-up
+
+- Fixed bridge teardown in IPv6-CIDR `NO_PROXY` environments: `_close_sdk_resources_locked()` now captures `client._owned_bridge`, attempts graceful shutdown, then force-terminates a still-running bridge process tree and closes tool/store callback servers. Teardown failures are logged at warning level.
+- Fixed rotation adoption ordering: durable `_adopt_rotated_conversation_id()` now runs before clearing `_pending_rotation` or swapping/destroying the old agent, so persistence failure leaves rollback state intact.
+- Launch fingerprint now contains only API-key hash, cwd, and isolated state root. Model/mode changes are applied per turn through `SendOptions`; solo/network/model no longer trigger full bridge restarts, and the discarded `_build_provider_env()` await was removed.
+- Removed redundant production `on_delta`/delta-handler double streaming. `run.stream()` high-level SDK messages are the normalization source; shell output is carried by terminal tool results. Deleted test-only threadsafe wrappers, dead delta/tool-wrapper branches, write-only approval ID state, the no-op mode override, and the dead stop sentinel. Per-turn question/result caches are cleared on turn reset and teardown.
+- Made the real-client credential test hermetic with a temporary `CURSOR_SDK_AUTH_FILE`, and added coverage for Login-file resolution through the real `AsyncClient` request path.
+- Hardened legacy ACP session-id path checks against `.`, `..`, separators, and path-name mismatch.
+- Verification after these changes: focused Cursor SDK/native/provider-spec suite `346 passed in 12.37s`; `ruff check`, `backend-format`, `backend-types` (875 files), `docs`, and `git diff --check` passed. A final broader backend regression run remains recorded in the handoff evidence.
 
 ## Controller Live Smoke and Login/Proxy Follow-up
 

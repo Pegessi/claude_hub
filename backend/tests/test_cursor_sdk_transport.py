@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,28 +20,19 @@ from cursor_sdk import (
     ReadToolApprovalRequest,
     RunResult,
     SDKAssistantMessage,
-    SDKStatusMessage,
+    SDKAssistantMessageContent,
     SDKSummaryMessage,
     SDKTaskMessage,
     SDKThinkingMessage,
     SDKToolUseMessage,
-    SDKUsageMessage,
     SendOptions,
     ShellToolApprovalRequest,
-    ShellToolCallDeltaUpdate,
-    SummaryCompletedUpdate,
-    SummaryStartedUpdate,
     TextBlock,
-    TextDeltaUpdate,
-    ThinkingDeltaUpdate,
     TokenUsage,
     ToolApprovalDecision,
     ToolApprovalRequest,
     ToolApproved,
-    ToolCallCompletedUpdate,
-    ToolCallStartedUpdate,
     ToolRejected,
-    TurnEndedUpdate,
     UserMessage,
     WriteToolApprovalRequest,
 )
@@ -59,7 +49,9 @@ from claude_hub.models import (
     WorkspaceSessionRole,
 )
 from claude_hub.services.agent_stream.base import NormalizeContext
-from claude_hub.services.agent_stream.cursor_cli_transcript import CursorCliTranscriptAdapter
+from claude_hub.services.agent_stream.cursor_cli_transcript import (
+    CursorCliTranscriptAdapter,
+)
 from claude_hub.services.agent_stream.native import (
     HUB_ASK_USER_INPUT_SCHEMA,
     HUB_ASK_USER_TOOL_NAME,
@@ -207,6 +199,10 @@ class _FakeClient:
 
     async def aclose(self) -> None:
         self.closed = True
+        bridge = getattr(self, "_owned_bridge", None)
+        process = getattr(bridge, "process", None)
+        if process is not None and getattr(process, "returncode", None) is None:
+            process.returncode = 0
 
 
 async def _drain_until_terminal(
@@ -422,7 +418,7 @@ async def test_resume_verified_sdk_agent_and_reject_legacy_acp_session_id(
 
 
 @pytest.mark.asyncio
-async def test_send_message_builds_user_message_with_base64_images_and_enable_deltas(
+async def test_send_message_builds_user_message_with_base64_images_and_turn_options(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -474,7 +470,7 @@ async def test_send_message_builds_user_message_with_base64_images_and_enable_de
         assert opts_json["model"] == {"id": "gpt-5.4-high"}
         assert send_opts.mode == "plan"
         assert opts_json["mode"] == "AGENT_MODE_OPTION_PLAN"
-        assert opts_json["enableDeltas"] is True
+        assert send_opts.on_delta is None
         events = await _drain_until_terminal(native, adapter, ctx)
         assert any(e.type == AgentStreamEventType.TEXT_DELTA for e in events)
         assert events[-1].type == AgentStreamEventType.TURN_COMPLETED
@@ -533,108 +529,121 @@ async def test_stream_events_tools_subagents_and_usage_normalize_end_to_end(
         return _FakeRun(
             run_id="run-rich-1",
             agent_id="sdk-agent-rich",
-            deltas=[
-                ThinkingDeltaUpdate(type="thinking-delta", text="Analyzing repo..."),
-                ToolCallStartedUpdate(
-                    type="tool-call-started",
-                    call_id="tc-shell-1",
-                    model_call_id="mc-1",
-                    tool_call={
-                        "type": "shell",
-                        "args": {"command": "pytest -q", "workingDirectory": str(tmp_path)},
-                    },
+            stream_items=[
+                SDKThinkingMessage(
+                    type="thinking",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
+                    text="Analyzing repo...",
                 ),
-                ShellToolCallDeltaUpdate(
-                    type="shell-tool-call-delta",
+                SDKToolUseMessage(
+                    type="tool_call",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
                     call_id="tc-shell-1",
-                    model_call_id="mc-1",
-                    stream="stdout",
-                    content="12 passed in 0.4s\n",
+                    name="shell",
+                    status="running",
+                    args={"command": "pytest -q", "workingDirectory": str(tmp_path)},
                 ),
-                ToolCallCompletedUpdate(
-                    type="tool-call-completed",
+                SDKToolUseMessage(
+                    type="tool_call",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
                     call_id="tc-shell-1",
-                    model_call_id="mc-1",
-                    tool_call={
-                        "type": "shell",
-                        "args": {"command": "pytest -q", "workingDirectory": str(tmp_path)},
-                        "result": {
-                            "status": "success",
-                            "value": {
-                                "exitCode": 0,
-                                "stdout": "12 passed in 0.4s\n",
-                                "stderr": "",
-                                "executionTime": 400,
-                            },
+                    name="shell",
+                    status="completed",
+                    args={"command": "pytest -q", "workingDirectory": str(tmp_path)},
+                    result={
+                        "status": "success",
+                        "value": {
+                            "exitCode": 0,
+                            "stdout": "12 passed in 0.4s\n",
+                            "stderr": "",
+                            "executionTime": 400,
                         },
                     },
                 ),
                 # Real @cursor/sdk ToolCallSchema for custom tools uses type="mcp"
                 # with providerIdentifier="custom-user-tools" and toolName="hub_ask_user".
                 # These must be suppressed so they do not emit duplicate generic tool cards.
-                ToolCallStartedUpdate(
-                    type="tool-call-started",
+                SDKToolUseMessage(
+                    type="tool_call",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
                     call_id="tc-ask-suppressed",
-                    model_call_id="mc-ask",
-                    tool_call={
-                        "type": "mcp",
-                        "args": {
-                            "providerIdentifier": "custom-user-tools",
-                            "toolName": HUB_ASK_USER_TOOL_NAME,
-                            "args": {"questions": []},
-                        },
+                    name="mcp",
+                    status="running",
+                    args={
+                        "providerIdentifier": "custom-user-tools",
+                        "toolName": HUB_ASK_USER_TOOL_NAME,
+                        "args": {"questions": []},
                     },
                 ),
-                ToolCallCompletedUpdate(
-                    type="tool-call-completed",
+                SDKToolUseMessage(
+                    type="tool_call",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
                     call_id="tc-ask-suppressed",
-                    model_call_id="mc-ask",
-                    tool_call={
-                        "type": "mcp",
-                        "args": {
-                            "providerIdentifier": "custom-user-tools",
-                            "toolName": HUB_ASK_USER_TOOL_NAME,
-                            "args": {"questions": []},
-                        },
-                        "result": {
-                            "status": "success",
-                            "value": {"content": [], "isError": False},
-                        },
+                    name="mcp",
+                    status="completed",
+                    args={
+                        "providerIdentifier": "custom-user-tools",
+                        "toolName": HUB_ASK_USER_TOOL_NAME,
+                        "args": {"questions": []},
+                    },
+                    result={
+                        "status": "success",
+                        "value": {"content": [], "isError": False},
                     },
                 ),
                 # Non-zero exitCode in a wrapped shell result must mark the tool call failed.
-                ToolCallStartedUpdate(
-                    type="tool-call-started",
+                SDKToolUseMessage(
+                    type="tool_call",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
                     call_id="tc-shell-fail",
-                    model_call_id="mc-2",
-                    tool_call={
-                        "type": "shell",
-                        "args": {"command": "false"},
-                    },
+                    name="shell",
+                    status="running",
+                    args={"command": "false"},
                 ),
-                ToolCallCompletedUpdate(
-                    type="tool-call-completed",
+                SDKToolUseMessage(
+                    type="tool_call",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
                     call_id="tc-shell-fail",
-                    model_call_id="mc-2",
-                    tool_call={
-                        "type": "shell",
-                        "args": {"command": "false"},
-                        "result": {
-                            "status": "success",
-                            "value": {
-                                "exitCode": 2,
-                                "stdout": "",
-                                "stderr": "command failed with exit 2",
-                            },
+                    name="shell",
+                    status="completed",
+                    args={"command": "false"},
+                    result={
+                        "status": "success",
+                        "value": {
+                            "exitCode": 2,
+                            "stdout": "",
+                            "stderr": "command failed with exit 2",
                         },
                     },
                 ),
-                TextDeltaUpdate(type="text-delta", text="All tests "),
-                TextDeltaUpdate(type="text-delta", text="passed!"),
-                SummaryStartedUpdate(type="summary-started"),
-                SummaryCompletedUpdate(type="summary-completed"),
-            ],
-            stream_items=[
+                SDKAssistantMessage(
+                    type="assistant",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
+                    message=SDKAssistantMessageContent(
+                        role="assistant",
+                        content=[TextBlock(type="text", text="All tests passed!")],
+                    ),
+                ),
+                SDKSummaryMessage(
+                    type="summary",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
+                    status="running",
+                ),
+                SDKSummaryMessage(
+                    type="summary",
+                    agent_id="sdk-agent-rich",
+                    run_id="run-rich-1",
+                    status="completed",
+                ),
                 SDKTaskMessage(
                     type="task",
                     agent_id="sdk-agent-rich",
@@ -657,7 +666,6 @@ async def test_stream_events_tools_subagents_and_usage_normalize_end_to_end(
                 result="All tests passed!",
                 usage=usage_obj,
             ),
-            on_delta_cb=opts.on_delta,
         )
 
     fake_agent = _FakeAgent(agent_id="sdk-agent-rich", run_factory=_make_run)
@@ -820,13 +828,7 @@ async def test_tool_approval_requests_map_to_hub_cards_and_resolve_futures(
             tool_call_id="tc-shell-perm",
             reason="Clean build artifacts",
         )
-        decision_box: Dict[str, Any] = {}
-
-        def _worker() -> None:
-            decision_box["shell"] = native.invoke_tool_approval_threadsafe(shell_req, timeout=5.0)
-
-        t = threading.Thread(target=_worker, daemon=True)
-        t.start()
+        decision_task = asyncio.create_task(native._handle_tool_approval_on_loop(shell_req))
         notif = await asyncio.wait_for(native.read_line(), timeout=2.0)
         assert notif is not None
         evs = adapter.normalize_line(notif, ctx)
@@ -842,8 +844,8 @@ async def test_tool_approval_requests_map_to_hub_cards_and_resolve_futures(
             expected_call_id="permission:tc-shell-perm",
         )
         assert consumed is True
-        await asyncio.to_thread(t.join, 2.0)
-        assert decision_box["shell"] == ToolApproved()
+        decision = await asyncio.wait_for(decision_task, timeout=2.0)
+        assert decision == ToolApproved()
         done_notif = await asyncio.wait_for(native.read_line(), timeout=2.0)
         assert done_notif is not None
         done_evs = adapter.normalize_line(done_notif, ctx)
@@ -1019,18 +1021,12 @@ async def test_hub_ask_user_tool_schema_answer_correlation_and_duplicate_idempot
         ],
     }
     try:
-        # Invoke hub_ask_user from a background thread (like ToolCallbackServer)
-        result_box: Dict[str, Any] = {}
-
-        def _call_tool() -> None:
-            result_box["first"] = native.invoke_hub_ask_user_threadsafe(
+        tool_task = asyncio.create_task(
+            native._handle_hub_ask_user_on_loop(
                 tool_args,
                 CustomToolContext(tool_call_id="call-ask-101"),
-                timeout=5.0,
             )
-
-        worker = threading.Thread(target=_call_tool, daemon=True)
-        worker.start()
+        )
         notif = await asyncio.wait_for(native.read_line(), timeout=2.0)
         assert notif is not None
         evs = adapter.normalize_line(notif, ctx)
@@ -1058,7 +1054,7 @@ async def test_hub_ask_user_tool_schema_answer_correlation_and_duplicate_idempot
             expected_call_id="call-ask-101",
         )
         assert answered is True
-        await asyncio.to_thread(worker.join, 2.0)
+        first_result = await asyncio.wait_for(tool_task, timeout=2.0)
         dup_res = await asyncio.wait_for(dup_task, timeout=2.0)
         expected = {
             "outcome": "answered",
@@ -1070,7 +1066,7 @@ async def test_hub_ask_user_tool_schema_answer_correlation_and_duplicate_idempot
             ],
             "selectedOptionIds": {"env_target": ["staging", "us-east-1"]},
         }
-        assert result_box["first"] == expected
+        assert first_result == expected
         assert dup_res == expected
         # Post-resolution duplicate callback returns cached result immediately
         cached_res = await native._execute_hub_ask_user(
@@ -1384,6 +1380,116 @@ async def test_conversation_rotation_adopt_and_discard(
         await native.stop()
 
 
+@pytest.mark.asyncio
+async def test_rotation_adopt_persistence_failure_keeps_old_agent_and_candidate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path / "runtime"))
+    fake_client = _FakeClient()
+    initial_agent = _FakeAgent(agent_id="sdk-rot-initial")
+    candidate_agent = _FakeAgent(agent_id="sdk-rot-candidate")
+    created_agents: List[_FakeAgent] = []
+
+    async def _create_agent(*args: Any, **kwargs: Any) -> _FakeAgent:
+        agent = initial_agent if not created_agents else candidate_agent
+        created_agents.append(agent)
+        return agent
+
+    monkeypatch.setattr(
+        cursor_sdk_mod.AsyncClient,
+        "launch_bridge",
+        AsyncMock(return_value=fake_client),
+    )
+    monkeypatch.setattr(cursor_sdk_mod.AsyncAgent, "create", _create_agent)
+    persisted: List[str] = []
+
+    def persist(conversation_id: str) -> None:
+        if conversation_id == "sdk-rot-candidate":
+            raise RuntimeError("persist failed")
+        persisted.append(conversation_id)
+
+    session = _make_session(cursor_transport="sdk", workspace_path=str(tmp_path))
+    native = CursorSdkNativeSession(session, conversation_id_persist=persist)
+    try:
+        await native.start()
+        assert native.active_thread_id == "sdk-rot-initial"
+        candidate = await native.rotate_conversation()
+        assert candidate == "sdk-rot-candidate"
+
+        with pytest.raises(RuntimeError, match="persist failed"):
+            native.adopt_rotated_conversation(candidate)
+
+        assert native.active_thread_id == "sdk-rot-initial"
+        assert native._pending_rotation is not None
+        assert native._pending_rotation[0] == candidate
+        assert initial_agent.closed is False
+
+        await native.discard_rotated_conversation(candidate)
+        assert candidate_agent.closed is True
+        assert native.active_thread_id == "sdk-rot-initial"
+    finally:
+        await native.stop()
+
+
+@pytest.mark.asyncio
+async def test_close_owned_bridge_forces_process_and_callback_servers_after_invalid_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from httpx import InvalidURL
+
+    terminate = AsyncMock()
+    monkeypatch.setattr("cursor_sdk._async_bridge._terminate_process", terminate)
+
+    class _CallbackServer:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    tool_server = _CallbackServer()
+    store_server = _CallbackServer()
+    process = SimpleNamespace(pid=12345, returncode=None)
+
+    class _BadBridge:
+        def __init__(self) -> None:
+            self.process = process
+            self._tool_callback_server = tool_server
+            self._store_callback_server = store_server
+
+        async def aclose(self) -> None:
+            raise InvalidURL("Invalid port: ':'")
+
+    native = CursorSdkNativeSession(_make_session(cursor_transport="sdk"))
+    await native._close_owned_bridge(_BadBridge())  # type: ignore[arg-type]
+
+    terminate.assert_awaited_once_with(process)
+    assert tool_server.closed is True
+    assert store_server.closed is True
+
+
+def test_configuration_fingerprint_tracks_key_but_not_turn_model_or_solo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path / "runtime"))
+    session = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(tmp_path),
+        env={"CURSOR_API_KEY": "key-1", "CURSOR_MODEL": "model-a"},
+    )
+    native = CursorSdkNativeSession(session)
+    first = native._configuration_fingerprint()
+
+    session.env["CURSOR_MODEL"] = "model-b"
+    session.solo_mode = True
+    assert native._configuration_fingerprint() == first
+
+    session.env["CURSOR_API_KEY"] = "key-2"
+    assert native._configuration_fingerprint() != first
+
+
 # ── 8. Real AsyncClient validation, resume fencing, queue persistence & capabilities ──
 
 
@@ -1399,6 +1505,8 @@ async def test_real_async_client_validation_default_model_api_key_and_sdk_login_
     monkeypatch.delenv("CURSOR_API_KEY", raising=False)
     monkeypatch.delenv("GROK_BUILD_API_KEY", raising=False)
     monkeypatch.delenv("CURSOR_MODEL", raising=False)
+    # Keep this real-client test hermetic on hosts where Login has been run.
+    monkeypatch.setenv("CURSOR_SDK_AUTH_FILE", str(tmp_path / "missing-sdk-auth.json"))
 
     unary_calls: List[tuple[str, str, Dict[str, Any]]] = []
 
@@ -1464,7 +1572,7 @@ async def test_real_async_client_validation_default_model_api_key_and_sdk_login_
         return client
 
     async def _fake_launch_bridge(**kwargs: Any) -> AsyncClient:
-        return _build_real_client(allow_env_fallback=kwargs.get("allow_api_key_env_fallback"))
+        return _build_real_client(allow_env_fallback=kwargs.get("allow_api_key_env_fallback", True))
 
     monkeypatch.setattr(cursor_sdk_mod.AsyncClient, "launch_bridge", _fake_launch_bridge)
 
@@ -1521,8 +1629,7 @@ async def test_real_async_client_validation_default_model_api_key_and_sdk_login_
     finally:
         await native_resume.stop()
 
-    # 3) Python cursor-sdk==1.7.0 client-side missing_api_key blocker when no API key
-    #    is configured (even if ~/.cursor/sdk/auth.json exists on disk).
+    # 3) Missing key and isolated missing Login file -> real SDK validation error.
     session_no_key = _make_session(
         cursor_transport="sdk",
         workspace_path=str(tmp_path),
@@ -1532,6 +1639,25 @@ async def test_real_async_client_validation_default_model_api_key_and_sdk_login_
     with pytest.raises(ConfigurationError) as exc_info:
         await native_no_key.start()
     assert exc_info.value.code == "missing_api_key"
+
+    # 4) A temporary Login auth file is resolved by Hub and passed to real CreateAgent.
+    unary_calls.clear()
+    login_auth_file = tmp_path / "sdk-auth.json"
+    login_auth_file.write_text(json.dumps({"apiKey": "login-file-key-3"}), encoding="utf-8")
+    monkeypatch.setenv("CURSOR_SDK_AUTH_FILE", str(login_auth_file))
+    session_login_file = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(tmp_path),
+        env={},
+    )
+    native_login_file = CursorSdkNativeSession(session_login_file)
+    try:
+        await native_login_file.start()
+        create_rpc = [c for c in unary_calls if c[1] == "CreateAgent"]
+        assert len(create_rpc) == 1
+        assert create_rpc[0][2]["options"]["apiKey"] == "login-file-key-3"
+    finally:
+        await native_login_file.stop()
 
 
 def test_resolve_sdk_api_key_reads_login_auth_file_and_env_precedence(
