@@ -3,6 +3,7 @@
 import os
 import tempfile
 from collections.abc import Callable
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import claude_hub.services.dot as dot_service_mod
@@ -30,6 +31,12 @@ class _DurableLoadResult:
     # "primary": parsed primary; "backup": recovered from the rotating backup;
     # "empty": missing primary or quarantined without a good backup.
     source: str
+
+
+# True while `_save_state` writes every workspace: single-workspace writes stay
+# silent then, and the bulk entry announces once itself. Context-local, so a
+# concurrent single-workspace save in another task still announces.
+_bulk_workspace_save: ContextVar[bool] = ContextVar("child_work_bulk_save", default=False)
 
 
 class _PersistenceMixin(_WorkspaceManagerBase):
@@ -131,6 +138,13 @@ class _PersistenceMixin(_WorkspaceManagerBase):
         The Workspace row itself lives only in the index, which this entry does
         not write. A transaction that also edits ``self.workspaces[...]`` needs
         the full-state entry, even though the rollback snapshot restores it.
+
+        Single-workspace writes are how standalone ``create_task`` / ``delete_task``
+        reach disk, so the child-work announcement lives here: a Task appearing in
+        or disappearing from a Chat's dock must bump that tab's SSE revision now,
+        not at the next poll. `_save_state` sets the context-local bulk-save flag
+        around its own loop and announces once afterwards, so a multi-workspace
+        write is still one announcement.
         """
         if workspace_id not in self.workspaces:
             raise KeyError(workspace_id)
@@ -154,6 +168,8 @@ class _PersistenceMixin(_WorkspaceManagerBase):
             sessions_raw=payload.get("sessions", []),
             task_events_raw=payload.get("task_events") or [],
         )
+        if not _bulk_workspace_save.get():
+            self._announce_child_work_changes()
 
     def _refresh_snapshot_best_effort(
         self,
@@ -188,10 +204,14 @@ class _PersistenceMixin(_WorkspaceManagerBase):
             "workspaces": [self._workspace_index_item(item) for item in self.workspaces.values()]
         }
         self._atomic_save_state_text(INDEX_FILE, json.dumps(index_payload, indent=2))
-        for workspace in self.workspaces.values():
-            workspace_dir = self._workspace_dir(workspace.id)
-            workspace_dir.mkdir(parents=True, exist_ok=True)
-            self._save_workspace_state(workspace.id)
+        bulk_token = _bulk_workspace_save.set(True)
+        try:
+            for workspace in self.workspaces.values():
+                workspace_dir = self._workspace_dir(workspace.id)
+                workspace_dir.mkdir(parents=True, exist_ok=True)
+                self._save_workspace_state(workspace.id)
+        finally:
+            _bulk_workspace_save.reset(bulk_token)
         if self._maso_archive_source is not None:
             self._maso_archive_source.committed()
         self._announce_child_work_changes()

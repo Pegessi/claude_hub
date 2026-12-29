@@ -9,6 +9,7 @@ revision stream.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -529,3 +530,116 @@ def test_child_work_stream_replays_a_revision_the_client_missed(
     assert "event: child-work" not in quiet.text
 
     assert client.get("/api/tabs/chat-missing/child-work/events").status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# Single-workspace writes announce immediately; every concurrent stream wakes
+# ---------------------------------------------------------------------------
+
+
+def test_single_workspace_write_announces_child_work_immediately(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`create_task` / `delete_task` write one workspace, so the hook must live there.
+
+    Neither path calls the full-state save, so announcing only there would leave
+    the dock stale until the next poll: a Task appearing in or disappearing from
+    a Chat's child work is exactly the transition the SSE stream exists for.
+    """
+    from claude_hub.models.schemas import WorkspaceTaskCreate
+
+    _isolate_hub_runtime(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    ws = workspace_manager.create_workspace(WorkspaceCreate(name="repo", path=str(repo)))
+    _add_chat_tab("chat-parent", repo, workspace_manager._runtime_now())
+    child_work_events.reset_for_test()
+
+    created = workspace_manager.create_task(
+        ws.id,
+        WorkspaceTaskCreate(
+            title="Standalone child",
+            prompt="p",
+            source=TaskSourceReference(kind="chat", tab_id="chat-parent"),
+        ),
+    )
+    assert child_work_events.revision("chat-parent") == 1
+
+    workspace_manager.delete_task(created.id)
+    assert child_work_events.revision("chat-parent") == 2
+    # The deletion was already announced; nothing left to compare against.
+    assert child_work_events.record_tasks([]) == {}
+
+
+@pytest.mark.asyncio
+async def test_child_work_stream_wakes_every_concurrent_waiter() -> None:
+    """One browser tab per Chat connection: a bump must reach all of them."""
+    now = datetime(2026, 1, 1)
+    child_work_events.reset_for_test()
+    task = _child_task("task-1", status=WorkspaceTaskStatus.QUEUED, now=now)
+
+    streams = [
+        child_work_events.stream("chat-parent", heartbeat=0.05, lifetime=5.0) for _ in range(2)
+    ]
+    for stream in streams:
+        assert (await anext(stream)).startswith("retry:")
+        assert "event: hello" in await anext(stream)
+    assert len(child_work_events._waiters["chat-parent"]) == 2
+
+    # Resume each stream so it enters its wait; a bump then wakes both.
+    pending: List[asyncio.Future[str]] = [
+        asyncio.ensure_future(anext(stream)) for stream in streams
+    ]
+    await asyncio.sleep(0.01)
+    assert not pending[0].done() and not pending[1].done()
+    assert child_work_events.record_tasks([task]) == {"chat-parent": 1}
+    frames = await asyncio.wait_for(asyncio.gather(*pending), timeout=2.0)
+    assert all("event: child-work" in frame for frame in frames)
+
+    # Closing one stream drops only its own waiter; the survivor still gets the
+    # next real transition.
+    await streams[0].aclose()
+    assert len(child_work_events._waiters["chat-parent"]) == 1
+    changed = task.model_copy(update={"status": WorkspaceTaskStatus.WORKING, "updated_at": now})
+    assert child_work_events.record_tasks([changed]) == {"chat-parent": 2}
+    frame = await asyncio.wait_for(anext(streams[1]), timeout=2.0)
+    assert "event: child-work" in frame
+
+    await streams[1].aclose()
+    assert child_work_events._waiters == {}
+
+
+@pytest.mark.asyncio
+async def test_stream_that_stops_after_hello_releases_its_waiter() -> None:
+    """A consumer that only reads `hello` must not leave a waiter behind."""
+    child_work_events.reset_for_test()
+    stream = child_work_events.stream("chat-parent", heartbeat=0.05, lifetime=5.0)
+    assert (await anext(stream)).startswith("retry:")
+    assert "event: hello" in await anext(stream)
+    assert len(child_work_events._waiters["chat-parent"]) == 1
+
+    await stream.aclose()
+    assert child_work_events._waiters == {}
+
+
+def test_bulk_state_save_announces_child_work_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`_save_state` writes every workspace but announces once, not per workspace."""
+    import importlib
+
+    _isolate_hub_runtime(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    workspace_manager.create_workspace(WorkspaceCreate(name="repo", path=str(repo)))
+    persist = importlib.import_module("claude_hub.services.workspace_manager._persistence")
+    calls: List[int] = []
+    original = persist.record_child_work_tasks
+
+    def counting(tasks: Any) -> Dict[str, int]:
+        calls.append(1)
+        return cast(Dict[str, int], original(tasks))
+
+    monkeypatch.setattr(persist, "record_child_work_tasks", counting)
+    workspace_manager._save_state()
+    assert len(calls) == 1

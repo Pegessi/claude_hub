@@ -20,7 +20,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterable
-from typing import Any, AsyncIterator, Dict, Optional, Tuple
+from typing import Any, AsyncGenerator, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +29,10 @@ logger = logging.getLogger(__name__)
 _revisions: Dict[str, int] = {}
 # tab_id -> digest of the child work last announced for that tab.
 _digests: Dict[str, str] = {}
-# tab_id -> (loop, event) of the single live stream currently waiting on it.
-_waiters: Dict[str, Tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+# tab_id -> (loop, event) of every live stream waiting on that tab. A Chat can
+# be open in several browser tabs at once, so one bump must wake all of them.
+_Waiter = Tuple[asyncio.AbstractEventLoop, asyncio.Event]
+_waiters: Dict[str, set[_Waiter]] = {}
 
 _INITIATOR_CONTROL = "initiator"
 
@@ -110,16 +112,32 @@ def record_tasks(tasks: Iterable[Any]) -> Dict[str, int]:
     return bumped
 
 
-def _wake(tab_id: str) -> None:
-    waiter = _waiters.get(tab_id)
-    if waiter is None:
+def _register_waiter(tab_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+    _waiters.setdefault(tab_id, set()).add((loop, event))
+
+
+def _unregister_waiter(tab_id: str, loop: asyncio.AbstractEventLoop, event: asyncio.Event) -> None:
+    waiters = _waiters.get(tab_id)
+    if waiters is None:
         return
-    loop, event = waiter
-    try:
-        loop.call_soon_threadsafe(event.set)
-    except RuntimeError:
-        # The stream's loop is closed; its own finally block drops the waiter.
-        logger.debug("Child-work waiter loop closed tab_id=%s", tab_id)
+    waiters.discard((loop, event))
+    if not waiters:
+        _waiters.pop(tab_id, None)
+
+
+def _wake(tab_id: str) -> None:
+    waiters = _waiters.get(tab_id)
+    if not waiters:
+        return
+    for loop, event in list(waiters):
+        try:
+            loop.call_soon_threadsafe(event.set)
+        except RuntimeError:
+            # The stream's loop is already closed; drop that waiter here so a
+            # later bump cannot fail on it again. Its generator's finally block
+            # is the normal cleanup path.
+            logger.debug("Child-work waiter loop closed tab_id=%s", tab_id)
+            _unregister_waiter(tab_id, loop, event)
 
 
 def _frame(event: str, payload: Dict[str, Any]) -> str:
@@ -132,7 +150,7 @@ async def stream(
     after_revision: int = 0,
     heartbeat: float = 20.0,
     lifetime: float = 600.0,
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str, None]:
     """SSE frames for one parent Chat tab.
 
     Emits ``hello`` (the current revision) and one ``child-work`` frame per
@@ -143,11 +161,13 @@ async def stream(
     loop = asyncio.get_running_loop()
     seen = max(0, after_revision)
     waiter = asyncio.Event()
-    _waiters[tab_id] = (loop, waiter)
-    yield "retry: 5000\n\n"
-    yield _frame("hello", {"tab_id": tab_id, "revision": revision(tab_id)})
-    deadline = loop.time() + max(0.05, lifetime)
+    # Register before the first yield so a consumer that stops after `hello`
+    # still runs the cleanup below instead of leaking a waiter.
+    _register_waiter(tab_id, loop, waiter)
     try:
+        yield "retry: 5000\n\n"
+        yield _frame("hello", {"tab_id": tab_id, "revision": revision(tab_id)})
+        deadline = loop.time() + max(0.05, lifetime)
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
@@ -170,5 +190,4 @@ async def stream(
                 if remaining <= 0:
                     return
     finally:
-        if _waiters.get(tab_id) == (loop, waiter):
-            _waiters.pop(tab_id, None)
+        _unregister_waiter(tab_id, loop, waiter)

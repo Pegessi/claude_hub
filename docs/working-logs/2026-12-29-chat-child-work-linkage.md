@@ -67,9 +67,16 @@ makes the existing reader live:
    unfinished-looking "自动盲审中" for a delivery waiting on a person.
 4. **Live revisions, no poll latency.** `services/child_work_events.py` keeps
    one monotonic revision per parent tab and compares a small digest per Task.
-   `_save_state` and the Task-commit hook announce a change exactly once, and
-   `GET /api/tabs/{tab_id}/child-work/events` (`api/tab_child_work.py`) streams those revisions as SSE
+   The announcement hook sits in `_save_workspace_state` — the entry that
+   standalone `create_task` / `delete_task` write through — so a child
+   appearing in or disappearing from a Chat's dock bumps that tab immediately
+   instead of waiting for the 6 s poll; `_save_state` suppresses the
+   per-workspace hook and announces once after its own loop, and the
+   Task-commit hook announces on commits. `GET /api/tabs/{tab_id}/child-work/events`
+   (`api/tab_child_work.py`) streams those revisions as SSE
    (`hello`, `child-work`, keep-alive comments, `after_revision` for reconnect).
+   Every live stream for a tab is registered, so one bump wakes all of them —
+   the same Chat open in two browser tabs updates both.
    The frontend keeps ONE EventSource per tab (`useChildWorkRevision`, shared by
    the subagent list and the delegated-Task list) and re-queries both on a
    frame; polling stays as the fallback.
@@ -91,6 +98,19 @@ runtime guidance budget (`hub_runtime_guidance_bytes` ≤ 4500) is unchanged.
   transitions (including child deletion, and ignoring initiator Tasks), and the
   SSE stream replaying a revision the client missed while a client already at
   the current revision gets no replay.
+- The two live-path follow-ups are pinned the same way:
+  `test_single_workspace_write_announces_child_work_immediately` creates and
+  deletes a child through `create_task` / `delete_task` (single-workspace
+  writes) and asserts the tab revision bumps without a full-state save;
+  `test_bulk_state_save_announces_child_work_once` counts the announcement
+  calls and fails at two, proving the bulk save does not announce per
+  workspace; `test_child_work_stream_wakes_every_concurrent_waiter` holds two
+  live streams and asserts both receive the same transition, that closing one
+  drops only its own waiter, and that the survivor still gets the next one;
+  `test_stream_that_stops_after_hello_releases_its_waiter` covers the
+  `hello`-only consumer. Each of these was confirmed to fail against the
+  pre-fix behaviour (assert 0 == 1, a woken-only-first-waiter timeout, and
+  assert 2 == 1 respectively) before being accepted.
 - Wake-on-convergence itself is covered by the existing
   `test_subagent_task_lifecycle` case for a standalone Task carrying
   `source.tab_id`; this change is what makes `task run` produce that field.
