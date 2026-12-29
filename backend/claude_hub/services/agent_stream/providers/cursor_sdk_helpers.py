@@ -25,9 +25,11 @@ from ....models import ManagedSession
 from .cursor_helpers import _cursor_config_root
 
 HUB_ASK_USER_TOOL_NAME = "hub_ask_user"
+DEFAULT_CURSOR_SDK_MODEL = "default"
 _BUILT_IN_ASK_QUESTION_TOOL = "askQuestion"
 _SDK_BRIDGE_STARTUP_TIMEOUT_S = 30.0
 _SDK_CANCEL_CONFIRM_TIMEOUT_S = 10.0
+_SDK_API_KEY_ENV_NAMES: Tuple[str, ...] = ("GROK_BUILD_API_KEY", "CURSOR_API_KEY")
 _HUB_ASK_USER_SYSTEM_PROMPT_APPEND = (
     "When you need to ask the user a structured question with selectable options, "
     "call the `hub_ask_user` tool instead of `AskQuestion`."
@@ -98,6 +100,7 @@ _FALSY_SDK_VALUES = frozenset({"0", "false", "no", "off", "acp", "native"})
 
 def cursor_sdk_transport_enabled(session: ManagedSession) -> bool:
     """Return whether ``session`` opts into the official Cursor Python SDK transport.
+
     Precedence:
     1. Explicit ``session.cursor_transport == "sdk"`` -> ``True``;
        explicit ``session.cursor_transport == "acp"`` -> ``False``.
@@ -133,18 +136,43 @@ def cursor_sdk_transport_enabled(session: ManagedSession) -> bool:
     return False
 
 
-def cursor_sdk_state_root(session: Optional[ManagedSession] = None) -> Path:
-    """Return the isolated Cursor SDK ``state_root`` directory under Hub runtime home.
-    Honors ``CURSOR_SDK_STATE_ROOT`` in ``session.env`` or ``os.environ`` when set;
-    otherwise defaults to ``<runtime_home>/cursor_sdk_state``.
+def _resolve_sdk_api_key(session: ManagedSession) -> Optional[str]:
+    """Resolve per-session Cursor SDK API key from ``session.env`` or ``os.environ``.
+
+    Mirrors ``cursor_sdk._helpers._API_KEY_ENV_NAMES`` where ``GROK_BUILD_API_KEY``
+    takes precedence over ``CURSOR_API_KEY``.
     """
+    env = getattr(session, "env", None) or {}
+    for scope in (env, os.environ):
+        if not isinstance(scope, Mapping):
+            continue
+        for key in _SDK_API_KEY_ENV_NAMES:
+            raw = scope.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    return None
+
+
+def cursor_sdk_state_root(session: Optional[ManagedSession] = None) -> Path:
+    """Return the per-session isolated Cursor SDK ``state_root`` directory.
+
+    Honors ``CURSOR_SDK_STATE_ROOT`` in ``session.env`` or ``os.environ`` when set
+    (scoping under ``<override>/<session_id>/state`` when ``session`` is provided);
+    otherwise defaults to ``<runtime_home>/cursor-sdk/<session_id>/state``.
+    """
+    session_id = (
+        str(getattr(session, "id", None) or getattr(session, "tab_id", None) or "default").strip()
+        if session is not None
+        else "default"
+    ) or "default"
     env = (getattr(session, "env", None) or {}) if session is not None else {}
     for scope in (env, os.environ):
         if isinstance(scope, Mapping):
             override = scope.get("CURSOR_SDK_STATE_ROOT")
             if isinstance(override, str) and override.strip():
-                return Path(override.strip()).expanduser()
-    return resolve_runtime_home() / "cursor_sdk_state"
+                base = Path(override.strip()).expanduser()
+                return base / session_id / "state" if session is not None else base
+    return resolve_runtime_home() / "cursor-sdk" / session_id / "state"
 
 
 def _legacy_acp_store_exists(
@@ -153,76 +181,66 @@ def _legacy_acp_store_exists(
     *,
     cwd: str = "",
 ) -> bool:
-    """Return True if ``conversation_id`` already exists as a legacy ACP SQLite store.
-    Legacy ``agent acp`` sessions persist state in
-    ``<cursor_config_root>/acp-sessions/<sid>/store.db``. The SDK bridge uses
-    its own ``state_root`` store and must not reinterpret a legacy ACP session
-    ID as an SDK agent ID.
-    """
-    if not conversation_id or "/" in conversation_id or "\\" in conversation_id:
+    """Return ``True`` if ``conversation_id`` belongs to a legacy ACP SQLite store."""
+    if not conversation_id:
         return False
-    env = dict(getattr(session, "env", None) or {})
-    effective_cwd = cwd or getattr(session, "workspace_path", None) or os.getcwd()
+    env = dict(os.environ)
+    if isinstance(getattr(session, "env", None), Mapping):
+        env.update(session.env)
+    config_root = _cursor_config_root(env, cwd or getattr(session, "workspace_path", "") or "")
+    acp_db = config_root / "acp-sessions" / conversation_id / "store.db"
     try:
-        cfg_root = _cursor_config_root(env, effective_cwd)
-        legacy_db = cfg_root / "acp-sessions" / conversation_id / "store.db"
-        return legacy_db.is_file()
+        return acp_db.is_file()
     except OSError:
         return False
 
 
 def _coerce_raw_questions(args: Mapping[str, Any]) -> List[Dict[str, Any]]:
-    """Extract raw questions list from ``hub_ask_user`` arguments."""
-    raw_questions = args.get("questions")
-    if isinstance(raw_questions, list):
-        return [dict(q) for q in raw_questions if isinstance(q, Mapping)]
-    # Support single-question top-level shorthand if a model omits the outer array.
-    if isinstance(args.get("prompt"), str) and isinstance(args.get("options"), list):
-        return [
-            {
-                "id": str(args.get("id") or args.get("question_id") or "q1"),
-                "prompt": args["prompt"],
-                "options": list(args["options"]),
-                "allow_multiple": bool(
-                    args.get("allow_multiple") or args.get("allowMultiple") or False
-                ),
-            }
-        ]
-    return []
+    """Normalize ``hub_ask_user`` tool arguments into ``CursorCliTranscriptAdapter`` shape."""
+    raw_list = args.get("questions")
+    if not isinstance(raw_list, list):
+        return []
+    coerced: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, Mapping):
+            continue
+        q_dict = dict(item)
+        if not q_dict.get("id"):
+            q_dict["id"] = f"q_{idx + 1}"
+        if "allow_multiple" not in q_dict and "allowMultiple" in q_dict:
+            q_dict["allow_multiple"] = bool(q_dict.get("allowMultiple"))
+        coerced.append(q_dict)
+    return coerced
 
 
 def _format_approval_prompt(request: ToolApprovalRequest) -> Tuple[str, str]:
-    """Return ``(title, prompt_label)`` for an SDK :class:`ToolApprovalRequest`."""
+    """Return ``(title, prompt_text)`` for a ``cursor_sdk.ToolApprovalRequest``."""
     if isinstance(request, ShellToolApprovalRequest) or getattr(request, "kind", None) == "shell":
-        cmd = getattr(request, "command", "") or ""
-        cwd = getattr(request, "working_directory", "") or ""
+        command = getattr(request, "command", "") or ""
+        cwd = getattr(request, "working_directory", None)
         reason = getattr(request, "reason", None)
-        parts = ["Approve shell command?"]
-        if cmd:
-            parts.append(f"Command: {cmd}")
-        if cwd:
-            parts.append(f"Directory: {cwd}")
+        parts = [
+            f"Approve running shell command: `{command}`" if command else "Approve shell command?"
+        ]
+        if isinstance(cwd, str) and cwd.strip():
+            parts.append(f"Working directory: {cwd.strip()}")
         if isinstance(reason, str) and reason.strip():
             parts.append(f"Reason: {reason.strip()}")
         return "Permission", "\n".join(parts)
     if isinstance(request, WriteToolApprovalRequest) or getattr(request, "kind", None) == "write":
         path = getattr(request, "path", "") or ""
-        is_new = bool(getattr(request, "is_new_file", False))
-        diff = getattr(request, "diff", "") or ""
         reason = getattr(request, "reason", None)
-        action = "create file" if is_new else "write file"
-        parts = [f"Approve {action}: {path or '(unknown path)'}?"]
+        parts = [f"Approve writing file: {path or '(unknown path)'}?"]
         if isinstance(reason, str) and reason.strip():
             parts.append(f"Reason: {reason.strip()}")
-        if isinstance(diff, str) and diff.strip():
-            snippet = diff.strip()
-            if len(snippet) > 400:
-                snippet = snippet[:400] + "\n..."
-            parts.append(f"Diff:\n{snippet}")
         return "Permission", "\n".join(parts)
     if isinstance(request, DeleteToolApprovalRequest) or getattr(request, "kind", None) == "delete":
         path = getattr(request, "path", "") or ""
-        return "Permission", f"Approve deleting file: {path or '(unknown path)'}?"
+        reason = getattr(request, "reason", None)
+        parts = [f"Approve deleting file: {path or '(unknown path)'}?"]
+        if isinstance(reason, str) and reason.strip():
+            parts.append(f"Reason: {reason.strip()}")
+        return "Permission", "\n".join(parts)
     if isinstance(request, ReadToolApprovalRequest) or getattr(request, "kind", None) == "read":
         path = getattr(request, "path", "") or ""
         reason = getattr(request, "reason", None)
@@ -254,10 +272,16 @@ def _format_approval_prompt(request: ToolApprovalRequest) -> Tuple[str, str]:
 def _derive_sdk_tool_kind_and_title(
     name: str, args: Mapping[str, Any]
 ) -> Tuple[str, str, Dict[str, Any]]:
-    """Map an SDK tool name and args into ACP ``(kind, title, rawInput)``."""
+    """Map an SDK ``ToolCallSchema`` type/name and args into ACP ``(kind, title, rawInput)``."""
     raw_input: Dict[str, Any] = dict(args)
     low = (name or "").strip()
     low_lower = low.lower()
+    if low_lower == "mcp":
+        prov = str(raw_input.get("providerIdentifier") or "mcp")
+        tname = str(raw_input.get("toolName") or raw_input.get("name") or "tool")
+        raw_input["providerIdentifier"] = prov
+        raw_input["toolName"] = tname
+        return "other", f"mcp__{prov}__{tname}", raw_input
     if low_lower in {"shell", "bash", "execute", "run_terminal_cmd"}:
         cmd = raw_input.get("command")
         title = f"`{cmd}`" if isinstance(cmd, str) and cmd else "Shell"
@@ -288,6 +312,11 @@ def _derive_sdk_tool_kind_and_title(
         if "query" not in raw_input and isinstance(raw_input.get("search_term"), str):
             raw_input["query"] = raw_input["search_term"]
         return "search", "SemSearch", raw_input
+    if low_lower in {"readlints", "read_lints"}:
+        return "other", "ReadLints", raw_input
+    if low_lower in {"generateimage", "generate_image"}:
+        raw_input["_toolName"] = "generateImage"
+        return "other", "GenerateImage", raw_input
     if low_lower in {"websearch", "web_search"}:
         if "searchTerm" not in raw_input and isinstance(raw_input.get("query"), str):
             raw_input["searchTerm"] = raw_input["query"]
@@ -324,6 +353,182 @@ def _is_hub_ask_user_tool_name(name: Optional[str]) -> bool:
     )
 
 
+def _is_hub_ask_user_tool_call(
+    name: Optional[str],
+    args: Optional[Mapping[str, Any]] = None,
+) -> bool:
+    if _is_hub_ask_user_tool_name(name):
+        return True
+    if isinstance(args, Mapping):
+        for key in ("toolName", "name"):
+            val = args.get(key)
+            if isinstance(val, str) and _is_hub_ask_user_tool_name(val):
+                return True
+        nested = args.get("args")
+        if isinstance(nested, Mapping):
+            for key in ("toolName", "name"):
+                val = nested.get(key)
+                if isinstance(val, str) and _is_hub_ask_user_tool_name(val):
+                    return True
+    return False
+
+
+def _extract_mcp_content_text(content: Any) -> str:
+    if not isinstance(content, list):
+        return ""
+    texts: List[str] = []
+    for item in content:
+        if not isinstance(item, Mapping):
+            continue
+        text_obj = item.get("text")
+        if isinstance(text_obj, Mapping) and isinstance(text_obj.get("text"), str):
+            if text_obj["text"]:
+                texts.append(text_obj["text"])
+        elif isinstance(text_obj, str) and text_obj:
+            texts.append(text_obj)
+    return "\n".join(texts)
+
+
+def _unwrap_sdk_tool_result(
+    result: Any,
+    *,
+    shell_output: Optional[Mapping[str, str]] = None,
+) -> Tuple[Any, bool]:
+    """Unwrap ``@cursor/sdk`` ``ToolCallSchema`` ``{status, value|error}`` result envelopes.
+
+    Returns ``(raw_output, is_failed)`` suitable for ``CursorCliTranscriptAdapter``.
+    """
+    if isinstance(result, Mapping) and result.get("status") in {"success", "error"}:
+        if result.get("status") == "error":
+            err_obj = result.get("error")
+            if isinstance(err_obj, Mapping):
+                msg = err_obj.get("message") or err_obj.get("error")
+                payload = dict(err_obj)
+                if isinstance(msg, str) and msg:
+                    payload["error"] = msg
+                else:
+                    payload.setdefault("error", json.dumps(payload, ensure_ascii=False))
+                return payload, True
+            return {"error": str(err_obj or "Tool execution failed")}, True
+
+        val = result.get("value")
+        if isinstance(val, Mapping):
+            unwrapped = dict(val)
+            if shell_output:
+                for stream_key in ("stdout", "stderr"):
+                    if not unwrapped.get(stream_key) and shell_output.get(stream_key):
+                        unwrapped[stream_key] = shell_output[stream_key]
+            if isinstance(unwrapped.get("content"), list) and "isError" in unwrapped:
+                mcp_text = _extract_mcp_content_text(unwrapped.get("content"))
+                if unwrapped.get("isError") is True:
+                    err_text = mcp_text or "MCP tool execution failed"
+                    return {"error": err_text, "isError": True, "content": mcp_text}, True
+                if mcp_text:
+                    unwrapped["content"] = mcp_text
+                return unwrapped, False
+            is_failed = bool(
+                unwrapped.get("error")
+                or unwrapped.get("isError")
+                or unwrapped.get("rejected")
+                or unwrapped.get("permissionDenied")
+                or unwrapped.get("exitCode") not in (None, 0)
+            )
+            return unwrapped, is_failed
+        return val, False
+
+    if result is None:
+        if shell_output and (shell_output.get("stdout") or shell_output.get("stderr")):
+            return dict(shell_output), False
+        return None, False
+
+    if isinstance(result, Mapping):
+        unwrapped = dict(result)
+        if shell_output:
+            for stream_key in ("stdout", "stderr"):
+                if not unwrapped.get(stream_key) and shell_output.get(stream_key):
+                    unwrapped[stream_key] = shell_output[stream_key]
+        is_failed = bool(
+            unwrapped.get("error")
+            or unwrapped.get("isError")
+            or unwrapped.get("rejected")
+            or unwrapped.get("permissionDenied")
+            or unwrapped.get("exitCode") not in (None, 0)
+        )
+        return unwrapped, is_failed
+
+    return result, False
+
+
+def _int_from_mapping(mapping: Mapping[str, Any], *keys: str) -> int:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return val
+    return 0
+
+
+def _normalize_sdk_usage_payload(usage: Any) -> Optional[Dict[str, Any]]:
+    """Convert ``@cursor/sdk`` ``TokenUsage`` into pre-normalized Hub usage keys.
+
+    ``@cursor/sdk`` ``TokenUsage.inputTokens`` already includes ``cacheReadTokens``
+    and ``cacheWriteTokens`` (``totalTokens = inputTokens + outputTokens`` in
+    ``./src/agent/usage-types.ts``). Emitting pre-normalized ``input`` / ``cached`` /
+    ``cache_write`` / ``output`` / ``reasoning`` / ``total`` keys ensures
+    ``normalize_provider_usage(raw, "cursor")`` takes its idempotent branch instead
+    of adding cache read/write tokens a second time.
+    """
+    raw: Optional[Mapping[str, Any]] = None
+    if usage is not None and hasattr(usage, "to_json"):
+        converted = usage.to_json()
+        if isinstance(converted, Mapping):
+            raw = converted
+    elif isinstance(usage, Mapping):
+        raw = usage
+    if not raw:
+        return None
+
+    input_tokens = _int_from_mapping(raw, "input", "input_tokens", "inputTokens")
+    cached_tokens = _int_from_mapping(raw, "cached", "cache_read_tokens", "cacheReadTokens")
+    cache_write_tokens = _int_from_mapping(
+        raw, "cache_write", "cache_write_tokens", "cacheWriteTokens"
+    )
+    output_tokens = _int_from_mapping(raw, "output", "output_tokens", "outputTokens")
+    reasoning_tokens = _int_from_mapping(raw, "reasoning", "reasoning_tokens", "reasoningTokens")
+    total_tokens = _int_from_mapping(raw, "total", "total_tokens", "totalTokens")
+
+    effective_input = (
+        max(input_tokens, cached_tokens + cache_write_tokens)
+        if input_tokens
+        else (cached_tokens + cache_write_tokens)
+    )
+    effective_total = (
+        max(0, effective_input - cached_tokens) + output_tokens
+        if (effective_input or output_tokens)
+        else total_tokens
+    )
+    if not any(
+        (
+            effective_input,
+            cached_tokens,
+            cache_write_tokens,
+            output_tokens,
+            reasoning_tokens,
+            effective_total,
+        )
+    ):
+        return None
+    normalized: Dict[str, Any] = {
+        "input": effective_input,
+        "cached": cached_tokens,
+        "output": output_tokens,
+        "reasoning": reasoning_tokens,
+        "total": effective_total,
+    }
+    if cache_write_tokens > 0:
+        normalized["cache_write"] = cache_write_tokens
+    return normalized
+
+
 def _decision_from_permission_outcome(rpc_res: Any) -> ToolApprovalDecision:
     raw_perm_outcome = rpc_res.get("outcome") if isinstance(rpc_res, Mapping) else None
     opt_id = raw_perm_outcome.get("optionId") if isinstance(raw_perm_outcome, Mapping) else None
@@ -350,4 +555,17 @@ def _question_result_from_outcome(rpc_res: Any) -> Dict[str, Any]:
         "outcome": str(outcome_obj.get("outcome") or "answered"),
         "answers": raw_answers,
         "selectedOptionIds": selected_by_qid,
+    }
+
+
+def _session_update_chunk(session_id: str, session_update: str, text: str) -> Dict[str, Any]:
+    return {
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {
+                "sessionUpdate": session_update,
+                "content": {"type": "text", "text": text},
+            },
+        },
     }

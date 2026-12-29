@@ -16,6 +16,7 @@ import inspect
 import json
 import logging
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -27,6 +28,7 @@ from cursor_sdk import (
     CustomTool,
     CustomToolContext,
     LocalAgentOptions,
+    LocalAgentStoreConfig,
     RunResult,
     SDKAssistantMessage,
     SDKImage,
@@ -56,8 +58,9 @@ from cursor_sdk import (
     UnsupportedRunOperationError,
     UserMessage,
 )
+from cursor_sdk._vendor import resolve_bridge_path
 
-from ....models import ChatMode, ManagedSession, StreamModeOption
+from ....models import ChatMode, ManagedSession, StreamCapabilities, StreamModeOption
 from .cursor_helpers import (
     _build_pending_question_actions,
     _cursor_config_root,
@@ -68,15 +71,21 @@ from .cursor_sdk_helpers import (
     _HUB_ASK_USER_SYSTEM_PROMPT_APPEND,
     _SDK_BRIDGE_STARTUP_TIMEOUT_S,
     _SDK_CANCEL_CONFIRM_TIMEOUT_S,
+    DEFAULT_CURSOR_SDK_MODEL,
     HUB_ASK_USER_INPUT_SCHEMA,
     HUB_ASK_USER_TOOL_NAME,
     _coerce_raw_questions,
     _decision_from_permission_outcome,
     _derive_sdk_tool_kind_and_title,
     _format_approval_prompt,
+    _is_hub_ask_user_tool_call,
     _is_hub_ask_user_tool_name,
     _legacy_acp_store_exists,
+    _normalize_sdk_usage_payload,
     _question_result_from_outcome,
+    _resolve_sdk_api_key,
+    _session_update_chunk,
+    _unwrap_sdk_tool_result,
     cursor_sdk_state_root,
     cursor_sdk_transport_enabled,
 )
@@ -155,6 +164,9 @@ class CursorSdkSession(ProcessSession):
             return cursor_model.strip()
         return None
 
+    def _sdk_model(self) -> str:
+        return self._selected_model() or DEFAULT_CURSOR_SDK_MODEL
+
     def current_model(self) -> Optional[str]:
         return self._selected_model()
 
@@ -164,18 +176,62 @@ class CursorSdkSession(ProcessSession):
             return False
         return model.endswith("-fast") or "fast=true" in model.lower()
 
+    def _resolve_bridge_binary(self) -> Optional[str]:
+        try:
+            bridge_path = resolve_bridge_path()
+        except Exception:
+            return None
+        if not isinstance(bridge_path, str) or not bridge_path.strip():
+            return None
+        if os.path.isfile(bridge_path) or shutil.which(bridge_path) is not None:
+            return bridge_path
+        return None
+
     def _build_command(self) -> List[str]:
-        cmd = ["agent", "--trust"]
-        model = self._selected_model()
-        if model:
-            cmd.extend(["--model", model])
-        return cmd
+        bridge_path = self._resolve_bridge_binary()
+        return [bridge_path] if bridge_path else ["cursor-sdk-bridge"]
+
+    def capabilities(self) -> StreamCapabilities:
+        bridge_path = self._resolve_bridge_binary()
+        binary_available = bridge_path is not None
+        if not binary_available:
+            self._last_error = "cursor-sdk-bridge binary not found"
+        elif self._last_error and self._last_error.startswith(
+            ("provider binary not found", "cursor-sdk-bridge binary not found")
+        ):
+            self._last_error = None
+        available_modes = self.available_modes()
+        mode_supported = self._current_mode in {item.id for item in available_modes}
+        return StreamCapabilities(
+            structured=binary_available and self._last_error is None and mode_supported,
+            adapter_id=self.adapter_id,
+            schema_version=self.schema_version,
+            sources=[],
+            supports_approval_ui=self.supports_approval_ui,
+            supports_tool_timeline=self.supports_tool_timeline,
+            supports_images=self.supports_images,
+            available_modes=available_modes,
+            current_mode=self._current_mode,
+            supports_dynamic_modes=len(available_modes) > 1,
+            available_models=self._available_models,
+            supports_goals=self.supports_goals,
+            goal_execution_owner=self.goal_execution_owner,
+            goal_usage_quality=self.goal_usage_quality,
+            current_model=self.current_model(),
+            current_reasoning_effort=self.current_reasoning_effort(),
+            current_fast=self.current_fast(),
+            metadata_cacheable=self._metadata_cacheable,
+        )
 
     def available_modes(self) -> List[StreamModeOption]:
         return [self._runtime.default_mode(), self._runtime.plan_mode()]
 
     def _effective_workspace_path(self) -> str:
         return os.path.realpath(self._cwd) if self._cwd else os.getcwd()
+
+    def _local_store_config(self) -> LocalAgentStoreConfig:
+        state_root = cursor_sdk_state_root(self.session)
+        return LocalAgentStoreConfig(type="jsonl", root_dir=str(state_root))
 
     def _configuration_fingerprint(self) -> str:
         effective_solo = (
@@ -221,11 +277,13 @@ class CursorSdkSession(ProcessSession):
         mode: Any = "plan" if self._current_mode == ChatMode.PLAN.value else "agent"
         local_opts = LocalAgentOptions(
             cwd=workspace,
+            store=self._local_store_config(),
             custom_tools=self._custom_tools_mapping(),
             on_tool_approval=self._on_tool_approval,
         )
         return AgentOptions(
-            model=self._selected_model(),
+            model=self._sdk_model(),
+            api_key=_resolve_sdk_api_key(self.session),
             mode=mode,
             local=local_opts,
             disallowed_tools=(_BUILT_IN_ASK_QUESTION_TOOL,),
@@ -239,35 +297,43 @@ class CursorSdkSession(ProcessSession):
             await self._close_sdk_resources_locked()
             self._loop = asyncio.get_running_loop()
             self._stdout_generation += 1
-            self._notification_queue = asyncio.Queue()
             workspace = self._effective_workspace_path()
             state_root = cursor_sdk_state_root(self.session)
             await asyncio.to_thread(lambda: state_root.mkdir(parents=True, exist_ok=True))
-            api_key = (
-                (self.session.env.get("CURSOR_API_KEY") or "").strip()
-                or (os.environ.get("CURSOR_API_KEY") or "").strip()
-                or None
-            )
+            store_cfg = LocalAgentStoreConfig(type="jsonl", root_dir=str(state_root))
+            api_key = _resolve_sdk_api_key(self.session)
             allow_env_fallback = True if api_key else None
             client = await AsyncClient.launch_bridge(
                 workspace=workspace,
                 state_root=str(state_root),
+                local=LocalAgentOptions(cwd=workspace, store=store_cfg),
                 timeout=_SDK_BRIDGE_STARTUP_TIMEOUT_S,
                 allow_api_key_env_fallback=allow_env_fallback,
             )
             self._sdk_client = client
             try:
                 options = self._build_agent_options()
-                if (
+                should_resume = (
                     self._conversation_id_verified
                     and isinstance(self._conversation_id, str)
-                    and self._conversation_id
+                    and bool(self._conversation_id)
+                )
+                if self._required_conversation_id is not None and (
+                    not should_resume or self._conversation_id != self._required_conversation_id
                 ):
+                    raise RuntimeError("the original provider conversation could not be resumed")
+                if should_resume and isinstance(self._conversation_id, str):
+                    expected_sid = self._conversation_id
                     agent = await AsyncAgent.resume(
-                        self._conversation_id,
+                        expected_sid,
                         options,
                         client=client,
                     )
+                    if not isinstance(agent.agent_id, str) or agent.agent_id != expected_sid:
+                        await self._safe_close_agent(agent)
+                        raise RuntimeError(
+                            f"Cursor SDK resume returned a different conversation for {expected_sid}: {agent.agent_id!r}"
+                        )
                 else:
                     agent = await AsyncAgent.create(
                         options,
@@ -726,16 +792,7 @@ class CursorSdkSession(ProcessSession):
                 self._saw_text_deltas = True
                 self._streamed_text += text
                 self._enqueue_notification_nowait(
-                    {
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "agent_message_chunk",
-                                "content": {"type": "text", "text": text},
-                            },
-                        },
-                    },
+                    _session_update_chunk(sid, "agent_message_chunk", text),
                     generation=gen,
                 )
             return
@@ -747,16 +804,7 @@ class CursorSdkSession(ProcessSession):
             if isinstance(text, str) and text:
                 self._saw_thinking_deltas = True
                 self._enqueue_notification_nowait(
-                    {
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "agent_thought_chunk",
-                                "content": {"type": "text", "text": text},
-                            },
-                        },
-                    },
+                    _session_update_chunk(sid, "agent_thought_chunk", text),
                     generation=gen,
                 )
             return
@@ -817,11 +865,9 @@ class CursorSdkSession(ProcessSession):
             )
             return
         if isinstance(update, TurnEndedUpdate) or getattr(update, "type", None) == "turn-ended":
-            usage = getattr(update, "usage", None)
-            if usage is not None and hasattr(usage, "to_json"):
-                self._latest_usage = usage.to_json()
-            elif isinstance(usage, Mapping):
-                self._latest_usage = dict(usage)
+            normalized_usage = _normalize_sdk_usage_payload(getattr(update, "usage", None))
+            if normalized_usage is not None:
+                self._latest_usage = normalized_usage
             return
         if (
             isinstance(update, SummaryStartedUpdate)
@@ -864,10 +910,7 @@ class CursorSdkSession(ProcessSession):
             mcp_tc = tool_call.get("mcpToolCall")
             if isinstance(mcp_tc, Mapping):
                 mcp_args = mcp_tc.get("args")
-                if isinstance(mcp_args, Mapping) and (
-                    _is_hub_ask_user_tool_name(str(mcp_args.get("toolName") or ""))
-                    or _is_hub_ask_user_tool_name(str(mcp_args.get("name") or ""))
-                ):
+                if isinstance(mcp_args, Mapping) and _is_hub_ask_user_tool_call(None, mcp_args):
                     self._question_call_ids.add(call_id)
                     return
             if any(str(k).endswith("ToolCall") for k in tool_call.keys()):
@@ -881,20 +924,19 @@ class CursorSdkSession(ProcessSession):
                     generation=generation,
                 )
                 return
-            name = str(tool_call.get("name") or tool_call.get("toolName") or "Tool")
-            if _is_hub_ask_user_tool_name(name):
-                self._question_call_ids.add(call_id)
-                return
+            name = str(
+                tool_call.get("type")
+                or tool_call.get("name")
+                or tool_call.get("toolName")
+                or "Tool"
+            )
             raw_args = tool_call.get("args")
             args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
+            if _is_hub_ask_user_tool_call(name, args):
+                self._question_call_ids.add(call_id)
+                return
             result = tool_call.get("result")
             status = "in_progress" if subtype == "started" else "completed"
-            if (
-                subtype == "completed"
-                and isinstance(result, Mapping)
-                and (result.get("error") or result.get("isError"))
-            ):
-                status = "failed"
             self._enqueue_acp_tool_update(
                 call_id=call_id,
                 name=name,
@@ -914,18 +956,23 @@ class CursorSdkSession(ProcessSession):
         result: Any = None,
         generation: int,
     ) -> None:
-        if not call_id or call_id in self._question_call_ids or _is_hub_ask_user_tool_name(name):
+        if (
+            not call_id
+            or call_id in self._question_call_ids
+            or _is_hub_ask_user_tool_call(name, args)
+        ):
             if call_id:
                 self._question_call_ids.add(call_id)
             return
         kind, title, raw_input = _derive_sdk_tool_kind_and_title(name, args)
-        raw_output = result
-        if (
-            raw_output is None
-            and status in {"completed", "failed"}
-            and call_id in self._shell_output_by_call_id
-        ):
-            raw_output = dict(self._shell_output_by_call_id[call_id])
+        raw_output: Any = None
+        if status in {"completed", "failed"}:
+            raw_output, result_failed = _unwrap_sdk_tool_result(
+                result,
+                shell_output=self._shell_output_by_call_id.get(call_id),
+            )
+            if result_failed:
+                status = "failed"
         update_payload: Dict[str, Any] = {
             "sessionUpdate": "tool_call_update",
             "toolCallId": call_id,
@@ -1000,16 +1047,7 @@ class CursorSdkSession(ProcessSession):
             text = getattr(msg, "text", "")
             if isinstance(text, str) and text and not self._saw_thinking_deltas:
                 self._enqueue_notification_nowait(
-                    {
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "agent_thought_chunk",
-                                "content": {"type": "text", "text": text},
-                            },
-                        },
-                    },
+                    _session_update_chunk(sid, "agent_thought_chunk", text),
                     generation=generation,
                 )
             return
@@ -1026,16 +1064,7 @@ class CursorSdkSession(ProcessSession):
                         if not self._saw_text_deltas:
                             self._streamed_text += btext
                             self._enqueue_notification_nowait(
-                                {
-                                    "method": "session/update",
-                                    "params": {
-                                        "sessionId": sid,
-                                        "update": {
-                                            "sessionUpdate": "agent_message_chunk",
-                                            "content": {"type": "text", "text": btext},
-                                        },
-                                    },
-                                },
+                                _session_update_chunk(sid, "agent_message_chunk", btext),
                                 generation=generation,
                             )
                         elif btext.startswith(self._streamed_text) and len(btext) > len(
@@ -1044,16 +1073,7 @@ class CursorSdkSession(ProcessSession):
                             suffix = btext[len(self._streamed_text) :]
                             self._streamed_text = btext
                             self._enqueue_notification_nowait(
-                                {
-                                    "method": "session/update",
-                                    "params": {
-                                        "sessionId": sid,
-                                        "update": {
-                                            "sessionUpdate": "agent_message_chunk",
-                                            "content": {"type": "text", "text": suffix},
-                                        },
-                                    },
-                                },
+                                _session_update_chunk(sid, "agent_message_chunk", suffix),
                                 generation=generation,
                             )
                     elif isinstance(block, ToolUseBlock) or btype == "tool_use":
@@ -1131,11 +1151,9 @@ class CursorSdkSession(ProcessSession):
             )
             return
         if isinstance(msg, SDKUsageMessage) or msg_type == "usage":
-            usage = getattr(msg, "usage", None)
-            if usage is not None and hasattr(usage, "to_json"):
-                self._latest_usage = usage.to_json()
-            elif isinstance(usage, Mapping):
-                self._latest_usage = dict(usage)
+            normalized_usage = _normalize_sdk_usage_payload(getattr(msg, "usage", None))
+            if normalized_usage is not None:
+                self._latest_usage = normalized_usage
             return
         if isinstance(msg, SDKSummaryMessage) or msg_type == "summary":
             status = str(getattr(msg, "status", "") or "").lower()
@@ -1173,13 +1191,9 @@ class CursorSdkSession(ProcessSession):
 
     def _extract_usage_dict(self, result: Optional[RunResult]) -> Optional[Dict[str, Any]]:
         if result is not None:
-            usage = getattr(result, "usage", None)
-            if usage is not None and hasattr(usage, "to_json"):
-                raw = usage.to_json()
-                if isinstance(raw, Mapping) and raw:
-                    return dict(raw)
-            elif isinstance(usage, Mapping) and usage:
-                return dict(usage)
+            normalized = _normalize_sdk_usage_payload(getattr(result, "usage", None))
+            if normalized is not None:
+                return normalized
         if isinstance(self._latest_usage, Mapping) and self._latest_usage:
             return dict(self._latest_usage)
         return None
@@ -1239,16 +1253,7 @@ class CursorSdkSession(ProcessSession):
             ):
                 self._streamed_text = final_text
                 await self._enqueue_notification(
-                    {
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": sid,
-                            "update": {
-                                "sessionUpdate": "agent_message_chunk",
-                                "content": {"type": "text", "text": final_text},
-                            },
-                        },
-                    },
+                    _session_update_chunk(sid, "agent_message_chunk", final_text),
                     generation=generation,
                 )
             ok_payload: Dict[str, Any] = {
@@ -1351,11 +1356,7 @@ class CursorSdkSession(ProcessSession):
             _, stale_agent = self._pending_rotation
             self._pending_rotation = None
             await self._safe_close_agent(stale_agent)
-        api_key = (
-            (self.session.env.get("CURSOR_API_KEY") or "").strip()
-            or (os.environ.get("CURSOR_API_KEY") or "").strip()
-            or None
-        )
+        api_key = _resolve_sdk_api_key(self.session)
         new_agent = await AsyncAgent.create(
             self._build_agent_options(),
             client=self._sdk_client,
@@ -1373,17 +1374,19 @@ class CursorSdkSession(ProcessSession):
         _, new_agent = self._pending_rotation
         self._pending_rotation = None
         old_agent = self._sdk_agent
-        if (
-            old_agent is not None
-            and old_agent is not new_agent
-            and self._sdk_client is not None
-            and getattr(old_agent, "agent_id", None)
-        ):
+        if old_agent is not None and old_agent is not new_agent:
+            if self._sdk_client is not None and getattr(old_agent, "agent_id", None):
+                try:
+                    unregister = getattr(self._sdk_client, "_unregister_custom_tools", None)
+                    if callable(unregister):
+                        unregister(old_agent.agent_id)
+                except Exception:
+                    pass
             try:
-                unregister = getattr(self._sdk_client, "_unregister_custom_tools", None)
-                if callable(unregister):
-                    unregister(old_agent.agent_id)
-            except Exception:
+                loop = self._loop or asyncio.get_running_loop()
+                if loop.is_running():
+                    loop.create_task(self._safe_close_agent(old_agent))
+            except RuntimeError:
                 pass
         self._sdk_agent = new_agent
         self._sdk_agent_id = conversation_id

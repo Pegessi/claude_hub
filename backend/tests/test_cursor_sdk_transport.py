@@ -285,7 +285,7 @@ async def test_launch_bridge_uses_isolated_state_root_and_creates_fresh_agent(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    expected_state_root = cursor_sdk_state_root()
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path / "runtime"))
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir(parents=True)
     fake_client = _FakeClient()
@@ -317,6 +317,13 @@ async def test_launch_bridge_uses_isolated_state_root_and_creates_fresh_agent(
         agent_session_id_verified=False,
         env={"CURSOR_MODEL": "claude-sonnet-4-6"},
     )
+    expected_state_root = cursor_sdk_state_root(session)
+    other_session = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(workspace_dir),
+    )
+    other_session.id = "sess-cursor-sdk-2"
+    assert cursor_sdk_state_root(other_session) != expected_state_root
     native = CursorSdkNativeSession(
         session,
         conversation_id_persist=persisted_ids.append,
@@ -327,6 +334,11 @@ async def test_launch_bridge_uses_isolated_state_root_and_creates_fresh_agent(
         assert Path(launch_calls[0]["state_root"]) == expected_state_root
         assert expected_state_root.is_dir()
         assert Path(launch_calls[0]["workspace"]) == workspace_dir.resolve()
+        launch_local = launch_calls[0]["local"]
+        assert isinstance(launch_local, cursor_sdk_mod.LocalAgentOptions)
+        assert isinstance(launch_local.store, cursor_sdk_mod.LocalAgentStoreConfig)
+        assert launch_local.store.type == "jsonl"
+        assert Path(launch_local.store.root_dir or "") == expected_state_root
         resume_mock.assert_not_awaited()
         assert len(create_calls) == 1
         opts: AgentOptions = create_calls[0]["options"]
@@ -335,6 +347,9 @@ async def test_launch_bridge_uses_isolated_state_root_and_creates_fresh_agent(
         assert opts.disallowed_tools == ("askQuestion",)
         assert isinstance(opts.local, cursor_sdk_mod.LocalAgentOptions)
         assert Path(opts.local.cwd or "") == workspace_dir.resolve()
+        assert isinstance(opts.local.store, cursor_sdk_mod.LocalAgentStoreConfig)
+        assert opts.local.store.type == "jsonl"
+        assert Path(opts.local.store.root_dir or "") == expected_state_root
         assert HUB_ASK_USER_TOOL_NAME in (opts.local.custom_tools or {})
         assert callable(opts.local.on_tool_approval)
         assert native.active_thread_id == "sdk-created-agent-42"
@@ -500,8 +515,10 @@ async def test_stream_events_tools_subagents_and_usage_normalize_end_to_end(
 ) -> None:
     monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path / "runtime"))
     fake_client = _FakeClient()
+    # In @cursor/sdk TokenUsage, input_tokens (470) already includes
+    # cache_read_tokens (300) and cache_write_tokens (50); total_tokens = 470 + 45 = 515.
     usage_obj = TokenUsage(
-        input_tokens=120,
+        input_tokens=470,
         output_tokens=45,
         cache_read_tokens=300,
         cache_write_tokens=50,
@@ -519,7 +536,10 @@ async def test_stream_events_tools_subagents_and_usage_normalize_end_to_end(
                     type="tool-call-started",
                     call_id="tc-shell-1",
                     model_call_id="mc-1",
-                    tool_call={"name": "Shell", "args": {"command": "pytest -q"}},
+                    tool_call={
+                        "type": "shell",
+                        "args": {"command": "pytest -q", "workingDirectory": str(tmp_path)},
+                    },
                 ),
                 ShellToolCallDeltaUpdate(
                     type="shell-tool-call-delta",
@@ -532,7 +552,79 @@ async def test_stream_events_tools_subagents_and_usage_normalize_end_to_end(
                     type="tool-call-completed",
                     call_id="tc-shell-1",
                     model_call_id="mc-1",
-                    tool_call={"name": "Shell", "args": {"command": "pytest -q"}},
+                    tool_call={
+                        "type": "shell",
+                        "args": {"command": "pytest -q", "workingDirectory": str(tmp_path)},
+                        "result": {
+                            "status": "success",
+                            "value": {
+                                "exitCode": 0,
+                                "stdout": "12 passed in 0.4s\n",
+                                "stderr": "",
+                                "executionTime": 400,
+                            },
+                        },
+                    },
+                ),
+                # Real @cursor/sdk ToolCallSchema for custom tools uses type="mcp"
+                # with providerIdentifier="custom-user-tools" and toolName="hub_ask_user".
+                # These must be suppressed so they do not emit duplicate generic tool cards.
+                ToolCallStartedUpdate(
+                    type="tool-call-started",
+                    call_id="tc-ask-suppressed",
+                    model_call_id="mc-ask",
+                    tool_call={
+                        "type": "mcp",
+                        "args": {
+                            "providerIdentifier": "custom-user-tools",
+                            "toolName": HUB_ASK_USER_TOOL_NAME,
+                            "args": {"questions": []},
+                        },
+                    },
+                ),
+                ToolCallCompletedUpdate(
+                    type="tool-call-completed",
+                    call_id="tc-ask-suppressed",
+                    model_call_id="mc-ask",
+                    tool_call={
+                        "type": "mcp",
+                        "args": {
+                            "providerIdentifier": "custom-user-tools",
+                            "toolName": HUB_ASK_USER_TOOL_NAME,
+                            "args": {"questions": []},
+                        },
+                        "result": {
+                            "status": "success",
+                            "value": {"content": [], "isError": False},
+                        },
+                    },
+                ),
+                # Non-zero exitCode in a wrapped shell result must mark the tool call failed.
+                ToolCallStartedUpdate(
+                    type="tool-call-started",
+                    call_id="tc-shell-fail",
+                    model_call_id="mc-2",
+                    tool_call={
+                        "type": "shell",
+                        "args": {"command": "false"},
+                    },
+                ),
+                ToolCallCompletedUpdate(
+                    type="tool-call-completed",
+                    call_id="tc-shell-fail",
+                    model_call_id="mc-2",
+                    tool_call={
+                        "type": "shell",
+                        "args": {"command": "false"},
+                        "result": {
+                            "status": "success",
+                            "value": {
+                                "exitCode": 2,
+                                "stdout": "",
+                                "stderr": "command failed with exit 2",
+                            },
+                        },
+                    },
                 ),
                 TextDeltaUpdate(type="text-delta", text="All tests "),
                 TextDeltaUpdate(type="text-delta", text="passed!"),
@@ -599,14 +691,14 @@ async def test_stream_events_tools_subagents_and_usage_normalize_end_to_end(
         ]
         assert "".join(text_deltas) == "All tests passed!"
         tc_started = [e for e in events if e.type == AgentStreamEventType.TOOL_CALL_STARTED]
-        assert len(tc_started) == 1
-        assert tc_started[0].call_id == "tc-shell-1"
+        assert [e.call_id for e in tc_started] == ["tc-shell-1", "tc-shell-fail"]
         assert tc_started[0].payload["name"] == "Shell"
         tc_completed = [e for e in events if e.type == AgentStreamEventType.TOOL_CALL_COMPLETED]
-        assert len(tc_completed) == 1
-        assert tc_completed[0].call_id == "tc-shell-1"
+        assert [e.call_id for e in tc_completed] == ["tc-shell-1", "tc-shell-fail"]
         assert tc_completed[0].payload["status"] == "completed"
         assert "12 passed in 0.4s" in str(tc_completed[0].payload.get("result") or "")
+        assert tc_completed[1].payload["status"] == "failed"
+        assert "command failed with exit 2" in str(tc_completed[1].payload.get("result") or "")
         status_events = [e for e in events if e.type == AgentStreamEventType.STATUS]
         assert any("Summarizing" in str(e.payload.get("text")) for e in status_events)
         assert any(e.payload.get("provider_status") == "subagent_lifecycle" for e in status_events)
@@ -614,12 +706,14 @@ async def test_stream_events_tools_subagents_and_usage_normalize_end_to_end(
         assert done_ev.type == AgentStreamEventType.TURN_COMPLETED
         assert done_ev.payload["status"] == "completed"
         usage = done_ev.payload["usage"]
-        # Cursor input_tokens (120) + cache_read (300) + cache_write (50) = 470
+        # TokenUsage.input_tokens (470) already includes cache_read (300) + cache_write (50);
+        # verify cache tokens are not added a second time.
         assert usage["input"] == 470
         assert usage["cached"] == 300
         assert usage["cache_write"] == 50
         assert usage["output"] == 45
         assert usage["reasoning"] == 15
+        assert usage["total"] == 215
     finally:
         await native.stop()
 
@@ -1278,8 +1372,257 @@ async def test_conversation_rotation_adopt_and_discard(
         cand2 = await native.rotate_conversation()
         assert cand2 == "sdk-rot-candidate-2"
         native.adopt_rotated_conversation(cand2)
+        await asyncio.sleep(0)
         assert native.active_thread_id == "sdk-rot-candidate-2"
         assert "sdk-rot-initial" in fake_client.unregistered_agents
+        assert agents[0].closed is True
         assert persisted[-1] == "sdk-rot-candidate-2"
     finally:
         await native.stop()
+
+
+# ── 8. Real AsyncClient validation, resume fencing, queue persistence & capabilities ──
+
+
+@pytest.mark.asyncio
+async def test_real_async_client_validation_default_model_api_key_and_sdk_login_blocker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise real ``cursor_sdk.AsyncClient`` / ``AsyncAgent`` over a fake transport."""
+    from cursor_sdk import AsyncClient, ConfigurationError
+
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path / "runtime"))
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    monkeypatch.delenv("GROK_BUILD_API_KEY", raising=False)
+    monkeypatch.delenv("CURSOR_MODEL", raising=False)
+
+    unary_calls: List[tuple[str, str, Dict[str, Any]]] = []
+
+    class _FakeRpcTransport:
+        def __init__(self) -> None:
+            self.closed = False
+
+        async def unary(
+            self,
+            service: str,
+            method: str,
+            message: Dict[str, Any],
+            **kwargs: Any,
+        ) -> Dict[str, Any]:
+            unary_calls.append((service, method, dict(message)))
+            if method == "CreateAgent":
+                return {"agentId": "real-client-agent-1"}
+            if method == "ResumeAgent":
+                return {"agentId": str(message.get("agentId") or "resumed-agent-1")}
+            if method == "CloseAgent":
+                return {}
+            return {}
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    class _FakeBridgeHandle:
+        def __init__(self) -> None:
+            self.process = SimpleNamespace(returncode=None)
+            self.registered: List[str] = []
+            self.unregistered: List[str] = []
+
+        @property
+        def tool_callback_enabled(self) -> bool:
+            return True
+
+        @property
+        def store_callback_enabled(self) -> bool:
+            return False
+
+        def register_custom_tools(
+            self, agent_id: str, tools: Any, on_tool_approval: Any = None
+        ) -> None:
+            self.registered.append(agent_id)
+
+        def unregister_custom_tools(self, agent_id: str) -> None:
+            self.unregistered.append(agent_id)
+
+        async def aclose(self) -> None:
+            self.process.returncode = 0
+
+    def _build_real_client(*, allow_env_fallback: Optional[bool]) -> AsyncClient:
+        transport = _FakeRpcTransport()
+        bridge_handle = _FakeBridgeHandle()
+        client = AsyncClient(
+            base_url="http://127.0.0.1:59999",
+            auth_token="bridge-local-token",
+            max_retries=0,
+            transport=transport,  # type: ignore[arg-type]
+            allow_api_key_env_fallback=allow_env_fallback,
+        )
+        client._owned_bridge = bridge_handle  # type: ignore[assignment]
+        return client
+
+    async def _fake_launch_bridge(**kwargs: Any) -> AsyncClient:
+        return _build_real_client(allow_env_fallback=kwargs.get("allow_api_key_env_fallback"))
+
+    monkeypatch.setattr(cursor_sdk_mod.AsyncClient, "launch_bridge", _fake_launch_bridge)
+
+    # 1) Default session with no CURSOR_MODEL and GROK_BUILD_API_KEY in session.env:
+    #    uses DEFAULT_CURSOR_SDK_MODEL ("default") and succeeds through real AsyncClient.
+    session_create = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(tmp_path),
+        env={"GROK_BUILD_API_KEY": "grok-session-key-1"},
+    )
+    native_create = CursorSdkNativeSession(session_create)
+    try:
+        assert native_create.current_model() is None
+        await native_create.start()
+        assert native_create.active_thread_id == "real-client-agent-1"
+        create_rpc = [c for c in unary_calls if c[1] == "CreateAgent"]
+        assert len(create_rpc) == 1
+        _, _, req_msg = create_rpc[0]
+        opts_payload = req_msg["options"]
+        assert opts_payload["model"] == {"id": "default"}
+        assert opts_payload["apiKey"] == "grok-session-key-1"
+        assert opts_payload["disallowedTools"] == ["askQuestion"]
+        assert opts_payload["local"]["store"] == {
+            "type": "jsonl",
+            "rootDir": str(cursor_sdk_state_root(session_create)),
+        }
+    finally:
+        await native_create.stop()
+
+    # 2) Verified resume session with CURSOR_API_KEY in session.env:
+    #    passes api_key on AgentOptions so AsyncAgent.resume has credentials.
+    unary_calls.clear()
+    session_resume = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(tmp_path),
+        agent_session_id="resumed-agent-1",
+        agent_session_id_verified=True,
+        env={"CURSOR_API_KEY": "cursor-session-key-2"},
+    )
+    native_resume = CursorSdkNativeSession(session_resume)
+    try:
+        await native_resume.start()
+        assert native_resume.active_thread_id == "resumed-agent-1"
+        resume_rpc = [c for c in unary_calls if c[1] == "ResumeAgent"]
+        assert len(resume_rpc) == 1
+        _, _, resume_msg = resume_rpc[0]
+        assert resume_msg["agentId"] == "resumed-agent-1"
+        assert resume_msg["options"]["apiKey"] == "cursor-session-key-2"
+        assert resume_msg["options"]["model"] == {"id": "default"}
+        assert resume_msg["options"]["local"]["store"] == {
+            "type": "jsonl",
+            "rootDir": str(cursor_sdk_state_root(session_resume)),
+        }
+    finally:
+        await native_resume.stop()
+
+    # 3) Python cursor-sdk==1.7.0 client-side missing_api_key blocker when no API key
+    #    is configured (even if ~/.cursor/sdk/auth.json exists on disk).
+    session_no_key = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(tmp_path),
+        env={},
+    )
+    native_no_key = CursorSdkNativeSession(session_no_key)
+    with pytest.raises(ConfigurationError) as exc_info:
+        await native_no_key.start()
+    assert exc_info.value.code == "missing_api_key"
+
+
+@pytest.mark.asyncio
+async def test_resume_fencing_and_persistent_notification_queue_across_restarts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path / "runtime"))
+    monkeypatch.setattr(
+        cursor_sdk_mod.AsyncClient,
+        "launch_bridge",
+        AsyncMock(return_value=_FakeClient()),
+    )
+    create_mock = AsyncMock(return_value=_FakeAgent(agent_id="unexpected-new-agent"))
+    monkeypatch.setattr(cursor_sdk_mod.AsyncAgent, "create", create_mock)
+
+    # Case A: required_conversation_id set via require_resumed_conversation, then
+    # conversation_id becomes unavailable -> must refuse fallback to AsyncAgent.create().
+    session_fenced = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(tmp_path),
+        agent_session_id="fenced-sid-1",
+        agent_session_id_verified=True,
+    )
+    native_fenced = CursorSdkNativeSession(session_fenced)
+    native_fenced.require_resumed_conversation("fenced-sid-1")
+    native_fenced._conversation_id_verified = False
+    with pytest.raises(RuntimeError, match="original provider conversation could not be resumed"):
+        await native_fenced.start()
+    create_mock.assert_not_awaited()
+
+    # Case B: AsyncAgent.resume returns a mismatched agent_id -> must reject before persisting.
+    persisted: List[str] = []
+    mismatched_resume = AsyncMock(return_value=_FakeAgent(agent_id="wrong-agent-id"))
+    monkeypatch.setattr(cursor_sdk_mod.AsyncAgent, "resume", mismatched_resume)
+    session_mismatch = _make_session(
+        cursor_transport="sdk",
+        workspace_path=str(tmp_path),
+        agent_session_id="expected-sid-2",
+        agent_session_id_verified=True,
+    )
+    native_mismatch = CursorSdkNativeSession(
+        session_mismatch, conversation_id_persist=persisted.append
+    )
+    with pytest.raises(RuntimeError, match="different conversation"):
+        await native_mismatch.start()
+    assert persisted == []
+
+    # Case C: A consumer blocked in read_line() before restart_for_recovery()
+    # is not stranded because _notification_queue is preserved across restarts.
+    valid_agent = _FakeAgent(agent_id="expected-sid-2")
+    monkeypatch.setattr(cursor_sdk_mod.AsyncAgent, "resume", AsyncMock(return_value=valid_agent))
+    native_queue = CursorSdkNativeSession(session_mismatch)
+    try:
+        await native_queue.start()
+        queue_before = native_queue._notification_queue
+        reader_task = asyncio.create_task(native_queue.read_line())
+        await asyncio.sleep(0.02)
+        await native_queue.restart_for_recovery()
+        assert native_queue._notification_queue is queue_before
+        native_queue._enqueue_notification_nowait(
+            {"type": "acp_status", "state": "connected", "text": "Recovered"}
+        )
+        got = await asyncio.wait_for(reader_task, timeout=2.0)
+        assert got is not None
+        assert got["text"] == "Recovered"
+    finally:
+        await native_queue.stop()
+
+
+def test_capabilities_uses_bundled_cursor_sdk_bridge_without_legacy_agent_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CLAUDE_HUB_RUNTIME_HOME", str(tmp_path / "runtime"))
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(cursor_sdk_mod.shutil, "which", lambda *_a, **_kw: None)
+
+    fake_bridge = tmp_path / "cursor-sdk-bridge"
+    fake_bridge.write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(cursor_sdk_mod, "resolve_bridge_path", lambda: str(fake_bridge))
+
+    session = _make_session(cursor_transport="sdk", workspace_path=str(tmp_path))
+    native = CursorSdkNativeSession(session)
+    caps = native.capabilities()
+    assert caps.structured is True
+    assert native._last_error is None
+
+    # When bundled bridge is missing, capabilities() reports structured=False
+    monkeypatch.setattr(
+        cursor_sdk_mod,
+        "resolve_bridge_path",
+        lambda: str(tmp_path / "nonexistent-bridge"),
+    )
+    caps_missing = native.capabilities()
+    assert caps_missing.structured is False
+    assert native._last_error == "cursor-sdk-bridge binary not found"
