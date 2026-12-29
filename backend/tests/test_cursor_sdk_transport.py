@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -334,6 +335,8 @@ async def test_launch_bridge_uses_isolated_state_root_and_creates_fresh_agent(
         assert Path(launch_calls[0]["state_root"]) == expected_state_root
         assert expected_state_root.is_dir()
         assert Path(launch_calls[0]["workspace"]) == workspace_dir.resolve()
+        assert launch_calls[0]["http_client"] is not None
+        assert launch_calls[0]["http_client"].trust_env is False
         launch_local = launch_calls[0]["local"]
         assert isinstance(launch_local, cursor_sdk_mod.LocalAgentOptions)
         assert isinstance(launch_local.store, cursor_sdk_mod.LocalAgentStoreConfig)
@@ -1529,6 +1532,27 @@ async def test_real_async_client_validation_default_model_api_key_and_sdk_login_
     with pytest.raises(ConfigurationError) as exc_info:
         await native_no_key.start()
     assert exc_info.value.code == "missing_api_key"
+
+
+def test_resolve_sdk_api_key_reads_login_auth_file_and_env_precedence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    monkeypatch.delenv("GROK_BUILD_API_KEY", raising=False)
+    auth_file = tmp_path / "cursor-sdk-auth.json"
+    auth_file.write_text(json.dumps({"apiKey": "login-file-key"}), encoding="utf-8")
+    monkeypatch.setenv("CURSOR_SDK_AUTH_FILE", str(auth_file))
+    session = _make_session(cursor_transport="sdk", env={})
+
+    assert cursor_sdk_mod._resolve_sdk_api_key(session) == "login-file-key"
+
+    monkeypatch.setenv("CURSOR_API_KEY", "env-key")
+    assert cursor_sdk_mod._resolve_sdk_api_key(session) == "env-key"
+
+    monkeypatch.delenv("CURSOR_API_KEY", raising=False)
+    monkeypatch.setenv("GROK_BUILD_API_KEY", "grok-key")
+    assert cursor_sdk_mod._resolve_sdk_api_key(session) == "grok-key"
 
 
 @pytest.mark.asyncio

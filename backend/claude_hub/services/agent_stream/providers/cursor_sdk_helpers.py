@@ -30,6 +30,7 @@ _BUILT_IN_ASK_QUESTION_TOOL = "askQuestion"
 _SDK_BRIDGE_STARTUP_TIMEOUT_S = 30.0
 _SDK_CANCEL_CONFIRM_TIMEOUT_S = 10.0
 _SDK_API_KEY_ENV_NAMES: Tuple[str, ...] = ("GROK_BUILD_API_KEY", "CURSOR_API_KEY")
+_SDK_LOGIN_AUTH_FILE_ENV = "CURSOR_SDK_AUTH_FILE"
 _HUB_ASK_USER_SYSTEM_PROMPT_APPEND = (
     "When you need to ask the user a structured question with selectable options, "
     "call the `hub_ask_user` tool instead of `AskQuestion`."
@@ -136,8 +137,32 @@ def cursor_sdk_transport_enabled(session: ManagedSession) -> bool:
     return False
 
 
+def _read_sdk_login_api_key() -> Optional[str]:
+    """Read the key persisted by the official TypeScript SDK Login flow.
+
+    Python ``cursor-sdk`` 1.7.0 only resolves explicit keys from its
+    ``GROK_BUILD_API_KEY`` / ``CURSOR_API_KEY`` environment chain; it does not
+    read ``~/.cursor/sdk/auth.json`` itself. Hub performs that local-file
+    fallback without logging the credential.
+    """
+    raw_path = os.environ.get(_SDK_LOGIN_AUTH_FILE_ENV, "").strip()
+    auth_path = (
+        Path(raw_path).expanduser() if raw_path else Path.home() / ".cursor" / "sdk" / "auth.json"
+    )
+    try:
+        payload = json.loads(auth_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    key = payload.get("apiKey")
+    if isinstance(key, str) and key.strip():
+        return key.strip()
+    return None
+
+
 def _resolve_sdk_api_key(session: ManagedSession) -> Optional[str]:
-    """Resolve per-session Cursor SDK API key from ``session.env`` or ``os.environ``.
+    """Resolve the Cursor SDK key from session env, process env, or SDK Login file.
 
     Mirrors ``cursor_sdk._helpers._API_KEY_ENV_NAMES`` where ``GROK_BUILD_API_KEY``
     takes precedence over ``CURSOR_API_KEY``.
@@ -150,7 +175,7 @@ def _resolve_sdk_api_key(session: ManagedSession) -> Optional[str]:
             raw = scope.get(key)
             if isinstance(raw, str) and raw.strip():
                 return raw.strip()
-    return None
+    return _read_sdk_login_api_key()
 
 
 def cursor_sdk_state_root(session: Optional[ManagedSession] = None) -> Path:

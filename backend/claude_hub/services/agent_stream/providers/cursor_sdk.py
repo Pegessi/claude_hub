@@ -20,6 +20,7 @@ import shutil
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Mapping, Optional, Tuple
 
+import httpx
 from cursor_sdk import (
     AgentOptions,
     AsyncAgent,
@@ -129,6 +130,7 @@ class CursorSdkSession(ProcessSession):
         self._restart_before_send = False
         self._launch_fingerprint: Optional[str] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._sdk_http_client: Optional[httpx.AsyncClient] = None
         self._sdk_client: Optional[AsyncClient] = None
         self._sdk_agent: Optional[AsyncAgent] = None
         self._sdk_agent_id: Optional[str] = None
@@ -303,13 +305,26 @@ class CursorSdkSession(ProcessSession):
             store_cfg = LocalAgentStoreConfig(type="jsonl", root_dir=str(state_root))
             api_key = _resolve_sdk_api_key(self.session)
             allow_env_fallback = True if api_key else None
-            client = await AsyncClient.launch_bridge(
-                workspace=workspace,
-                state_root=str(state_root),
-                local=LocalAgentOptions(cwd=workspace, store=store_cfg),
-                timeout=_SDK_BRIDGE_STARTUP_TIMEOUT_S,
-                allow_api_key_env_fallback=allow_env_fallback,
+            # The SDK client only calls the loopback bridge. Do not let ambient
+            # proxy/NO_PROXY parsing (for example IPv6 CIDR entries) affect it.
+            sdk_http_client = httpx.AsyncClient(
+                trust_env=False,
+                follow_redirects=True,
+                timeout=httpx.Timeout(_SDK_BRIDGE_STARTUP_TIMEOUT_S),
             )
+            self._sdk_http_client = sdk_http_client
+            try:
+                client = await AsyncClient.launch_bridge(
+                    workspace=workspace,
+                    state_root=str(state_root),
+                    local=LocalAgentOptions(cwd=workspace, store=store_cfg),
+                    timeout=_SDK_BRIDGE_STARTUP_TIMEOUT_S,
+                    allow_api_key_env_fallback=allow_env_fallback,
+                    http_client=sdk_http_client,
+                )
+            except BaseException:
+                await self._close_sdk_resources_locked()
+                raise
             self._sdk_client = client
             try:
                 options = self._build_agent_options()
@@ -1440,6 +1455,16 @@ class CursorSdkSession(ProcessSession):
                         await res
             except Exception:
                 logger.debug("Cursor SDK client.aclose() failed during cleanup", exc_info=True)
+        http_client = self._sdk_http_client
+        self._sdk_http_client = None
+        if http_client is not None:
+            try:
+                await http_client.aclose()
+            except Exception:
+                logger.debug(
+                    "Cursor SDK loopback httpx client close failed during cleanup",
+                    exc_info=True,
+                )
 
     async def aclose(self) -> None:
         """Close the Cursor SDK agent and bridge client."""
