@@ -432,11 +432,7 @@ def _extract_mcp_content_text(content: Any) -> str:
     return "\n".join(texts)
 
 
-def _unwrap_sdk_tool_result(
-    result: Any,
-    *,
-    shell_output: Optional[Mapping[str, str]] = None,
-) -> Tuple[Any, bool]:
+def _unwrap_sdk_tool_result(result: Any) -> Tuple[Any, bool]:
     """Unwrap ``@cursor/sdk`` ``ToolCallSchema`` ``{status, value|error}`` result envelopes.
 
     Returns ``(raw_output, is_failed)`` suitable for ``CursorCliTranscriptAdapter``.
@@ -457,10 +453,6 @@ def _unwrap_sdk_tool_result(
         val = result.get("value")
         if isinstance(val, Mapping):
             unwrapped = dict(val)
-            if shell_output:
-                for stream_key in ("stdout", "stderr"):
-                    if not unwrapped.get(stream_key) and shell_output.get(stream_key):
-                        unwrapped[stream_key] = shell_output[stream_key]
             if isinstance(unwrapped.get("content"), list) and "isError" in unwrapped:
                 mcp_text = _extract_mcp_content_text(unwrapped.get("content"))
                 if unwrapped.get("isError") is True:
@@ -484,16 +476,10 @@ def _unwrap_sdk_tool_result(
         return val, False
 
     if result is None:
-        if shell_output and (shell_output.get("stdout") or shell_output.get("stderr")):
-            return dict(shell_output), False
         return None, False
 
     if isinstance(result, Mapping):
         unwrapped = dict(result)
-        if shell_output:
-            for stream_key in ("stdout", "stderr"):
-                if not unwrapped.get(stream_key) and shell_output.get(stream_key):
-                    unwrapped[stream_key] = shell_output[stream_key]
         is_failed = bool(
             unwrapped.get("error")
             or unwrapped.get("isError")

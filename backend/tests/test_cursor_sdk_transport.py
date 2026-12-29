@@ -106,16 +106,13 @@ class _FakeRun:
         *,
         run_id: str = "run-1",
         agent_id: str = "sdk-agent-1",
-        deltas: Optional[List[Any]] = None,
         stream_items: Optional[List[Any]] = None,
         result: Optional[RunResult] = None,
         wait_gate: Optional[asyncio.Event] = None,
         stream_error: Optional[BaseException] = None,
-        on_delta_cb: Optional[Callable[[Any], None]] = None,
     ) -> None:
         self.id = run_id
         self.agent_id = agent_id
-        self._deltas = list(deltas or [])
         self._stream_items = list(stream_items or [])
         self._result = result or RunResult(
             id=run_id,
@@ -125,15 +122,10 @@ class _FakeRun:
         )
         self._wait_gate = wait_gate
         self._stream_error = stream_error
-        self._on_delta_cb = on_delta_cb
         self.cancelled = False
         self._cancel_event = asyncio.Event()
 
     async def stream(self) -> AsyncIterator[Any]:
-        for delta in self._deltas:
-            if self._on_delta_cb is not None:
-                self._on_delta_cb(delta)
-            await asyncio.sleep(0)
         if self._stream_error is not None:
             raise self._stream_error
         for item in self._stream_items:
@@ -182,7 +174,7 @@ class _FakeAgent:
         self.sent_calls.append((message, options))
         if self._run_factory is not None:
             return self._run_factory(message, options)
-        return _FakeRun(agent_id=self.agent_id, on_delta_cb=options.on_delta)
+        return _FakeRun(agent_id=self.agent_id)
 
     async def close(self) -> None:
         self.closed = True
@@ -451,7 +443,7 @@ async def test_send_message_builds_user_message_with_base64_images_and_turn_opti
         main_thread_id="sdk-img-agent",
     )
     try:
-        await native.set_mode(ChatMode.PLAN.value)
+        native._current_mode = ChatMode.PLAN.value
         await native.send_message("Inspect this screenshot", [_VALID_PNG])
         assert native._staged_images == []
         assert len(fake_agent.sent_calls) == 1
@@ -748,7 +740,6 @@ async def test_failed_run_result_emits_error_and_failed_turn_completed(
                 error_code="auth_failed",
                 error_message="The provider refused to serve this request based on the content",
             ),
-            on_delta_cb=opts.on_delta,
         )
 
     fake_agent = _FakeAgent(agent_id="sdk-agent-err", run_factory=_make_failed_run)
@@ -951,7 +942,7 @@ async def test_solo_mode_auto_approves_in_default_mode_but_prompts_in_plan_mode(
         assert native._pending_permissions == {}
         # Plan mode + solo_mode=True -> still prompts
         native._end_turn()
-        await native.set_mode(ChatMode.PLAN.value)
+        native._current_mode = ChatMode.PLAN.value
         native._begin_turn()
         req_plan = ShellToolApprovalRequest(
             kind="shell",
@@ -1097,7 +1088,6 @@ async def test_cancel_active_turn_cancels_run_and_cleans_up_pending_futures(
             run_id="run-cancel-1",
             agent_id="sdk-agent-cancel",
             wait_gate=wait_gate,
-            on_delta_cb=opts.on_delta,
         )
         created_runs.append(run)
         return run
@@ -1298,7 +1288,6 @@ async def test_bridge_death_mid_turn_cleans_up_futures_and_marks_restart(
             run_id="run-crash-1",
             agent_id="sdk-agent-crash",
             stream_error=RuntimeError("cursor-sdk-bridge exited unexpectedly"),
-            on_delta_cb=opts.on_delta,
         )
 
     fake_agent = _FakeAgent(agent_id="sdk-agent-crash", run_factory=_make_crashing_run)

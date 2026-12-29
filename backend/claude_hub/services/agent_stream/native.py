@@ -94,13 +94,13 @@ from .providers.contracts import ModelCatalog
 from .providers.contracts import ProviderGoal as ProviderGoal
 from .providers.contracts import ProviderRuntime
 from .providers.cursor import CursorSession
+from .providers.cursor_sdk import HUB_ASK_USER_INPUT_SCHEMA as HUB_ASK_USER_INPUT_SCHEMA
+from .providers.cursor_sdk import HUB_ASK_USER_TOOL_NAME as HUB_ASK_USER_TOOL_NAME
 from .providers.cursor_sdk import (
-    HUB_ASK_USER_INPUT_SCHEMA,
-    HUB_ASK_USER_TOOL_NAME,
     CursorSdkSession,
-    cursor_sdk_state_root,
-    cursor_sdk_transport_enabled,
 )
+from .providers.cursor_sdk import cursor_sdk_state_root as cursor_sdk_state_root
+from .providers.cursor_sdk import cursor_sdk_transport_enabled as cursor_sdk_transport_enabled
 from .providers.process import ProcessSession
 
 # Preserve the legacy import and monkeypatch targets used by adapters/sessions.

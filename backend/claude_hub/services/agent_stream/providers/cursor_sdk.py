@@ -135,13 +135,11 @@ class CursorSdkSession(ProcessSession):
         self._resolved_question_results: Dict[str, Dict[str, Any]] = {}
         self._question_call_ids: set[str] = set()
         self._next_callback_seq = 0
-        self._saw_text_deltas = False
-        self._saw_thinking_deltas = False
-        self._streamed_text = ""
+        self._emitted_assistant_text = False
         self._latest_usage: Optional[Dict[str, Any]] = None
-        self._shell_output_by_call_id: Dict[str, Dict[str, str]] = {}
         self._seen_subagent_ids: set[str] = set()
         self._pending_rotation: Optional[Tuple[str, AsyncAgent]] = None
+        self._detached_close_tasks: set[asyncio.Task[None]] = set()
 
     @property
     def active_thread_id(self) -> Optional[str]:
@@ -704,11 +702,8 @@ class CursorSdkSession(ProcessSession):
             )
             user_message = UserMessage(text=text, images=sdk_images)
             self._suppress_active_turn_updates = False
-            self._saw_text_deltas = False
-            self._saw_thinking_deltas = False
-            self._streamed_text = ""
+            self._emitted_assistant_text = False
             self._latest_usage = None
-            self._shell_output_by_call_id.clear()
             self._seen_subagent_ids.clear()
             self._resolved_question_results.clear()
             self._question_call_ids.clear()
@@ -756,10 +751,7 @@ class CursorSdkSession(ProcessSession):
         kind, title, raw_input = _derive_sdk_tool_kind_and_title(name, args)
         raw_output: Any = None
         if status in {"completed", "failed"}:
-            raw_output, result_failed = _unwrap_sdk_tool_result(
-                result,
-                shell_output=self._shell_output_by_call_id.get(call_id),
-            )
+            raw_output, result_failed = _unwrap_sdk_tool_result(result)
             if result_failed:
                 status = "failed"
         update_payload: Dict[str, Any] = {
@@ -803,7 +795,7 @@ class CursorSdkSession(ProcessSession):
             return
         if isinstance(msg, SDKThinkingMessage) or msg_type == "thinking":
             text = getattr(msg, "text", "")
-            if isinstance(text, str) and text and not self._saw_thinking_deltas:
+            if isinstance(text, str) and text:
                 self._enqueue_notification_nowait(
                     _session_update_chunk(sid, "agent_thought_chunk", text),
                     generation=generation,
@@ -819,21 +811,11 @@ class CursorSdkSession(ProcessSession):
                         btext = getattr(block, "text", "")
                         if not isinstance(btext, str) or not btext:
                             continue
-                        if not self._saw_text_deltas:
-                            self._streamed_text += btext
-                            self._enqueue_notification_nowait(
-                                _session_update_chunk(sid, "agent_message_chunk", btext),
-                                generation=generation,
-                            )
-                        elif btext.startswith(self._streamed_text) and len(btext) > len(
-                            self._streamed_text
-                        ):
-                            suffix = btext[len(self._streamed_text) :]
-                            self._streamed_text = btext
-                            self._enqueue_notification_nowait(
-                                _session_update_chunk(sid, "agent_message_chunk", suffix),
-                                generation=generation,
-                            )
+                        self._emitted_assistant_text = True
+                        self._enqueue_notification_nowait(
+                            _session_update_chunk(sid, "agent_message_chunk", btext),
+                            generation=generation,
+                        )
                     elif isinstance(block, ToolUseBlock) or btype == "tool_use":
                         tc_id = str(getattr(block, "id", "") or "")
                         tc_name = str(getattr(block, "name", "") or "Tool")
@@ -1003,13 +985,8 @@ class CursorSdkSession(ProcessSession):
                 await self._enqueue_notification(err_payload, generation=generation)
                 return
             final_text = getattr(result, "result", None) if result is not None else None
-            if (
-                isinstance(final_text, str)
-                and final_text
-                and not self._saw_text_deltas
-                and not self._streamed_text
-            ):
-                self._streamed_text = final_text
+            if isinstance(final_text, str) and final_text and not self._emitted_assistant_text:
+                self._emitted_assistant_text = True
                 await self._enqueue_notification(
                     _session_update_chunk(sid, "agent_message_chunk", final_text),
                     generation=generation,
@@ -1160,7 +1137,9 @@ class CursorSdkSession(ProcessSession):
             try:
                 loop = self._loop or asyncio.get_running_loop()
                 if loop.is_running():
-                    loop.create_task(self._safe_close_agent(old_agent))
+                    close_task = loop.create_task(self._safe_close_agent(old_agent))
+                    self._detached_close_tasks.add(close_task)
+                    close_task.add_done_callback(self._detached_close_tasks.discard)
             except RuntimeError:
                 logger.debug("Cursor SDK old-agent close scheduling failed", exc_info=True)
 
@@ -1221,6 +1200,13 @@ class CursorSdkSession(ProcessSession):
                     close_fn()
                 except Exception:
                     logger.warning("Cursor SDK callback server close failed", exc_info=True)
+        stderr_task = getattr(owned_bridge, "_stderr_task", None)
+        if isinstance(stderr_task, asyncio.Task) and not stderr_task.done():
+            stderr_task.cancel()
+            try:
+                await stderr_task
+            except (asyncio.CancelledError, Exception):
+                pass
 
     async def _close_sdk_resources_locked(self) -> None:
         self._cancel_all_pending_interactions("Session stopped")
