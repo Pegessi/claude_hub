@@ -92,7 +92,7 @@ class ProcessStateMixin(ProcessHost):
         self.managed_session_id = managed_session_id
         self.cursor_transport = (
             cursor_transport
-            if cursor_transport in {"acp", "terminal_transcript", "native"}
+            if cursor_transport in {"acp", "terminal_transcript", "native", "sdk"}
             else "terminal"
         )
         self.cursor_data_dir = cursor_data_dir

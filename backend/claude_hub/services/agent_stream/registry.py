@@ -59,6 +59,6 @@ def get_adapter_for_session(
         # "native" uses the ProviderSession directly; "acp" and
         # "terminal_transcript" are the transcript-based structured paths.
         # "terminal" (raw TUI) fails closed for structured.
-        if transport not in ("acp", "terminal_transcript", "native"):
+        if transport not in ("acp", "terminal_transcript", "native", "sdk"):
             return None
     return adapter_cls()

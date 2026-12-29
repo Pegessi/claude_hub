@@ -94,6 +94,13 @@ from .providers.contracts import ModelCatalog
 from .providers.contracts import ProviderGoal as ProviderGoal
 from .providers.contracts import ProviderRuntime
 from .providers.cursor import CursorSession
+from .providers.cursor_sdk import (
+    HUB_ASK_USER_INPUT_SCHEMA,
+    HUB_ASK_USER_TOOL_NAME,
+    CursorSdkSession,
+    cursor_sdk_state_root,
+    cursor_sdk_transport_enabled,
+)
 from .providers.process import ProcessSession
 
 # Preserve the legacy import and monkeypatch targets used by adapters/sessions.
@@ -793,6 +800,10 @@ class CursorNativeSession(CursorSession, ProviderSession):
     """Cursor one-shot transport."""
 
 
+class CursorSdkNativeSession(CursorSdkSession, ProviderSession):
+    """Cursor official Python SDK bridge transport (opt-in)."""
+
+
 class AntigravityNativeSession(AntigravitySession, ProviderSession):
     """Antigravity (agy) persistent stream-json transport."""
 
@@ -833,6 +844,8 @@ def create_native_session(
         "seed_history": seed_history,
         "on_seed_consumed": on_seed_consumed,
     }
+    if session.agent_type == AgentType.CURSOR and cursor_sdk_transport_enabled(session):
+        return CursorSdkNativeSession(session, **kwargs)
     session_cls = _NATIVE_SESSION_CLASSES.get(session.agent_type)
     if session_cls is None:
         if session.agent_type == AgentType.MASO:

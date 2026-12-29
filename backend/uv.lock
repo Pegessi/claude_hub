@@ -178,6 +178,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "click" },
+    { name = "cursor-sdk" },
     { name = "fastapi" },
     { name = "httpx", extra = ["socks"] },
     { name = "lark-oapi" },
@@ -218,6 +219,7 @@ dev = [
 requires-dist = [
     { name = "black", marker = "extra == 'dev'", specifier = ">=24.8.0" },
     { name = "click", specifier = ">=8.1.0" },
+    { name = "cursor-sdk", specifier = "==1.7.0" },
     { name = "fastapi", specifier = ">=0.115.0" },
     { name = "httpx", extras = ["socks"], specifier = ">=0.27.0" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.13.0" },
@@ -368,6 +370,22 @@ wheels = [
 [package.optional-dependencies]
 toml = [
     { name = "tomli", marker = "python_full_version <= '3.11'" },
+]
+
+[[package]]
+name = "cursor-sdk"
+version = "1.7.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "httpx" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f6/fd/44490691a0b1a558fc863a8100e147144673950a0be4e43f76f93e53275a/cursor_sdk-1.7.0.tar.gz", hash = "sha256:2625300884ef88b450f4369dae57f4b23d944073ea2956c940497007b2e52d56", size = 1300, upload-time = "2026-12-22T19:47:02.721Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9f/a5/71d997ca6933a54dcc96be4ed56932f13edc5493a2560902738f43e85b8f/cursor_sdk-1.7.0-py3-none-macosx_11_0_arm64.whl", hash = "sha256:19d2bd333fd40375a738f57bfcb37e0608bfd3c28e0fee0951d22fdc7a784092", size = 53645145, upload-time = "2026-12-22T19:46:46.758Z" },
+    { url = "https://files.pythonhosted.org/packages/de/40/c4e6fb768c32465df52a85d57532719dd5b9d10ada5ffde6d8034b2e5729/cursor_sdk-1.7.0-py3-none-macosx_11_0_x86_64.whl", hash = "sha256:85310f9d55a8bda7a16f6ecf674aa39b1a32824a55c1b27fb4116a6d68527e7c", size = 55449832, upload-time = "2026-12-22T19:46:50.428Z" },
+    { url = "https://files.pythonhosted.org/packages/31/22/cefef80b89c05d6ca7c64ec8ebafb9737868a0d0efbfaa7985c300d77c01/cursor_sdk-1.7.0-py3-none-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:3d6a85909092702fe43ee819795e3ee1ad98294e0df057516c00cd4b9df8d7ef", size = 59910864, upload-time = "2026-12-22T19:46:53.676Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/3a/d9c8e1cf839f3694d48cbab0d30a3b195731817c92e65bc25bd2c765ca2b/cursor_sdk-1.7.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:3bed8a030d417a7f3c236e0362386935377e28085ef0cb50e6dec2c39e060912", size = 60981041, upload-time = "2026-12-22T19:46:57.054Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/26/566a4a7c724299e22f62188fc4508e15fa234df05342c8f2f210c5c706a9/cursor_sdk-1.7.0-py3-none-win_amd64.whl", hash = "sha256:132d115db99117e811ad467978c12e2c61f0f0dd7fc96e325b2767585aec57f3", size = 49426016, upload-time = "2026-12-22T19:47:00.413Z" },
 ]
 
 [[package]]
