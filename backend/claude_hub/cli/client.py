@@ -778,3 +778,27 @@ class HubClient:
     def get_timing_compare(self, params: Optional[Dict[str, Any]] = None) -> Any:
         clean = {k: v for k, v in (params or {}).items() if v is not None}
         return self._request("GET", "/api/timing/compare", params=clean or None, timeout=90.0)
+
+    # -- Global search (claude-hub search) -----------------------------------
+
+    def search(
+        self,
+        query: str,
+        *,
+        scope: str = "all",
+        workspace_id: Optional[str] = None,
+        include_archived: bool = True,
+        hot_hours: float = 48.0,
+        limit: int = 15,
+    ) -> Any:
+        """GET /api/search."""
+        params: Dict[str, Any] = {
+            "q": query,
+            "scope": scope,
+            "include_archived": "true" if include_archived else "false",
+            "hot_hours": hot_hours,
+            "limit": limit,
+        }
+        if workspace_id:
+            params["workspace_id"] = workspace_id
+        return self._request("GET", "/api/search", params=params)

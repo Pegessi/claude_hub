@@ -7,6 +7,13 @@
 
 ## Released
 
+### feat(cli,search): add `claude-hub search` CLI and remove legacy `evo_topic` bypass hooks
+
+- Expose Claude Hub's existing fast SQLite/in-memory global search (`GET /api/search`) as a top-level `claude-hub search QUERY` command (`backend/claude_hub/cli/commands/search.py`, registered in `backend/claude_hub/cli/main.py` with `HubClient.search` in `backend/claude_hub/cli/client.py`), supporting `--scope [all|chats|tasks|links]`, `-w`/`--workspace`/`--workspace-id`, `--include-archived`/`--no-archived`, `--hot-hours`, `-n`/`--limit` (`1..100`, default `15`), raw `--json` passthrough, and a compact secret-masked human/Agent digest with actionable `claude-hub tab history <id>` and `claude-hub task status <id> --brief` hints.
+- Add a concise on-demand `claude-hub search "<term>"` pointer to `HUB_RUNTIME_GUIDANCE` and `SUBAGENT_HUB_RUNTIME_GUIDANCE` (`backend/claude_hub/services/agent_stream/providers/guidance.py`) while keeping both guidance blocks strictly within `context_budget.json` UTF-8 byte ceilings (`4466 <= 4500` and `3894 <= 4200`).
+- Remove the redundant dual-track `backend/claude_hub/services/evo_topic.py` external script bypass and all Turn-1 / Task-assignment / Dot attention subprocess hooks across `agent_stream/providers/session.py`, `workspace_manager/` (`_base.py`, `prompts/assignment.py`, `dispatching/delivery.py`, `dispatching/queue.py`), and `dot/` (`context.py`, `runtime/obligations.py`, `runtime/session.py`) while preserving `"active_topics": []` in the attention snapshot schema for backward compatibility.
+- Add CLI unit and real `/api/search` router integration tests in `backend/tests/test_cli_search.py`, update `backend/tests/test_cli.py`, `backend/tests/test_attention_topic_sleep_evolution.py`, and `backend/tests/test_subagent_task_lifecycle.py`.
+
 ### feat(cursor,agent-stream): add opt-in official Cursor Python SDK bridge transport (`cursor-sdk==1.7.0`)
 
 - Lock `cursor-sdk==1.7.0` in `backend/pyproject.toml` and `backend/uv.lock`, and implement the opt-in `CursorSdkSession` (`backend/claude_hub/services/agent_stream/providers/cursor_sdk.py` and `cursor_sdk_helpers.py`) plus `CursorSdkNativeSession` (`backend/claude_hub/services/agent_stream/native.py`). Default Cursor Chat transport remains `CursorNativeSession` (`agent acp`); `CursorSdkNativeSession` is selected only when `session.cursor_transport == "sdk"`, `CLAUDE_HUB_CURSOR_TRANSPORT=sdk`, `CURSOR_TRANSPORT=sdk`, or `CLAUDE_HUB_CURSOR_SDK_TRANSPORT=1`.

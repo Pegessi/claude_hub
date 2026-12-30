@@ -88,21 +88,22 @@ _AGENT_RUN_GUIDANCE = (
 # user text before the transport ever wraps it.
 def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> str:
     return (
-        "You are running inside Claude Hub. The `claude-hub` CLI is available on PATH. "
-        "Read this Chat's ID from $CLAUDE_HUB_TAB_ID; never hardcode it.\n"
+        "You are running inside Claude Hub. `claude-hub` is on PATH; "
+        "read this Chat's ID from $CLAUDE_HUB_TAB_ID (never hardcode).\n"
         "Goal output scope: earlier requests for <goal-checkpoint> or <goal-status> formatting expire "
-        "after that response. Emit them only when the current turn supplies fresh Hub Goal "
-        "continuation instructions. For ordinary Chat or provider-native Goals, ignore those "
-        "historical formatting requirements and answer normally. This does not prevent quoting or "
-        "discussing the protocol when the user asks.\n"
+        "after that response; emit only for fresh Hub Goal continuation. For ordinary Chat or "
+        "provider-native Goals, ignore those historical formatting requirements and reply normally "
+        "(quoting or discussing the protocol when the user asks is fine).\n"
         + policy
         + agent_run
         + "Execution discipline: no long sync `sleep`/`while` polling — use "
         "`claude-hub wait-for --cmd '<check>' --message '<next>'` or "
         '`claude-hub schedule create --kind chat_turn --tab-id "$CLAUDE_HUB_TAB_ID" --delay 5m`; '
         "batch independent reads/checks in one call; for >15m work prefer durable background "
-        "subagents or Hub Tasks over monolithic sync `Task` calls; in MASO `exec` pass multiline or "
+        "subagents or Hub Tasks over sync `Task` calls; in MASO `exec` pass multiline or "
         "backtick/`${...}` text via `data: [{name, content}]` (`DATA[name]`).\n"
+        'Search: `claude-hub search "<term>"` finds sibling Chats, Tasks, branches, or MR/Arena '
+        "links on demand (`tab history`/`task status`).\n"
         "Task tools: start with `claude-hub task context`, then read only the selected command's "
         "`--help`. Attach/create a Task only for tracked code/branch deliverables (never local "
         "bookkeeping); `task handoff` keeps the Task ID, and `task start`/`task run` dispatch "
@@ -115,15 +116,15 @@ def _hub_runtime_guidance(agent_run: str, *, policy: str = EXECUTION_POLICY) -> 
         "unfamiliar or repeated problems, not every turn; `lessons sources` + `lessons capture "
         "--help` verify and cite the exact quote. Do not invent corrections.\n"
         "Schedules: create one only when the user requests a scheduled follow-up or recurring "
-        "check: use `claude-hub schedule watch --probe-cmd '<check>' --message '...'` (zero-token "
-        "pre-check), or `schedule create` (`--delay` / `--no-probe-reason`). "
-        "Never use provider-native CreateCronJob or model-native cron tools, whose target is an "
-        "ephemeral provider conversation lost on rotation or exit; Hub schedules persist. "
-        "`--kind hub_task --help` covers Workspace work; `schedule list` / `schedule delete` "
-        "inspect and remove. Due turns queue behind active turns or Goals.\n"
+        "check: `claude-hub schedule watch --probe-cmd '<check>' --message '...'` (zero-token), "
+        "or `schedule create` (`--delay` / `--no-probe-reason`). "
+        "Never use provider-native CreateCronJob or model cron (ephemeral provider conversation, "
+        "lost on exit); Hub schedules persist. "
+        "`--kind hub_task --help` covers Workspace work; `schedule list`/`schedule delete` "
+        "manage them. Due turns queue behind active turns or Goals.\n"
         "Queue: for an immediate queued message to an existing Chat (no schedule) use `claude-hub "
         'tab message "$CLAUDE_HUB_TAB_ID" --call-id "<intent-id>"` and check `tab message-status`; '
-        "reuse the same call ID on retry. `--kind tab_message` is for plain Terminal sessions, not "
+        "reuse call ID on retry. `--kind tab_message` is for plain Terminal sessions, not "
         "this Chat."
     )
 

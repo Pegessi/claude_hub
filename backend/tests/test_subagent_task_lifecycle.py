@@ -5795,7 +5795,7 @@ async def test_round10_dispatch_fence_post_review_followup_push_cas_and_closure_
     await service.start()
     try:
         # ── R10-01: Dispatch claim + reciprocal messaging fence prevent stale session delivery ──
-        # Part A: Abort + subagent bind during _evo_topic_snapshot_block (before claim lock).
+        # Part A: Abort + subagent bind during _resume_chat_session (before claim lock).
         t_r1 = wm.create_task(
             "ws-demo",
             WorkspaceTaskCreate(
@@ -5835,24 +5835,19 @@ async def test_round10_dispatch_fence_post_review_followup_push_cas_and_closure_
             sent_to_session.append((session_id, str(call_id or "")))
 
         monkeypatch.setattr(wm, "_send_session_message_locked", spy_send_session_locked)
-        monkeypatch.setattr(wm, "_resume_chat_session", lambda sid: asyncio.sleep(0))
         monkeypatch.setattr(wm, "_rename_session_for_task", lambda s, t: asyncio.sleep(0, result=s))
 
-        # Bind t_r1 to a subagent while _evo_topic_snapshot_block executes on a worker thread.
-        loop = asyncio.get_running_loop()
-        orig_evo = wm._evo_topic_snapshot_block
-        evo_hit = asyncio.Event()
-        evo_proceed = asyncio.Event()
+        # Bind t_r1 to a subagent while _resume_chat_session awaits before the claim lock.
+        resume_hit = asyncio.Event()
+        resume_proceed = asyncio.Event()
 
-        def blocking_evo(ws: Any, task: Any, sess: Any) -> str:
-            loop.call_soon_threadsafe(evo_hit.set)
-            fut = asyncio.run_coroutine_threadsafe(evo_proceed.wait(), loop)
-            fut.result(timeout=5.0)
-            return ""
+        async def blocking_resume(sid: str) -> None:
+            resume_hit.set()
+            await asyncio.wait_for(resume_proceed.wait(), timeout=5.0)
 
-        monkeypatch.setattr(wm, "_evo_topic_snapshot_block", blocking_evo)
+        monkeypatch.setattr(wm, "_resume_chat_session", blocking_resume)
         disp_fut = asyncio.create_task(wm._dispatch_task_to_session_workspace(t_r1, sess_r1))
-        await asyncio.wait_for(evo_hit.wait(), timeout=5.0)
+        await asyncio.wait_for(resume_hit.wait(), timeout=5.0)
         rec_r1a, _ = await service.create(
             SubagentCreate(
                 agent_type=AgentType.CLAUDE,
@@ -5861,9 +5856,9 @@ async def test_round10_dispatch_fence_post_review_followup_push_cas_and_closure_
                 task_id=t_r1.id,
             )
         )
-        evo_proceed.set()
+        resume_proceed.set()
         await disp_fut
-        monkeypatch.setattr(wm, "_evo_topic_snapshot_block", orig_evo)
+        monkeypatch.setattr(wm, "_resume_chat_session", lambda sid: asyncio.sleep(0))
         assert sent_to_session == []
         assert wm.tasks[t_r1.id].subagent_id == rec_r1a.id
         assert wm.tasks[t_r1.id].session_id is None

@@ -460,21 +460,6 @@ def _attention_items(attention: Optional[dict[str, Any]]) -> list[dict[str, str]
             group_key = f"chat-group:{project}"
             _add(group_key, f"[{project}] active chats: " + "; ".join(snippets))
 
-    for topic in attention.get("active_topics") or []:
-        if not isinstance(topic, dict):
-            continue
-        tid = str(topic.get("id") or "topic").strip()
-        title = _clip(mask_secrets(str(topic.get("title") or tid)), 80)
-        dirty_list = [
-            _clip(mask_secrets(str(item)), 40)
-            for item in (topic.get("dirty_branches") or [])
-            if str(item).strip()
-        ]
-        dirty = f" [dirty: {', '.join(dirty_list[:3])}]" if dirty_list else ""
-        summary = _clip(mask_secrets(str(topic.get("summary") or "")), 90)
-        detail = f" — {summary}" if summary else ""
-        _add(f"topic:{tid}", f"[topic:{_clip(tid, 40)}] {title}{dirty}{detail}")
-
     for parked in attention.get("friday_parked_review") or []:
         if not isinstance(parked, dict):
             continue

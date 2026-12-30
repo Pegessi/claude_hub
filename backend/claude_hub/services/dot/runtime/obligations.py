@@ -29,7 +29,6 @@ from claude_hub.services.dot.runtime.common import (
     now_iso,
 )
 from claude_hub.services.dot.storage.memory import ACTION_REMIND_PARK_THRESHOLD
-from claude_hub.services.evo_topic import DEFAULT_EVO_TOPIC_TIMEOUT_SECONDS, list_active_topics
 
 DEFAULT_ATTENTION_HOT_HOURS = 48.0
 _MAX_ATTENTION_PROJECTS = 8
@@ -621,15 +620,12 @@ def build_unified_attention_snapshot(
     *,
     now: Optional[datetime] = None,
     hot_hours: float = DEFAULT_ATTENTION_HOT_HOURS,
-    include_topics: bool = True,
-    evo_topic_script: Optional[Path] = None,
-    evo_topic_timeout_s: float = DEFAULT_EVO_TOPIC_TIMEOUT_SECONDS,
     dot_tab_id: Optional[str] = None,
     feishu_triage_tab_ids: Optional[set[str]] = None,
     stream_summaries: Optional[Mapping[str, Any]] = None,
     obligations: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    """Build the unified attention truth source across manual Chats, decisions, and topics.
+    """Build the unified attention truth source across manual Chats and pending decisions.
 
     All emitted strings are scrubbed with ``mask_secrets``.
     """
@@ -649,14 +645,6 @@ def build_unified_attention_snapshot(
         feishu_triage_tab_ids=feishu_triage_tab_ids,
         stream_summaries=stream_summaries,
     )
-    active_topics = (
-        list_active_topics(
-            timeout_seconds=evo_topic_timeout_s,
-            script_path=evo_topic_script,
-        )
-        if include_topics
-        else []
-    )
 
     summary_lines: list[str] = []
     if clustered_chats:
@@ -667,16 +655,6 @@ def build_unified_attention_snapshot(
                 tail = f": {chat['summary']}" if chat.get("summary") else ""
                 chat_bits.append(f"{chat['title']}{tail}")
             summary_lines.append(f"- [{group['project']}] " + " | ".join(chat_bits))
-    if active_topics:
-        summary_lines.append(f"Active research topics: {len(active_topics)}")
-        for topic in active_topics:
-            dirty = (
-                f" (dirty: {', '.join(topic['dirty_branches'])})"
-                if topic.get("dirty_branches")
-                else ""
-            )
-            detail = f" — {topic['summary']}" if topic.get("summary") else ""
-            summary_lines.append(f"- [{topic['id']}] {topic['title']}{dirty}{detail}")
     friday_review = resolved_obligations.get("friday_parked_review") or []
     if friday_review:
         summary_lines.append(
@@ -692,7 +670,7 @@ def build_unified_attention_snapshot(
         "hot_window_hours": float(hot_hours),
         "active_chats_by_project": clustered_chats,
         "active_chat_count": active_chat_count,
-        "active_topics": active_topics,
+        "active_topics": [],
         "rendered_summary": rendered_summary,
     }
 
@@ -744,8 +722,6 @@ def apply_morning_patrol_scan(
     emit_event: bool | None = None,
     tm: Any = None,
     now: Optional[datetime] = None,
-    include_topics: bool = True,
-    evo_topic_script: Optional[Path] = None,
     stream_summaries: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
     """Scan unified attention + obligations and optionally advance reminders + emit morning event."""
@@ -754,8 +730,6 @@ def apply_morning_patrol_scan(
         wm,
         tm,
         now=now,
-        include_topics=include_topics,
-        evo_topic_script=evo_topic_script,
         stream_summaries=stream_summaries,
     )
     should_emit = advance_reminders if emit_event is None else emit_event
@@ -772,10 +746,7 @@ def apply_morning_patrol_scan(
         )
 
     has_signal = bool(
-        result["total"] > 0
-        or result["active_chat_count"] > 0
-        or result["active_topics"]
-        or result["friday_parked_review"]
+        result["total"] > 0 or result["active_chat_count"] > 0 or result["friday_parked_review"]
     )
     if should_emit and has_signal and store.home.exists():
         parts: list[str] = []
@@ -789,8 +760,6 @@ def apply_morning_patrol_scan(
             parts.append(f"{len(result['focus_waiting_on_user'])} Focus item(s) waiting on user")
         if result["active_chat_count"]:
             parts.append(f"{result['active_chat_count']} active 48h chat(s)")
-        if result["active_topics"]:
-            parts.append(f"{len(result['active_topics'])} active topic(s)")
         if result["friday_parked_review"]:
             parts.append(
                 f"{len(result['friday_parked_review'])} parked item(s) for Friday keep/drop review"

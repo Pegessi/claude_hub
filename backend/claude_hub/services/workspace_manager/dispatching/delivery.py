@@ -88,12 +88,6 @@ class _DispatchDeliveryMixin(_WorkspaceManagerBase):
             workspace,
             f"{task.title}\n{task.prompt}",
         )
-        topic_snapshot = await asyncio.to_thread(
-            self._evo_topic_snapshot_block,
-            workspace,
-            task,
-            session,
-        )
         now = self._runtime_now()
 
         # ------------------------------------------------------------------
@@ -165,7 +159,6 @@ class _DispatchDeliveryMixin(_WorkspaceManagerBase):
                 task,
                 session,
                 lesson_context=lesson_context,
-                topic_snapshot=topic_snapshot,
             )
 
         await self._send_dispatch_message(

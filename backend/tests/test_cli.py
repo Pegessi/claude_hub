@@ -92,6 +92,7 @@ def test_help_lists_groups():
         "schedule",
         "wait-for",
         "tab",
+        "search",
         "feishu",
         "quota",
         "timing",

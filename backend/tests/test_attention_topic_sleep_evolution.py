@@ -1,4 +1,4 @@
-"""Unit and integration tests for Unified Attention, Feedback/Tidy isolation, Evo Topic Snapshot, and Sleep Evolution Feishu callbacks."""
+"""Unit and integration tests for Unified Attention, Feedback/Tidy isolation, and Sleep Evolution Feishu callbacks."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import hashlib
 import importlib
 import json
 import secrets
-import subprocess
 import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
@@ -37,10 +36,8 @@ from claude_hub.models import (
     Workspace,
     WorkspaceSessionRole,
     WorkspaceTask,
-    WorkspaceTaskMode,
     WorkspaceTaskStatus,
 )
-from claude_hub.services.agent_stream.native import ClaudeNativeSession
 from claude_hub.services.agent_stream.store import ReplyExcerpt, StreamSummary
 from claude_hub.services.chat_message_inbox import ChatMessageInbox, InboxEvidence, InboxTarget
 from claude_hub.services.dot import DotService, DotStore, reset_dot_service
@@ -50,11 +47,6 @@ from claude_hub.services.dot.runtime.obligations import (
     apply_morning_patrol_scan,
     build_unified_attention_snapshot,
     collect_pending_obligations,
-)
-from claude_hub.services.evo_topic import (
-    EVO_TOPIC_SNAPSHOT_MARKER,
-    fetch_evo_topic_snapshot,
-    list_active_topics,
 )
 from claude_hub.services.feedback_automation import FeedbackAutomationSettings
 from claude_hub.services.feedback_lessons import FeedbackLessonStore
@@ -114,12 +106,6 @@ def _make_tab(
     )
 
 
-def _write_fake_evo_topic(path: Path, body: str) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(body, encoding="utf-8")
-    return path
-
-
 # ── Module 1: Unified Attention Graph & Action-level Backoff ──────────────────
 
 
@@ -130,20 +116,6 @@ def test_unified_attention_snapshot_fuses_signals_filters_noise_and_masks_secret
     store = DotStore(tmp_path / "dot")
     store.ensure()
     store.update_state(tab_id="tab-dot-self")
-
-    # Fake evo_topic.py returning active topic with dirty branch and a secret token
-    script = _write_fake_evo_topic(
-        tmp_path / "evo_workspace" / "tools" / "evo_topic.py",
-        (
-            "import json, sys\n"
-            "if 'list-active' in sys.argv:\n"
-            "    print(json.dumps({'topics': [\n"
-            "        {'id': 'kv-cache-v2', 'title': 'KVCache rollout sk-secret1234567890abcd',\n"
-            "         'dirty_branches': ['xperf_evo:feat/kv-v2'],\n"
-            "         'summary': 'Verify P99 latency with Bearer supersecrettoken12345'}\n"
-            "    ]}))\n"
-        ),
-    )
 
     ws_evo = Workspace(
         id="ws-evo",
@@ -315,7 +287,6 @@ def test_unified_attention_snapshot_fuses_signals_filters_noise_and_masks_secret
         fake_wm,
         fake_tm,
         now=now,
-        evo_topic_script=script,
         feishu_triage_tab_ids=set(),
         stream_summaries=summaries,
     )
@@ -328,16 +299,13 @@ def test_unified_attention_snapshot_fuses_signals_filters_noise_and_masks_secret
     assert [t["task_id"] for t in snap["awaiting_acceptance"]] == ["t-accept"]
     assert snap["needs_input"] == []
     assert snap["failed"] == []
-    assert len(snap["active_topics"]) == 1
-    assert snap["active_topics"][0]["dirty_branches"] == ["xperf_evo:feat/kv-v2"]
+    assert snap["active_topics"] == []
 
     # Secrets must be masked everywhere (snapshot + rendered TurnPack)
     dumped = json.dumps(snap, ensure_ascii=False)
     for raw_secret in (
         "sk-1234567890abcdef",
-        "sk-secret1234567890abcd",
         "ghp_1234567890abcdefghij1234567890",
-        "supersecrettoken12345",
         "secretvalue987654321",
     ):
         assert raw_secret not in dumped
@@ -358,7 +326,6 @@ def test_unified_attention_snapshot_fuses_signals_filters_noise_and_masks_secret
     assert len(pack.text) <= TURN_PACK_CHARS
     assert len(pack.text.encode("utf-8")) <= TURN_PACK_MAX_BYTES
     assert "## Unified attention" in pack.text
-    assert "xperf_evo:feat/kv-v2" in pack.text
     assert "sk-1234567890abcdef" not in pack.text
     assert "ghp_1234567890abcdefghij1234567890" not in pack.text
 
@@ -395,7 +362,6 @@ def test_action_level_remind_count_parks_independently_and_lists_once_on_friday(
         stamp="2026-12-21",
         advance_reminders=True,
         now=mon,
-        include_topics=False,
     )
     assert len(r1["focus_waiting_on_user"]) == 2
     step_a_key = next(
@@ -420,7 +386,6 @@ def test_action_level_remind_count_parks_independently_and_lists_once_on_friday(
         stamp="2026-12-22",
         advance_reminders=True,
         now=tue,
-        include_topics=False,
     )
     assert len(r2["focus_waiting_on_user"]) == 2
     assert store.get_action_reminder(step_a_key)["status"] == "parked"  # type: ignore[index]
@@ -436,7 +401,6 @@ def test_action_level_remind_count_parks_independently_and_lists_once_on_friday(
         stamp="2026-12-23",
         advance_reminders=True,
         now=wed,
-        include_topics=False,
     )
     assert [x["action_label"] for x in r3["focus_waiting_on_user"]] == ["Approve rollout B"]
     assert [x["action_key"] for x in r3["parked_actions"]] == [step_a_key]
@@ -458,7 +422,6 @@ def test_action_level_remind_count_parks_independently_and_lists_once_on_friday(
         stamp="2026-12-25",
         advance_reminders=True,
         now=fri,
-        include_topics=False,
     )
     assert r5["is_friday_cleanup"] is True
     assert len(r5["friday_parked_review"]) == 2
@@ -471,19 +434,6 @@ def test_action_level_remind_count_parks_independently_and_lists_once_on_friday(
     store.update_focus(fid, title="Ship Attention Graph v2")
     after_edit = collect_pending_obligations(store, fake_wm, now=thu)
     assert len(after_edit["focus_waiting_on_user"]) == 2
-
-
-def test_evo_topic_list_active_timeout_and_missing_fail_silent(tmp_path: Path) -> None:
-    missing = tmp_path / "does_not_exist.py"
-    assert list_active_topics(script_path=missing) == []
-
-    slow_script = _write_fake_evo_topic(
-        tmp_path / "slow_evo_topic.py",
-        "import time; time.sleep(5)\n",
-    )
-    started = time.monotonic()
-    assert list_active_topics(script_path=slow_script, timeout_seconds=0.15) == []
-    assert time.monotonic() - started < 1.0
 
 
 # ── Module 2: Feedback Foreground Decoupling & Dot Tidy Isolation ─────────────
@@ -659,157 +609,7 @@ async def test_dot_tidy_runs_in_isolated_background_worker_without_touching_resi
     assert state.get("last_tidy_at") is not None
 
 
-# ── Module 3: evo_workspace Topic Snapshot First-Turn Auto-Injection ──────────
-
-
-@pytest.mark.asyncio
-async def test_evo_topic_snapshot_injects_once_on_turn1_and_task_assignment_without_breaking_kv_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    evo_root = tmp_path / "evo_workspace"
-    sub_repo = evo_root / "repos" / "xperf_evo"
-    sub_repo.mkdir(parents=True)
-    # Initialize real git repo + linked worktree outside evo_root to verify worktree matching
-    subprocess.run(["git", "init", "-q", str(sub_repo)], check=True)
-    subprocess.run(
-        ["git", "-C", str(sub_repo), "config", "user.email", "t@example.com"], check=True
-    )
-    subprocess.run(["git", "-C", str(sub_repo), "config", "user.name", "Test"], check=True)
-    (sub_repo / "README.md").write_text("hi\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(sub_repo), "add", "README.md"], check=True)
-    subprocess.run(["git", "-C", str(sub_repo), "commit", "-q", "-m", "init"], check=True)
-    wt_dir = tmp_path / "xperf_evo_wt"
-    subprocess.run(
-        ["git", "-C", str(sub_repo), "worktree", "add", "-q", "-b", "feat/topic-test", str(wt_dir)],
-        check=True,
-    )
-
-    call_log = tmp_path / "evo_topic_calls.txt"
-    script = _write_fake_evo_topic(
-        evo_root / "tools" / "evo_topic.py",
-        (
-            "import json, pathlib, sys\n"
-            f"pathlib.Path({str(call_log)!r}).open('a').write(' '.join(sys.argv[1:]) + '\\n')\n"
-            "if 'snapshot' in sys.argv:\n"
-            "    cwd = sys.argv[sys.argv.index('--cwd') + 1]\n"
-            "    if 'miss' in cwd:\n"
-            "        print(json.dumps({'matched': False, 'markdown': ''}))\n"
-            "    else:\n"
-            "        print(json.dumps({'matched': True, 'markdown': '## Topic: FP8 KVCache\\nToken: sk-1234567890abcdef'}))\n"
-        ),
-    )
-    monkeypatch.setenv("CLAUDE_HUB_EVO_WORKSPACE_ROOT", str(evo_root))
-    monkeypatch.setenv("CLAUDE_HUB_EVO_TOPIC_SCRIPT", str(script))
-
-    # 1. Direct hit via linked worktree of evo_workspace sub-repo + secret masking
-    snap = fetch_evo_topic_snapshot(wt_dir)
-    assert EVO_TOPIC_SNAPSHOT_MARKER in snap
-    assert "FP8 KVCache" in snap
-    assert "sk-1234567890abcdef" not in snap
-    assert "[REDACTED]" in snap
-
-    # 2. Unrelated repo outside evo_workspace -> silent skip without invoking script
-    other_dir = tmp_path / "unrelated_repo"
-    other_dir.mkdir()
-    calls_before = call_log.read_text(encoding="utf-8").splitlines()
-    assert fetch_evo_topic_snapshot(other_dir) == ""
-    assert call_log.read_text(encoding="utf-8").splitlines() == calls_before
-
-    # 3. Matched=false inside evo_workspace -> returns empty cleanly
-    miss_dir = evo_root / "miss_topic"
-    miss_dir.mkdir()
-    assert fetch_evo_topic_snapshot(miss_dir) == ""
-
-    # 4. Timeout (>1.5s) -> silent empty fallback
-    slow = _write_fake_evo_topic(tmp_path / "slow_snap.py", "import time; time.sleep(5)\n")
-    t0 = time.monotonic()
-    assert fetch_evo_topic_snapshot(evo_root, script_path=slow, timeout_seconds=0.15) == ""
-    assert time.monotonic() - t0 < 1.0
-
-    # 5. SessionCore Turn 1 injects topic snapshot ONCE; Turn 2+ never calls script or mutates system prompt!
-    now = datetime(2026, 12, 21, 10, 0, tzinfo=timezone.utc)
-    sess = ManagedSession(
-        id="sess-evo",
-        workspace_id="ws-evo",
-        tab_id="tab-evo",
-        role=WorkspaceSessionRole.ORCHESTRATOR,
-        agent_type=AgentType.CLAUDE,
-        session_kind=SessionKind.CHAT,
-        status=ManagedSessionStatus.IDLE,
-        title="Evo Chat",
-        workspace_path=str(wt_dir),
-        tmux_session="evo",
-        created_at=now,
-        updated_at=now,
-    )
-    provider = ClaudeNativeSession(sess)
-    provider._dot_system_pack = "FIXED_SYSTEM_PREFIX"
-
-    calls_before_t1 = len(call_log.read_text(encoding="utf-8").splitlines())
-    prompt_t1, _ = await provider._with_first_turn_prefixes("Investigate FP8 kernel")
-    assert EVO_TOPIC_SNAPSHOT_MARKER in prompt_t1
-    assert "FP8 KVCache" in prompt_t1
-    assert "sk-1234567890abcdef" not in prompt_t1
-    assert provider._dot_system_pack == "FIXED_SYSTEM_PREFIX"
-    calls_after_t1 = len(call_log.read_text(encoding="utf-8").splitlines())
-    assert calls_after_t1 == calls_before_t1 + 1
-
-    # Turn 2: zero re-injection, zero subprocess invocation, fixed system prompt unchanged!
-    prompt_t2, _ = await provider._with_first_turn_prefixes("Next follow-up question")
-    assert EVO_TOPIC_SNAPSHOT_MARKER not in prompt_t2
-    assert prompt_t2 == "Next follow-up question"
-    assert provider._dot_system_pack == "FIXED_SYSTEM_PREFIX"
-    assert len(call_log.read_text(encoding="utf-8").splitlines()) == calls_after_t1
-
-    # 6. Task assignment prompt (both reviewed & subagent modes) includes topic snapshot once
-    wm = object.__new__(WorkspaceManager)
-    ws = Workspace(
-        id="ws-evo",
-        name="evo_workspace",
-        path=str(evo_root),
-        member_paths=[str(sub_repo)],
-        default_branch="main",
-        session_prefix="evo",
-        created_at=now,
-        updated_at=now,
-    )
-    wm.workspaces = {"ws-evo": ws}
-    wm.tasks = {}
-    wm.sessions = {sess.id: sess}
-    wm.reports = {}
-    monkeypatch.setattr(wm, "_feedback_store", lambda: FeedbackLessonStore(tmp_path / "fb"))
-    task = WorkspaceTask(
-        id="task-evo-1",
-        workspace_id="ws-evo",
-        title="Fix FP8 KVCache",
-        prompt="Profile and fix",
-        agent_type=AgentType.CODEX,
-        status=WorkspaceTaskStatus.TODO,
-        task_mode=WorkspaceTaskMode.REVIEWED,
-        worktree_path=str(wt_dir),
-        created_at=now,
-        updated_at=now,
-    )
-    assignment = wm._build_task_assignment_prompt(ws, task, sess, lesson_context=[])
-    assert EVO_TOPIC_SNAPSHOT_MARKER in assignment
-    assert "FP8 KVCache" in assignment
-    assert "sk-1234567890abcdef" not in assignment
-
-    # Subagent mode task assignment also receives the topic snapshot
-    sub_task = task.model_copy(
-        update={"id": "task-evo-sub", "task_mode": WorkspaceTaskMode.SUBAGENT}
-    )
-    sub_assignment = wm._build_task_assignment_prompt(ws, sub_task, sess, lesson_context=[])
-    assert EVO_TOPIC_SNAPSHOT_MARKER in sub_assignment
-    assert "FP8 KVCache" in sub_assignment
-
-    # Passing that assignment prompt into a fresh Turn-1 session must NOT double-inject
-    provider2 = ClaudeNativeSession(sess)
-    wrapped_assignment, _ = await provider2._with_first_turn_prefixes(assignment)
-    assert wrapped_assignment.count(EVO_TOPIC_SNAPSHOT_MARKER) == 1
-
-
-# ── Module 4: Sleep Evolution Feishu Interactive Card & Callback Loop ─────────
+# ── Module 3: Sleep Evolution Feishu Interactive Card & Callback Loop ─────────
 
 
 def _setup_feishu_callback_harness(
@@ -1604,7 +1404,6 @@ def test_task_action_backoff_parks_after_two_reminders_and_resets_on_new_cycle(
         stamp="2026-12-21",
         advance_reminders=True,
         now=mon,
-        include_topics=False,
     )
     assert [x["task_id"] for x in r1["awaiting_acceptance"]] == ["t-backoff"]
     # Tue: 2nd reminder -> count 2 -> parked
@@ -1615,7 +1414,6 @@ def test_task_action_backoff_parks_after_two_reminders_and_resets_on_new_cycle(
         stamp="2026-12-22",
         advance_reminders=True,
         now=tue,
-        include_topics=False,
     )
     assert [x["task_id"] for x in r2["awaiting_acceptance"]] == ["t-backoff"]
     # Wed: muted from daily awaiting_acceptance, sits in parked_actions
@@ -1630,7 +1428,6 @@ def test_task_action_backoff_parks_after_two_reminders_and_resets_on_new_cycle(
         stamp="2026-12-25",
         advance_reminders=True,
         now=fri,
-        include_topics=False,
     )
     assert [x["task_id"] for x in r_fri["friday_parked_review"]] == ["t-backoff"]
     # New review cycle (user requested revision & worker returned again) resets backoff
@@ -1638,60 +1435,6 @@ def test_task_action_backoff_parks_after_two_reminders_and_resets_on_new_cycle(
     fake_wm.tasks = {task_v2.id: task_v2}
     r_after_cycle = collect_pending_obligations(store, fake_wm, now=wed)
     assert [x["task_id"] for x in r_after_cycle["awaiting_acceptance"]] == ["t-backoff"]
-
-
-def test_real_evo_topic_list_active_schema_and_o1_git_probes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Real cmd_list_active JSON schema from evo_topic.py
-    evo_root = tmp_path / "evo_workspace"
-    for i in range(6):
-        (evo_root / "repos" / f"subrepo-{i}").mkdir(parents=True)
-    script = _write_fake_evo_topic(
-        evo_root / "tools" / "evo_topic.py",
-        (
-            "import json, sys\n"
-            "if 'list-active' in sys.argv:\n"
-            "    print(json.dumps({'count': 1, 'topics': [{\n"
-            "        'project': 'xperf_evo',\n"
-            "        'topic': 'fp8-kvcache',\n"
-            "        'title': 'FP8 KVCache rollout',\n"
-            "        'updated_at': '2026-12-21T10:00:00Z',\n"
-            "        'worktree_count': 2,\n"
-            "        'mr_count': 1,\n"
-            "        'running_runs': 1,\n"
-            "        'total_runs': 4,\n"
-            "        'dirty_worktrees': 2,\n"
-            "        'current_md_path': '/tmp/CURRENT.md',\n"
-            "    }]}))\n"
-        ),
-    )
-    topics = list_active_topics(script_path=script)
-    assert len(topics) == 1
-    assert topics[0]["id"] == "xperf_evo/fp8-kvcache"
-    assert topics[0]["project"] == "xperf_evo"
-    assert topics[0]["dirty_worktrees"] == 2
-    assert topics[0]["dirty_branches"] == ["2 dirty worktree(s)"]
-    assert "wt=2" in topics[0]["summary"] and "1/4 running" in topics[0]["summary"]
-
-    # Non-evo path must call git_repo_identity at most ONCE (no per-subrepo git forks!)
-    import claude_hub.services.evo_topic as evo_topic_mod
-
-    git_calls: list[str] = []
-    real_git_id = evo_topic_mod.git_repo_identity
-
-    def counting_git_id(path: Any) -> Any:
-        git_calls.append(str(path))
-        return real_git_id(path)
-
-    monkeypatch.setattr(evo_topic_mod, "git_repo_identity", counting_git_id)
-    other = tmp_path / "unrelated"
-    other.mkdir()
-    assert (
-        evo_topic_mod.path_belongs_to_evo_workspace(other, evo_root=evo_root, workspaces={})
-        is False
-    )
-    assert len(git_calls) <= 1
 
 
 def test_stepless_focus_acknowledge_unparks_and_focus_steps_mask_secrets(tmp_path: Path) -> None:
@@ -1712,9 +1455,7 @@ def test_stepless_focus_acknowledge_unparks_and_focus_steps_mask_secrets(tmp_pat
     )
 
     # Secrets inside Focus steps must be masked in snapshot JSON
-    snap = build_unified_attention_snapshot(
-        store, fake_wm, fake_tm, now=mon, include_topics=False, stream_summaries={}
-    )
+    snap = build_unified_attention_snapshot(store, fake_wm, fake_tm, now=mon, stream_summaries={})
     dumped = json.dumps(snap, ensure_ascii=False)
     assert "sk-1234567890abcdef" not in dumped
     assert "[REDACTED]" in dumped
@@ -1727,7 +1468,6 @@ def test_stepless_focus_acknowledge_unparks_and_focus_steps_mask_secrets(tmp_pat
         stamp="2026-12-21",
         advance_reminders=True,
         now=mon,
-        include_topics=False,
     )
     apply_morning_patrol_scan(
         store,
@@ -1736,7 +1476,6 @@ def test_stepless_focus_acknowledge_unparks_and_focus_steps_mask_secrets(tmp_pat
         stamp="2026-12-22",
         advance_reminders=True,
         now=tue,
-        include_topics=False,
     )
     wed_obs = collect_pending_obligations(store, fake_wm, now=wed)
     assert stepless["id"] not in [x["id"] for x in wed_obs["focus_waiting_on_user"]]

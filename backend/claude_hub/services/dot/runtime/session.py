@@ -512,11 +512,7 @@ class DotSessionService(object):
                 now=now,
             )
             turn_obligations = scan
-            if (
-                scan.get("active_chats_by_project")
-                or scan.get("active_topics")
-                or scan.get("friday_parked_review")
-            ):
+            if scan.get("active_chats_by_project") or scan.get("friday_parked_review"):
                 turn_attention = scan
             if state.get("last_patrol_reminder_stamp") != patrol_stamp:
                 patrol_focus_ids = [
@@ -546,10 +542,6 @@ class DotSessionService(object):
                     title = str(chat.get("title") or "").strip()
                     if title:
                         seed_parts.append(title)
-            for topic in scan.get("active_topics") or []:
-                title = str(topic.get("title") or "").strip()
-                if title:
-                    seed_parts.append(title)
             if not seed_parts:
                 for focus_item in self.store.list_focus():
                     title = str(focus_item.get("title") or "").strip()
@@ -581,13 +573,8 @@ class DotSessionService(object):
                     self.store,
                     workspace_manager,
                     now=now,
-                    include_topics=True,
                 )
-                if (
-                    snap.get("active_chats_by_project")
-                    or snap.get("active_topics")
-                    or snap.get("friday_parked_review")
-                ):
+                if snap.get("active_chats_by_project") or snap.get("friday_parked_review"):
                     turn_attention = snap
                 if snap.get("total"):
                     turn_obligations = snap
