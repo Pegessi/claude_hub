@@ -7,7 +7,7 @@ import logging
 import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, NamedTuple, Sequence
 
 from claude_hub.models import (
     AgentReport,
@@ -381,21 +381,67 @@ def _latest_cycle_review_report(
     return cycle_verdicts[0]
 
 
-async def evaluate_auto_accept_reviewed_task(
-    workspace: Workspace,
+class _AutoAcceptEvalSnapshot(NamedTuple):
+    execution_epoch: int
+    review_cycle: int
+    reviewed_cycle: int
+    dispatch_attempt: int
+    updated_at: datetime
+    auto_accept_on_pass: bool | None
+    worktree_path: str | None
+    worktree_branch: str | None
+    human_acceptance_requested_at: datetime | None
+    review_completed_at: datetime | None
+    review_skipped_at: datetime | None
+    progress_revision: int
+    report_ids: frozenset[str]
+
+
+def _task_reports_for(manager: Any, task: WorkspaceTask) -> list[AgentReport]:
+    reports_map = getattr(manager, "reports", None)
+    if not isinstance(reports_map, dict):
+        return []
+    return [
+        rep
+        for rep in reports_map.values()
+        if rep.task_id == task.id and rep.workspace_id == task.workspace_id
+    ]
+
+
+def _capture_auto_accept_snapshot(
+    task: WorkspaceTask,
+    reports: Sequence[AgentReport],
+) -> _AutoAcceptEvalSnapshot:
+    return _AutoAcceptEvalSnapshot(
+        execution_epoch=task.execution_epoch,
+        review_cycle=task.review_cycle,
+        reviewed_cycle=task.reviewed_cycle,
+        dispatch_attempt=task.dispatch_attempt,
+        updated_at=task.updated_at,
+        auto_accept_on_pass=task.auto_accept_on_pass,
+        worktree_path=task.worktree_path,
+        worktree_branch=task.worktree_branch,
+        human_acceptance_requested_at=task.human_acceptance_requested_at,
+        review_completed_at=task.review_completed_at,
+        review_skipped_at=task.review_skipped_at,
+        progress_revision=task.progress_revision,
+        report_ids=frozenset(rep.id for rep in reports),
+    )
+
+
+def _evaluate_auto_accept_in_memory(
     task: WorkspaceTask,
     reports: Sequence[AgentReport],
     review_report: AgentReport | None,
     *,
-    checkout_cwd: str | None = None,
     manager: Any = None,
-) -> tuple[bool, str]:
-    """Evaluate whether a reviewed task should auto-accept and close.
+) -> tuple[bool | None, str]:
+    """Synchronously evaluate all non-git gates for blind-review auto-acceptance.
 
-    Returns ``(eligible, reason)``. Shared by both live blind-review completion
-    and ``claude-hub task sweep-acceptance`` so both paths enforce identical rules.
+    Returns ``(True, reason)`` when immediately eligible without a git check,
+    ``(False, reason)`` when held for human review, or ``(None, "needs_worktree_check")``
+    when the task has a ``worktree_path`` that requires an async git check.
     """
-    _ = checkout_cwd
     if task.status != WorkspaceTaskStatus.REVIEW:
         return False, f"status_{task.status.value}"
     if task.manual_aborted_at is not None:
@@ -417,8 +463,8 @@ async def evaluate_auto_accept_reviewed_task(
     is_triage_completed = (
         task.recipe == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
         and review_report is None
-        and task.review_skipped_at is not None
         and task.human_acceptance_requested_at is not None
+        and task.review_requested_at is None
     )
     if not is_triage_completed:
         if review_report is None:
@@ -500,15 +546,83 @@ async def evaluate_auto_accept_reviewed_task(
         return True, "triage_diagnose_auto_accept"
 
     if task.worktree_path:
-        has_unmerged, wt_reason = await worktree_has_unmerged_commits(workspace, task)
-        if has_unmerged:
-            return False, wt_reason
-        return True, "worktree_merged_or_clean"
-
-    if task.remote_pushed_ref:
-        return False, "remote_branch_pushed"
+        return None, "needs_worktree_check"
 
     return True, "no_worktree_review_passed"
+
+
+def _build_auto_accept_commit_precondition(
+    manager: Any,
+    snapshots_by_id: dict[str, _AutoAcceptEvalSnapshot],
+    *,
+    explicit_review_reports: dict[str, AgentReport] | None = None,
+) -> Callable[[WorkspaceTask], tuple[bool, str]]:
+    """Build a synchronous commit-lock guard that re-checks policy, reports, and generation."""
+
+    def _precondition(live: WorkspaceTask) -> tuple[bool, str]:
+        if hasattr(manager, "_workspace_owns_task") and not manager._workspace_owns_task(live):
+            return False, "initiator_controlled"
+        live_reports = _task_reports_for(manager, live)
+        live_review = _latest_cycle_review_report(live, live_reports)
+        if live_review is None and explicit_review_reports is not None:
+            candidate_review = explicit_review_reports.get(live.id)
+            if (
+                candidate_review is not None
+                and candidate_review.task_id == live.id
+                and candidate_review.review_cycle in {live.review_cycle, 0}
+            ):
+                live_review = candidate_review
+
+        decision, reason = _evaluate_auto_accept_in_memory(
+            live,
+            live_reports,
+            live_review,
+            manager=manager,
+        )
+        if decision is False:
+            return False, reason
+
+        snap = snapshots_by_id.get(live.id)
+        if snap is None:
+            return False, "missing_eval_snapshot"
+
+        live_snap = _capture_auto_accept_snapshot(live, live_reports)
+        if live_snap != snap:
+            return False, "task_changed_during_evaluation"
+        return True, reason
+
+    return _precondition
+
+
+async def evaluate_auto_accept_reviewed_task(
+    workspace: Workspace,
+    task: WorkspaceTask,
+    reports: Sequence[AgentReport],
+    review_report: AgentReport | None,
+    *,
+    checkout_cwd: str | None = None,
+    manager: Any = None,
+) -> tuple[bool, str]:
+    """Evaluate whether a reviewed task should auto-accept and close.
+
+    Returns ``(eligible, reason)``. Shared by live blind-review completion,
+    notification auto-accept, and ``claude-hub task sweep-acceptance`` so all
+    paths enforce identical rules.
+    """
+    _ = checkout_cwd
+    decision, reason = _evaluate_auto_accept_in_memory(
+        task,
+        reports,
+        review_report,
+        manager=manager,
+    )
+    if decision is not None:
+        return decision, reason
+
+    has_unmerged, wt_reason = await worktree_has_unmerged_commits(workspace, task)
+    if has_unmerged:
+        return False, wt_reason
+    return True, "worktree_merged_or_clean"
 
 
 async def should_auto_accept_reviewed_task(
@@ -559,6 +673,9 @@ async def _transition_review_tasks_batch_to_done(
     human_accepted: bool,
     expected_review_cycle: int | None = None,
     dispatch_after: bool = True,
+    precondition: Callable[[WorkspaceTask], tuple[bool, str]] | None = None,
+    transitioned_out: set[str] | None = None,
+    skipped_out: dict[str, str] | None = None,
 ) -> int:
     """Transition one or more ``review`` tasks in ``workspace_id`` to ``done`` with coalesced I/O."""
     if not task_specs:
@@ -572,6 +689,9 @@ async def _transition_review_tasks_batch_to_done(
     async with manager.workspace_mutation_lock(workspace_id):
         workspace = manager.workspaces.get(workspace_id)
         if workspace is None:
+            if skipped_out is not None:
+                for task_id, _ in task_specs:
+                    skipped_out[task_id] = "workspace_not_found"
             return 0
         snapshot = manager._snapshot_report_intake_workspace(workspace_id)
         now = manager._runtime_now()
@@ -579,15 +699,31 @@ async def _transition_review_tasks_batch_to_done(
         try:
             for task_id, closed_reason in task_specs:
                 live = manager.tasks.get(task_id)
-                if live is None or live.status != WorkspaceTaskStatus.REVIEW:
+                if live is None:
+                    if skipped_out is not None:
+                        skipped_out[task_id] = "task_not_found"
+                    continue
+                if live.status != WorkspaceTaskStatus.REVIEW:
+                    if skipped_out is not None:
+                        skipped_out[task_id] = f"status_{live.status.value}"
                     continue
                 if live.workspace_id != workspace_id:
+                    if skipped_out is not None:
+                        skipped_out[task_id] = "workspace_changed"
                     continue
                 if expected_review_cycle is not None and (
                     live.review_cycle != expected_review_cycle
                     or live.reviewed_cycle < live.review_cycle
                 ):
+                    if skipped_out is not None:
+                        skipped_out[task_id] = "review_cycle_changed"
                     continue
+                if precondition is not None:
+                    allowed, skip_reason = precondition(live)
+                    if not allowed:
+                        if skipped_out is not None:
+                            skipped_out[task_id] = skip_reason
+                        continue
                 update: dict[str, Any] = {
                     "status": WorkspaceTaskStatus.DONE,
                     "closed_reason": closed_reason,
@@ -671,6 +807,9 @@ async def _transition_review_tasks_batch_to_done(
             # leave earlier tasks ``done`` in memory while SQLite still records them as ``review``.
             manager._restore_report_intake_workspace(workspace_id, snapshot)
             raise
+
+    if transitioned_out is not None:
+        transitioned_out.update(transitioned_ids)
 
     has_owned_tasks = False
     try:
@@ -874,6 +1013,7 @@ async def _transition_review_task_to_done(
     human_accepted: bool,
     expected_review_cycle: int | None = None,
     dispatch_after: bool = True,
+    precondition: Callable[[WorkspaceTask], tuple[bool, str]] | None = None,
 ) -> bool:
     """Transition a ``review`` task to ``done`` matching ``_task_updates.py`` slot/record cleanup."""
     closed = await _transition_review_tasks_batch_to_done(
@@ -884,6 +1024,7 @@ async def _transition_review_task_to_done(
         human_accepted=human_accepted,
         expected_review_cycle=expected_review_cycle,
         dispatch_after=dispatch_after,
+        precondition=precondition,
     )
     return closed > 0
 
@@ -907,11 +1048,8 @@ async def auto_accept_reviewed_task_if_eligible(
         or (worker.workspace_path if worker and worker.workspace_path else None)
         or workspace.path
     )
-    reports = [
-        rep
-        for rep in manager.reports.values()
-        if rep.task_id == task.id and rep.workspace_id == task.workspace_id
-    ]
+    reports = _task_reports_for(manager, task)
+    eval_snapshot = _capture_auto_accept_snapshot(task, reports)
     if not await should_auto_accept_reviewed_task(
         workspace,
         task,
@@ -922,6 +1060,11 @@ async def auto_accept_reviewed_task_if_eligible(
     ):
         return False
 
+    precondition = _build_auto_accept_commit_precondition(
+        manager,
+        {task.id: eval_snapshot},
+        explicit_review_reports={task.id: review_report},
+    )
     return await _transition_review_task_to_done(
         manager,
         task_id,
@@ -931,6 +1074,7 @@ async def auto_accept_reviewed_task_if_eligible(
         human_accepted=False,
         expected_review_cycle=task.review_cycle,
         dispatch_after=True,
+        precondition=precondition,
     )
 
 
@@ -961,32 +1105,32 @@ async def sweep_acceptance_tasks(
         review_tasks.append(task)
 
     review_tasks.sort(key=lambda t: (t.workspace_id, t.created_at, t.id))
-    target_keys = {(t.workspace_id, t.id) for t in review_tasks}
-    reports_by_task: dict[tuple[str, str], list[AgentReport]] = {}
-    for rep in manager.reports.values():
-        key = (rep.workspace_id, rep.task_id)
-        if key in target_keys:
-            reports_by_task.setdefault(key, []).append(rep)
 
     sem = asyncio.Semaphore(_GIT_CONCURRENCY_LIMIT)
 
-    async def _evaluate_one(task: WorkspaceTask) -> tuple[WorkspaceTask, bool, str]:
-        ws = manager.workspaces.get(task.workspace_id)
-        if ws is None:
-            return task, False, "workspace_not_found"
-        if not manager._workspace_owns_task(task):
-            return task, False, "initiator_controlled"
-        reps = reports_by_task.get((task.workspace_id, task.id), ())
-        review_report = _latest_cycle_review_report(task, reps)
+    async def _evaluate_one(
+        task: WorkspaceTask,
+    ) -> tuple[WorkspaceTask, _AutoAcceptEvalSnapshot | None, bool, str]:
         async with sem:
+            current = manager.tasks.get(task.id)
+            if current is None:
+                return task, None, False, "task_not_found"
+            ws = manager.workspaces.get(current.workspace_id)
+            if ws is None:
+                return current, None, False, "workspace_not_found"
+            if not manager._workspace_owns_task(current):
+                return current, None, False, "initiator_controlled"
+            reps = _task_reports_for(manager, current)
+            eval_snap = _capture_auto_accept_snapshot(current, reps)
+            review_report = _latest_cycle_review_report(current, reps)
             eligible, reason = await evaluate_auto_accept_reviewed_task(
                 ws,
-                task,
+                current,
                 reps,
                 review_report,
                 manager=manager,
             )
-        return task, eligible, reason
+            return current, eval_snap, eligible, reason
 
     evaluations = (
         await asyncio.gather(*(_evaluate_one(task) for task in review_tasks))
@@ -995,7 +1139,8 @@ async def sweep_acceptance_tasks(
     )
     items: list[dict[str, Any]] = []
     eligible_by_ws: dict[str, list[tuple[str, str]]] = {}
-    for task, eligible, reason in evaluations:
+    snapshots_by_ws: dict[str, dict[str, _AutoAcceptEvalSnapshot]] = {}
+    for task, eval_snap, eligible, reason in evaluations:
         disposition = "auto_accept" if eligible else "keep_for_human"
         items.append(
             {
@@ -1006,10 +1151,11 @@ async def sweep_acceptance_tasks(
                 "reason": reason,
             }
         )
-        if eligible:
+        if eligible and eval_snap is not None:
             eligible_by_ws.setdefault(task.workspace_id, []).append(
                 (task.id, "auto_accepted_on_review_pass")
             )
+            snapshots_by_ws.setdefault(task.workspace_id, {})[task.id] = eval_snap
 
     auto_accept_count = sum(1 for item in items if item["disposition"] == "auto_accept")
     keep_for_human_count = len(items) - auto_accept_count
@@ -1023,9 +1169,14 @@ async def sweep_acceptance_tasks(
             "items": items,
         }
 
-    accepted_count = 0
+    accepted_ids: set[str] = set()
+    skipped_reasons: dict[str, str] = {}
     touched_workspaces: list[str] = []
     for ws_id, task_specs in eligible_by_ws.items():
+        ws_precondition = _build_auto_accept_commit_precondition(
+            manager,
+            snapshots_by_ws.get(ws_id, {}),
+        )
         closed_in_ws = await _transition_review_tasks_batch_to_done(
             manager,
             workspace_id=ws_id,
@@ -1033,10 +1184,20 @@ async def sweep_acceptance_tasks(
             cause="sweep_acceptance",
             human_accepted=False,
             dispatch_after=False,
+            precondition=ws_precondition,
+            transitioned_out=accepted_ids,
+            skipped_out=skipped_reasons,
         )
         if closed_in_ws > 0:
-            accepted_count += closed_in_ws
             touched_workspaces.append(ws_id)
+
+    for item in items:
+        if item["disposition"] == "auto_accept" and item["id"] not in accepted_ids:
+            item["disposition"] = "keep_for_human"
+            item["reason"] = skipped_reasons.get(item["id"], "task_changed_during_evaluation")
+
+    auto_accept_count = sum(1 for item in items if item["disposition"] == "auto_accept")
+    keep_for_human_count = len(items) - auto_accept_count
 
     for ws_id in touched_workspaces:
         await manager.dispatch_workspace(ws_id)
@@ -1046,7 +1207,7 @@ async def sweep_acceptance_tasks(
         "evaluated_count": len(items),
         "auto_accept_count": auto_accept_count,
         "keep_for_human_count": keep_for_human_count,
-        "accepted_count": accepted_count,
+        "accepted_count": len(accepted_ids),
         "items": items,
     }
 

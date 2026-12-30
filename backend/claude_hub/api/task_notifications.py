@@ -43,13 +43,25 @@ def _is_readonly_task(task: WorkspaceTask) -> bool:
 
 
 async def _auto_accept_readonly_task(task: WorkspaceTask, dot: Any) -> None:
-    """Auto-accept a clean read-only / triage_diagnose task after recording its completion event."""
+    """Auto-accept a clean read-only / triage_diagnose task using the canonical predicate."""
     try:
-        from ..models import TaskPhase, WorkspaceTaskUpdate
+        import asyncio
+
+        from ..models import TaskPhase, Workspace
         from ..services import workspace_manager
+        from ..services.workspace_manager.readonly_completion import (
+            _build_auto_accept_commit_precondition,
+            _capture_auto_accept_snapshot,
+            _latest_cycle_review_report,
+            _task_reports_for,
+            _transition_review_task_to_done,
+            evaluate_auto_accept_reviewed_task,
+        )
 
         def _still_awaiting_this_round(cur: WorkspaceTask | None) -> bool:
             if cur is None or cur.status != WorkspaceTaskStatus.REVIEW:
+                return False
+            if cur.auto_accept_on_pass is False:
                 return False
             if (
                 cur.review_cycle != task.review_cycle
@@ -72,9 +84,47 @@ async def _auto_accept_readonly_task(task: WorkspaceTask, dot: Any) -> None:
         if not _still_awaiting_this_round(current):
             return
         assert current is not None
+
+        workspaces_map = getattr(workspace_manager, "workspaces", {})
+        ws = workspaces_map.get(current.workspace_id) if isinstance(workspaces_map, dict) else None
+        ws_for_eval = ws or Workspace(
+            id=current.workspace_id,
+            name=current.workspace_id,
+            path=current.cwd or ".",
+            default_branch="main",
+            session_prefix=current.workspace_id,
+            created_at=current.created_at,
+            updated_at=current.updated_at,
+        )
+        live_reports = _task_reports_for(workspace_manager, current)
+        eval_snap = _capture_auto_accept_snapshot(current, live_reports)
+        review_report = _latest_cycle_review_report(current, live_reports)
+        eligible, _reason = await evaluate_auto_accept_reviewed_task(
+            ws_for_eval,
+            current,
+            live_reports,
+            review_report,
+            manager=workspace_manager,
+        )
+        if not eligible:
+            return
+
+        commit_guard = _build_auto_accept_commit_precondition(
+            workspace_manager,
+            {current.id: eval_snap},
+        )
+
+        def _commit_precondition(live: WorkspaceTask) -> tuple[bool, str]:
+            if not _still_awaiting_this_round(live):
+                return False, "round_changed"
+            return commit_guard(live)
+
         accepted_now = False
         accept_fn = getattr(workspace_manager, "accept_task", None)
         if callable(accept_fn):
+            latest = workspace_manager.tasks.get(task.id)
+            if latest is None or not _commit_precondition(latest)[0]:
+                return
             res = accept_fn(
                 task.id,
                 summary="Auto-accepted clean read-only task completion.",
@@ -83,31 +133,53 @@ async def _auto_accept_readonly_task(task: WorkspaceTask, dot: Any) -> None:
             if hasattr(res, "__await__"):
                 await res
             accepted_now = True
-        elif hasattr(workspace_manager, "_workspace_execution_operation") and getattr(
-            workspace_manager, "workspaces", {}
-        ).get(current.workspace_id):
-            async with workspace_manager._workspace_execution_operation(current) as locked_cur:
-                if not _still_awaiting_this_round(locked_cur):
-                    return
-                updated_task = await workspace_manager._update_task_workspace_fields(
-                    task.id,
-                    WorkspaceTaskUpdate(status=WorkspaceTaskStatus.DONE),
-                    precondition=_still_awaiting_this_round,
-                )
-                accepted_now = updated_task.status == WorkspaceTaskStatus.DONE
-        elif hasattr(workspace_manager, "update_task") and getattr(
-            workspace_manager, "workspaces", {}
-        ).get(current.workspace_id):
-            await workspace_manager.update_task(
-                task.id, WorkspaceTaskUpdate(status=WorkspaceTaskStatus.DONE)
+        elif ws is not None and hasattr(workspace_manager, "workspace_mutation_lock"):
+            accepted_now = await _transition_review_task_to_done(
+                workspace_manager,
+                current.id,
+                workspace_id=ws.id,
+                closed_reason="auto_accepted_on_review_pass",
+                cause="auto_accept_review_pass",
+                human_accepted=False,
+                expected_review_cycle=None,
+                dispatch_after=True,
+                precondition=_commit_precondition,
             )
-            accepted_now = True
+            if accepted_now:
+                closed_task = workspace_manager.tasks.get(current.id)
+                if closed_task is not None and closed_task.status == WorkspaceTaskStatus.DONE:
+                    from ..services.subagent_task_lifecycle import (
+                        cancel_active_task_review,
+                        on_task_closed,
+                    )
+
+                    cancel_active_task_review(workspace_manager, closed_task.id)
+                    if closed_task.subagent_id:
+                        try:
+                            await asyncio.shield(
+                                on_task_closed(
+                                    closed_task,
+                                    reason=(
+                                        closed_task.closed_reason or "auto_accepted_on_review_pass"
+                                    ),
+                                )
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to close linked subagent after notice auto-accept "
+                                "task_id=%s",
+                                closed_task.id,
+                            )
         else:
-            workspace_manager.tasks[task.id] = current.model_copy(
+            latest = workspace_manager.tasks.get(task.id)
+            if latest is None or not _commit_precondition(latest)[0]:
+                return
+            workspace_manager.tasks[task.id] = latest.model_copy(
                 update={
                     "status": WorkspaceTaskStatus.DONE,
                     "closed_reason": "auto_accepted_on_review_pass",
-                    "human_accepted_at": datetime.now(),
+                    "completed_at": datetime.now(),
+                    "human_acceptance_requested_at": None,
                 }
             )
             accepted_now = True

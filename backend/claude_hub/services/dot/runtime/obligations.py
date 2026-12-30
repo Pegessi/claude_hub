@@ -209,8 +209,27 @@ def collect_pending_obligations(
                 )
                 if rev_at is not None and (fail_at is None or rev_at >= fail_at):
                     continue
-        is_readonly = bool(getattr(task, "readonly", False)) or (
-            getattr(task, "recipe", None) == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
+        reports_map = getattr(manager, "reports", {})
+        task_reports = (
+            [
+                rep
+                for rep in reports_map.values()
+                if rep.task_id == task.id and rep.workspace_id == task.workspace_id
+            ]
+            if isinstance(reports_map, dict)
+            else []
+        )
+        has_decision_hold = getattr(task, "auto_accept_on_pass", None) is False or any(
+            (
+                getattr(rep, "requires_human_decision", False)
+                or getattr(rep, "requires_human_judgment", False)
+            )
+            and (rep.review_cycle == getattr(task, "review_cycle", 0) or rep.review_cycle == 0)
+            for rep in task_reports
+        )
+        is_readonly = not has_decision_hold and (
+            bool(getattr(task, "readonly", False))
+            or getattr(task, "recipe", None) == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
         )
 
         bucket: Optional[str] = None

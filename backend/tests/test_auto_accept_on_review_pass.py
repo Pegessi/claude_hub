@@ -311,7 +311,6 @@ async def test_non_worktree_review_passed_auto_accepts_releases_session_and_noti
         workspace_manager,
         stamp="2026-12-30",
         advance_reminders=True,
-        include_topics=False,
     )
     assert dot.store.list_action_reminders() == {}
 
@@ -1260,3 +1259,346 @@ async def test_subagent_blind_review_requires_human_decision_and_auto_accept_wak
     assert "Task Status: done (auto-accepted)" in parent_notifications[-1]["message"]
     assert "pending_approval" not in parent_notifications[-1]["message"]
     assert ("sa-worker-auto", "auto_accepted_on_review_pass") in closed_subagents
+
+
+@pytest.mark.asyncio
+async def test_p1_regressions_notice_guard_sweep_commit_recheck_and_remote_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rework round 1 P1 regressions:
+    1. deliver_task_notice must never bypass requires_human_decision / open question cards on triage tasks.
+    2. sweep_acceptance_tasks re-validates latest policy, reports, and generation inside the commit lock
+       and updates skipped item dispositions.
+    3. Non-worktree review_passed tasks with remote_pushed_ref auto-accept by default.
+    """
+    import importlib
+
+    import claude_hub.api.task_notifications as task_notifications_mod
+    from claude_hub.api.routes.agent_stream import messages as messages_mod
+    from claude_hub.services.task_lifecycle import TaskNotice
+
+    rc_mod = importlib.import_module("claude_hub.services.workspace_manager.readonly_completion")
+
+    _isolate_runtime(tmp_path, monkeypatch)
+    repo = _init_git_repo(tmp_path / "repo")
+    ws = workspace_manager.create_workspace(
+        WorkspaceCreate(name="p1-repo", path=str(repo), default_branch="main")
+    )
+    now = workspace_manager._runtime_now()
+
+    dot = DotService(DotStore(tmp_path / "dot"))
+    dot.store.ensure()
+    dot.store.update_state(tab_id="dot-tab-p1")
+    monkeypatch.setattr("claude_hub.services.dot.get_dot_service", lambda: dot)
+
+    # ── P1 #1a: triage_diagnose with requires_human_decision=True stays REVIEW across review_skipped notice ──
+    triage_worker = ManagedSession(
+        id="triage-p1-w1",
+        workspace_id=ws.id,
+        tab_id="tab-triage-p1-w1",
+        role=WorkspaceSessionRole.ORCHESTRATOR,
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        status=ManagedSessionStatus.WORKING,
+        title="Triage Worker",
+        workspace_path=str(repo),
+        tmux_session="",
+        ephemeral=True,
+        task_id="t-triage-decision",
+        current_task_id="t-triage-decision",
+        created_at=now,
+        updated_at=now,
+    )
+    t_triage_dec = WorkspaceTask(
+        id="t-triage-decision",
+        workspace_id=ws.id,
+        title="Triage needing human decision",
+        prompt="Investigate migration options",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        task_mode=WorkspaceTaskMode.SUBAGENT,
+        recipe=WorkspaceTaskRecipe.TRIAGE_DIAGNOSE,
+        status=WorkspaceTaskStatus.WORKING,
+        session_id=triage_worker.id,
+        created_at=now,
+        updated_at=now,
+    )
+    workspace_manager.sessions[triage_worker.id] = triage_worker
+    workspace_manager.tasks[t_triage_dec.id] = t_triage_dec
+    workspace_manager._save_state()
+
+    await workspace_manager.create_report(
+        triage_worker.id,
+        AgentReportCreate(
+            task_id=t_triage_dec.id,
+            state=AgentReportState.COMPLETED,
+            message="Two viable rollback options; please pick A or B.",
+            requires_human_decision=True,
+            call_id="triage-dec-1",
+        ),
+    )
+    after_report = workspace_manager.tasks[t_triage_dec.id]
+    assert after_report.status == WorkspaceTaskStatus.REVIEW
+    assert after_report.review_skipped_at is not None
+    assert after_report.human_acceptance_requested_at is not None
+
+    outcome = await task_notifications_mod.deliver_task_notice(
+        after_report,
+        TaskNotice(
+            kind="attention",
+            title=after_report.title,
+            text="Diagnosis finished; waiting for decision.",
+            tone="done",
+            phase=TaskPhase.AWAITING_ACCEPTANCE.value,
+            reason="review_skipped",
+        ),
+    )
+    assert outcome == "sent"
+    after_notice = workspace_manager.tasks[t_triage_dec.id]
+    assert after_notice.status == WorkspaceTaskStatus.REVIEW
+    assert after_notice.closed_reason is None
+    assert after_notice.human_accepted_at is None
+    obligations = collect_pending_obligations(dot.store, workspace_manager)
+    assert [x["task_id"] for x in obligations["awaiting_acceptance"]] == [t_triage_dec.id]
+
+    # ── P1 #1b: triage_diagnose with open question card stays REVIEW across notice ──
+    t_triage_q = WorkspaceTask(
+        id="t-triage-question",
+        workspace_id=ws.id,
+        title="Triage with open question",
+        prompt="Investigate",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        task_mode=WorkspaceTaskMode.SUBAGENT,
+        recipe=WorkspaceTaskRecipe.TRIAGE_DIAGNOSE,
+        status=WorkspaceTaskStatus.REVIEW,
+        session_id=triage_worker.id,
+        review_skipped_at=now,
+        human_acceptance_requested_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    workspace_manager.tasks[t_triage_q.id] = t_triage_q
+    fake_inbox = SimpleNamespace(
+        questions={
+            "q-triage": ChatQuestion(
+                question_ref="q-triage",
+                tab_id=triage_worker.tab_id,
+                session_id=triage_worker.id,
+                incarnation="inc-triage",
+                owner_created_at=str(now),
+                owner_workspace_id=ws.id,
+                turn_id="turn-triage-1",
+                call_id="call-q-triage",
+                run_epoch=1,
+                question_id="qid-triage",
+                prompt="Confirm cluster?",
+                options=["prod", "staging"],
+                mode="native",
+                state="open",
+                created_at=now,
+                expires_at=now + timedelta(hours=1),
+            )
+        }
+    )
+    monkeypatch.setattr(messages_mod, "_inbox", fake_inbox)
+    await task_notifications_mod.deliver_task_notice(
+        t_triage_q,
+        TaskNotice(
+            kind="attention",
+            title=t_triage_q.title,
+            text="Ready",
+            tone="done",
+            phase=TaskPhase.AWAITING_ACCEPTANCE.value,
+            reason="review_skipped",
+        ),
+    )
+    assert workspace_manager.tasks[t_triage_q.id].status == WorkspaceTaskStatus.REVIEW
+    monkeypatch.setattr(messages_mod, "_inbox", None)
+
+    # ── P1 #1c: clean triage_diagnose notice closes via unified flow with auto_accepted_on_review_pass ──
+    t_triage_clean = WorkspaceTask(
+        id="t-triage-clean",
+        workspace_id=ws.id,
+        title="Clean triage ready",
+        prompt="Inspect metrics",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        task_mode=WorkspaceTaskMode.SUBAGENT,
+        recipe=WorkspaceTaskRecipe.TRIAGE_DIAGNOSE,
+        status=WorkspaceTaskStatus.REVIEW,
+        review_skipped_at=now,
+        human_acceptance_requested_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    workspace_manager.tasks[t_triage_clean.id] = t_triage_clean
+    workspace_manager._save_state()
+    await task_notifications_mod.deliver_task_notice(
+        t_triage_clean,
+        TaskNotice(
+            kind="attention",
+            title=t_triage_clean.title,
+            text="Clean diagnosis finished.",
+            tone="done",
+            phase=TaskPhase.AWAITING_ACCEPTANCE.value,
+            reason="review_skipped",
+        ),
+    )
+    assert workspace_manager.tasks[t_triage_clean.id].status == WorkspaceTaskStatus.DONE
+    assert (
+        workspace_manager.tasks[t_triage_clean.id].closed_reason == "auto_accepted_on_review_pass"
+    )
+    assert workspace_manager.tasks[t_triage_clean.id].human_accepted_at is None
+
+    # ── P1 #3: non-worktree review_passed task with remote_pushed_ref auto-accepts by default ──
+    reviewer = ManagedSession(
+        id="rev-draft-1",
+        workspace_id=ws.id,
+        tab_id="tab-rev-draft-1",
+        role=WorkspaceSessionRole.REVIEWER,
+        agent_type=AgentType.CODEX,
+        session_kind=SessionKind.CHAT,
+        status=ManagedSessionStatus.WORKING,
+        title="Reviewer",
+        workspace_path=str(repo),
+        tmux_session="",
+        ephemeral=True,
+        task_id="t-remote-draft",
+        current_task_id="t-remote-draft",
+        created_at=now,
+        updated_at=now,
+    )
+    t_remote_draft = WorkspaceTask(
+        id="t-remote-draft",
+        workspace_id=ws.id,
+        title="Pushed draft without local worktree",
+        prompt="Generate report draft",
+        agent_type=AgentType.CLAUDE,
+        session_kind=SessionKind.CHAT,
+        task_mode=WorkspaceTaskMode.REVIEWED,
+        remote_pushed_ref="origin/draft/report-123",
+        status=WorkspaceTaskStatus.REVIEW,
+        review_cycle=1,
+        review_attempts=1,
+        review_session_id=reviewer.id,
+        review_requested_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    workspace_manager.sessions[reviewer.id] = reviewer
+    workspace_manager.tasks[t_remote_draft.id] = t_remote_draft
+    workspace_manager._save_state()
+
+    await workspace_manager.create_report(
+        reviewer.id,
+        AgentReportCreate(
+            task_id=t_remote_draft.id,
+            state=AgentReportState.REVIEW_PASSED,
+            message="Draft verified; 0 P0 / 0 P1.",
+            call_id="rev-draft-pass-1",
+        ),
+    )
+    assert workspace_manager.tasks[t_remote_draft.id].status == WorkspaceTaskStatus.DONE
+    assert (
+        workspace_manager.tasks[t_remote_draft.id].closed_reason == "auto_accepted_on_review_pass"
+    )
+
+    # ── P1 #2: sweep_acceptance_tasks re-validates policy, reports & generation inside commit lock ──
+    wt_clean = _add_worktree(repo, tmp_path / "wt-sweep-clean", "feat/sweep-clean")
+    workspace_manager.tasks.clear()
+    workspace_manager.reports.clear()
+
+    def _seed_pass(task_id: str, **kwargs: Any) -> WorkspaceTask:
+        fields: dict[str, Any] = {
+            "id": task_id,
+            "workspace_id": ws.id,
+            "title": f"Task {task_id}",
+            "prompt": "work",
+            "agent_type": AgentType.CLAUDE,
+            "session_kind": SessionKind.CHAT,
+            "task_mode": WorkspaceTaskMode.REVIEWED,
+            "status": WorkspaceTaskStatus.REVIEW,
+            "review_cycle": 1,
+            "reviewed_cycle": 1,
+            "review_requested_at": now - timedelta(minutes=2),
+            "review_completed_at": now - timedelta(minutes=1),
+            "human_acceptance_requested_at": now - timedelta(minutes=1),
+            "created_at": now - timedelta(minutes=5),
+            "updated_at": now - timedelta(minutes=1),
+        }
+        fields.update(kwargs)
+        t = WorkspaceTask(**fields)
+        workspace_manager.tasks[task_id] = t
+        workspace_manager.reports[f"rep-pass-{task_id}"] = AgentReport(
+            id=f"rep-pass-{task_id}",
+            workspace_id=ws.id,
+            task_id=task_id,
+            session_id="rev-1",
+            state=AgentReportState.REVIEW_PASSED,
+            message="Pass",
+            review_cycle=1,
+            created_at=now - timedelta(minutes=1),
+        )
+        return t
+
+    _seed_pass("t-policy-flip")
+    _seed_pass("t-report-flip")
+    _seed_pass("t-gen-flip")
+    _seed_pass(
+        "t-clean-wt",
+        auto_worktree=True,
+        worktree_path=str(wt_clean),
+        worktree_branch="feat/sweep-clean",
+    )
+    workspace_manager._save_state()
+
+    orig_wt_check = rc_mod.worktree_has_unmerged_commits
+
+    async def _mutating_wt_check(workspace_arg: Any, task_arg: WorkspaceTask) -> tuple[bool, str]:
+        has_unmerged, wt_reason = await orig_wt_check(workspace_arg, task_arg)
+        # Simulate concurrent mutations arriving while sweep awaits git subprocesses:
+        # 1) User flips auto_accept_on_pass=False on t-policy-flip
+        workspace_manager.tasks["t-policy-flip"] = workspace_manager.tasks[
+            "t-policy-flip"
+        ].model_copy(update={"auto_accept_on_pass": False, "updated_at": now})
+        # 2) Worker posts requires_human_decision=True on t-report-flip
+        workspace_manager.reports["rep-late-dec"] = AgentReport(
+            id="rep-late-dec",
+            workspace_id=ws.id,
+            task_id="t-report-flip",
+            session_id="w-1",
+            state=AgentReportState.COMPLETED,
+            message="Actually needs architecture decision",
+            requires_human_decision=True,
+            review_cycle=1,
+            created_at=now,
+        )
+        # 3) Generation/dispatch_attempt drifts on t-gen-flip
+        workspace_manager.tasks["t-gen-flip"] = workspace_manager.tasks["t-gen-flip"].model_copy(
+            update={"dispatch_attempt": 2, "updated_at": now}
+        )
+        return bool(has_unmerged), str(wt_reason)
+
+    monkeypatch.setattr(rc_mod, "worktree_has_unmerged_commits", _mutating_wt_check)
+
+    sweep_res = await sweep_acceptance_tasks(workspace_manager, workspace_id=ws.id, dry_run=False)
+    assert sweep_res["accepted_count"] == 1
+    assert sweep_res["auto_accept_count"] == 1
+    assert sweep_res["keep_for_human_count"] == 3
+    by_id = {item["id"]: item for item in sweep_res["items"]}
+    assert by_id["t-clean-wt"]["disposition"] == "auto_accept"
+    assert workspace_manager.tasks["t-clean-wt"].status == WorkspaceTaskStatus.DONE
+    assert workspace_manager.tasks["t-clean-wt"].closed_reason == "auto_accepted_on_review_pass"
+
+    assert by_id["t-policy-flip"]["disposition"] == "keep_for_human"
+    assert by_id["t-policy-flip"]["reason"] == "require_acceptance_flag"
+    assert workspace_manager.tasks["t-policy-flip"].status == WorkspaceTaskStatus.REVIEW
+
+    assert by_id["t-report-flip"]["disposition"] == "keep_for_human"
+    assert by_id["t-report-flip"]["reason"] == "worker_requires_human_decision"
+    assert workspace_manager.tasks["t-report-flip"].status == WorkspaceTaskStatus.REVIEW
+
+    assert by_id["t-gen-flip"]["disposition"] == "keep_for_human"
+    assert by_id["t-gen-flip"]["reason"] == "task_changed_during_evaluation"
+    assert workspace_manager.tasks["t-gen-flip"].status == WorkspaceTaskStatus.REVIEW
