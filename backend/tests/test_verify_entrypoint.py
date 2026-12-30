@@ -31,7 +31,7 @@ keys = (
     "HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
     "CLAUDE_HUB_HOME", "CLAUDE_HUB_STATE_ROOT", "CLAUDE_HUB_TMUX_SOCKET",
     "CLAUDE_HUB_PROVIDER_NETWORK_MODE", "CLAUDE_HUB_ALLOW_LIVE_RUNTIME",
-    "CLAUDE_HUB_TOKEN", "CLAUDE_HUB_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_HUB_TOKEN", "CLAUDE_HUB_BASE_URL", "CLAUDE_HUB_TAB_ID", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_HOME", "TRAE_HOME",
     "CLAUDE_CONFIG_DIR", "COREPACK_ENABLE_NETWORK", "COREPACK_ENABLE_AUTO_PIN",
     "PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "COVERAGE_FILE",
@@ -238,6 +238,7 @@ def verify_fixture(tmp_path: Path) -> Generator[VerifyFixture, None, None]:
     # ones. The shared lifecycle helper is tooling and must stay separate.
     (root / "frontend/tests/browser_lifecycle.py").write_text("# helper\n")
     (root / "frontend/tests/appearance_assertions.py").write_text("# helper\n")
+    (root / "frontend/tests/chat_mock_routes.py").write_text("# helper\n")
     for scenario in _FIXTURE_BROWSER_SCENARIOS:
         (root / "frontend/tests" / scenario).write_text("# scenario\n")
     # Never copy caller credentials into the recording tools' environment.
@@ -342,6 +343,7 @@ def test_types_include_tests(verify_fixture: VerifyFixture) -> None:
         str(verify_fixture.root / "scripts/verify_browser_mocks.py"),
         str(verify_fixture.root / "frontend/tests/browser_lifecycle.py"),
         str(verify_fixture.root / "frontend/tests/appearance_assertions.py"),
+        str(verify_fixture.root / "frontend/tests/chat_mock_routes.py"),
         *[str(path) for path in sorted((verify_fixture.root / "scripts").glob("check_*.py"))],
     ]
     assert Path(calls[0]["cwd"]) == verify_fixture.root / "backend"
@@ -541,6 +543,7 @@ def test_runtime_isolation_and_failure_evidence(verify_fixture: VerifyFixture) -
             "CLAUDE_HUB_ALLOW_LIVE_RUNTIME",
             "CLAUDE_HUB_TOKEN",
             "CLAUDE_HUB_BASE_URL",
+            "CLAUDE_HUB_TAB_ID",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
             "CLAUDE_CODE_OAUTH_TOKEN",
@@ -695,6 +698,7 @@ def test_format_checks_include_all_browser_scenarios(verify_fixture: VerifyFixtu
             "scripts/verify_browser_mocks.py",
             "frontend/tests/browser_lifecycle.py",
             "frontend/tests/appearance_assertions.py",
+            "frontend/tests/chat_mock_routes.py",
         )
     } | {
         str(verify_fixture.root / "frontend/tests" / scenario)

@@ -1,6 +1,7 @@
 """Speech must establish intent before interrupting playback or sending agent input."""
 
 import asyncio
+import struct
 import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -13,9 +14,8 @@ from claude_hub.services.voice.engine import SherpaSpeechEngine
 from claude_hub.services.voice.intent import speech_intent
 from tests.test_voice_mode import FakeBridge, FakeEngine, _event, _has, _session, _stop, _until
 
-np = pytest.importorskip("numpy")
-LOUD = (np.ones(1600) * 30000).astype("<i2").tobytes()
-QUIET = np.zeros(1600, dtype="<i2").tobytes()
+LOUD = struct.pack("<h", 30000) * 1600
+QUIET = b"\x00\x00" * 1600
 
 
 class RecognizedSpeech(FakeEngine):
@@ -52,7 +52,7 @@ def test_audio_event_filter_rejects_non_speech_even_with_decoded_words(
     )
     recognizer = SimpleNamespace(create_stream=lambda: stream, decode_stream=Mock())
     monkeypatch.setattr(engine, "_recognizer", lambda: recognizer)
-    samples = np.zeros(1600, dtype=np.float32)
+    samples = [0.0] * 1600
     recognized = engine.transcribe(samples)
     assert recognized == expected
     assert getattr(recognized, "background", False) == (event in ("Music", "<|BGM|>"))
@@ -115,11 +115,13 @@ async def _begin_playback(recognized, spoken="当前正在运行测试。"):
 
 
 async def _utter(session):
+    pytest.importorskip("numpy")
     await session.accept_audio(LOUD)
     await session.accept_audio(QUIET)
 
 
 async def test_vad_noise_does_not_interrupt_or_suppress_continuing_speech():
+    pytest.importorskip("numpy")
     continue_reply = asyncio.Event()
 
     async def model(system, messages):
@@ -175,6 +177,7 @@ async def test_explicit_stop_only_stops_audio_without_sending_worker_input(text)
 
 
 async def test_ambiguous_overlap_requires_confirmation_then_uses_typed_delivery_once():
+    pytest.importorskip("numpy")
     text = "把这个改成蓝色"
     session, bridge, sent, runner = await _begin_playback(text)
     try:
@@ -396,6 +399,7 @@ async def test_stop_is_recognized_while_model_waits_without_cancelling_its_instr
 
 @pytest.mark.parametrize("text", ["助手，请运行测试", "助授先别合并", "等等，先解释一下"])
 async def test_explicit_address_during_playback_delivers_after_recognition(text):
+    pytest.importorskip("numpy")
     session, bridge, sent, runner = await _begin_playback(text)
     try:
         boundary = len(sent)
@@ -486,9 +490,9 @@ def test_implausible_script_is_decoded_again_in_fallback_language(monkeypatch):
 
     monkeypatch.setattr(engine, "_recognizer", lambda: recognizer("Goれ.", "en"))
     monkeypatch.setattr(engine, "_fallback_recognizer", lambda: recognizer("够勒。", "zh"))
-    assert engine.transcribe(np.zeros(1600, dtype=np.float32)) == "够勒。"
+    assert engine.transcribe([0.0] * 1600) == "够勒。"
     monkeypatch.setattr(engine, "_recognizer", lambda: recognizer("Merge it.", "en"))
-    assert engine.transcribe(np.zeros(1600, dtype=np.float32)) == "Merge it."
+    assert engine.transcribe([0.0] * 1600) == "Merge it."
 
 
 async def test_typed_input_reaches_the_worker_without_speech_label():
@@ -515,6 +519,7 @@ def test_assistant_homophone_is_an_address():
 
 
 async def test_background_music_lyrics_cannot_stop_when_nothing_is_playing():
+    pytest.importorskip("numpy")
     from claude_hub.services.voice.engine import RecognizedText
 
     class Lyrics(RecognizedSpeech):
@@ -545,10 +550,10 @@ def test_fallback_decode_is_rejected_when_still_implausible_and_keeps_first_even
 
     monkeypatch.setattr(engine, "_recognizer", lambda: recognizer("こんにちは"))
     monkeypatch.setattr(engine, "_fallback_recognizer", lambda: recognizer("さようなら"))
-    assert engine.transcribe(np.zeros(1600, dtype=np.float32)) == "こんにちは"
+    assert engine.transcribe([0.0] * 1600) == "こんにちは"
     monkeypatch.setattr(engine, "_recognizer", lambda: recognizer("Goれ", "<|BGM|>"))
     monkeypatch.setattr(engine, "_fallback_recognizer", lambda: recognizer("够了"))
-    recognized = engine.transcribe(np.zeros(1600, dtype=np.float32))
+    recognized = engine.transcribe([0.0] * 1600)
     assert recognized == "够了" and recognized.background
 
 
@@ -694,6 +699,7 @@ def test_goulei_homophone_stops_only_while_overlapping():
 
 
 async def test_ptt_flush_followed_by_non_cancelling_mute_delivers_utterance():
+    pytest.importorskip("numpy")
     entered, release = threading.Event(), threading.Event()
 
     class PttEngine(FakeEngine):

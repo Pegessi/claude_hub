@@ -22,6 +22,10 @@ from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, TextIO
 
 if __name__ == "__main__":
+    # Drop the providers/ script directory from sys.path so sibling modules
+    # (e.g. providers/cursor_sdk.py) cannot shadow installed third-party packages.
+    _script_dir = str(Path(__file__).resolve().parent)
+    sys.path = [p for p in sys.path if os.path.realpath(p or ".") != _script_dir]
     _backend_root = str(Path(__file__).resolve().parents[4])
     if _backend_root not in sys.path:
         sys.path.insert(0, _backend_root)

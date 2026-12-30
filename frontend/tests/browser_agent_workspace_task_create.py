@@ -23,6 +23,7 @@ from appearance_assertions import (
     rendered_button_state,
 )
 from browser_lifecycle import BrowserRun, run_browser_main
+from chat_mock_routes import empty_token_usage
 from playwright.async_api import expect
 
 NOW = "2026-10-08T00:00:00Z"
@@ -365,6 +366,8 @@ async def main(browser_run: BrowserRun) -> None:
                 body = []
             elif method == "GET" and path == "/api/tabs/archived" and not parsed.query:
                 body = []
+            elif method == "GET" and path == "/api/token-usage":
+                body = empty_token_usage(NOW)
             elif (
                 method == "POST"
                 and re.fullmatch(r"/api/tabs/[^/]+/view", path)
@@ -432,6 +435,25 @@ async def main(browser_run: BrowserRun) -> None:
                         if task["id"] == task_id
                     )
                     body.update(submitted)
+                elif method == "GET" and path == "/api/workspaces/board-overview":
+                    ws1_board = board("ws-1")
+                    ws2_board = board("ws-2")
+                    body = {
+                        "workspaces": WORKSPACES,
+                        "tasks": ws1_board["tasks"] + ws2_board["tasks"],
+                        "reports": [],
+                        "sessions": ws1_board["sessions"] + ws2_board["sessions"],
+                        "task_lifecycles": {
+                            **ws1_board["task_lifecycles"],
+                            **ws2_board["task_lifecycles"],
+                        },
+                        "attention_counts": {"ws-1": 0, "ws-2": 0},
+                    }
+                elif method == "GET" and re.fullmatch(
+                    r"/api/workspaces/(ws-1|ws-2)/tasks/([A-Za-z0-9._-]+)/events",
+                    path,
+                ):
+                    body = []
                 elif method == "GET" and capabilities_match and not parsed.query:
                     workspace_id = capabilities_match.group(1)
                     mode = capability_modes[workspace_id]
@@ -647,6 +669,11 @@ async def main(browser_run: BrowserRun) -> None:
 
         await refresh_run_fixtures()
         await expect(page.locator(".tp-shell")).to_be_visible()
+        sessions_toggle = page.get_by_test_id("workspace-background-sessions-toggle")
+        await expect(sessions_toggle).to_be_visible()
+        await expect(sessions_toggle).to_contain_text("2")
+        await expect(sessions_toggle).to_contain_text("1 运行中")
+        await sessions_toggle.click()
         await expect(page.get_by_role("button", name="Active Runs 1", exact=True)).to_be_visible()
         await expect(page.get_by_role("button", name="Reviewers", exact=True)).to_have_count(0)
         await page.locator(".agent-status-card-main").click()

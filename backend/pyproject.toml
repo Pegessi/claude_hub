@@ -71,8 +71,9 @@ module = "tests.*"
 disallow_untyped_defs = false
 
 [[tool.mypy.overrides]]
-# Optional voice extra; the native package ships no type information.
-module = ["sherpa_onnx", "sherpa_onnx.*", "pypinyin", "pypinyin.*"]
+# Optional voice extra; omitted unless `--extra voice` is installed, and native
+# packages like sherpa-onnx/pypinyin ship no type information.
+module = ["numpy", "numpy.*", "sherpa_onnx", "sherpa_onnx.*", "pypinyin", "pypinyin.*"]
 ignore_missing_imports = true
 
 [tool.pydantic-mypy]

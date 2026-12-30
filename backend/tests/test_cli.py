@@ -318,6 +318,7 @@ def test_workspace_list_json(monkeypatch):
 
 
 def test_task_create_body(monkeypatch):
+    monkeypatch.delenv("CLAUDE_HUB_TAB_ID", raising=False)
     bodies: List[Dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

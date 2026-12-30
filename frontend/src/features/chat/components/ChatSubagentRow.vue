@@ -4,6 +4,8 @@
     type="button"
     class="subagent-row"
     :class="{ 'has-aside': hasAside }"
+    :data-testid="`subagent-row-${chip.key}`"
+    :data-kind="chip.kind"
     :data-state="chip.state"
     :disabled="!chip.canJump && !chip.canOpen"
     :title="rowTitle"

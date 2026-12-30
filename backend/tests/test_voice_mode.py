@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import struct
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,8 +30,6 @@ from claude_hub.services.voice import (
 )
 from claude_hub.services.voice.engine import EngineStatus, SherpaSpeechEngine
 from claude_hub.services.voice.session import SPOKEN_INPUT_NOTE
-
-np = pytest.importorskip("numpy")
 
 
 def _event(seq, kind, turn="t1", message_id=None, **payload):
@@ -265,7 +264,7 @@ class FakeSegmenter:
         self.speaking = False
 
     def accept(self, samples):
-        loud = bool(np.abs(samples).max() > 0.5)
+        loud = max((abs(float(x)) for x in samples), default=0.0) > 0.5
         if loud:
             self.speaking = True
             return []
@@ -385,6 +384,8 @@ async def _stop(session, runner):
 
 
 async def test_session_voice_turn_speaks_and_relays():
+    pytest.importorskip("numpy")
+
     async def stream(system, messages):
         yield "好的，我去安排。"
         yield "\n[[RELAY]] 开始写测试"
@@ -393,8 +394,8 @@ async def test_session_voice_turn_speaks_and_relays():
     session, sent = _session(stream, bridge, poll_seconds=60)
     runner = asyncio.create_task(session.run())
     try:
-        loud = (np.ones(1600) * 30000).astype("<i2").tobytes()
-        quiet = np.zeros(1600, dtype="<i2").tobytes()
+        loud = struct.pack("<h", 30000) * 1600
+        quiet = b"\x00\x00" * 1600
         await session.accept_audio(loud)
         await session.accept_audio(quiet)
         await _until(lambda: _has(sent, "relay") and any(isinstance(m, bytes) for m in sent))
@@ -538,6 +539,7 @@ async def test_session_survives_failures_before_the_reply():
 
 
 async def test_speech_onset_does_not_cancel_or_silence_an_utterance_being_understood():
+    pytest.importorskip("numpy")
     release = asyncio.Event()
 
     async def stream(system, messages):
@@ -550,7 +552,7 @@ async def test_speech_onset_does_not_cancel_or_silence_an_utterance_being_unders
         await session.accept_text("问题一")
         await _until(lambda: session._state == "thinking")
         boundary = len(sent)
-        await session.accept_audio((np.ones(1600) * 30000).astype("<i2").tobytes())
+        await session.accept_audio(struct.pack("<h", 30000) * 1600)
         release.set()
         await _until(lambda: _has(sent, "reply", text="收到。"))
         await _until(lambda: _has(sent, "audio"))
@@ -816,6 +818,7 @@ def test_dot_supports_both_direct_and_companion_sessions(voice_app, monkeypatch)
 
 
 def test_real_engine_round_trip_when_models_installed():
+    np = pytest.importorskip("numpy")
     engine = SherpaSpeechEngine(VoiceSettings(_env_file=None))
     if not engine.status().available:
         pytest.skip("voice extra or local models not installed")
@@ -1001,9 +1004,10 @@ def test_websocket_close_waits_for_owned_native_inference(voice_app, monkeypatch
         ) as ws:
             assert ws.receive_json()["type"] == "ready"
             if stage == "asr":
+                pytest.importorskip("numpy")
                 ws.send_json({"type": "mute", "muted": False})
-                ws.send_bytes((np.ones(1600) * 30000).astype("<i2").tobytes())
-                ws.send_bytes(np.zeros(1600, dtype="<i2").tobytes())
+                ws.send_bytes(struct.pack("<h", 30000) * 1600)
+                ws.send_bytes(b"\x00\x00" * 1600)
             else:
                 ws.send_json({"type": "audio_output", "enabled": True})
                 ws.send_json({"type": "text", "text": "Say hello", "call_id": "native-close"})

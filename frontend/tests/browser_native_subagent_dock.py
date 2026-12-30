@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from browser_lifecycle import BrowserRun, run_browser_main
+from chat_mock_routes import recent_iso_utc, try_fulfill_ambient_chat_api
 from playwright.async_api import expect
 
 PARENT = "fixture-native-parent"
@@ -29,7 +30,7 @@ THREAD = "01a0e38b-0000-7031-b97e-cccccccccccc"
 # statuses), so a reloaded page carries a stub thread for it.
 THREAD_FAILED = "01a0e38b-0000-7031-b97e-dddddddddddd"
 TURN = "fixture-native-turn"
-NOW = "2026-11-10T10:00:00Z"
+NOW = recent_iso_utc()
 MOBILE = {"width": 390, "height": 844}
 # Dock rows are keyed by the timeline turn key (`turn-<turn_id>`) plus the
 # provider thread id, which is what the pill's row test id carries.
@@ -237,6 +238,8 @@ async def main(browser_run: BrowserRun) -> None:
             if not path.startswith("/api/"):
                 await route.continue_()
                 return
+            if await try_fulfill_ambient_chat_api(route, request.method, path):
+                return
             requests.append((request.method, path))
             if path == "/api/auth/check":
                 body = {"auth_required": False, "user": None}
@@ -428,7 +431,7 @@ async def main(browser_run: BrowserRun) -> None:
         # reachable from the dock without expanding anything first.
         pill = page.get_by_test_id("subagent-dock-pill")
         await expect(pill).to_be_visible(timeout=15000)
-        await expect(pill).to_contain_text("2 done")
+        await expect(pill).to_contain_text("Subagents (2)")
         await expect(page.get_by_test_id("native-subagent-overlay")).to_have_count(0)
 
         await pill.click()
@@ -607,7 +610,7 @@ async def main(browser_run: BrowserRun) -> None:
             PARENT,
         )
         await expect(pill).to_be_visible()
-        await expect(pill).to_contain_text("2 done")
+        await expect(pill).to_contain_text("Subagents (2)")
         # The window was dropped on deactivation: nothing may reopen it.
         await expect(page.get_by_test_id("native-subagent-overlay")).to_have_count(0)
 
@@ -667,7 +670,7 @@ async def main(browser_run: BrowserRun) -> None:
         await expect(page.locator(f'[data-subagent-thread-id="{THREAD}"]')).to_have_count(1)
         await expect(page.locator(f'[data-subagent-thread-id="{THREAD_FAILED}"]')).to_have_count(1)
         await expect(pill).to_be_visible()
-        await expect(pill).to_contain_text("2 done")
+        await expect(pill).to_contain_text("Subagents (2)")
         await page.screenshot(path=str(output / "06-historical-detail.png"))
 
         # A historical child opens the same window with the same rows.
@@ -692,7 +695,7 @@ async def main(browser_run: BrowserRun) -> None:
         await page.reload()
         await expect(page.get_by_text("Parent answer.", exact=True)).to_have_count(1)
         await expect(pill).to_be_visible()
-        await expect(pill).to_contain_text("2 done")
+        await expect(pill).to_contain_text("Subagents (2)")
         assert detail_requests == [], "shallow sub-agent dock must not eagerly fetch turn detail"
         await pill.click()
         await page.get_by_test_id("subagent-popover").get_by_test_id(ROW_ID).click()
@@ -706,7 +709,7 @@ async def main(browser_run: BrowserRun) -> None:
         # turn must still have the live blue dot and running header count.
         state["live"] = True
         await page.reload()
-        await expect(pill).to_contain_text("1 running")
+        await expect(pill).to_contain_text("1 运行中")
         await pill.click()
         live_row = page.get_by_test_id("subagent-popover").get_by_test_id(ROW_ID)
         await expect(live_row).to_have_attribute("data-state", "running")
@@ -718,7 +721,7 @@ async def main(browser_run: BrowserRun) -> None:
         # Replaying its completed history must clear that dot again.
         state["live"] = False
         await page.reload()
-        await expect(pill).to_contain_text("2 done")
+        await expect(pill).to_contain_text("Subagents (2)")
         await pill.click()
         await expect(
             page.get_by_test_id("subagent-popover").get_by_test_id(ROW_ID)
@@ -728,7 +731,7 @@ async def main(browser_run: BrowserRun) -> None:
 
         # Let one poll interval pass so an unmocked request would surface.
         await page.wait_for_timeout(5600)
-        await expect(pill).to_contain_text("2 done")
+        await expect(pill).to_contain_text("Subagents (2)")
         assert not unknown_requests, unknown_requests
         assert not unexpected_external_requests, unexpected_external_requests
         assert not errors, errors

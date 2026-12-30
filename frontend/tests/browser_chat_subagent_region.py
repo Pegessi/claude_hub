@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from browser_lifecycle import BrowserRun, run_browser_main
+from chat_mock_routes import recent_iso_utc, try_fulfill_ambient_chat_api
 from playwright.async_api import expect
 
 F6 = "01a0e38b-0000-7031-b97e-aaaaaaaaaaaa"
@@ -20,7 +21,7 @@ FEC = "01a0e38b-0000-7031-b97e-bbbbbbbbbbbb"
 TURN = "fixture-parent-turn"
 TAB = "fixture-subagent-tab"
 OTHER_TAB = "fixture-other-chat"
-NOW = "2026-10-06T10:00:00Z"
+NOW = recent_iso_utc()
 
 
 def event(sequence, event_type, payload, *, message_id=None, call_id=None):
@@ -200,6 +201,8 @@ async def main(browser_run: BrowserRun) -> None:
             path = parsed.path
             if not path.startswith("/api/"):
                 await route.continue_()
+                return
+            if await try_fulfill_ambient_chat_api(route, request.method, path):
                 return
             requests.append((request.method, path))
             if path == "/api/auth/check":

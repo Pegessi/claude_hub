@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from claude_hub.services.voice import engine as voice_engine
@@ -63,7 +62,7 @@ def test_create_spotter_reports_missing_model_instead_of_raising(tmp_path):
     spotter = kws.create_spotter(model_dir=tmp_path / "absent", words=["Ted"], cache_dir=tmp_path)
     assert spotter.available is False
     assert "missing" in spotter.reason
-    assert spotter.accept(np.zeros(160, dtype=np.float32)) == []
+    assert spotter.accept([0.0] * 160) == []
 
 
 def test_create_spotter_reports_unencodable_words(tmp_path):
@@ -111,7 +110,7 @@ def test_spotter_maps_labels_back_to_configured_wake_words():
     stub = _StubSpotter(["HEY_TED", "FAIRY"])
     spotter = kws.WakeKeywordSpotter(stub, [("HEY_TED", "Hey Ted"), ("FAIRY", "Fairy")])
     assert spotter.available is True
-    samples = np.zeros(320, dtype=np.float32)
+    samples = [0.0] * 320
     # Every decoded label is returned once and its decoder state is reset, so the
     # same keyword cannot fire twice from one utterance.
     assert spotter.accept(samples) == ["Hey Ted", "Fairy"]
@@ -130,11 +129,11 @@ def test_duplicate_shares_the_model_but_keeps_its_own_stream():
     assert clone.available is True
     assert clone.keywords == ("Ted",)
     assert clone._stream is None
-    assert spotter.accept(np.zeros(320, dtype=np.float32)) == ["Ted"]
+    assert spotter.accept([0.0] * 320) == ["Ted"]
     assert spotter._stream is not None
     assert clone._stream is None
     stub._labels = ["TED"]
-    assert clone.accept(np.zeros(320, dtype=np.float32)) == ["Ted"]
+    assert clone.accept([0.0] * 320) == ["Ted"]
     assert clone._stream is not spotter._stream
 
 
@@ -152,7 +151,7 @@ def test_mixed_script_wake_words_encode_every_run(tmp_path):
 def test_spotter_reset_drops_decoder_state():
     stub = _StubSpotter([])
     spotter = kws.WakeKeywordSpotter(stub, [("TED", "Ted")])
-    spotter.accept(np.zeros(320, dtype=np.float32))
+    spotter.accept([0.0] * 320)
     spotter.reset()
     assert stub.resets == 1
 

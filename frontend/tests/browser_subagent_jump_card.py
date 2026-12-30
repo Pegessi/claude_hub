@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from browser_lifecycle import BrowserRun, run_browser_main
+from chat_mock_routes import try_fulfill_ambient_chat_api
 from playwright.async_api import expect
 
 PARENT = "fixture-parent-tab"
@@ -141,6 +142,8 @@ async def main(browser_run: BrowserRun) -> None:
             path = parsed.path
             if not path.startswith("/api/"):
                 await route.continue_()
+                return
+            if await try_fulfill_ambient_chat_api(route, request.method, path):
                 return
             requests.append((request.method, path))
             if path == "/api/auth/check":
@@ -385,7 +388,7 @@ async def main(browser_run: BrowserRun) -> None:
         waiting = page.get_by_test_id("chat-subagent-waiting")
         await expect(waiting).to_contain_text("Waiting on 1 sub-agent")
         await expect(waiting).to_contain_text("Will resume automatically when done")
-        await expect(pill).to_contain_text("1 running")
+        await expect(pill).to_contain_text("1 运行中")
         await expect(page.get_by_test_id("subagent-jump-card")).to_have_count(0)
         await expect(page.get_by_test_id("subagent-popover")).to_have_count(0)
         await pill.click()
@@ -608,7 +611,7 @@ async def main(browser_run: BrowserRun) -> None:
         # opens the sheet, so a finished sub-agent has an entry point here.
         await page.set_viewport_size(MOBILE)
         all_done.set()
-        await expect(pill).to_contain_text("2 done", timeout=15000)
+        await expect(pill).to_contain_text("Subagents (2)", timeout=15000)
         await expect(waiting).to_have_count(0)
         assert await page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
 

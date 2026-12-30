@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from browser_lifecycle import BrowserRun, run_browser_main
+from chat_mock_routes import try_fulfill_ambient_chat_api
 from playwright.async_api import expect
 
 
@@ -250,6 +251,8 @@ async def main(browser_run: BrowserRun) -> None:
                             report["unknown_api_requests"].append([method, request.url])
                             await route.fulfill(status=405, body="blocked static method")
                         return
+                    if await try_fulfill_ambient_chat_api(route, method, path):
+                        return
                     report["api_requests"].append([method, request.url])
                     if method == "GET" and path == "/api/auth/check" and not query:
                         body = {"auth_required": False, "user": None}
@@ -318,13 +321,22 @@ async def main(browser_run: BrowserRun) -> None:
                         method == "GET"
                         and path == f"{stream_base}/events"
                         and query
-                        == {
-                            "since_sequence": ["-1"],
-                            "limit": ["5000"],
-                            "compact": ["true"],
-                            "persisted_only": ["true"],
-                            "view": ["conversation"],
-                        }
+                        in (
+                            {
+                                "since_sequence": ["-1"],
+                                "limit": ["5000"],
+                                "compact": ["true"],
+                                "persisted_only": ["true"],
+                                "view": ["conversation"],
+                            },
+                            {
+                                "view": ["conversation"],
+                                "direction": ["backward"],
+                                "limit": ["800"],
+                                "compact": ["true"],
+                                "persisted_only": ["true"],
+                            },
+                        )
                     ):
                         body = {
                             "events": events,

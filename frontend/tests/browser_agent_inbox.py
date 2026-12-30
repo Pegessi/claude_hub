@@ -27,6 +27,7 @@ from playwright.async_api import ViewportSize, expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from browser_lifecycle import BrowserRun, run_browser_main  # noqa: E402
+from chat_mock_routes import try_fulfill_ambient_chat_api  # noqa: E402
 
 DESKTOP: ViewportSize = {"width": 1440, "height": 900}
 MOBILE: ViewportSize = {"width": 390, "height": 844}
@@ -119,6 +120,8 @@ async def main(browser_run: BrowserRun) -> None:
             path = parsed.path
             if not path.startswith("/api/"):
                 await route.continue_()
+                return
+            if await try_fulfill_ambient_chat_api(route, request.method, path):
                 return
             requests.append((request.method, path))
             if path == "/api/auth/check":

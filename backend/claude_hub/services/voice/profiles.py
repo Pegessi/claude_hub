@@ -314,7 +314,7 @@ def apply_wsola_pace(
     mask = norm[:valid_end] > 1e-4
     res = np.zeros(valid_end, dtype=np.float32)
     res[mask] = out[:valid_end][mask] / norm[:valid_end][mask]
-    return (np.clip(res, -0.995, 0.995) * 32767.0).astype("<i2").tobytes()
+    return bytes((np.clip(res, -0.995, 0.995) * 32767.0).astype("<i2").tobytes())
 
 
 def _median_filter_1d(values: Any, kernel: int) -> Any:

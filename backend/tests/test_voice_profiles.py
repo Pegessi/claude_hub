@@ -5,7 +5,7 @@ import json
 import wave
 
 import httpx
-import numpy as np
+import pytest
 
 from claude_hub.services.voice import (
     HybridSpeechEngine,
@@ -45,6 +45,7 @@ def test_load_profiles_skips_invalid_entries(tmp_path):
 
 
 def test_load_profiles_orders_by_priority_and_applies_fairy_comms_fx(tmp_path):
+    np = pytest.importorskip("numpy")
     _profile(tmp_path, "fairy_d")
     _profile(tmp_path, "zzz_fairy")
     (tmp_path / "zzz_fairy" / "profile.json").write_text(
@@ -83,6 +84,7 @@ def test_load_profiles_orders_by_priority_and_applies_fairy_comms_fx(tmp_path):
 
 
 def test_fairy_mechanical_presets_flatten_pitch_swing_and_preserve_framing(tmp_path):
+    np = pytest.importorskip("numpy")
     from claude_hub.services.voice.profiles import FAIRY_FX_PRESETS, apply_profile_fx
 
     sr = 24000
@@ -225,6 +227,7 @@ def test_clone_cache_isolated_by_speed_voice_and_cpu(tmp_path):
 
 
 def test_speaker_guard_float32_resampling_similarity_parity(monkeypatch, tmp_path):
+    np = pytest.importorskip("numpy")
     import sys
     from types import SimpleNamespace
 
@@ -343,6 +346,7 @@ def test_sft_custom_voice_profile_routes_to_dedicated_endpoint_and_streams(tmp_p
 
 
 def test_sft_profile_speed_applies_streaming_wsola_without_disabling_stream(tmp_path):
+    np = pytest.importorskip("numpy")
     sr = 24000
     t = np.arange(sr, dtype=np.float32) / sr  # 1.0s synthetic 225 Hz harmonic tone
     tone = (0.45 * np.sin(2.0 * np.pi * 225.0 * t) * 32767.0).astype("<i2").tobytes()

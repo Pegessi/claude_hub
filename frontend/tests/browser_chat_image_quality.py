@@ -27,6 +27,7 @@ from playwright.async_api import expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from browser_lifecycle import BrowserRun, run_browser_main  # noqa: E402
+from chat_mock_routes import recent_iso_utc, try_fulfill_ambient_chat_api  # noqa: E402
 
 TAB = "image-quality-tab"
 OTHER_TAB = "other-image-tab"
@@ -48,7 +49,7 @@ UNAUTHORIZED_HTML_PATH = "/fixture/unauthorized.html"
 HTML_EXTERNAL_LINK = "https://example.com/html-preview-user-link"
 TRUNCATED_HTML_SOURCE = "<!doctype html><html><body><h1>Incomplete HTML</h1><script>"
 TURN = "cursor-turn"
-NOW = "2026-10-12T08:00:00Z"
+NOW = recent_iso_utc()
 REPORT = "Run B regressed on 3 cases."
 OUTPUT_PATH = "/tmp/dotbm/dot-mobile-work.png"
 # A native tool image whose scoped URL fails until the user retries; proves
@@ -2128,6 +2129,8 @@ async def main(browser_run: BrowserRun, real_report: Path | None = None) -> None
                     if "/katex" in path or "highlight__js" in path or "highlight.js" in path:
                         report["renderer_requests"].append(path)
                     await route.continue_()
+                    return
+                if await try_fulfill_ambient_chat_api(route, request.method, path):
                     return
                 report["api_requests"].append([request.method, path, parsed.query])
 

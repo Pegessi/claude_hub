@@ -108,7 +108,7 @@ backend_tool_command() (
   export CLAUDE_HUB_STATE_ROOT="$BACKEND_TOOL_ROOT/hub-state"
   export CLAUDE_HUB_TMUX_SOCKET="ch-verify-tools-$$-${RANDOM}"
   unset CODEX_HOME TRAE_HOME CLAUDE_CONFIG_DIR CLAUDE_HUB_ALLOW_LIVE_RUNTIME
-  unset CLAUDE_HUB_TOKEN CLAUDE_HUB_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+  unset CLAUDE_HUB_TOKEN CLAUDE_HUB_BASE_URL CLAUDE_HUB_TAB_ID ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
   unset OPENAI_API_KEY CLAUDE_CODE_OAUTH_TOKEN
   unset PYTEST_ADDOPTS PYTEST_PLUGINS PYTEST_DISABLE_PLUGIN_AUTOLOAD
   unset PYTHONPATH PYTHONHOME PYTHONUSERBASE UV_ENV_FILE
@@ -307,7 +307,7 @@ run_backend_pytest() {
     fi
     # conftest.py owns the safe default provider-network mode for pytest.
     unset CODEX_HOME TRAE_HOME CLAUDE_CONFIG_DIR
-    unset CLAUDE_HUB_ALLOW_LIVE_RUNTIME CLAUDE_HUB_TOKEN CLAUDE_HUB_BASE_URL
+    unset CLAUDE_HUB_ALLOW_LIVE_RUNTIME CLAUDE_HUB_TOKEN CLAUDE_HUB_BASE_URL CLAUDE_HUB_TAB_ID
     unset ANTHROPIC_API_KEY OPENAI_API_KEY CLAUDE_CODE_OAUTH_TOKEN
     cd "$ROOT/backend"
     if (( shards > 1 )); then
@@ -383,7 +383,7 @@ run_one() {
   local -a browser_scenarios=()
   local -a python_tools=(
     "$ROOT/scripts/verify_browser_mocks.py" "$ROOT/frontend/tests/browser_lifecycle.py"
-    "$ROOT/frontend/tests/appearance_assertions.py")
+    "$ROOT/frontend/tests/appearance_assertions.py" "$ROOT/frontend/tests/chat_mock_routes.py")
   while IFS= read -r _scenario; do
     python_tools+=("$_scenario")
   done < <(find "$ROOT/scripts" -maxdepth 1 -name 'check_*.py' | sort)

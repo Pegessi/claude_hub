@@ -4,7 +4,6 @@ import json
 from urllib.parse import unquote
 
 import httpx
-import numpy as np
 import pytest
 
 from claude_hub.services.voice import HybridSpeechEngine, Speech, VoiceSettings
@@ -68,7 +67,7 @@ def test_cpu_only_without_service_url():
     engine = HybridSpeechEngine(VoiceSettings(_env_file=None), local=LocalEngine())
     assert engine.service is None
     assert engine.backends() == {"asr": "cpu", "tts": "cpu"}
-    assert engine.transcribe(np.zeros(160, np.float32)) == "cpu text"
+    assert engine.transcribe([0.0] * 160) == "cpu text"
 
 
 def test_cpu_backend_ignores_configured_service():
@@ -78,6 +77,7 @@ def test_cpu_backend_ignores_configured_service():
 
 
 def test_healthy_service_handles_both_and_vad_stays_local():
+    np = pytest.importorskip("numpy")
     fake = FakeService()
     engine, local = _engine(fake)
     assert engine.backends() == {"asr": "service:qwen3-asr", "tts": "service:qwen3-tts"}
@@ -93,7 +93,7 @@ def test_healthy_service_handles_both_and_vad_stays_local():
 def test_service_with_tts_only_keeps_cpu_recognition():
     engine, local = _engine(FakeService(asr=None))
     assert engine.backends() == {"asr": "cpu", "tts": "service:qwen3-tts"}
-    assert engine.transcribe(np.zeros(160, np.float32)) == "cpu text"
+    assert engine.transcribe([0.0] * 160) == "cpu text"
     assert engine.synthesize("hi").pcm == b"\x02\x00" * 4
 
 
@@ -104,7 +104,7 @@ def test_failure_falls_back_and_backs_off(monkeypatch):
     calls = len(fake.requests)
     # During the back-off window the service is not contacted at all.
     assert engine.synthesize("再来").pcm == b"\x01\x00"
-    assert engine.transcribe(np.zeros(160, np.float32)) == "cpu text"
+    assert engine.transcribe([0.0] * 160) == "cpu text"
     assert len(fake.requests) == calls
     assert engine.backends() == {"asr": "cpu", "tts": "cpu"}
     clock = voice_service.time.monotonic() + voice_service.FAILURE_BACKOFF_SECONDS + 1
@@ -123,6 +123,8 @@ def test_unreachable_service_in_auto_mode_is_transparent():
 
 
 def test_required_service_reports_unavailable_and_raises():
+    np = pytest.importorskip("numpy")
+
     def down(request):
         raise httpx.ConnectError("refused")
 
@@ -158,6 +160,7 @@ def _routed(speech, hub):
 
 
 def test_openai_speech_server_takes_tts_and_hub_service_keeps_asr():
+    np = pytest.importorskip("numpy")
     speech, hub = FakeSpeechServer(), FakeService()
     config = VoiceSettings(
         _env_file=None,
@@ -209,7 +212,7 @@ def test_prefer_cpu_never_probes_services(backend):
     fake = FakeService()
     engine, local = _engine(fake, backend=backend)
     assert engine.backends(prefer_cpu=True) == {"asr": "cpu", "tts": "cpu"}
-    assert engine.transcribe(np.zeros(100), prefer_cpu=True, overlapping=True) == "cpu text"
+    assert engine.transcribe([0.0] * 100, prefer_cpu=True, overlapping=True) == "cpu text"
     assert local.asr_options == (False, True)
     assert engine.synthesize("够了", voice="clone", speed=1.4, prefer_cpu=True).pcm == b"\x01\x00"
     assert local.tts_options == (None, 1.4, False)
@@ -267,6 +270,7 @@ def test_openai_speed_is_forwarded_and_cached():
 
 
 def _sherpa_tts(monkeypatch, **settings):
+    pytest.importorskip("numpy")
     from types import SimpleNamespace
 
     from claude_hub.services.voice.engine import SherpaSpeechEngine
@@ -421,7 +425,7 @@ def test_overlapping_short_asr_rescue(
         )
 
     monkeypatch.setattr(engine, "_decode", decode)
-    result = engine.transcribe(np.zeros(length, dtype=np.float32), overlapping=overlapping)
+    result = engine.transcribe([0.0] * length, overlapping=overlapping)
     assert result == expected
     assert calls == (["first", "retry"] if retried else ["first"])
     if event == "Music":
@@ -481,6 +485,8 @@ def test_remote_default_speed_does_not_alias_explicit_local_default():
 
 
 def test_cpu_service_device_reported_as_service_cpu_and_background_asr_preserved():
+    np = pytest.importorskip("numpy")
+
     def cpu_service(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/health":
             return httpx.Response(200, json={"asr": "sensevoice", "tts": "kokoro", "device": "cpu"})
@@ -646,7 +652,11 @@ def test_clone_speech_client_sse_guard_passes_early_and_retries_on_drift(tmp_pat
 
 
 def test_distilled_fairy_cpu_model_auto_selected_and_voices_switch_cleanly(tmp_path, monkeypatch):
+    import sys
     from types import SimpleNamespace
+
+    pytest.importorskip("numpy")
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", SimpleNamespace())
 
     from claude_hub.services.voice.engine import SherpaSpeechEngine
 
@@ -800,6 +810,7 @@ def test_cpu_tts_text_normalization_expands_oov_acronyms_and_compounds(tmp_path)
 def test_cpu_clause_streaming_emits_short_first_clause_and_aborts_native_callback(
     monkeypatch,
 ):
+    pytest.importorskip("numpy")
     import threading
     from types import SimpleNamespace
 
@@ -847,6 +858,7 @@ def test_cpu_clause_streaming_emits_short_first_clause_and_aborts_native_callbac
 def test_cpu_clause_streaming_preserves_vocatives_and_adds_inter_sentence_breath(
     monkeypatch,
 ):
+    pytest.importorskip("numpy")
     from types import SimpleNamespace
 
     from claude_hub.services.voice.engine import (
@@ -891,7 +903,7 @@ def test_cpu_clause_continuity_keeps_english_phrases_and_calibrates_streamed_bre
 ):
     from types import SimpleNamespace
 
-    import numpy as np
+    np = pytest.importorskip("numpy")
 
     from claude_hub.services.voice.engine import (
         SherpaSpeechEngine,

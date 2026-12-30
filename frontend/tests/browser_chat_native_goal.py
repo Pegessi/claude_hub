@@ -17,6 +17,7 @@ from playwright.async_api import expect
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from browser_lifecycle import BrowserRun, run_browser_main  # noqa: E402
+from chat_mock_routes import try_fulfill_ambient_chat_api  # noqa: E402
 
 TAB = "native-goal-tab"
 THREAD = "native-thread"
@@ -190,6 +191,8 @@ async def main(browser_run: BrowserRun) -> None:
                 path = url.path
                 if not path.startswith("/api/"):
                     await route.continue_()
+                    return
+                if await try_fulfill_ambient_chat_api(route, request.method, path):
                     return
                 report["api_requests"].append([request.method, path])
                 body: object

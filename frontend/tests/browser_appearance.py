@@ -34,6 +34,7 @@ from appearance_assertions import (  # noqa: E402
     select_appearance,
 )
 from browser_lifecycle import BrowserRun, run_browser_main  # noqa: E402
+from chat_mock_routes import try_fulfill_ambient_chat_api  # noqa: E402
 
 STORAGE_KEY = "claude_hub_appearance"
 DOCUMENT = "/fixture/appearance.md"
@@ -254,6 +255,8 @@ async def main(browser_run: BrowserRun) -> None:
             path = parsed.path
             if not path.startswith("/api/"):
                 await route.continue_()
+                return
+            if await try_fulfill_ambient_chat_api(route, request.method, path):
                 return
             if path == "/api/auth/check":
                 body: Any = {"auth_required": False, "user": None}

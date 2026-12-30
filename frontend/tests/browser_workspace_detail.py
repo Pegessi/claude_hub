@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 from browser_agent_workspace_task_create import CAPABILITIES, WORKSPACES, task_fixture
 from browser_lifecycle import BrowserRun, run_browser_main
+from chat_mock_routes import empty_token_usage
 from playwright.async_api import expect
 
 
@@ -201,6 +202,8 @@ async def main(browser_run: BrowserRun) -> None:
                 body = {"custom_presets": [], "hidden_builtin_ids": []}
             elif method == "GET" and path == "/api/models/catalog":
                 body = {"quota_reserve_percent": 15, "providers": []}
+            elif method == "GET" and path == "/api/token-usage":
+                body = empty_token_usage()
             elif method == "GET" and path in (
                 "/api/remote/profiles",
                 "/api/tabs/status",
@@ -234,6 +237,9 @@ async def main(browser_run: BrowserRun) -> None:
                 "/api/workspaces/ws-1/tasks/deep-review-task/reports",
                 "/api/workspaces/ws-1/tasks/held-task/reports",
                 "/api/workspaces/ws-1/tasks/orphan-init-task/reports",
+                "/api/workspaces/ws-1/tasks/detail-task/events",
+                "/api/workspaces/ws-1/tasks/deep-review-task/events",
+                "/api/workspaces/ws-1/tasks/held-task/events",
                 "/api/workspaces/ws-1/tasks/orphan-init-task/events",
             ):
                 body = []

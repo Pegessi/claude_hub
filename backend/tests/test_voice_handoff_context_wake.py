@@ -9,7 +9,6 @@ import dataclasses
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 
 from claude_hub.api import voice as voice_api
@@ -470,6 +469,7 @@ def test_wake_policy_persistence_and_api_round_trip(voice_app, tmp_path):
 
 
 async def test_wake_word_standby_ignores_noise_and_supports_one_shot_and_follow_up():
+    pytest.importorskip("numpy")
     replies = []
 
     async def reply_stream(system, messages):
@@ -546,6 +546,8 @@ async def test_wake_word_standby_ignores_noise_and_supports_one_shot_and_follow_
 
 
 async def test_wake_only_enters_awake_window_and_times_out_to_standby_when_silent():
+    pytest.importorskip("numpy")
+
     async def reply_stream(system, messages):
         yield "收到。"
 
@@ -578,6 +580,8 @@ async def test_wake_only_enters_awake_window_and_times_out_to_standby_when_silen
 
 
 async def test_standby_blocks_overlap_barge_in_unless_wake_word_is_spoken():
+    pytest.importorskip("numpy")
+
     async def reply_stream(system, messages):
         yield "正在播报一段详细进度说明。"
 
@@ -623,6 +627,7 @@ async def test_push_to_talk_from_muted_in_standby_delivers_utterance_and_reaches
     (flush(bypass_wake=True) -> ptt(False) -> set_muted(True, cancel=False))
     before async ASR completes must NOT drop the unwoken PTT utterance.
     """
+    np = pytest.importorskip("numpy")
     replies = []
 
     async def reply_stream(system, messages):
@@ -700,6 +705,7 @@ async def test_empty_push_to_talk_when_unmuted_does_not_leak_ptt_bypass_after_ti
     speaking must clear _ptt_bypass_active so that after the awake window times
     out to standby, ambient noise cannot bypass the wake-word gate or barge in.
     """
+    pytest.importorskip("numpy")
     replies = []
 
     async def reply_stream(system, messages):
@@ -760,6 +766,7 @@ async def test_audio_output_true_slow_tts_and_playback_hold_follow_up_until_audi
     awake during synthesis/playback and only start the follow_up window after
     the audio is played.
     """
+    pytest.importorskip("numpy")
     replies = []
 
     async def reply_stream(system, messages):
@@ -825,6 +832,7 @@ async def test_direct_mode_waits_for_worker_turn_completion_and_tts_before_follo
     message must keep the session awake while the main Chat agent thinks and
     speaks, entering follow_up only after TURN_COMPLETED and its TTS finish.
     """
+    pytest.importorskip("numpy")
     from claude_hub.models import AgentStreamEventType
 
     bridge = FakeBridge()
@@ -941,6 +949,7 @@ def _wake_session(engine, *, replies=("收到。",), **kwargs):
 
 
 async def test_standby_reports_recognized_speech_without_waking():
+    pytest.importorskip("numpy")
     session, sent = _wake_session(KeywordEngine(["今天中午吃什么"]))
     runner = asyncio.create_task(session.run())
     try:
@@ -973,6 +982,7 @@ def test_wake_gate_scope_keeps_long_filler_noise_out_of_the_matcher():
 
 
 async def test_standby_still_matches_a_short_wake_word_the_intent_layer_discards():
+    pytest.importorskip("numpy")
     # A bare wake word is filler noise to the intent layer; standby must still wake.
     engine = KeywordEngine(["Ted", "Ted"])
     session, sent = _wake_session(engine)
@@ -988,6 +998,7 @@ async def test_standby_still_matches_a_short_wake_word_the_intent_layer_discards
 
 
 async def test_keyword_hit_wakes_before_asr_and_drops_the_wake_only_utterance():
+    pytest.importorskip("numpy")
     engine = KeywordEngine(["黑蛋。"], hits=["Fairy"])
     session, sent = _wake_session(engine)
     runner = asyncio.create_task(session.run())
@@ -1013,6 +1024,7 @@ async def test_keyword_hit_wakes_before_asr_and_drops_the_wake_only_utterance():
 
 
 async def test_keyword_hit_keeps_a_trailing_command(monkeypatch):
+    pytest.importorskip("numpy")
     # The spotter fires mid-segment; ASR mis-decodes the wake word but the rest of
     # the sentence must still reach the Chat.
     engine = KeywordEngine(["Fy, what is the weather today?"], hits=["Fairy"])
@@ -1033,6 +1045,7 @@ async def test_keyword_hit_keeps_a_trailing_command(monkeypatch):
 
 
 async def test_short_fuzzy_wake_transcript_is_rejected_when_the_spotter_is_loaded(monkeypatch):
+    pytest.importorskip("numpy")
     # "态得" only matches through the Mandarin homophone skeleton, not the alias
     # table; the sub-second clip must stay rejected while the spotter is loaded.
     engine = KeywordEngine(["态得", "泰德"])
@@ -1065,6 +1078,7 @@ async def test_short_fuzzy_wake_transcript_is_rejected_when_the_spotter_is_loade
 
 
 async def test_short_greeted_wake_phrases_are_accepted_when_the_spotter_is_loaded(monkeypatch):
+    pytest.importorskip("numpy")
     # Regression: the sub-0.9 s guard used to compare the transcript to the raw
     # configured words, so correctly transcribed greeting forms ("Hi Ted",
     # "你好 Ted") were rejected as wake_word_unconfirmed.
@@ -1087,6 +1101,7 @@ async def test_short_greeted_wake_phrases_are_accepted_when_the_spotter_is_loade
 
 
 async def test_keyword_hit_mid_sentence_does_not_send_ambient_speech(monkeypatch):
+    pytest.importorskip("numpy")
     # Real measurement: "Did you ask Fairy about the meeting?" fires the spotter
     # 1.6 s in. The keyword was mentioned, not used to address the session, so the
     # sentence must not become a user turn.
@@ -1114,6 +1129,7 @@ async def test_keyword_hit_mid_sentence_does_not_send_ambient_speech(monkeypatch
 
 
 async def test_keyword_hit_inside_a_prefix_collision_word_is_ignored(monkeypatch):
+    pytest.importorskip("numpy")
     # "Teddy" starts with "Ted": even a spotter hit at the very start of the
     # phrase must not turn "Teddy bear is on the sofa." into a chat turn.
     engine = KeywordEngine(["Teddy bear is on the sofa."], hits=["Ted"])
@@ -1134,6 +1150,7 @@ async def test_keyword_hit_inside_a_prefix_collision_word_is_ignored(monkeypatch
 
 
 async def test_unavailable_spotter_falls_back_to_text_matching():
+    pytest.importorskip("numpy")
     spotter = _StubKeywordSpotter(available=False, reason="model missing")
     engine = KeywordEngine(["Hey Ted"], spotter=spotter)
     session, sent = _wake_session(engine)

@@ -13,7 +13,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
-import numpy as np
 import pytest
 
 SERVER = Path(__file__).resolve().parents[2] / "scripts/voice_service/server.py"
@@ -21,6 +20,7 @@ SERVER = Path(__file__).resolve().parents[2] / "scripts/voice_service/server.py"
 
 @pytest.fixture
 def server_module():
+    pytest.importorskip("numpy")
     spec = importlib.util.spec_from_file_location("standalone_voice_cpu_server", SERVER)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -30,6 +30,7 @@ def server_module():
 
 @pytest.fixture
 def fake_sherpa(monkeypatch):
+    np = pytest.importorskip("numpy")
     calls = SimpleNamespace(asr_configs=[], tts_configs=[], generations=[], recognitions=[])
 
     class Stream:
@@ -382,6 +383,7 @@ def test_dynamic_quantization_converts_module_or_keeps_unsupported_wrapper(serve
 
 
 def test_onnx_asr_preserves_music_background_and_filters_nonspeech(http_server, fake_sherpa):
+    np = pytest.importorskip("numpy")
     from claude_hub.services.voice import VoiceSettings
     from claude_hub.services.voice.intent import speech_intent
     from claude_hub.services.voice.service import VoiceServiceClient

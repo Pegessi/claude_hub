@@ -29,12 +29,13 @@ from appearance_assertions import (  # noqa: E402
     select_appearance,
 )
 from browser_lifecycle import BrowserRun, run_browser_main  # noqa: E402
+from chat_mock_routes import recent_iso_utc, try_fulfill_ambient_chat_api  # noqa: E402
 
 TAB_A = "queue-tab-a"
 TAB_B = "queue-tab-b"
 OTHER_TABS = [TAB_B, *(f"queue-tab-{index}" for index in range(2, 11))]
 TURN = "queue-turn-a"
-NOW = "2026-10-11T08:00:00Z"
+NOW = recent_iso_utc()
 
 
 def origin(url: str) -> tuple[str, str | None, int | None]:
@@ -225,6 +226,8 @@ async def main(browser_run: BrowserRun) -> None:
                 path = parsed.path
                 if not path.startswith("/api/"):
                     await route.continue_()
+                    return
+                if await try_fulfill_ambient_chat_api(route, request.method, path):
                     return
                 report["api_requests"].append([request.method, path])
 

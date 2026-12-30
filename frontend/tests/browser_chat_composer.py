@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from browser_lifecycle import BrowserRun, run_browser_main
+from chat_mock_routes import recent_iso_utc, try_fulfill_ambient_chat_api
 from playwright.async_api import expect
 
 # Opt-in WebKit/iPhone path reuses the same strict full-app API fixture and
@@ -30,7 +31,7 @@ if IPHONE_WEBKIT:
 TAB = "fixture-composer-tab"
 SESSION = "fixture-composer-session"
 TURN_ONE = "fixture-turn-1"
-NOW = "2026-10-09T10:00:00Z"
+NOW = recent_iso_utc()
 FAILING_TEXT = "Message that fails"
 PNG_IMAGE = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
@@ -608,6 +609,8 @@ async def main(browser_run: BrowserRun) -> None:
             if not path.startswith("/api/"):
                 await route.fallback()
                 return
+            if await try_fulfill_ambient_chat_api(route, method, path):
+                return
 
             body: object
             if (
@@ -650,13 +653,33 @@ async def main(browser_run: BrowserRun) -> None:
                         if state.get("include_terminal_tab")
                         else []
                     ),
+                    *(
+                        [
+                            {
+                                "id": "fixture-second-manual-tab",
+                                "name": "Second manual chat",
+                                "agent_type": "codex",
+                                "session_kind": "chat",
+                                "target": "local",
+                                "cwd": "/fixture/workspace",
+                                "is_active": False,
+                                "created_at": NOW,
+                                "workspace_id": None,
+                                "workspace_name": None,
+                                "workspace_role": None,
+                                "archived": False,
+                            }
+                        ]
+                        if state.get("include_second_manual_tab")
+                        else []
+                    ),
                     {
                         "id": "fixture-managed-tab",
                         "name": "Workspace fixture",
                         "agent_type": "codex",
                         "session_kind": "chat",
                         "target": "local",
-                        "cwd": "/fixture/workspace",
+                        "cwd": "/fixture/managed-only",
                         "is_active": False,
                         "created_at": NOW,
                         "workspace_id": "fixture-workspace",
@@ -1279,7 +1302,7 @@ async def main(browser_run: BrowserRun) -> None:
         await expect(create_button).to_be_enabled()
         await expect(page.locator("#tabName")).to_have_value("Keep my draft")
         # A selected custom address is checked from Hub, not the browser host.
-        preset = page.locator(".modal .env-preset-row select")
+        preset = page.locator('.modal [data-testid="env-preset-select"]')
         await preset.select_option("maso-missing")
         await expect(preflight).to_contain_text("http://maso-missing.test:9796")
         await expect(create_button).to_be_disabled()
@@ -2671,7 +2694,14 @@ async def main(browser_run: BrowserRun) -> None:
 
         # The create dialog must show common directories even when the input
         # starts with a different path. Codex history stays unloaded until the
-        # user expands its section.
+        # user expands its section. Include a second open manual tab so
+        # manualTabs contributes two distinct cwds (/fixture/current and
+        # /fixture/workspace) while background managed tabs stay excluded.
+        state["include_second_manual_tab"] = True
+        await page.evaluate("""async () => {
+          const { useTerminalStore } = await import('/src/stores/terminalStore.ts');
+          await useTerminalStore().fetchTabs();
+        }""")
         await page.set_viewport_size({"width": 1280, "height": 900})
         await page.evaluate(
             "localStorage.setItem('claude-hub:cwd-history:local', "
@@ -2995,7 +3025,9 @@ async def main(browser_run: BrowserRun) -> None:
             reasoning = page.get_by_label("Codex Reasoning Effort", exact=True)
             await expect(model).to_have_value("")
             await expect(reasoning).to_have_value("")
-            await page.locator(".modal .env-preset-row select").select_option("codex-custom")
+            await page.locator('.modal [data-testid="env-preset-select"]').select_option(
+                "codex-custom"
+            )
             await expect(model).to_have_value("private-model")
             await expect(reasoning).to_have_value("future-effort")
             if width == 1280:

@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from appearance_assertions import filled_button_themes  # noqa: E402
 from appearance_assertions import select_appearance, wide_chat_themes
 from browser_lifecycle import BrowserRun, run_browser_main  # noqa: E402
+from chat_mock_routes import try_fulfill_ambient_chat_api  # noqa: E402
 
 TAB = "goal-steer-tab"
 DONE_TURN = "goal-turn-1"
@@ -306,6 +307,8 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
             path = parsed.path
             if not path.startswith("/api/"):
                 await route.continue_()
+                return
+            if await try_fulfill_ambient_chat_api(route, request.method, path):
                 return
             report["api_requests"].append([request.method, path])
 
@@ -846,10 +849,10 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
         for group_name in ("Review focus", "Wrap-up option"):
             await expect(review.get_by_role("group", name=group_name, exact=True)).to_be_visible()
         for pillar in (
+            "Full diff & contracts",
             "Bugs & correctness",
-            "Elegant design",
             "Restraint & slim",
-            "Performance",
+            "Performance & tests",
         ):
             await expect(review.get_by_text(pillar, exact=True)).to_be_visible()
         # Desktop dialog opens at scrollTop=0 with no vertical overflow hiding content or footer.
@@ -1205,7 +1208,13 @@ async def _scenario(context: BrowserContext, *, appearance: bool) -> dict:
             if (body) body.scrollTop = 0
             if (document.activeElement instanceof HTMLElement) document.activeElement.blur()
         }""")
-        await page.wait_for_timeout(150)
+        # Wait for the 220ms bottom-sheet entrance animation (`ch-sheet-in`) to
+        # settle before probing final viewport geometry.
+        await review.evaluate("""async el => {
+            const anims = el.getAnimations({ subtree: true })
+            await Promise.all(anims.map(a => a.finished.catch(() => {})))
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        }""")
         mobile_probe = await review.evaluate("""el => {
             const body = el.querySelector('.cr-body')
             const footer = el.querySelector('.cr-footer').getBoundingClientRect()

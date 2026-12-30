@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import struct
 
 import httpx
-import numpy as np
 import pytest
 
 from claude_hub.api import voice as voice_api
@@ -32,8 +32,8 @@ from tests.test_voice_mode import (
     voice_app,
 )
 
-LOUD = (np.ones(1600) * 30000).astype("<i2").tobytes()
-QUIET = np.zeros(1600, dtype="<i2").tobytes()
+LOUD = struct.pack("<h", 30000) * 1600
+QUIET = b"\x00\x00" * 1600
 SPOKEN = "后端的全部测试已经通过，前端还有两个单元测试失败，原因是快照过期。"
 
 
@@ -357,6 +357,7 @@ async def test_llm_classifier_timeout_and_http_errors_fallback_to_confirm():
 
 
 async def _playing_session(recognized: str, *, classifier=None):
+    pytest.importorskip("numpy")
     bridge = FakeBridge()
     bridge.event_log = [_event(0, "turn_completed", final_text=SPOKEN)]
     session, sent = _session(
@@ -488,6 +489,8 @@ async def test_session_stage2_classification_is_fenced_by_mute_control():
 
 
 async def test_session_attenuates_distant_speech_after_foreground_utterance():
+    np = pytest.importorskip("numpy")
+
     class EnergySegmenter:
         def __init__(self):
             self.speaking = False
@@ -544,6 +547,7 @@ async def test_session_attenuates_distant_speech_after_foreground_utterance():
 
 
 def test_direct_mode_websocket_lazily_wires_llm_barge_in_classifier(voice_app, monkeypatch):
+    pytest.importorskip("numpy")
     client, bridge = voice_app
     monkeypatch.setattr(voice_api, "get_speech_engine", lambda s: ScriptedEngine("快递放门口就行"))
 
@@ -570,6 +574,7 @@ def test_direct_mode_websocket_lazily_wires_llm_barge_in_classifier(voice_app, m
 
 
 def test_direct_mode_websocket_gracefully_handles_missing_llm_credentials(voice_app, monkeypatch):
+    pytest.importorskip("numpy")
     client, bridge = voice_app
     monkeypatch.setattr(voice_api, "get_speech_engine", lambda s: ScriptedEngine("把这个改成蓝色"))
     monkeypatch.setattr(
@@ -680,6 +685,7 @@ async def test_llm_classifier_adds_reasoning_effort_none_for_seed_gateway_models
 
 @pytest.mark.asyncio
 async def test_breath_hold_merges_clauses_and_never_commits_while_user_resumes_speaking():
+    pytest.importorskip("numpy")
     bridge = FakeBridge()
     session, sent = _session(
         None,
@@ -716,6 +722,7 @@ async def test_breath_hold_merges_clauses_and_never_commits_while_user_resumes_s
 
 @pytest.mark.asyncio
 async def test_overlapping_barge_in_stops_playback_immediately_before_breath_hold_expires():
+    pytest.importorskip("numpy")
     bridge = FakeBridge()
     session, sent = _session(
         None,
@@ -752,6 +759,8 @@ async def test_overlapping_barge_in_stops_playback_immediately_before_breath_hol
 
 @pytest.mark.asyncio
 async def test_early_barge_in_probe_cuts_playback_mid_sentence_while_user_still_speaking():
+    np = pytest.importorskip("numpy")
+
     class AccumulatingSegmenter:
         def __init__(self):
             self.speaking = False
@@ -818,6 +827,7 @@ async def test_early_barge_in_probe_cuts_playback_mid_sentence_while_user_still_
 
 @pytest.mark.asyncio
 async def test_long_multi_clause_speech_coalesces_queued_utterances_without_busy_error():
+    pytest.importorskip("numpy")
     import threading
 
     entered = threading.Event()
