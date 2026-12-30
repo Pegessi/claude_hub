@@ -273,6 +273,25 @@ class _SubagentTaskReviewMixin:
             if not passed:
                 continue
 
+            verified_requires_decision = False
+            for tag in ("task-review", "goal-review"):
+                tag_match = re.search(
+                    rf"<{tag}>\s*(.*?)\s*</{tag}>",
+                    last_turn.final_text,
+                    re.DOTALL | re.IGNORECASE,
+                )
+                if tag_match:
+                    try:
+                        tag_data = json.loads(tag_match.group(1))
+                        if isinstance(tag_data, dict):
+                            verified_requires_decision = bool(
+                                tag_data.get("requires_human_decision")
+                                or tag_data.get("requires_human_judgment")
+                            )
+                    except Exception:
+                        pass
+                    break
+
             now = self._runtime_now()
             marker = f"subagent-reviewer:{record.id}"
             reviewer = ManagedSession(
@@ -301,6 +320,8 @@ class _SubagentTaskReviewMixin:
                 ).strip(),
                 validation=parsed_val or trigger_report.validation,
                 risks=parsed_risks or trigger_report.risks,
+                requires_human_decision=verified_requires_decision,
+                requires_human_judgment=verified_requires_decision,
                 verified_review_subagent_id=record.id,
                 review_cycle=task.review_cycle,
                 created_at=now,
@@ -566,6 +587,7 @@ class _SubagentTaskReviewMixin:
         state = AgentReportState.REVIEW_NEEDS_INPUT
         message = "Blind review failed to run; human intervention is required."
         validation = risks = None
+        requires_human_decision = False
         try:
 
             async def git_rc(*args: str) -> tuple[int, str]:
@@ -852,6 +874,9 @@ class _SubagentTaskReviewMixin:
                     )
                     validation = str(data.get("validation") or "")
                     risks = str(data.get("risks") or "")
+                    requires_human_decision = bool(
+                        data.get("requires_human_decision") or data.get("requires_human_judgment")
+                    )
                     marker = f"subagent-reviewer:{record.id}"
                     break
                 except asyncio.CancelledError as exc:
@@ -908,6 +933,8 @@ class _SubagentTaskReviewMixin:
                         message=message,
                         validation=validation,
                         risks=risks,
+                        requires_human_decision=requires_human_decision,
+                        requires_human_judgment=requires_human_decision,
                         review_cycle=live.review_cycle,
                         created_at=now,
                     )

@@ -793,6 +793,12 @@ def dot_unwatch(ctx: click.Context, task_id: str) -> None:
     help="Read-only investigation: no edits or worktree; triage-style subagent mode.",
 )
 @click.option(
+    "--auto-accept/--require-acceptance",
+    "auto_accept_on_pass",
+    default=None,
+    help="Override blind-review pass auto-acceptance policy for the delegated task.",
+)
+@click.option(
     "--why",
     default="",
     help="One line: why this model/directory/mode was chosen (shown on the receipt).",
@@ -822,6 +828,7 @@ def dot_delegate(
     stall_hours: Optional[float],
     session_id: Optional[str],
     readonly: bool,
+    auto_accept_on_pass: Optional[bool],
     why: str,
     confirm: bool,
 ) -> None:
@@ -865,6 +872,8 @@ def dot_delegate(
                 body["stall_hours"] = stall_hours
             if session_id:
                 body["session_id"] = session_id
+            if auto_accept_on_pass is not None:
+                body["auto_accept_on_pass"] = auto_accept_on_pass
             result = client.request("POST", "/api/dot/delegate", json=body)
     except HubError as e:
         raise click.ClickException(str(e)) from e

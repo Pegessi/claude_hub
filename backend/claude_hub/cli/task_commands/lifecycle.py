@@ -191,6 +191,12 @@ def task_continue(
     help="Auto-worktree preference (todo tasks only).",
 )
 @click.option(
+    "--auto-accept/--require-acceptance",
+    "auto_accept_on_pass",
+    default=None,
+    help="Override blind-review pass auto-acceptance policy.",
+)
+@click.option(
     "--task-mode",
     type=click.Choice(TASK_MODES),
     default=None,
@@ -259,6 +265,7 @@ def task_update(
     env_preset: Optional[str],
     cwd: Optional[str],
     auto_worktree: Optional[bool],
+    auto_accept_on_pass: Optional[bool],
     task_mode: Optional[str],
     session_kind: Optional[str],
     execution_complexity: Optional[str],
@@ -288,6 +295,7 @@ def task_update(
         fast=fast,
         env_preset=env_preset,
         auto_worktree=auto_worktree,
+        auto_accept_on_pass=auto_accept_on_pass,
         task_mode=task_mode,
         session_kind=session_kind,
         execution_complexity=execution_complexity,
@@ -400,3 +408,54 @@ def task_cleanup(ctx: click.Context, task_id: str) -> None:
     except HubError as e:
         raise click.ClickException(str(e)) from e
     emit(data, cli_main.as_json(ctx))
+
+
+@task.command("sweep-acceptance")
+@click.option(
+    "--workspace-id",
+    default=None,
+    help="Restrict sweep to one workspace id.",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    default=False,
+    help="Preview each review task's disposition without accepting any tasks.",
+)
+@click.pass_context
+def task_sweep_acceptance(
+    ctx: click.Context,
+    workspace_id: Optional[str],
+    dry_run: bool,
+) -> None:
+    """Sweep awaiting-acceptance review tasks using the safe auto-accept predicate."""
+    body: dict[str, object] = {"dry_run": dry_run}
+    if workspace_id is not None:
+        body["workspace_id"] = workspace_id
+    try:
+        with cli_main.get_client(ctx) as client:
+            data = client.sweep_acceptance(body)
+    except HubError as e:
+        raise click.ClickException(str(e)) from e
+    if cli_main.as_json(ctx):
+        emit(data, True)
+        return
+    items = data.get("items") or [] if isinstance(data, dict) else []
+    for item in items:
+        tid = item.get("id", "")
+        title = item.get("title", "")
+        disp = item.get("disposition", "")
+        reason = item.get("reason", "")
+        if disp == "auto_accept":
+            click.echo(f"{tid}  auto_accept ({reason})  {title}")
+        else:
+            click.echo(f"{tid}  keep_for_human: {reason}  {title}")
+    evaluated = data.get("evaluated_count", len(items)) if isinstance(data, dict) else len(items)
+    auto_cnt = data.get("auto_accept_count", 0) if isinstance(data, dict) else 0
+    keep_cnt = data.get("keep_for_human_count", 0) if isinstance(data, dict) else 0
+    accepted = data.get("accepted_count", 0) if isinstance(data, dict) else 0
+    suffix = " (dry-run)" if dry_run else f", {accepted} accepted"
+    click.echo(
+        f"Evaluated {evaluated} review task(s): "
+        f"{auto_cnt} auto_accept, {keep_cnt} keep_for_human{suffix}."
+    )

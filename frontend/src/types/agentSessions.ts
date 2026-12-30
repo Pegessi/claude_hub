@@ -406,6 +406,7 @@ export interface AgentReport {
   artifact_refs?: string[]
   confidence?: number | null
   requires_human_judgment?: boolean
+  requires_human_decision?: boolean
   review_decision: ReviewDecision
   review_reason?: string | null
   risk_level?: string | null
@@ -452,6 +453,7 @@ export interface AgentReportCreate {
   artifact_refs?: string[]
   confidence?: number | null
   requires_human_judgment?: boolean
+  requires_human_decision?: boolean
   review_decision?: ReviewDecision
   review_reason?: string | null
   risk_level?: string | null

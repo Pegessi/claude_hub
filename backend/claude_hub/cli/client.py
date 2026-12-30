@@ -386,6 +386,10 @@ class HubClient:
         """POST /api/workspaces/tasks/{task_id}/cleanup."""
         return self._request("POST", f"/api/workspaces/tasks/{task_id}/cleanup")
 
+    def sweep_acceptance(self, body: Dict[str, Any]) -> Any:
+        """POST /api/workspaces/tasks/sweep-acceptance."""
+        return self._request("POST", "/api/workspaces/tasks/sweep-acceptance", json=body)
+
     def reap_task_feedback(self, task_id: str, body: Dict[str, Any]) -> Any:
         """POST /api/workspaces/tasks/{task_id}/feedback/reap."""
         return self._request("POST", f"/api/workspaces/tasks/{task_id}/feedback/reap", json=body)

@@ -126,6 +126,34 @@ test('classifyTriageBucket routes review, failed, attention, working, and done a
   })
   assert.equal(mergedDone.statusLabel, 'MR Merged')
   assert.equal(mergedDone.checksLabel, 'MR merged')
+
+  const autoAcceptedDone = triage.buildTriageTaskViewModel({
+    task: makeTask({
+      status: 'done',
+      closed_reason: 'auto_accepted_on_review_pass',
+      human_accepted_at: null,
+    }),
+    workspaceName: 'evo_workspace',
+    reports: [],
+    events: [],
+    sessionsById: new Map(),
+    nowMs: NOW_MS,
+  })
+  assert.equal(autoAcceptedDone.bucket, 'done')
+  assert.equal(autoAcceptedDone.statusLabel, 'Auto-accepted')
+  assert.equal(autoAcceptedDone.checksLabel, 'Auto-accepted')
+  assert.equal(autoAcceptedDone.consensus.verdictLabel, 'AUTO-ACCEPTED')
+  assert.equal(
+    triage.deriveStatusLabel(
+      makeTask({
+        status: 'done',
+        closed_reason: 'auto_accepted_on_review_pass',
+        human_accepted_at: '2026-04-06T12:00:00Z',
+      }),
+      [],
+    ),
+    'Auto-accepted',
+  )
 })
 
 test('buildTriageTaskViewModel constructs consensus, artifact links, and multi-round spine', () => {

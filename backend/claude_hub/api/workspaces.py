@@ -184,6 +184,71 @@ async def bulk_cleanup_review(
     return result
 
 
+class SweepAcceptanceRequest(BaseModel):
+    workspace_id: str | None = None
+    dry_run: bool = False
+
+
+@router.post("/tasks/sweep-acceptance")
+async def sweep_acceptance(
+    payload: SweepAcceptanceRequest,
+    current_user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Evaluate existing ``status == review`` tasks with the auto-accept predicate."""
+    from ..services.workspace_manager.readonly_completion import sweep_acceptance_tasks
+
+    if payload.workspace_id and payload.workspace_id not in workspace_manager.workspaces:
+        raise HTTPException(status_code=404, detail="Workspace not found")
+    candidate_task_ids: set[str] = set()
+    if not payload.dry_run:
+        for tid, task in list(workspace_manager.tasks.items()):
+            if task.status != WorkspaceTaskStatus.REVIEW:
+                continue
+            if payload.workspace_id and task.workspace_id != payload.workspace_id:
+                continue
+            if task.subagent_id or workspace_manager._subagent_review_is_active(task):
+                candidate_task_ids.add(tid)
+    result: dict[str, Any] | None = None
+    try:
+        result = await sweep_acceptance_tasks(
+            workspace_manager,
+            workspace_id=payload.workspace_id,
+            dry_run=payload.dry_run,
+        )
+    finally:
+        if not payload.dry_run:
+            if isinstance(result, dict):
+                for item in result.get("items") or []:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("id")
+                        and item.get("disposition") == "auto_accept"
+                    ):
+                        candidate_task_ids.add(str(item["id"]))
+            if candidate_task_ids:
+                from ..services.subagent_task_lifecycle import (
+                    cancel_active_task_review,
+                    on_task_closed,
+                )
+
+                for tid in sorted(candidate_task_ids):
+                    closed_task = workspace_manager.tasks.get(tid)
+                    if closed_task is not None and closed_task.status == WorkspaceTaskStatus.DONE:
+                        cancel_active_task_review(workspace_manager, closed_task.id)
+                        if closed_task.subagent_id:
+                            reason = closed_task.closed_reason or "auto_accepted_on_review_pass"
+                            try:
+                                await asyncio.shield(on_task_closed(closed_task, reason=reason))
+                            except Exception:
+                                logger.exception(
+                                    "Failed to close linked subagent after sweep-acceptance "
+                                    "task_id=%s",
+                                    closed_task.id,
+                                )
+    assert result is not None
+    return result
+
+
 @router.get("/board-overview")
 async def get_workspaces_board_overview(
     done_per_workspace: int = Query(default=8, ge=1, le=50),

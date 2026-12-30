@@ -43,6 +43,10 @@ class _NormalizeMixin(_WorkspaceManagerBase):
         )
         normalized["auto_worktree"] = bool(normalized.get("auto_worktree", False))
         normalized["auto_push_remote"] = bool(normalized.get("auto_push_remote", False))
+        raw_auto_accept = normalized.get("auto_accept_on_pass")
+        normalized["auto_accept_on_pass"] = (
+            raw_auto_accept if isinstance(raw_auto_accept, bool) else None
+        )
         normalized.setdefault("worktree_path", None)
         normalized.setdefault("worktree_branch", None)
         raw_subagent_id = normalized.get("subagent_id")
@@ -130,6 +134,7 @@ class _NormalizeMixin(_WorkspaceManagerBase):
             "completed",
             "chat_archived",
             "mr_merged",
+            "auto_accepted_on_review_pass",
         }:
             normalized["closed_reason"] = None
         if not isinstance(normalized.get("archive_closure"), dict):
@@ -197,6 +202,9 @@ class _NormalizeMixin(_WorkspaceManagerBase):
             normalized["confidence"] = None
         normalized["requires_human_judgment"] = bool(
             normalized.get("requires_human_judgment", False)
+        )
+        normalized["requires_human_decision"] = bool(
+            normalized.get("requires_human_decision", False)
         )
         normalized["evaluation_report"] = self._normalize_evaluation_report(
             normalized.get("evaluation_report"),

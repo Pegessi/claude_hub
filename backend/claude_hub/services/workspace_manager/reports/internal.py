@@ -33,13 +33,27 @@ class _InternalReportHandlingMixin(_ReportReviewRequestMixin):
         report: AgentReport,
     ) -> None:
         from claude_hub.services.work_pipeline import sync_task_progress_to_infowall
+        from claude_hub.services.workspace_manager.readonly_completion import (
+            _has_open_question_or_approval_card,
+        )
+
+        live_task = self.tasks[task.id]
+        if (
+            live_task.auto_accept_on_pass is False
+            or report.requires_human_decision
+            or report.requires_human_judgment
+            or _has_open_question_or_approval_card(self, live_task)
+        ):
+            self._mark_task_review_skipped(live_task, report)
+            return
 
         now = self._runtime_now()
         reason = "triage_diagnose pipeline auto-accepted after evidence report"
         updated = apply_task_update(
-            self.tasks[task.id],
+            live_task,
             {
                 "status": WorkspaceTaskStatus.DONE,
+                "closed_reason": "auto_accepted_on_review_pass",
                 "review_skipped_at": now,
                 "review_skip_reason": reason,
                 "completed_at": now,
@@ -80,6 +94,16 @@ class _InternalReportHandlingMixin(_ReportReviewRequestMixin):
                 )
                 self.tasks[updated.id] = updated
                 self._save_state()
+        if updated.source and updated.source.tab_id:
+            from claude_hub.services.subagent_task_lifecycle import on_task_review_converged
+
+            await on_task_review_converged(
+                updated,
+                verdict="passed",
+                summary=report.message,
+                expected_review_cycle=updated.review_cycle,
+                expected_execution_epoch=updated.execution_epoch,
+            )
         if should_delete_worker:
             await self._best_effort_delete_session(
                 expected_worker_id,

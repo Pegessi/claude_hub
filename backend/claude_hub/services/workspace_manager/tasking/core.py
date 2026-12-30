@@ -171,6 +171,7 @@ class _TaskCoreMixin(_WorkspaceManagerBase):
             infowall_demand_id=infowall_demand_id,
             auto_worktree=auto_worktree,
             auto_push_remote=auto_push_remote,
+            auto_accept_on_pass=payload.auto_accept_on_pass,
             execution_complexity=payload.execution_complexity,
             origin=payload.origin,
             agent_tag=payload.agent_tag,

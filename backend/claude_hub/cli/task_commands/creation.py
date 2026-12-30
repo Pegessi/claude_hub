@@ -123,6 +123,15 @@ def _task_spec_options(func: Callable[..., Any]) -> Callable[..., Any]:
             help="Automatically push the feature branch to origin after review_passed.",
         ),
         click.option(
+            "--auto-accept/--require-acceptance",
+            "auto_accept_on_pass",
+            default=None,
+            help=(
+                "Override blind-review pass auto-acceptance policy "
+                "(default: auto-accept unless unmerged worktree or human decision is needed)."
+            ),
+        ),
+        click.option(
             "--execution-complexity",
             type=click.Choice(["auto", "simple", "complex"]),
             default="auto",
@@ -204,6 +213,7 @@ def _build_task_create_body(
     demand_id: Optional[str],
     auto_worktree: Optional[bool],
     auto_push_remote: Optional[bool],
+    auto_accept_on_pass: Optional[bool],
     execution_complexity: str,
     review_profiles: tuple,
     related_task_id: Optional[str],
@@ -284,6 +294,7 @@ def _build_task_create_body(
         infowall_demand_id=demand_id,
         auto_worktree=effective_auto_wt,
         auto_push_remote=auto_push_remote,
+        auto_accept_on_pass=auto_accept_on_pass,
         execution_complexity=execution_complexity,
         review_profiles=list(review_profiles),
         related_task_id=related_task_id,

@@ -220,6 +220,8 @@ class _TaskUpdatesMixin(_WorkspaceManagerBase):
             update["auto_worktree"] = payload.auto_worktree
         if payload.auto_push_remote is not None:
             update["auto_push_remote"] = payload.auto_push_remote
+        if "auto_accept_on_pass" in payload.model_fields_set:
+            update["auto_accept_on_pass"] = payload.auto_accept_on_pass
         if "model" in payload.model_fields_set:
             update["model"] = (payload.model or "").strip() or None
         if "effort" in payload.model_fields_set:

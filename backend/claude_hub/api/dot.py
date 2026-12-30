@@ -130,6 +130,8 @@ class DelegateRequest(BaseModel):
     session_id: Optional[str] = Field(default=None, min_length=1, max_length=256)
     # Read-only investigation: no worktree/edits; triage-style subagent defaults.
     readonly: bool = False
+    # Override auto-acceptance on blind-review pass (None = default smart policy).
+    auto_accept_on_pass: Optional[bool] = None
     # One line on why this model/directory/mode was chosen.
     why: str = Field(default="", max_length=500)
     # Send even when the brief check has warnings.

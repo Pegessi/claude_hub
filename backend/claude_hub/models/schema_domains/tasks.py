@@ -56,6 +56,7 @@ class WorkspaceTaskCreate(BaseModel):
     infowall_demand_id: Optional[str] = None
     auto_worktree: Optional[bool] = None
     auto_push_remote: Optional[bool] = None
+    auto_accept_on_pass: Optional[bool] = None
     execution_complexity: WorkspaceTaskExecutionComplexity = WorkspaceTaskExecutionComplexity.AUTO
     origin: WorkspaceTaskOrigin = WorkspaceTaskOrigin.HUMAN
     related_task_id: Optional[str] = None
@@ -169,6 +170,7 @@ class WorkspaceTaskUpdate(BaseModel):
     infowall_demand_id: Optional[str] = None
     auto_worktree: Optional[bool] = None
     auto_push_remote: Optional[bool] = None
+    auto_accept_on_pass: Optional[bool] = None
     session_kind: Optional[SessionKind] = None
     execution_complexity: Optional[WorkspaceTaskExecutionComplexity] = None
     review_profiles: Optional[List[ReviewProfile]] = None
@@ -213,7 +215,15 @@ class WorkspaceTask(BaseModel):
     execution_released: bool = False
     latest_progress: Optional[TaskProgressSnapshot] = None
     runtime_observation: Optional[TaskRuntimeObservation] = None
-    closed_reason: Optional[Literal["accepted", "completed", "chat_archived", "mr_merged"]] = None
+    closed_reason: Optional[
+        Literal[
+            "accepted",
+            "completed",
+            "chat_archived",
+            "mr_merged",
+            "auto_accepted_on_review_pass",
+        ]
+    ] = None
     archive_closure: Optional[TaskArchiveClosure] = None
     # Last observed lifecycle phase and its notification state (Hub-maintained).
     lifecycle_mark: Optional[TaskLifecycleMark] = None
@@ -245,6 +255,7 @@ class WorkspaceTask(BaseModel):
     infowall_demand_id: Optional[str] = None
     auto_worktree: bool = False
     auto_push_remote: bool = False
+    auto_accept_on_pass: Optional[bool] = None
     worktree_path: Optional[str] = None
     worktree_branch: Optional[str] = None
     remote_pushed_ref: Optional[str] = None

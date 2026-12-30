@@ -469,6 +469,12 @@ def _common_turn_options(func: Any) -> Any:
     default=None,
     help="Delivery mode when --create-task is set (default: reviewed).",
 )
+@click.option(
+    "--auto-accept/--require-acceptance",
+    "auto_accept_on_pass",
+    default=None,
+    help="Override blind-review pass auto-acceptance on a --create-task WorkspaceTask.",
+)
 @_common_turn_options
 @click.pass_context
 def agent_run(
@@ -491,6 +497,7 @@ def agent_run(
     task_goal: Optional[str],
     task_worktree: bool,
     task_mode: Optional[str],
+    auto_accept_on_pass: Optional[bool],
     prompt: Optional[str],
     prompt_file: Optional[str],
     timeout: str,
@@ -504,6 +511,8 @@ def agent_run(
         raise click.UsageError("Pass only one of --task-id and --create-task.")
     if task_worktree and not create_task and not task_id:
         raise click.UsageError("--worktree requires --create-task or --task-id.")
+    if auto_accept_on_pass is not None and not create_task:
+        raise click.UsageError("--auto-accept/--require-acceptance requires --create-task.")
     notification = _resolve_notify_parent(notify_parent, no_notify_parent, background)
     timeout_seconds = _parse_duration(timeout)
     text = _read_prompt(prompt, prompt_file)
@@ -538,6 +547,8 @@ def agent_run(
         body["task_worktree"] = True
     if task_mode:
         body["task_mode"] = task_mode.lower()
+    if auto_accept_on_pass is not None:
+        body["auto_accept_on_pass"] = auto_accept_on_pass
     # Caller identity always goes along, independent of --parent-tab-id and
     # --no-parent: the server counts nesting depth from the caller and links a
     # subagent caller's subagents to its own Chat.

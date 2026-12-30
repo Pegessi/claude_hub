@@ -380,6 +380,7 @@ REASON_TEXT = {
     "completed": "Completed",
     "chat_archived": "Closed when originating Chat was archived",
     "mr_merged": "Associated MR merged",
+    "auto_accepted_on_review_pass": "Auto-accepted after independent review passed",
 }
 
 # Notice text handed to Dot, in the user's language for Dot to relay.
@@ -420,6 +421,7 @@ NOTICE_REASON_TEXT = {
     "completed": "已完成",
     "chat_archived": "發起的 Chat 已歸檔並收口",
     "mr_merged": "關聯 MR 已合入",
+    "auto_accepted_on_review_pass": "獨立評審通過後已自動驗收關閉",
 }
 
 # Next steps differ by board status: `task continue` only reopens review or

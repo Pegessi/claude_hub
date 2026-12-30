@@ -295,6 +295,11 @@ def build_task_wakeup_context(
             outcome = "passed"
         elif task.review_completed_at is not None:
             outcome = "blocked"
+    is_auto_accepted = (
+        task.status == WorkspaceTaskStatus.DONE
+        and task.closed_reason == "auto_accepted_on_review_pass"
+    )
+    task_status_label = "done (auto-accepted)" if is_auto_accepted else task.status.value
     approval_hint: Optional[str] = None
     if pending and outcome != "blocked":
         if subagent_id:
@@ -309,7 +314,7 @@ def build_task_wakeup_context(
     return TaskWakeupContext(
         task_id=task.id,
         task_title=task.title,
-        task_status=task.status.value,
+        task_status=task_status_label,
         worktree_branch=branch,
         review_outcome=outcome,
         pending_approval=pending and outcome != "blocked",

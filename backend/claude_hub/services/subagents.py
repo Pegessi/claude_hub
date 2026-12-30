@@ -245,7 +245,8 @@ def _create_digest(req: SubagentCreate) -> str:
             | ({"task_title"} if req.task_title is None else set())
             | ({"task_goal"} if req.task_goal is None else set())
             | ({"task_worktree"} if not req.task_worktree else set())
-            | ({"task_mode"} if req.task_mode is None else set()),
+            | ({"task_mode"} if req.task_mode is None else set())
+            | ({"auto_accept_on_pass"} if req.auto_accept_on_pass is None else set()),
         )
     )
 

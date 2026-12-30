@@ -15,6 +15,7 @@ from claude_hub.services.dot.runtime.common import (
     _QUESTION_REPORT_STATES,
     _TERMINAL_TASK_STATES,
     DotStore,
+    _auto_accepted_review_report,
     _continue_report,
     _ended_at,
     _final_review_report,
@@ -910,7 +911,59 @@ def project_committed_task_transition(service: Any, task: Any) -> int:
             and getattr(task, "review_skipped_at", None) is None
         )
     )
-    if (
+    review_cycle = getattr(task, "review_cycle", 1)
+    is_auto_accepted_done = (
+        status == "done" and getattr(task, "closed_reason", None) == "auto_accepted_on_review_pass"
+    )
+    if is_auto_accepted_done:
+        auto_review = _auto_accepted_review_report(task, reports)
+        auto_event_key = f"task_done_auto_accepted:{task_id}:{review_cycle}"
+        already_announced_auto = (
+            item.get("announced_status") == "done"
+            and item.get("announced_review_cycle") == review_cycle
+            and not rerun
+        )
+        if not already_announced_auto:
+            existing_auto = next(
+                (
+                    event
+                    for event in service.store.list_inbox(unread_only=False)
+                    if event.get("key") == auto_event_key
+                ),
+                None,
+            )
+            worker_result = _reviewed_worker_return(task, reports) or result
+            if existing_auto is not None:
+                changes["result_card"] = existing_auto.get("card_id")
+            else:
+                card = service._result_card(
+                    item,
+                    status,
+                    worker_result,
+                    final_review=auto_review,
+                    auto_accepted=True,
+                )
+                changes["result_card"] = card.id
+                summary_src = (
+                    _report_summary_text(auto_review, auto_review.message)
+                    if auto_review is not None
+                    else _report_summary_text(worker_result)
+                )
+                tail = f" — {_first_line(summary_src, 200)}" if summary_src else ""
+                notices.append(
+                    (
+                        "task_done",
+                        f"Status: done (auto-accepted). {_first_line(title, 80)}{tail}",
+                        card.id,
+                    )
+                )
+            changes.update(
+                announced_report_id=getattr(worker_result, "id", result_id),
+                announced_status="done",
+                announced_review_cycle=review_cycle,
+                review_due=False,
+            )
+    elif (
         status in ("review", "failed")
         and final_review is None
         and not review_gate_pending
@@ -935,7 +988,6 @@ def project_committed_task_transition(service: Any, task: Any) -> int:
         changes.update(result_card=card.id, review_due=review_due)
         changes.update(announced_report_id=result_id, announced_status=status)
         notices.append(("task_done", f"{title} — done", card.id))
-    review_cycle = getattr(task, "review_cycle", 1)
     if final_review is not None and item.get("announced_review_cycle") != review_cycle:
         worker_result = _reviewed_worker_return(task, reports)
         if worker_result is not None and worker_result.id != item.get("announced_report_id"):
@@ -1004,7 +1056,11 @@ def project_committed_task_transition(service: Any, task: Any) -> int:
         event_key = (
             f"task_review_passed:{task_id}:{review_cycle}"
             if kind == "task_review_passed"
-            else f"{kind}:{key}"
+            else (
+                f"task_done_auto_accepted:{task_id}:{review_cycle}"
+                if kind == "task_done" and is_auto_accepted_done
+                else f"{kind}:{key}"
+            )
         )
         service.store.add_inbox(kind, text, task_id=task_id, key=event_key, **extra_event)
     if changes:

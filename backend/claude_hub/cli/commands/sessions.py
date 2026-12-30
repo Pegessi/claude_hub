@@ -563,6 +563,12 @@ def session_delete(ctx: click.Context, session_id: str) -> None:
 )
 @click.option("--risk-level", default=None, help="Risk level label.")
 @click.option(
+    "--requires-decision/--no-requires-decision",
+    "requires_human_decision",
+    default=None,
+    help="Flag that this report requires a human decision (blocks auto-acceptance).",
+)
+@click.option(
     "--call-id",
     default=None,
     help="Idempotency key: new per logical report, reused ONLY when retrying the same report.",
@@ -603,6 +609,7 @@ def session_report(
     review_reason: Optional[str],
     verified_review_subagent_id: Optional[str],
     risk_level: Optional[str],
+    requires_human_decision: Optional[bool],
     call_id: Optional[str],
     acked_call_ids: tuple,
     changed_files: tuple,
@@ -645,6 +652,8 @@ def session_report(
         body["verified_review_subagent_id"] = verified_review_subagent_id
     if risk_level is not None:
         body["risk_level"] = risk_level
+    if requires_human_decision is not None:
+        body["requires_human_decision"] = requires_human_decision
     if call_id is not None:
         body["call_id"] = call_id
     if acked_call_ids:

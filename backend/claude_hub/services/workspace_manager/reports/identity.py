@@ -289,6 +289,8 @@ class _ReportIdentityMixin(_WorkspaceManagerBase):
             content["summary_zh"] = data["summary_zh"]
         if data.get("verified_review_subagent_id") is not None:
             content["verified_review_subagent_id"] = data["verified_review_subagent_id"]
+        if data.get("requires_human_decision"):
+            content["requires_human_decision"] = True
         canonical = json.dumps(content, sort_keys=True, default=str)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

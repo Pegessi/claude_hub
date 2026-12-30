@@ -35,6 +35,8 @@ _REASON_TO_KIND = {
 
 
 def _is_readonly_task(task: WorkspaceTask) -> bool:
+    if getattr(task, "auto_accept_on_pass", None) is False:
+        return False
     return bool(getattr(task, "readonly", False)) or (
         task.recipe == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
     )
@@ -104,7 +106,7 @@ async def _auto_accept_readonly_task(task: WorkspaceTask, dot: Any) -> None:
             workspace_manager.tasks[task.id] = current.model_copy(
                 update={
                     "status": WorkspaceTaskStatus.DONE,
-                    "closed_reason": "accepted",
+                    "closed_reason": "auto_accepted_on_review_pass",
                     "human_accepted_at": datetime.now(),
                 }
             )

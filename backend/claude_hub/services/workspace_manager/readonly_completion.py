@@ -12,8 +12,10 @@ from typing import Any, Sequence
 from claude_hub.models import (
     AgentReport,
     AgentReportState,
+    AutonomousRunPhase,
     ExecutionTarget,
     GoalPacketStatus,
+    ManagedSessionStatus,
     SessionKind,
     Workspace,
     WorkspaceSessionRole,
@@ -22,6 +24,7 @@ from claude_hub.models import (
     WorkspaceTaskRecipe,
     WorkspaceTaskStatus,
 )
+from claude_hub.models.schemas import TaskProgressState
 from claude_hub.services.task_transitions import apply_task_update
 from claude_hub.services.ttyd_manager import ttyd_manager
 
@@ -205,6 +208,330 @@ def _resolve_existing_repo_path(*candidates: str | None) -> str | None:
     return fallback
 
 
+async def _resolve_default_branch_ref(
+    git_dir: str,
+    default_branch: str | None = None,
+) -> str | None:
+    """Resolve the local default branch ref first, falling back to origin/<branch>."""
+    local_candidates: list[str] = []
+    cleaned_default = (default_branch or "").strip()
+    for candidate in (cleaned_default, "main", "master"):
+        if candidate and candidate not in local_candidates:
+            local_candidates.append(candidate)
+    for branch in local_candidates:
+        ref = f"refs/heads/{branch}"
+        rc, _ = await _git_cmd(git_dir, "rev-parse", "--verify", "--quiet", ref)
+        if rc == 0:
+            return ref
+    for branch in local_candidates:
+        ref = f"refs/remotes/origin/{branch}"
+        rc, _ = await _git_cmd(git_dir, "rev-parse", "--verify", "--quiet", ref)
+        if rc == 0:
+            return ref
+    return None
+
+
+async def worktree_has_unmerged_commits(
+    workspace: Workspace,
+    task: WorkspaceTask,
+) -> tuple[bool, str]:
+    """Return ``(has_unmerged_or_dirty, reason)`` for a task with a provisioned git worktree.
+
+    When ``task.worktree_path`` is set, fails closed if the worktree has uncommitted
+    changes, local commits ahead of the workspace's local default branch, or cannot
+    be verified via git. Tasks without ``task.worktree_path`` return ``(False, "")``.
+    """
+    if not task.worktree_path:
+        return False, ""
+    if workspace.target == ExecutionTarget.REMOTE:
+        return True, "remote_worktree_unverified"
+
+    wt_path = task.worktree_path
+    if Path(wt_path).is_dir():
+        rc_top, _ = await _git_cmd(wt_path, "rev-parse", "--is-inside-work-tree")
+        if rc_top != 0:
+            return True, "worktree_git_check_failed"
+        rc_st, status_out = await _git_cmd(wt_path, "status", "--porcelain", "-uall")
+        if rc_st != 0:
+            return True, "worktree_git_check_failed"
+        if status_out.strip():
+            return True, "uncommitted_worktree_changes"
+        base_ref = await _resolve_default_branch_ref(wt_path, workspace.default_branch)
+        if base_ref is None:
+            return True, "worktree_base_branch_unknown"
+        rc_ahead, ahead_out = await _git_cmd(wt_path, "rev-list", "--count", f"{base_ref}..HEAD")
+        if rc_ahead != 0 or not ahead_out.isdigit():
+            return True, "worktree_git_check_failed"
+        if int(ahead_out) > 0:
+            return True, "unmerged_worktree_commits"
+        return False, ""
+
+    # Worktree directory was already removed; check whether its branch still has unmerged commits.
+    if task.worktree_branch and workspace.path and Path(workspace.path).is_dir():
+        branch_ref = f"refs/heads/{task.worktree_branch}"
+        rc_ref, _ = await _git_cmd(workspace.path, "rev-parse", "--verify", "--quiet", branch_ref)
+        if rc_ref != 0:
+            return False, ""
+        base_ref = await _resolve_default_branch_ref(workspace.path, workspace.default_branch)
+        if base_ref is None:
+            return True, "worktree_base_branch_unknown"
+        rc_ahead, ahead_out = await _git_cmd(
+            workspace.path, "rev-list", "--count", f"{base_ref}..{branch_ref}"
+        )
+        if rc_ahead != 0 or not ahead_out.isdigit():
+            return True, "worktree_git_check_failed"
+        if int(ahead_out) > 0:
+            return True, "unmerged_worktree_commits"
+    return False, ""
+
+
+def _has_open_question_or_approval_card(manager: Any, task: WorkspaceTask) -> bool:
+    """Return True when the task's worker, reviewer, or subagent has an open question/approval card."""
+    session_ids: set[str] = set()
+    tab_ids: set[str] = set()
+    sessions_map = getattr(manager, "sessions", None)
+    if isinstance(sessions_map, dict):
+        for sid in (task.session_id, task.review_session_id):
+            if not sid:
+                continue
+            sess = sessions_map.get(sid)
+            if sess is None:
+                continue
+            session_ids.add(sess.id)
+            if sess.tab_id:
+                tab_ids.add(sess.tab_id)
+            if (
+                sess.status == ManagedSessionStatus.NEEDS_INPUT
+                and (sess.current_task_id or sess.task_id) == task.id
+            ):
+                return True
+            if sess.session_kind == SessionKind.CHAT:
+                try:
+                    from claude_hub.services import managed_chat
+
+                    if managed_chat.has_pending_question(sess):
+                        return True
+                except Exception:
+                    pass
+
+    if task.subagent_id:
+        try:
+            from claude_hub.services import subagents as subagents_mod
+
+            sub_service = getattr(subagents_mod, "_service", None)
+            rec = (
+                getattr(sub_service, "_subagents", {}).get(task.subagent_id)
+                if sub_service is not None
+                else None
+            )
+            if rec is not None and rec.tab_id:
+                tab_ids.add(rec.tab_id)
+                tab_sid = f"terminal-tab-{rec.tab_id}"
+                session_ids.add(tab_sid)
+                from claude_hub.api import agent_stream as stream_mod
+
+                tab_tm = getattr(stream_mod, "_tab_tailer_manager", None)
+                if tab_tm is not None:
+                    tailer = tab_tm.get_tailer(tab_sid)
+                    if tailer is not None and tailer.has_pending_question():
+                        return True
+        except Exception:
+            pass
+
+    if session_ids or tab_ids:
+        try:
+            from claude_hub.api.routes.agent_stream import messages as messages_mod
+
+            inbox = getattr(messages_mod, "_inbox", None)
+            if inbox is not None:
+                for q in inbox.questions.values():
+                    if q.state in {"open", "claimed", "uncertain"} and (
+                        q.session_id in session_ids or q.tab_id in tab_ids
+                    ):
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _latest_cycle_review_report(
+    task: WorkspaceTask,
+    reports: Sequence[AgentReport],
+) -> AgentReport | None:
+    """Return the most recent reviewer verdict report for ``task.review_cycle``."""
+    verdict_states = {
+        AgentReportState.REVIEW_PASSED,
+        AgentReportState.REVIEW_FAILED,
+        AgentReportState.REVIEW_NEEDS_INPUT,
+    }
+    cycle_verdicts = [
+        rep
+        for rep in reports
+        if rep.state in verdict_states and rep.review_cycle == task.review_cycle
+    ]
+    if not cycle_verdicts and (
+        task.review_completed_at is not None or task.reviewed_cycle >= task.review_cycle
+    ):
+        cycle_verdicts = [
+            rep for rep in reports if rep.state in verdict_states and rep.review_cycle == 0
+        ]
+    if not cycle_verdicts:
+        return None
+    cycle_verdicts.sort(key=lambda r: r.created_at, reverse=True)
+    return cycle_verdicts[0]
+
+
+async def evaluate_auto_accept_reviewed_task(
+    workspace: Workspace,
+    task: WorkspaceTask,
+    reports: Sequence[AgentReport],
+    review_report: AgentReport | None,
+    *,
+    checkout_cwd: str | None = None,
+    manager: Any = None,
+) -> tuple[bool, str]:
+    """Evaluate whether a reviewed task should auto-accept and close.
+
+    Returns ``(eligible, reason)``. Shared by both live blind-review completion
+    and ``claude-hub task sweep-acceptance`` so both paths enforce identical rules.
+    """
+    _ = checkout_cwd
+    if task.status != WorkspaceTaskStatus.REVIEW:
+        return False, f"status_{task.status.value}"
+    if task.manual_aborted_at is not None:
+        return False, "task_aborted"
+    if task.goal_packet is not None and task.goal_packet.status == GoalPacketStatus.PENDING_REVIEW:
+        return False, "goal_packet_pending_review"
+    if task.review_requested_at is not None and task.review_completed_at is None:
+        return False, "review_in_flight"
+    if task.auto_accept_on_pass is False:
+        return False, "require_acceptance_flag"
+
+    if (
+        task.task_mode == WorkspaceTaskMode.AUTONOMOUS
+        and task.autonomous_run is not None
+        and task.autonomous_run.phase != AutonomousRunPhase.PASSED
+    ):
+        return False, f"autonomous_{task.autonomous_run.phase.value}"
+
+    is_triage_completed = (
+        task.recipe == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE
+        and review_report is None
+        and task.review_skipped_at is not None
+        and task.human_acceptance_requested_at is not None
+    )
+    if not is_triage_completed:
+        if review_report is None:
+            if task.review_skipped_at is not None:
+                return False, "review_skipped_no_blind_review"
+            return False, "missing_review_verdict"
+        if review_report.state != AgentReportState.REVIEW_PASSED:
+            return False, f"verdict_{review_report.state.value}"
+        if task.human_acceptance_requested_at is None:
+            return False, "not_awaiting_acceptance"
+
+    if review_report is not None and (
+        review_report.requires_human_decision
+        or review_report.requires_human_judgment
+        or (
+            review_report.evaluation_report is not None
+            and review_report.evaluation_report.requires_human_judgment
+        )
+    ):
+        return False, "reviewer_requires_human_decision"
+
+    same_cycle_reports = [rep for rep in reports if rep.review_cycle == task.review_cycle]
+    cycle_reports = same_cycle_reports if same_cycle_reports else list(reports)
+    worker_reports = sorted(
+        (
+            rep
+            for rep in cycle_reports
+            if not rep.state.value.startswith("review_") and rep.risk_level != "system_audit"
+        ),
+        key=lambda r: r.created_at,
+    )
+    if worker_reports:
+        latest_worker = worker_reports[-1]
+        if latest_worker.state in {
+            AgentReportState.NEEDS_INPUT,
+            AgentReportState.BLOCKED,
+            AgentReportState.FAILED,
+        }:
+            return False, f"worker_{latest_worker.state.value}"
+        if latest_worker.requires_human_decision or latest_worker.requires_human_judgment:
+            return False, "worker_requires_human_decision"
+    worker_completion_reports = [
+        rep
+        for rep in worker_reports
+        if rep.state in {AgentReportState.COMPLETED, AgentReportState.READY_FOR_REVIEW}
+    ]
+    if any(
+        rep.requires_human_decision or rep.requires_human_judgment
+        for rep in worker_completion_reports
+    ):
+        return False, "worker_requires_human_decision"
+
+    if (
+        task.latest_progress is not None
+        and task.latest_progress.execution_epoch == task.execution_epoch
+        and task.latest_progress.state
+        in {
+            TaskProgressState.NEEDS_INPUT,
+            TaskProgressState.BLOCKED,
+            TaskProgressState.FAILED,
+        }
+    ):
+        return False, f"progress_{task.latest_progress.state.value}"
+
+    if (
+        task.liveness is not None
+        and task.liveness.escalated_at is not None
+        and task.liveness.generation == f"{task.execution_epoch}:{task.review_cycle}"
+    ):
+        return False, "liveness_attention"
+
+    if manager is not None and _has_open_question_or_approval_card(manager, task):
+        return False, "open_question_or_approval_card"
+
+    if task.auto_accept_on_pass is True:
+        return True, "explicit_auto_accept"
+
+    if task.recipe == WorkspaceTaskRecipe.TRIAGE_DIAGNOSE:
+        return True, "triage_diagnose_auto_accept"
+
+    if task.worktree_path:
+        has_unmerged, wt_reason = await worktree_has_unmerged_commits(workspace, task)
+        if has_unmerged:
+            return False, wt_reason
+        return True, "worktree_merged_or_clean"
+
+    if task.remote_pushed_ref:
+        return False, "remote_branch_pushed"
+
+    return True, "no_worktree_review_passed"
+
+
+async def should_auto_accept_reviewed_task(
+    workspace: Workspace,
+    task: WorkspaceTask,
+    reports: Sequence[AgentReport],
+    review_report: AgentReport | None,
+    *,
+    checkout_cwd: str | None = None,
+    manager: Any = None,
+) -> bool:
+    """Return True when ``task`` passes the safe blind-review auto-acceptance predicate."""
+    eligible, _ = await evaluate_auto_accept_reviewed_task(
+        workspace,
+        task,
+        reports,
+        review_report,
+        checkout_cwd=checkout_cwd,
+        manager=manager,
+    )
+    return eligible
+
+
 async def should_auto_complete_readonly_task(
     workspace: Workspace,
     task: WorkspaceTask,
@@ -213,42 +540,14 @@ async def should_auto_complete_readonly_task(
     *,
     checkout_cwd: str | None,
 ) -> bool:
-    """Decide whether a review-passed task is read-only / no-code-change and can auto-close."""
-    if task.status != WorkspaceTaskStatus.REVIEW:
-        return False
-    if task.goal_packet is not None and task.goal_packet.status == GoalPacketStatus.PENDING_REVIEW:
-        return False
-    if review_report.state != AgentReportState.REVIEW_PASSED:
-        return False
-    if review_report.requires_human_judgment:
-        return False
-    if task.remote_pushed_ref:
-        return False
-
-    worker_completion_reports = [
-        rep
-        for rep in reports
-        if rep.state in {AgentReportState.COMPLETED, AgentReportState.READY_FOR_REVIEW}
-    ]
-    if any(rep.requires_human_judgment for rep in worker_completion_reports):
-        return False
-    if any(_changed_files_contain_code(rep.changed_files) for rep in worker_completion_reports):
-        return False
-    if _changed_files_contain_code(review_report.changed_files):
-        return False
-
-    if not has_readonly_task_intent(task):
-        return False
-
-    if workspace.target == ExecutionTarget.LOCAL and checkout_cwd:
-        _, no_code_diff = await git_checkout_has_no_code_changes(
-            checkout_cwd,
-            include_untracked=bool(task.worktree_path),
-        )
-        if not no_code_diff:
-            return False
-
-    return True
+    """Compatibility alias delegating to :func:`should_auto_accept_reviewed_task`."""
+    return await should_auto_accept_reviewed_task(
+        workspace,
+        task,
+        reports,
+        review_report,
+        checkout_cwd=checkout_cwd,
+    )
 
 
 async def _transition_review_tasks_batch_to_done(
@@ -589,12 +888,12 @@ async def _transition_review_task_to_done(
     return closed > 0
 
 
-async def auto_complete_readonly_task_if_eligible(
+async def auto_accept_reviewed_task_if_eligible(
     manager: Any,
     task_id: str,
     review_report: AgentReport,
 ) -> bool:
-    """Auto-transition an eligible review-passed read-only task to DONE and free its session slot."""
+    """Auto-accept and close an eligible review-passed task, freeing its ephemeral session."""
     task = manager.tasks.get(task_id)
     if task is None or not manager._workspace_owns_task(task):
         return False
@@ -613,12 +912,13 @@ async def auto_complete_readonly_task_if_eligible(
         for rep in manager.reports.values()
         if rep.task_id == task.id and rep.workspace_id == task.workspace_id
     ]
-    if not await should_auto_complete_readonly_task(
+    if not await should_auto_accept_reviewed_task(
         workspace,
         task,
         reports,
         review_report,
         checkout_cwd=checkout_cwd,
+        manager=manager,
     ):
         return False
 
@@ -626,12 +926,129 @@ async def auto_complete_readonly_task_if_eligible(
         manager,
         task_id,
         workspace_id=workspace.id,
-        closed_reason="completed",
-        cause="readonly_auto_done",
+        closed_reason="auto_accepted_on_review_pass",
+        cause="auto_accept_review_pass",
         human_accepted=False,
         expected_review_cycle=task.review_cycle,
         dispatch_after=True,
     )
+
+
+async def auto_complete_readonly_task_if_eligible(
+    manager: Any,
+    task_id: str,
+    review_report: AgentReport,
+) -> bool:
+    """Entry point invoked on REVIEW_PASSED; delegates to :func:`auto_accept_reviewed_task_if_eligible`."""
+    return await auto_accept_reviewed_task_if_eligible(manager, task_id, review_report)
+
+
+async def sweep_acceptance_tasks(
+    manager: Any,
+    *,
+    workspace_id: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Evaluate existing ``status == review`` tasks with the canonical auto-accept predicate."""
+    review_tasks: list[WorkspaceTask] = []
+    for task in list(manager.tasks.values()):
+        if task.status != WorkspaceTaskStatus.REVIEW:
+            continue
+        if workspace_id and task.workspace_id != workspace_id:
+            continue
+        if task.system_internal and task.internal_kind == "feedback_reaper":
+            continue
+        review_tasks.append(task)
+
+    review_tasks.sort(key=lambda t: (t.workspace_id, t.created_at, t.id))
+    target_keys = {(t.workspace_id, t.id) for t in review_tasks}
+    reports_by_task: dict[tuple[str, str], list[AgentReport]] = {}
+    for rep in manager.reports.values():
+        key = (rep.workspace_id, rep.task_id)
+        if key in target_keys:
+            reports_by_task.setdefault(key, []).append(rep)
+
+    sem = asyncio.Semaphore(_GIT_CONCURRENCY_LIMIT)
+
+    async def _evaluate_one(task: WorkspaceTask) -> tuple[WorkspaceTask, bool, str]:
+        ws = manager.workspaces.get(task.workspace_id)
+        if ws is None:
+            return task, False, "workspace_not_found"
+        if not manager._workspace_owns_task(task):
+            return task, False, "initiator_controlled"
+        reps = reports_by_task.get((task.workspace_id, task.id), ())
+        review_report = _latest_cycle_review_report(task, reps)
+        async with sem:
+            eligible, reason = await evaluate_auto_accept_reviewed_task(
+                ws,
+                task,
+                reps,
+                review_report,
+                manager=manager,
+            )
+        return task, eligible, reason
+
+    evaluations = (
+        await asyncio.gather(*(_evaluate_one(task) for task in review_tasks))
+        if review_tasks
+        else []
+    )
+    items: list[dict[str, Any]] = []
+    eligible_by_ws: dict[str, list[tuple[str, str]]] = {}
+    for task, eligible, reason in evaluations:
+        disposition = "auto_accept" if eligible else "keep_for_human"
+        items.append(
+            {
+                "id": task.id,
+                "workspace_id": task.workspace_id,
+                "title": task.title,
+                "disposition": disposition,
+                "reason": reason,
+            }
+        )
+        if eligible:
+            eligible_by_ws.setdefault(task.workspace_id, []).append(
+                (task.id, "auto_accepted_on_review_pass")
+            )
+
+    auto_accept_count = sum(1 for item in items if item["disposition"] == "auto_accept")
+    keep_for_human_count = len(items) - auto_accept_count
+    if dry_run or not eligible_by_ws:
+        return {
+            "dry_run": dry_run,
+            "evaluated_count": len(items),
+            "auto_accept_count": auto_accept_count,
+            "keep_for_human_count": keep_for_human_count,
+            "accepted_count": 0,
+            "items": items,
+        }
+
+    accepted_count = 0
+    touched_workspaces: list[str] = []
+    for ws_id, task_specs in eligible_by_ws.items():
+        closed_in_ws = await _transition_review_tasks_batch_to_done(
+            manager,
+            workspace_id=ws_id,
+            task_specs=task_specs,
+            cause="sweep_acceptance",
+            human_accepted=False,
+            dispatch_after=False,
+        )
+        if closed_in_ws > 0:
+            accepted_count += closed_in_ws
+            touched_workspaces.append(ws_id)
+
+    for ws_id in touched_workspaces:
+        await manager.dispatch_workspace(ws_id)
+
+    return {
+        "dry_run": dry_run,
+        "evaluated_count": len(items),
+        "auto_accept_count": auto_accept_count,
+        "keep_for_human_count": keep_for_human_count,
+        "accepted_count": accepted_count,
+        "items": items,
+    }
 
 
 async def bulk_cleanup_review_tasks(

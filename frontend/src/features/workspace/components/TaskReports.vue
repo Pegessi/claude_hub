@@ -221,12 +221,20 @@
             </div>
           </div>
           <div
-            v-if="report.confidence !== null && report.confidence !== undefined"
+            v-if="
+              (report.confidence !== null && report.confidence !== undefined) ||
+                report.requires_human_judgment ||
+                report.requires_human_decision
+            "
             class="report-note report-note--inline"
           >
-            <strong>Confidence</strong>
-            <span>{{ formatAutonomousScore(report.confidence) }}</span>
-            <span v-if="report.requires_human_judgment">Human judgment required</span>
+            <template v-if="report.confidence !== null && report.confidence !== undefined">
+              <strong>Confidence</strong>
+              <span>{{ formatAutonomousScore(report.confidence) }}</span>
+            </template>
+            <span v-if="report.requires_human_judgment || report.requires_human_decision">
+              Human decision required
+            </span>
           </div>
           <div
             v-if="report.risks"

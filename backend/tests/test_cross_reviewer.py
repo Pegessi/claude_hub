@@ -638,6 +638,7 @@ async def test_workspace_manager_prefers_heterogeneous_reviewer_and_cleans_up_ep
             recipe=WorkspaceTaskRecipe.SPEC_IMPLEMENT_REVIEW,
             auto_worktree=False,
             auto_push_remote=False,
+            auto_accept_on_pass=False,
         ),
     )
     manager.tasks[task1.id] = task1.model_copy(update={"session_id": worker.id})

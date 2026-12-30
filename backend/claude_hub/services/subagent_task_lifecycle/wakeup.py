@@ -117,6 +117,10 @@ async def _deliver_subagent_task_wakeup(
             task_context=task_ctx,
             review_summary=extra_note or None,
         )
+        is_auto_accepted = (
+            task.status == WorkspaceTaskStatus.DONE
+            and task.closed_reason == "auto_accepted_on_review_pass"
+        )
         try:
             message_id = await service.runtime.notify_parent_tab(
                 parent_tab_id,
@@ -126,7 +130,11 @@ async def _deliver_subagent_task_wakeup(
                 source_tab_id=record.tab_id,
                 call_id=call_id,
                 message=message,
-                label=f"Sub-agent task ({review_outcome}): {task.title[:120]}",
+                label=(
+                    f"Sub-agent task (auto-accepted): {task.title[:120]}"
+                    if is_auto_accepted
+                    else f"Sub-agent task ({review_outcome}): {task.title[:120]}"
+                ),
                 status=turn.status.value,
                 provider=record.agent_type.value,
                 model=record.model,
@@ -272,12 +280,17 @@ async def _deliver_standalone_task_source_wakeup(
         if parent_tab is not None and parent_tab.archived:
             return "skipped"
 
+    is_auto_accepted = (
+        task.status == WorkspaceTaskStatus.DONE
+        and task.closed_reason == "auto_accepted_on_review_pass"
+    )
     task_ctx = build_task_wakeup_context(task, review_outcome=review_outcome)
+    status_label = task_ctx.task_status if task_ctx and task_ctx.task_status else task.status.value
     header_lines = [
         "[Hub Task Result]",
         f"Task: {task.id}",
         f"Title: {task.title[:200]}",
-        f"Task Status: {task.status.value}",
+        f"Task Status: {status_label}",
     ]
     if task.worktree_branch:
         header_lines.append(f"Branch: {task.worktree_branch}")
@@ -285,11 +298,13 @@ async def _deliver_standalone_task_source_wakeup(
     if task_ctx and task_ctx.approval_hint:
         header_lines.append(f"Approval: {task_ctx.approval_hint}")
     body = (summary_text or "").strip()[:1600] or f"Task {task.id} converged ({review_outcome})."
-    message = (
-        "\n".join(header_lines)
-        + f"\n\n{body}\n\n"
-        + "Review the delivery outcome above and accept or follow up as needed."
+    closing = (
+        "Task was auto-accepted and closed after independent blind review passed; "
+        "follow up only if additional work is needed."
+        if is_auto_accepted
+        else "Review the delivery outcome above and accept or follow up as needed."
     )
+    message = "\n".join(header_lines) + f"\n\n{body}\n\n" + closing
     try:
         await notify_fn(
             source_tab_id,
@@ -299,7 +314,11 @@ async def _deliver_standalone_task_source_wakeup(
             source_tab_id=worker.tab_id if worker else None,
             call_id=call_id,
             message=message,
-            label=f"Task ({review_outcome}): {task.title[:120]}",
+            label=(
+                f"Task (auto-accepted): {task.title[:120]}"
+                if is_auto_accepted
+                else f"Task ({review_outcome}): {task.title[:120]}"
+            ),
             status=task.status.value,
             provider=task.agent_type.value,
             model=task.model,

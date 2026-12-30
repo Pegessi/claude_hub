@@ -208,6 +208,7 @@ class _ReportIntakeMixin(_ReportEventsMixin):
             artifact_refs=payload.artifact_refs,
             confidence=payload.confidence,
             requires_human_judgment=payload.requires_human_judgment,
+            requires_human_decision=payload.requires_human_decision,
             review_decision=payload.review_decision,
             review_reason=payload.review_reason,
             verified_review_subagent_id=payload.verified_review_subagent_id,

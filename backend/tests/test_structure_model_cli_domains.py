@@ -179,6 +179,7 @@ EXPECTED_TASK_COMMANDS = (
     "update",
     "accept",
     "cleanup",
+    "sweep-acceptance",
     "events",
     "ack",
     "followup",

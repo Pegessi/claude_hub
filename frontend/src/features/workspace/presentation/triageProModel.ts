@@ -181,6 +181,7 @@ export function deriveStatusLabel(
   if (task.status === 'failed') return 'Failed'
   if (task.status === 'done' || lifecycle?.phase === 'done') {
     const reason = task.closed_reason || lifecycle?.reason
+    if (reason === 'auto_accepted_on_review_pass') return 'Auto-accepted'
     if (task.human_accepted_at || reason === 'accepted') return 'Accepted'
     if (reason === 'chat_archived') return 'Archived'
     if (reason === 'mr_merged') return 'MR Merged'
@@ -506,7 +507,9 @@ export function buildTriageTaskViewModel(input: {
               ? 'Closed by archive'
               : closeReason === 'mr_merged'
                 ? 'MR merged'
-                : 'Verified')
+                : closeReason === 'auto_accepted_on_review_pass'
+                  ? 'Auto-accepted'
+                  : 'Verified')
           : 'Pending verification'
 
   const implementer = workerSession?.title || task.execution_ref?.provider || task.agent_type || 'Agent'
@@ -528,6 +531,8 @@ export function buildTriageTaskViewModel(input: {
         ? 'CLOSED BY ARCHIVE'
         : closeReason === 'mr_merged'
           ? 'MR MERGED'
+          : closeReason === 'auto_accepted_on_review_pass'
+            ? 'AUTO-ACCEPTED'
           : 'COMPLETED'
     verdictTone = closeReason === 'chat_archived' ? 'auto' : 'pass'
   } else if (latestVerdict?.state === 'review_failed' || latestVerdict?.state === 'review_needs_input') {

@@ -197,6 +197,7 @@ class _ReviewPromptsMixin(_AssignmentPromptsMixin):
                     "artifact_refs": report.artifact_refs,
                     "confidence": report.confidence,
                     "requires_human_judgment": report.requires_human_judgment,
+                    "requires_human_decision": report.requires_human_decision,
                     "review_reason": report.review_reason,
                     "verified_review_subagent_id": report.verified_review_subagent_id,
                 }

@@ -353,6 +353,7 @@ class DotWorkService(DotSessionService, ABC):
         session_id: Optional[str] = None,
         confirm: bool = False,
         readonly: bool = False,
+        auto_accept_on_pass: Optional[bool] = None,
         why: str = "",
         actor_key: str = "",
     ) -> dict[str, Any]:
@@ -687,6 +688,8 @@ class DotWorkService(DotSessionService, ABC):
             if auto_worktree:
                 fields["auto_worktree"] = True
                 fields["auto_push_remote"] = False
+            if auto_accept_on_pass is not None:
+                fields["auto_accept_on_pass"] = auto_accept_on_pass
             out_of_scope_items = (
                 [line.strip() for line in out_of_scope.splitlines() if line.strip()]
                 if out_of_scope.strip()
@@ -1213,10 +1216,14 @@ class DotWorkService(DotSessionService, ABC):
         failure: str = "",
         *,
         final_review: Any = None,
+        auto_accepted: bool = False,
     ) -> Card:
         message = _clip_text(str(getattr(report, "message", "") or "(no report)"))
         summary_zh = _clip_text(str(getattr(report, "summary_zh", "") or ""))
-        lines = [f"Task `{item['task_id']}` in workspace `{item.get('workspace_id')}`: {status}."]
+        display_status = "done (auto-accepted)" if auto_accepted else status
+        lines = [
+            f"Task `{item['task_id']}` in workspace `{item.get('workspace_id')}`: {display_status}."
+        ]
         lines.append(
             "Tracking: watched by Dot; task ownership is unchanged."
             if item.get("watched")
@@ -1254,17 +1261,24 @@ class DotWorkService(DotSessionService, ABC):
         if artifacts:
             lines += ["", "## Artifacts", *[f"- {ref}" for ref in artifacts[:50]]]
         if final_review is not None:
-            headline = "Final independent review passed; awaiting human acceptance."
+            headline = (
+                "Final independent review passed; Status: done (auto-accepted)."
+                if auto_accepted
+                else "Final independent review passed; awaiting human acceptance."
+            )
             lines += ["", "## Final independent review", headline]
             lines.append(_clip_text(final_review.message))
             for label, attr in (("Validation", "validation"), ("Risks", "risks")):
                 value = getattr(final_review, attr, None)
                 if value:
                     lines += ["", f"### {label}", _clip_text(str(value))]
-            lines += [
-                "",
-                "Only the user can authorize acceptance; do not accept automatically.",
-            ]
+            if not auto_accepted:
+                lines += [
+                    "",
+                    "Only the user can authorize acceptance; do not accept automatically.",
+                ]
+        elif auto_accepted:
+            headline = f"Status: done (auto-accepted). {headline}".strip()
         ws_id = str(item.get("workspace_id") or "")
         card = Card(
             id=str(item.get("result_card") or ""),

@@ -731,6 +731,7 @@ def test_autonomous_task_passes_after_evaluator_review(
             "title": "Auto pass",
             "prompt": "Complete and evaluate",
             "task_mode": "autonomous",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -832,6 +833,7 @@ def test_autonomous_passed_ignores_stale_worker_reports(
             "title": "Auto stale",
             "prompt": "Complete and evaluate",
             "task_mode": "autonomous",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -1558,6 +1560,7 @@ def test_implementation_review_not_misrouted_as_goal_packet_review(
             "session_kind": "terminal",
             "title": "Impl review stays review",
             "prompt": "Build it and review it",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -2459,7 +2462,12 @@ def test_completed_report_creates_temporary_reviewer(
     worker = client.post(f"/api/workspaces/{workspace['id']}/agent", json={}).json()
     task = client.post(
         f"/api/workspaces/{workspace['id']}/tasks",
-        json={"session_kind": "terminal", "title": "Review me", "prompt": "Implement then review"},
+        json={
+            "session_kind": "terminal",
+            "title": "Review me",
+            "prompt": "Implement then review",
+            "auto_accept_on_pass": False,
+        },
     ).json()
     started = client.post(
         f"/api/workspaces/tasks/{task['id']}/start",
@@ -4665,7 +4673,12 @@ def test_review_passed_keeps_task_in_review(
     ).json()
     task = client.post(
         f"/api/workspaces/{workspace['id']}/tasks",
-        json={"session_kind": "terminal", "title": "Pass task", "prompt": "Complete cleanly"},
+        json={
+            "session_kind": "terminal",
+            "title": "Pass task",
+            "prompt": "Complete cleanly",
+            "auto_accept_on_pass": False,
+        },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
     client.post(
@@ -4869,6 +4882,7 @@ def test_review_passed_frees_agent_before_human_acceptance(
             "session_kind": "terminal",
             "title": "First task",
             "prompt": "Complete this before the next queued task",
+            "auto_accept_on_pass": False,
         },
     ).json()
     first_start = client.post(f"/api/workspaces/tasks/{first_task['id']}/start", json={}).json()
@@ -7243,6 +7257,7 @@ def test_fallback_reaper_does_not_redispatch_already_judged_round(
             "session_kind": "terminal",
             "title": "Already judged",
             "prompt": "Finish then request review",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -7818,6 +7833,7 @@ def test_review_passed_task_stays_in_review_when_agent_runtime_is_working(
             "session_kind": "terminal",
             "title": "Review task",
             "prompt": "Do work then wait for review",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -7992,6 +8008,7 @@ def test_review_passed_task_does_not_reopen_when_agent_has_new_activity(
             "session_kind": "terminal",
             "title": "Review continued task",
             "prompt": "Do work then wait for review",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -8140,6 +8157,7 @@ def test_review_passed_reconciles_stale_working_task(
             "session_kind": "terminal",
             "title": "Stale working task",
             "prompt": "Do work then report review",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -8190,7 +8208,12 @@ def test_review_cycle_stale_echo_suppressed_when_parked(
     client.post(f"/api/workspaces/{workspace['id']}/agent", json={})
     task = client.post(
         f"/api/workspaces/{workspace['id']}/tasks",
-        json={"session_kind": "terminal", "title": "Echo task", "prompt": "Work then review"},
+        json={
+            "session_kind": "terminal",
+            "title": "Echo task",
+            "prompt": "Work then review",
+            "auto_accept_on_pass": False,
+        },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
 
@@ -8242,7 +8265,12 @@ def test_review_cycle_continue_task_reopens_and_redispatches_review(
     client.post(f"/api/workspaces/{workspace['id']}/agent", json={})
     task = client.post(
         f"/api/workspaces/{workspace['id']}/tasks",
-        json={"session_kind": "terminal", "title": "Reopen task", "prompt": "Work then review"},
+        json={
+            "session_kind": "terminal",
+            "title": "Reopen task",
+            "prompt": "Work then review",
+            "auto_accept_on_pass": False,
+        },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
 
@@ -8440,6 +8468,7 @@ def test_late_orchestrator_working_report_after_review_verdict_does_not_flip_sta
             "session_kind": "terminal",
             "title": "Late working guard",
             "prompt": "Produce something, pass review, emit late working",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -8526,6 +8555,7 @@ def test_late_orchestrator_completed_report_after_verdict_does_not_redispatch_re
             "session_kind": "terminal",
             "title": "Late completed guard",
             "prompt": "Produce something, pass review, emit late completed",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -8719,6 +8749,7 @@ def test_fresh_ready_report_is_not_immediately_reopened_by_runtime_working(
             "session_kind": "terminal",
             "title": "Fresh ready task",
             "prompt": "Report ready while terminal still updates",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -8869,6 +8900,7 @@ def test_completed_review_passed_task_stays_in_review_despite_runtime_activity(
             "session_kind": "terminal",
             "title": "Completed review task",
             "prompt": "Do work then report completion",
+            "auto_accept_on_pass": False,
         },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
@@ -10534,7 +10566,12 @@ def test_fast_path_gp_review_does_not_set_human_acceptance(
     ).json()
     task = client.post(
         f"/api/workspaces/{workspace['id']}/tasks",
-        json={"session_kind": "terminal", "title": "gp no ha", "prompt": "x"},
+        json={
+            "session_kind": "terminal",
+            "title": "gp no ha",
+            "prompt": "x",
+            "auto_accept_on_pass": False,
+        },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
     client.post(
@@ -10771,7 +10808,12 @@ def test_monitor_does_not_auto_continue_parked_human_acceptance(
     ).json()
     task = client.post(
         f"/api/workspaces/{workspace['id']}/tasks",
-        json={"session_kind": "terminal", "title": "nohapark", "prompt": "build it"},
+        json={
+            "session_kind": "terminal",
+            "title": "nohapark",
+            "prompt": "build it",
+            "auto_accept_on_pass": False,
+        },
     ).json()
     started = client.post(f"/api/workspaces/tasks/{task['id']}/start", json={}).json()
 

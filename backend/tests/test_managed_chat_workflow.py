@@ -183,7 +183,7 @@ async def workflow(monkeypatch, tmp_path):
     forbidden.assert_not_awaited()
 
 
-def _create_task(workflow):
+def _create_task(workflow, *, auto_accept_on_pass=None):
     return workflow.manager.create_task(
         workflow.workspace_id,
         WorkspaceTaskCreate(
@@ -194,12 +194,13 @@ def _create_task(workflow):
             execution_complexity="simple",
             session_kind=SessionKind.CHAT,
             session_id=workflow.worker_id,
+            auto_accept_on_pass=auto_accept_on_pass,
         ),
     )
 
 
-async def _start_task(workflow):
-    task = _create_task(workflow)
+async def _start_task(workflow, *, auto_accept_on_pass=None):
+    task = _create_task(workflow, auto_accept_on_pass=auto_accept_on_pass)
     started = await workflow.manager.start_task(
         task.id, StartTaskRequest(target_session_id=workflow.worker_id)
     )
@@ -226,7 +227,7 @@ async def _report(workflow, session_id, task_id, state, call_id, *, ack=None, me
 
 async def test_chat_worker_review_fix_re_review_and_human_acceptance(workflow):
     manager, native = workflow.manager, workflow.native
-    task_id = await _start_task(workflow)
+    task_id = await _start_task(workflow, auto_accept_on_pass=False)
     dispatch_id = native.last_call(workflow.worker_id)
     original_dispatch = manager.sessions[workflow.worker_id].pending_messages[dispatch_id]
     assert dispatch_id.startswith("dispatch:")

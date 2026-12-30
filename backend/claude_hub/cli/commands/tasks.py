@@ -60,6 +60,7 @@ from claude_hub.cli.task_commands.lifecycle import (
     task_cleanup,
     task_continue,
     task_start,
+    task_sweep_acceptance,
     task_update,
 )
 from claude_hub.cli.task_commands.observation import (

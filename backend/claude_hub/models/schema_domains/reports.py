@@ -48,6 +48,7 @@ class AgentReportCreate(BaseModel):
     artifact_refs: List[str] = Field(default_factory=list)
     confidence: Optional[float] = None
     requires_human_judgment: bool = False
+    requires_human_decision: bool = False
     review_decision: ReviewDecision = ReviewDecision.AUTO
     review_reason: Optional[str] = None
     verified_review_subagent_id: Optional[str] = None
@@ -109,6 +110,7 @@ class AgentReport(BaseModel):
     artifact_refs: List[str] = Field(default_factory=list)
     confidence: Optional[float] = None
     requires_human_judgment: bool = False
+    requires_human_decision: bool = False
     review_decision: ReviewDecision = ReviewDecision.AUTO
     review_reason: Optional[str] = None
     verified_review_subagent_id: Optional[str] = None

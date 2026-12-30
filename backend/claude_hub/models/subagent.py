@@ -199,6 +199,13 @@ class SubagentCreate(SubagentTurnCreate):
         default=None,
         description="Delivery mode when create_task=True (default: reviewed).",
     )
+    auto_accept_on_pass: Optional[bool] = Field(
+        default=None,
+        description=(
+            "Override auto-acceptance on blind-review pass when create_task=True "
+            "(None: default smart policy, True: auto-accept, False: require human acceptance)."
+        ),
+    )
 
     _fields = field_validator(
         "model",

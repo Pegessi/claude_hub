@@ -277,3 +277,20 @@ def _final_review_report(task: Any, reports: list[Any]) -> Any:
         ):
             return report if _report_state(report) == "review_passed" else None
     return None
+
+
+def _auto_accepted_review_report(task: Any, reports: list[Any]) -> Any:
+    """Return the current-cycle review_passed report for an auto-accepted DONE task."""
+    if (
+        getattr(getattr(task, "status", None), "value", None) != "done"
+        or getattr(task, "closed_reason", None) != "auto_accepted_on_review_pass"
+    ):
+        return None
+    cycle = getattr(task, "review_cycle", 1)
+    for report in reversed(reports):
+        if (
+            getattr(report, "review_cycle", 0) in {cycle, 0}
+            and _report_state(report) == "review_passed"
+        ):
+            return report
+    return None

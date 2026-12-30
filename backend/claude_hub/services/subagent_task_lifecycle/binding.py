@@ -540,6 +540,7 @@ async def prepare_task_for_subagent(
         task_mode=mode,
         execution_control=TaskExecutionControl.WORKSPACE,
         auto_worktree=bool(req.task_worktree),
+        auto_accept_on_pass=req.auto_accept_on_pass,
         cwd=task_cwd,
         source=source,
         model=model,

@@ -173,24 +173,39 @@ def format_task_brief(
 QUIET_REPLY = "[quiet]"
 
 WAKE_MESSAGE = (
-    "[Dot wake] New task events are in context. The Workspace already runs its "
-    "own independent heterogeneous blind review, so no per-task review "
-    "accounting pass is required: judge the evidence yourself against the "
-    "done-when list. When a task reaches awaiting_acceptance, check its "
-    "acceptance evidence and briefly tell the user the result. When a task is "
-    "stuck at needs_user (review_failed_not_resumed) after two blind-review "
-    "rounds still disagree, or another real decision is needed, present the "
-    "core disagreement and your recommendation concisely and let the user "
-    "decide. Routine progress stays hidden. Only when the delegation brief "
-    "itself missed key context or boundaries, record one rule with "
-    "`claude-hub dot lessons`. With a Feishu bot bound, send what must reach "
-    'the user with `claude-hub dot notify "<markdown>" --title "..." '
-    "--tone done|failed|decision`. Focus and memory can be updated as needed. "
+    "[Dot wake] New task events are in context. The Workspace already runs "
+    "independent heterogeneous blind review, so no per-task review "
+    "accounting pass is required: judge evidence against done-when. Routine "
+    "tasks passing review without unmerged code or open decisions close as "
+    "done (auto-accepted)—report the result briefly without asking to accept. "
+    "When a task stays at awaiting_acceptance, check evidence and tell the "
+    "user what needs merge/acceptance. When stuck at needs_user "
+    "(review_failed_not_resumed) or another decision is needed, present the "
+    "disagreement and recommendation concisely. Routine progress stays hidden. "
+    "Only if the brief missed key context/boundaries, add one `claude-hub dot "
+    'lessons` rule. With Feishu bound, use `claude-hub dot notify "<md>" '
+    '--title "..." --tone done|failed|decision`. Update Focus/memory as needed. '
     f"If nothing needs reporting, replying exactly {QUIET_REPLY} keeps this turn hidden."
 )
 
 # Earlier wake-up words; a schedule still holding one gets the current words.
 RETIRED_WAKE_MESSAGES = (
+    (
+        "[Dot wake] New task events are in context. The Workspace already runs its "
+        "own independent heterogeneous blind review, so no per-task review "
+        "accounting pass is required: judge the evidence yourself against the "
+        "done-when list. When a task reaches awaiting_acceptance, check its "
+        "acceptance evidence and briefly tell the user the result. When a task is "
+        "stuck at needs_user (review_failed_not_resumed) after two blind-review "
+        "rounds still disagree, or another real decision is needed, present the "
+        "core disagreement and your recommendation concisely and let the user "
+        "decide. Routine progress stays hidden. Only when the delegation brief "
+        "itself missed key context or boundaries, record one rule with "
+        "`claude-hub dot lessons`. With a Feishu bot bound, send what must reach "
+        'the user with `claude-hub dot notify "<markdown>" --title "..." '
+        "--tone done|failed|decision`. Focus and memory can be updated as needed. "
+        f"If nothing needs reporting, replying exactly {QUIET_REPLY} keeps this turn hidden."
+    ),
     (
         "[Dot wake] New task events are in context. For delegated tasks, judge the result "
         "card against its done-when list and record it with `claude-hub dot review`; a "

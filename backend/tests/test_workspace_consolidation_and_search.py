@@ -534,10 +534,27 @@ async def test_readonly_task_auto_completes_on_review_passed_while_code_task_wai
         ),
     )
     assert workspace_manager.tasks[ro_task.id].status == WorkspaceTaskStatus.DONE
-    assert workspace_manager.tasks[ro_task.id].closed_reason == "completed"
+    assert workspace_manager.tasks[ro_task.id].closed_reason == "auto_accepted_on_review_pass"
     assert workspace_manager.tasks[ro_task.id].human_acceptance_requested_at is None
 
-    # Code-change task with changed_files -> MUST stay in REVIEW awaiting human acceptance!
+    # Code-change task with an unmerged feature worktree -> MUST stay in REVIEW awaiting human acceptance!
+    code_wt = tmp_path / "wt-code-1"
+    subprocess.run(
+        ["git", "worktree", "add", str(code_wt), "-b", "feat/code-1", "main"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
+    (code_wt / "scheduler.py").write_text("FIXED = True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "scheduler.py"], cwd=code_wt, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "commit", "-m", "fix: scheduler"],
+        cwd=code_wt,
+        check=True,
+        capture_output=True,
+        env=_git_env(),
+    )
     code_task = WorkspaceTask(
         id="task-code-1",
         workspace_id=ws.id,
@@ -545,6 +562,9 @@ async def test_readonly_task_auto_completes_on_review_passed_while_code_task_wai
         prompt="fix bug",
         agent_type=AgentType.CLAUDE,
         session_kind=SessionKind.CHAT,
+        auto_worktree=True,
+        worktree_path=str(code_wt),
+        worktree_branch="feat/code-1",
         status=WorkspaceTaskStatus.REVIEW,
         review_cycle=1,
         review_attempts=1,

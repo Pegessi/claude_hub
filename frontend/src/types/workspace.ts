@@ -274,7 +274,14 @@ export interface WorkspaceTask {
   execution_released?: boolean
   latest_progress?: WorkspaceTaskProgress | null
   runtime_observation?: WorkspaceTaskRuntimeObservation | null
-  closed_reason?: 'accepted' | 'completed' | 'chat_archived' | 'mr_merged' | null
+  closed_reason?:
+    | 'accepted'
+    | 'completed'
+    | 'chat_archived'
+    | 'mr_merged'
+    | 'auto_accepted_on_review_pass'
+    | null
+  auto_accept_on_pass?: boolean | null
   agent_tag?: string | null
   autonomy_policy?: AutonomyPolicy | null
   autonomous_run?: AutonomousRun | null
@@ -340,6 +347,7 @@ export interface WorkspaceTaskCreate {
   env_preset?: string | null
   session_id?: string | null
   clear_context?: boolean | null
+  auto_accept_on_pass?: boolean | null
   agent_tag?: string | null
 }
 
@@ -356,6 +364,7 @@ export interface WorkspaceTaskUpdate {
   related_task_id?: string | null
   parent_task_id?: string | null
   clear_context?: boolean | null
+  auto_accept_on_pass?: boolean | null
   session_id?: string | null
   agent_tag?: string | null
   agent_type?: AgentType

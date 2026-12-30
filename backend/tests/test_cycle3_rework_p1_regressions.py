@@ -830,6 +830,7 @@ async def test_verified_subagent_review_reuse_and_p0_p1_only_rework_bar(
             task_mode=WorkspaceTaskMode.REVIEWED,
             auto_worktree=False,
             auto_push_remote=False,
+            auto_accept_on_pass=False,
         ),
     )
     manager.tasks[task1.id] = task1.model_copy(
@@ -939,6 +940,7 @@ async def test_verified_subagent_review_reuse_and_p0_p1_only_rework_bar(
             task_mode=WorkspaceTaskMode.REVIEWED,
             auto_worktree=False,
             auto_push_remote=False,
+            auto_accept_on_pass=False,
         ),
     )
     manager.tasks[task_p2.id] = task_p2.model_copy(

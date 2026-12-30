@@ -149,6 +149,13 @@ class _ReportEventsMixin(_InternalReportHandlingMixin):
             AgentReportState.COMPLETED,
             AgentReportState.READY_FOR_REVIEW,
         }:
+            if (
+                task.auto_accept_on_pass is False
+                or report.requires_human_decision
+                or report.requires_human_judgment
+            ):
+                self._mark_task_review_skipped(task, report)
+                return
             await self._handle_triage_diagnose_completion(task, session, report)
             return
         if self._is_goal_packet_approval_review(task, report):

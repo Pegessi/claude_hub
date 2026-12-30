@@ -67,6 +67,8 @@ TRANSITIONS: dict[tuple[WorkspaceTaskStatus, WorkspaceTaskStatus], frozenset[str
             "chat_archive",
             "mr_merged",
             "readonly_auto_done",
+            "auto_accept_review_pass",
+            "sweep_acceptance",
             "bulk_review_cleanup",
         }
     ),
