@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Dict, List, cast
@@ -61,6 +62,19 @@ def _isolate_hub_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     ttyd_manager._tab_order.clear()
     child_work_events.reset_for_test()
     return home
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_isolated_hub_runtime() -> Iterator[None]:
+    """Ensure mock tabs/sessions inserted by this module never leak into subsequent modules."""
+    yield
+    workspace_manager.workspaces.clear()
+    workspace_manager.tasks.clear()
+    workspace_manager.sessions.clear()
+    workspace_manager.reports.clear()
+    ttyd_manager.processes.clear()
+    ttyd_manager._tab_order.clear()
+    child_work_events.reset_for_test()
 
 
 def _add_chat_tab(tab_id: str, cwd: Path, now: datetime) -> Any:

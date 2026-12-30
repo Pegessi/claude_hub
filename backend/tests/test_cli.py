@@ -533,6 +533,7 @@ def test_task_create_parent_task_id_and_payload_merge(monkeypatch):
 
 
 def test_task_start_omits_none(monkeypatch):
+    monkeypatch.delenv("CLAUDE_HUB_TAB_ID", raising=False)
     bodies: List[Dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:

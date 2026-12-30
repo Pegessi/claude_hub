@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,22 @@ def _isolate_search_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
     tabs_api._DISPLAY_WS_CACHE.clear()
     stream_store_mod._STREAM_SUMMARY_CACHE.clear()
     return home
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_isolated_hub_runtime() -> Iterator[None]:
+    """Ensure mock tabs/sessions/caches inserted by this module never leak into subsequent modules."""
+    yield
+    workspace_manager.workspaces.clear()
+    workspace_manager.tasks.clear()
+    workspace_manager.sessions.clear()
+    workspace_manager.reports.clear()
+    ttyd_manager.processes.clear()
+    ttyd_manager._tab_order.clear()
+    search_api.clear_search_index()
+    mr_status_cache.clear()
+    tabs_api._DISPLAY_WS_CACHE.clear()
+    stream_store_mod._STREAM_SUMMARY_CACHE.clear()
 
 
 def _make_task(

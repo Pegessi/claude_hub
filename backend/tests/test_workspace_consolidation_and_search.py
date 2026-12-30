@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -97,6 +98,21 @@ def _isolate_hub_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pat
     ttyd_manager.processes.clear()
     ttyd_manager._tab_order.clear()
     return home
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_isolated_hub_runtime() -> Iterator[None]:
+    """Ensure mock tabs/sessions inserted by this module never leak into subsequent modules."""
+    yield
+    workspace_manager.workspaces.clear()
+    workspace_manager.tasks.clear()
+    workspace_manager.sessions.clear()
+    workspace_manager.reports.clear()
+    workspace_manager.task_mailbox._events.clear()
+    workspace_manager.task_mailbox._call_index.clear()
+    workspace_manager.task_mailbox._next_seq.clear()
+    ttyd_manager.processes.clear()
+    ttyd_manager._tab_order.clear()
 
 
 def _add_mock_tab(

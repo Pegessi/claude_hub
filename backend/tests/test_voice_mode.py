@@ -972,6 +972,9 @@ async def test_dot_direct_and_relay_delivery_yield_and_wake_inbox(monkeypatch):
 
 @pytest.mark.parametrize("stage", ["asr", "tts"])
 def test_websocket_close_waits_for_owned_native_inference(voice_app, monkeypatch, stage):
+    if stage == "asr":
+        pytest.importorskip("numpy")
+
     import threading
 
     client, _ = voice_app
@@ -1004,7 +1007,6 @@ def test_websocket_close_waits_for_owned_native_inference(voice_app, monkeypatch
         ) as ws:
             assert ws.receive_json()["type"] == "ready"
             if stage == "asr":
-                pytest.importorskip("numpy")
                 ws.send_json({"type": "mute", "muted": False})
                 ws.send_bytes(struct.pack("<h", 30000) * 1600)
                 ws.send_bytes(b"\x00\x00" * 1600)

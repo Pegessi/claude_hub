@@ -854,7 +854,11 @@ def test_shell_signal_guard_sleep_wrapper_tiers(tmp_path: Path) -> None:
         [
             "/bin/bash",
             "-c",
-            "sleep 600 & pid=$!; kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; echo BG_OK",
+            "set -m; sleep 600 & pid=$!; sleep 0.05; "
+            "kill -0 $pid && echo BG_OK; "
+            "kill -TERM -- -$pid 2>/dev/null || true; "
+            "wait $pid 2>/dev/null || true; "
+            "kill -KILL -- -$pid 2>/dev/null || true",
         ],
         env=env,
         capture_output=True,
@@ -1082,8 +1086,11 @@ def test_review_regressions_sleep_wrapper_child_daemon_xtrace_allexport_and_pars
         [
             "/bin/bash",
             "-c",
-            "nohup /bin/bash -c 'sleep 600' >/dev/null 2>&1 & p=$!; "
-            "sleep 0.1; kill -0 $p && echo ALIVE; kill $p 2>/dev/null || true; wait $p 2>/dev/null || true",
+            "set -m; nohup /bin/bash -c 'sleep 600' >/dev/null 2>&1 & p=$!; "
+            "sleep 0.1; kill -0 $p && echo ALIVE; "
+            "kill -TERM -- -$p 2>/dev/null || true; "
+            "wait $p 2>/dev/null || true; "
+            "kill -KILL -- -$p 2>/dev/null || true",
         ],
         env=env,
         capture_output=True,

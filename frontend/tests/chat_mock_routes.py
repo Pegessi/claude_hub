@@ -30,27 +30,45 @@ def empty_board_overview() -> dict[str, Any]:
     }
 
 
-def empty_token_usage(generated_at: str | None = None) -> dict[str, Any]:
-    stamp = generated_at or recent_iso_utc()
+def empty_token_usage(as_of: str | None = None) -> dict[str, Any]:
+    """Return an empty payload matching backend ``TokenUsageResponse``."""
+    stamp = as_of or recent_iso_utc()
     zero_totals = {
         "input": 0,
+        "uncached_input": 0,
+        "cached": 0,
+        "cache_write": 0,
         "output": 0,
-        "cached_input": 0,
         "reasoning": 0,
         "total": 0,
+        "gross_total": 0,
     }
     return {
-        "generated_at": stamp,
+        "as_of": stamp,
+        "time_range": "all",
+        "timezone": "Asia/Shanghai",
+        "today_date": stamp[:10],
+        "today_totals": dict(zero_totals),
+        "today_main_totals": dict(zero_totals),
+        "today_child_totals": dict(zero_totals),
+        "today_turns": 0,
+        "today_models": 0,
         "totals": dict(zero_totals),
+        "main_totals": dict(zero_totals),
+        "child_totals": dict(zero_totals),
+        "total_chats": 0,
+        "total_tasks": 0,
+        "total_turns": 0,
+        "metered_turns": 0,
+        "unmetered_turns": 0,
+        "coverage": "no_turns",
+        "by_provider": [],
         "by_model": [],
-        "by_tab": [],
+        "by_chat": [],
         "by_task": [],
-        "by_subagent": [],
+        "child_agents": [],
         "daily_series": [],
-        "today": {
-            "date": stamp[:10],
-            "totals": dict(zero_totals),
-        },
+        "windows": {},
     }
 
 
